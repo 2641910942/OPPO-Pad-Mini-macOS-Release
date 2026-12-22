@@ -176,6 +176,7 @@ if [[ -n "$SUITE_NAME" ]]; then
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("probe_suite", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
+sys.modules["probe_suite"] = mod
 spec.loader.exec_module(mod)
 mod.resolve_suite_spec(sys.argv[2])
 PY

@@ -113,6 +113,34 @@ class ProbeSuiteTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             ps.resolve_suite_spec("hwmon_m1,nonexistent_probe_xyz")
 
+    def test_shell_wrappers_validate_suite_under_current_python(self) -> None:
+        import subprocess
+
+        # Exercises dev_cycle.sh inline probe_suite import (catches Python 3.14 sys.modules dataclass bug)
+        res = subprocess.run(
+            ["bash", str(ROOT / "scripts/dev_cycle.sh"), "--suite", "smoke", "--autoreset", "300", "--dry-run"],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("Probe suite  : smoke", res.stdout)
+        self.assertIn("opd-autoreset=300", res.stdout)
+        self.assertIn("--disarm-autoreset", res.stdout)
+
+        # Exercises boot_and_probe.sh early suite validation before checking img path
+        res2 = subprocess.run(
+            ["bash", str(ROOT / "scripts/boot_and_probe.sh"), "--suite", "smoke", "/nonexistent/img.img", "/tmp/x.log"],
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        # Should pass suite validation and fail later on missing image (not Python AttributeError)
+        self.assertNotIn("Traceback", res2.stderr)
+        self.assertIn("boot image not found", res2.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
