@@ -665,6 +665,21 @@ def main() -> int:
             data = _blob_bytes(repo, args.head, norm)
             if data is not None:
                 errors.extend(_check_probe_steps_syntax(norm, data))
+        elif norm.startswith("scripts/probes/suites/") and ext == ".suite":
+            data = _blob_bytes(repo, args.head, norm)
+            if data is not None:
+                for lineno, raw in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+                    s = raw.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith(("@description ", "@post-decode ")):
+                        continue
+                    if s.startswith("@"):
+                        errors.append(f"{norm}:{lineno}: unknown suite directive `{s}`")
+                        continue
+                    probe_rel = f"scripts/probes/{s}.steps"
+                    if _blob_bytes(repo, args.head, probe_rel) is None and not (repo / probe_rel).is_file():
+                        errors.append(f"{norm}:{lineno}: referenced probe `{probe_rel}` does not exist")
         elif norm == "board/opd2515/board.toml":
             data = _blob_bytes(repo, args.head, norm)
             if data is not None:

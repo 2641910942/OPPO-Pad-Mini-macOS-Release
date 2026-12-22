@@ -528,10 +528,60 @@ inline bool disableAuthDb(bool reenableAutoLogin, std::string &errMsg) {
 
 // -----------------------------------------------------------------------------
 // Root IOKit HID kDevControl (0x27c6:0x9969) Touch Mode Guard
+// Opt-in L1 macOS VM Sandbox Mock: if `OPD_UNLOCK_MOCK_HID_PATH` is explicitly
+// set in the environment, read/write a JSON state file at that path instead of
+// opening physical 0x27c6:0x9969 IOHIDDevice. Strictly inactive when unset.
 // -----------------------------------------------------------------------------
 class HidTouchModeGuard {
+    static const char *mockHidPath() {
+        const char *p = getenv("OPD_UNLOCK_MOCK_HID_PATH");
+        return (p && p[0] != '\0') ? p : nullptr;
+    }
+
+    static bool mockReadState(const char *path, uint32_t &mode, opd2515_touch::GestureConfig &cfg) {
+        mode = opd2515_touch::kModeTrackpad;
+        cfg = opd2515_touch::defaultGestureConfig();
+        std::string txt;
+        if (!readTextFile(path, txt) || txt.empty()) {
+            return true; // fresh mock file defaults to trackpad mode
+        }
+        unsigned m = mode, rot = 0u, ar = 1u, rl = 0u, dv = 1u;
+        if (sscanf(txt.c_str(), "{\"mode\":%u,\"rot\":%u,\"auto_rot\":%u,\"rot_lock\":%u,\"dyn_vol\":%u}",
+                   &m, &rot, &ar, &rl, &dv) >= 1) {
+            mode = m;
+            cfg.displayRotation   = static_cast<uint8_t>((rot / 90u) & 3u);
+            cfg.autoRotateEnable  = (ar != 0u);
+            cfg.rotationLocked    = (rl != 0u);
+            cfg.dynamicVolumeKeys = (dv != 0u);
+        }
+        return true;
+    }
+
+    static bool mockWriteState(const char *path, uint32_t mode, const opd2515_touch::GestureConfig &cfg) {
+        char buf[160];
+        int n = snprintf(buf, sizeof(buf),
+                         "{\"mode\":%u,\"rot\":%u,\"auto_rot\":%u,\"rot_lock\":%u,\"dyn_vol\":%u}\n",
+                         mode,
+                         static_cast<unsigned>(cfg.displayRotation & 3u) * 90u,
+                         cfg.autoRotateEnable ? 1u : 0u,
+                         cfg.rotationLocked ? 1u : 0u,
+                         cfg.dynamicVolumeKeys ? 1u : 0u);
+        if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return false;
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) return false;
+        ssize_t w = write(fd, buf, static_cast<size_t>(n));
+        close(fd);
+        return w == n;
+    }
+
 public:
     bool readMode(uint32_t &outMode, opd2515_touch::GestureConfig *outCfg = nullptr) {
+        if (const char *mp = mockHidPath()) {
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            if (!mockReadState(mp, outMode, cfg)) return false;
+            if (outCfg) *outCfg = cfg;
+            return true;
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
@@ -566,6 +616,12 @@ public:
     }
 
     bool writeMode(uint32_t newMode) {
+        if (const char *mp = mockHidPath()) {
+            uint32_t curMode = 0u;
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            (void)mockReadState(mp, curMode, cfg);
+            return mockWriteState(mp, newMode, cfg);
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };
@@ -597,6 +653,17 @@ public:
     // Sync rotation & dynamic-volume-key flags to kernel kDevControl (0x27c6:0x9969)
     // using ONLY kCtrlApplyRotation so existing trackpad gesture settings stay untouched.
     bool writeRotation(uint32_t rotDeg, bool autoRotate, bool rotLocked, bool dynVol) {
+        if (const char *mp = mockHidPath()) {
+            uint32_t curMode = opd2515_touch::kModeTrackpad;
+            opd2515_touch::GestureConfig cfg = opd2515_touch::defaultGestureConfig();
+            (void)mockReadState(mp, curMode, cfg);
+            uint32_t norm = opd_unlock::normalizeDisplayRotationDeg(static_cast<int>(rotDeg));
+            cfg.displayRotation   = static_cast<uint8_t>((norm / 90u) & 3u);
+            cfg.autoRotateEnable  = autoRotate;
+            cfg.rotationLocked    = rotLocked;
+            cfg.dynamicVolumeKeys = dynVol;
+            return mockWriteState(mp, curMode, cfg);
+        }
         IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
         if (!mgr) return false;
         NSDictionary *match = @{ @(kIOHIDVendorIDKey): @(0x27c6), @(kIOHIDProductIDKey): @(0x9969) };

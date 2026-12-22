@@ -21,7 +21,7 @@
 #
 # Usage:
 #   bash scripts/boot_and_probe.sh [--reboot-from-serial] [--reboot-from-ssh <user@host>] [--reboot-from-adb] [--wait-fastboot SEC] \
-#     [--probe <name|path>] [--post-decode <wifi|bt|power|fastchg|touch|video|general|auto|none>] [--summary-out <path>] [--no-strict-exit] \
+#     [--probe <name|path> | --suite <name|path|csv>] [--disarm-autoreset] [--post-decode <wifi|bt|power|fastchg|touch|video|general|auto|none>] [--summary-out <path>] [--no-strict-exit] \
 #     <img_path> <log_path> [usb_console.py args...]
 #
 #   # Example (already in GBL Fastboot):
@@ -46,6 +46,8 @@ REBOOT_SSH="${OPD2515_SSH_HOST:-}"
 REBOOT_ADB=0
 WAIT_FB=45
 PROBE_NAME=""
+SUITE_NAME=""
+DISARM_AUTORESET=0
 POST_DECODE="none"
 SUMMARY_OUT=""
 STRICT_EXIT=1
@@ -85,6 +87,18 @@ while [[ $# -gt 0 ]]; do
       fi
       PROBE_NAME="$2"
       shift 2
+      ;;
+    --suite)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --suite requires a suite name (e.g. smoke, net, full), .suite path, or comma-separated probe list" >&2
+        exit 1
+      fi
+      SUITE_NAME="$2"
+      shift 2
+      ;;
+    --disarm-autoreset)
+      DISARM_AUTORESET=1
+      shift
       ;;
     --post-decode)
       if [[ $# -lt 2 ]]; then
@@ -129,6 +143,12 @@ case "$POST_DECODE" in
     ;;
 esac
 
+if [[ -n "$PROBE_NAME" && -n "$SUITE_NAME" ]]; then
+  echo "ERROR: --probe and --suite are mutually exclusive" >&2
+  exit 1
+fi
+
+SUITE_MANIFEST=""
 if [[ -n "$PROBE_NAME" ]]; then
   PROBE_PATH=""
   if [[ -f "$PROBE_NAME" ]]; then
@@ -155,6 +175,22 @@ fi
 
 IMG="${POSITIONAL[0]}"
 LOG="${POSITIONAL[1]}"
+
+if [[ -n "$SUITE_NAME" ]]; then
+  LOG_STEM_PRE="${LOG%.*}"
+  [[ "$LOG_STEM_PRE" == "$LOG" ]] && LOG_STEM_PRE="$LOG"
+  COMPILED_STEPS="${LOG_STEM_PRE}-suite.steps"
+  COMPILE_CMD=(python3 "$ROOT/scripts/probe_suite.py" compile "$SUITE_NAME" --out "$COMPILED_STEPS")
+  if [[ "$DISARM_AUTORESET" -eq 1 ]]; then
+    COMPILE_CMD+=(--disarm-autoreset)
+  fi
+  "${COMPILE_CMD[@]}"
+  SUITE_MANIFEST="${COMPILED_STEPS%.steps}.manifest.json"
+  USBCON_ARGS+=("--script" "$COMPILED_STEPS")
+  if [[ "$STRICT_EXIT" -eq 1 ]]; then
+    USBCON_ARGS+=("--strict-exit")
+  fi
+fi
 
 if [[ ! -f "$IMG" ]]; then
   echo "ERROR: boot image not found: $IMG" >&2
@@ -600,6 +636,20 @@ print(f"==> Verified booted kernel identity: build_id={live_bid} boot={live_boot
 PYIDCHK2
     if [[ "$ID_RC" -ne 0 && "$USBCON_RC" -eq 0 ]]; then
       USBCON_RC="$ID_RC"
+    fi
+  fi
+  if [[ -n "$SUITE_MANIFEST" && -f "$SUITE_MANIFEST" ]]; then
+    SUITE_MD="${LOG_STEM}-suite-report.md"
+    SUITE_JSON="${LOG_STEM}-suite-report.json"
+    SUITE_RC=0
+    python3 "$ROOT/scripts/probe_suite.py" summarize \
+      --manifest "$SUITE_MANIFEST" \
+      --log "$LOG" \
+      --out-md "$SUITE_MD" \
+      --out-json "$SUITE_JSON" || SUITE_RC=$?
+    echo "==> Composite suite report ready: $SUITE_MD"
+    if [[ "$SUITE_RC" -ne 0 && "$STRICT_EXIT" -eq 1 && "$USBCON_RC" -eq 0 ]]; then
+      USBCON_RC="$SUITE_RC"
     fi
   fi
   echo "==> Summary ready (read first): $SUMMARY_PATH"
