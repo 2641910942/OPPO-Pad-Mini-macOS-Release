@@ -971,6 +971,40 @@ def gate_c_host_unit_test(
     if run_macos and (ROOT / "tests/kbd_rime_host_test.mm").is_file() and (ROOT / "tools/tablet/OPDInputMethod/OPDRimeBridge.mm").is_file():
         jobs.append(_run_rime)
 
+    unlock_mock_mm = ROOT / "tests/unlock_mock_hid_host_test.mm"
+    if run_macos and unlock_mock_mm.is_file() and (UNLOCK_DIR / "OPDUnlockSystem.h").is_file():
+        def _run_unlock_mock():
+            label = "unlock_mock_hid_host_test"
+            srcs = [unlock_mock_mm]
+            inc_dirs = [PKG_DIR, UNLOCK_DIR]
+            flags = [
+                "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-ObjC++", "-fobjc-arc",
+                "-framework", "Foundation", "-framework", "OpenDirectory",
+                "-framework", "IOKit", "-framework", "Security",
+            ]
+            cc = _host_cc(cxx=True)
+            deps = _collect_local_includes(srcs, inc_dirs)
+            key = _compute_cache_key(label, deps, [cc, *flags])
+            if use_cache:
+                cached = _read_gate_c_cache(label, key)
+                if cached is not None:
+                    return label, "PASS", cached, True
+            with tempfile.TemporaryDirectory() as td:
+                exe = Path(td) / label
+                cmd = [cc, *flags, f"-I{PKG_DIR}", f"-I{UNLOCK_DIR}", str(unlock_mock_mm), "-o", str(exe)]
+                c = subprocess.run(cmd, capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+                r = subprocess.run([str(exe)], capture_output=True, text=True)
+                if r.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+                out = r.stdout.strip()
+                if use_cache:
+                    _write_gate_c_cache(label, key, out)
+                return label, "PASS", out, False
+        jobs.append(_run_unlock_mock)
+
     if run_portable and (ROOT / "scripts/extract_ipados27_golden.py").is_file():
         jobs.append(_run_golden)
 
@@ -1069,6 +1103,9 @@ def gate_c_host_unit_test(
             )
         )
 
+    all_probe_steps = sorted((ROOT / "scripts/probes").glob("*.steps"))
+    all_probe_suites = sorted((ROOT / "scripts/probes/suites").glob("*.suite"))
+
     for py_label, test_rel, watched_rels in (
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
@@ -1086,6 +1123,9 @@ def gate_c_host_unit_test(
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
             wpaths = [ROOT / w for w in watched_rels]
+            if py_label in ("test_probe_suite", "test_verify_scenario"):
+                wpaths.extend(all_probe_steps)
+                wpaths.extend(all_probe_suites)
             jobs.append(lambda l=py_label, tp=tpath, wp=wpaths: _run_workspace_unittest(l, tp, wp))
 
     hygiene_test = ROOT / "tests/test_check_pr_hygiene.py"
@@ -1097,7 +1137,8 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "scripts/check_pr_hygiene.py",
                     ROOT / "board/opd2515/board.toml",
-                    *sorted((ROOT / "scripts/probes").glob("*.steps")),
+                    *all_probe_steps,
+                    *all_probe_suites,
                 ],
             )
         )

@@ -140,6 +140,22 @@ def ssh_run_in_vm(
     return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
 
 
+def format_vm_run_command(cmd_parts: list[str]) -> str:
+    """Format SSH command string: single element is a shell command verbatim; multiple are argv-quoted."""
+    if not cmd_parts:
+        raise ValueError("Empty command")
+    if len(cmd_parts) == 1:
+        return cmd_parts[0]
+    return " ".join(shlex.quote(c) for c in cmd_parts)
+
+
+def find_vm_entry(vms: list[dict], vm_name: str) -> dict | None:
+    for vm in vms:
+        if str(vm.get("Name") or "") == vm_name:
+            return vm
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -255,14 +271,32 @@ def main() -> int:
 
     if args.cmd == "snapshot":
         sn = snap_vm_name(args.name, args.snap)
-        cmds = [[tart_bin, "delete", sn], [tart_bin, "clone", args.name, sn]]
+        staging = f"{sn}.tmp-{os.getpid()}"
+        cmds = [
+            [tart_bin, "clone", args.name, staging],
+            [tart_bin, "delete", sn],
+            [tart_bin, "rename", staging, sn],
+        ]
         if args.dry_run:
             print(json.dumps({"dry_run": True, "commands": cmds}, indent=2))
             return 0
-        _run_tart(tart_bin, ["delete", sn], timeout=30.0)
-        r = _run_tart(tart_bin, ["clone", args.name, sn], timeout=120.0)
+        vms = list_tart_vms(tart_bin)
+        src_vm = find_vm_entry(vms, args.name)
+        if src_vm is None:
+            raise SystemExit(f"ERROR: source VM '{args.name}' not found; refusing to overwrite snapshot '{sn}'")
+        if str(src_vm.get("State") or "").lower() == "running":
+            raise SystemExit(f"ERROR: source VM '{args.name}' is running; stop it cleanly before snapshotting")
+        r = _run_tart(tart_bin, ["clone", args.name, staging], timeout=120.0)
         if r.returncode != 0:
-            raise SystemExit(f"ERROR snapshotting '{args.name}' -> '{sn}': {r.stderr.strip()}")
+            raise SystemExit(f"ERROR cloning '{args.name}' -> staging '{staging}': {r.stderr.strip()}")
+        if find_vm_entry(vms, sn) is not None:
+            rd = _run_tart(tart_bin, ["delete", sn], timeout=30.0)
+            if rd.returncode != 0:
+                _run_tart(tart_bin, ["delete", staging], timeout=30.0)
+                raise SystemExit(f"ERROR deleting old snapshot '{sn}': {rd.stderr.strip()}")
+        rr = _run_tart(tart_bin, ["rename", staging, sn], timeout=30.0)
+        if rr.returncode != 0:
+            raise SystemExit(f"ERROR promoting staging snapshot '{staging}' -> '{sn}': {rr.stderr.strip()}")
         print(f"Snapshot saved: {sn}")
         return 0
 
@@ -276,9 +310,19 @@ def main() -> int:
         if args.dry_run:
             print(json.dumps({"dry_run": True, "commands": cmds}, indent=2))
             return 0
+        vms = list_tart_vms(tart_bin)
+        if find_vm_entry(vms, sn) is None:
+            raise SystemExit(f"ERROR: snapshot '{sn}' does not exist; refusing to delete '{args.name}'")
         t0 = time.monotonic()
-        _run_tart(tart_bin, ["stop", args.name], timeout=30.0)
-        _run_tart(tart_bin, ["delete", args.name], timeout=30.0)
+        cur_vm = find_vm_entry(vms, args.name)
+        if cur_vm is not None:
+            if str(cur_vm.get("State") or "").lower() == "running":
+                rs = _run_tart(tart_bin, ["stop", args.name], timeout=30.0)
+                if rs.returncode != 0:
+                    raise SystemExit(f"ERROR stopping '{args.name}': {rs.stderr.strip()}")
+            rd = _run_tart(tart_bin, ["delete", args.name], timeout=30.0)
+            if rd.returncode != 0:
+                raise SystemExit(f"ERROR deleting '{args.name}': {rd.stderr.strip()}")
         r = _run_tart(tart_bin, ["clone", sn, args.name], timeout=120.0)
         if r.returncode != 0:
             raise SystemExit(f"ERROR restoring '{args.name}' from '{sn}': {r.stderr.strip()}")
@@ -291,7 +335,7 @@ def main() -> int:
             cmd_parts = cmd_parts[1:]
         if not cmd_parts:
             raise SystemExit("ERROR: pass a command after --")
-        cmd_str = " ".join(shlex.quote(c) for c in cmd_parts)
+        cmd_str = format_vm_run_command(cmd_parts)
         if args.dry_run:
             print(json.dumps({"dry_run": True, "vm": args.name, "user": args.user, "command": cmd_str}, indent=2))
             return 0

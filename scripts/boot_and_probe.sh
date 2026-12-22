@@ -162,9 +162,23 @@ if [[ -n "$PROBE_NAME" ]]; then
     exit 1
   fi
   USBCON_ARGS+=("--script" "$PROBE_PATH")
+  if [[ "$DISARM_AUTORESET" -eq 1 ]]; then
+    USBCON_ARGS+=("--always-step" 'exec?:bootguard autoreset off::\[boot-guard\]::5')
+  fi
   if [[ "$STRICT_EXIT" -eq 1 ]]; then
     USBCON_ARGS+=("--strict-exit")
   fi
+fi
+
+if [[ -n "$SUITE_NAME" ]]; then
+  # Validate suite name/probes early (read-only) before acquiring lease or rebooting.
+  python3 - "$ROOT/scripts/probe_suite.py" "$SUITE_NAME" <<'PY' >/dev/null
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("probe_suite", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.resolve_suite_spec(sys.argv[2])
+PY
 fi
 
 if [[ ${#POSITIONAL[@]} -lt 2 ]]; then
@@ -175,22 +189,6 @@ fi
 
 IMG="${POSITIONAL[0]}"
 LOG="${POSITIONAL[1]}"
-
-if [[ -n "$SUITE_NAME" ]]; then
-  LOG_STEM_PRE="${LOG%.*}"
-  [[ "$LOG_STEM_PRE" == "$LOG" ]] && LOG_STEM_PRE="$LOG"
-  COMPILED_STEPS="${LOG_STEM_PRE}-suite.steps"
-  COMPILE_CMD=(python3 "$ROOT/scripts/probe_suite.py" compile "$SUITE_NAME" --out "$COMPILED_STEPS")
-  if [[ "$DISARM_AUTORESET" -eq 1 ]]; then
-    COMPILE_CMD+=(--disarm-autoreset)
-  fi
-  "${COMPILE_CMD[@]}"
-  SUITE_MANIFEST="${COMPILED_STEPS%.steps}.manifest.json"
-  USBCON_ARGS+=("--script" "$COMPILED_STEPS")
-  if [[ "$STRICT_EXIT" -eq 1 ]]; then
-    USBCON_ARGS+=("--strict-exit")
-  fi
-fi
 
 if [[ ! -f "$IMG" ]]; then
   echo "ERROR: boot image not found: $IMG" >&2
@@ -210,6 +208,24 @@ if [[ -z "${OPD_LEASE_BOOT_WRAPPED:-}" && "${OPD_LEASE_BYPASS:-0}" != "1" && -f 
     --owner "${OPD_LEASE_OWNER:-boot_and_probe}" \
     --wait "${OPD_LEASE_WAIT_SEC:-300}" \
     -- bash "$0" "${ORIG_ARGS[@]}"
+fi
+
+if [[ -n "$SUITE_NAME" ]]; then
+  LOG_STEM_PRE="${LOG%.*}"
+  [[ "$LOG_STEM_PRE" == "$LOG" ]] && LOG_STEM_PRE="$LOG"
+  COMPILED_STEPS="${LOG_STEM_PRE}-suite.steps"
+  COMPILE_CMD=(python3 "$ROOT/scripts/probe_suite.py" compile "$SUITE_NAME" --out "$COMPILED_STEPS")
+  if [[ "$DISARM_AUTORESET" -eq 1 ]]; then
+    COMPILE_CMD+=(--disarm-autoreset)
+  fi
+  "${COMPILE_CMD[@]}"
+  SUITE_MANIFEST="${COMPILED_STEPS%.steps}.manifest.json"
+  USBCON_ARGS+=("--script" "$COMPILED_STEPS")
+  if [[ "$STRICT_EXIT" -eq 1 ]]; then
+    USBCON_ARGS+=("--strict-exit")
+  fi
+elif [[ -z "$PROBE_NAME" && "$DISARM_AUTORESET" -eq 1 ]]; then
+  USBCON_ARGS+=("--always-step" 'exec?:bootguard autoreset off::\[boot-guard\]::5')
 fi
 
 # Informative cross-branch switch notice (reads shared tablet_state.json ledger before rebooting).
@@ -478,6 +494,22 @@ PYIDCHK
       USBCON_RC="$ID_RC"
     fi
   fi
+  if [[ -n "$SUITE_MANIFEST" && -f "$SUITE_MANIFEST" && -f "$LOG" ]]; then
+    LOG_STEM_NONE="${LOG%.*}"
+    [[ "$LOG_STEM_NONE" == "$LOG" ]] && LOG_STEM_NONE="$LOG"
+    SUITE_MD="${LOG_STEM_NONE}-suite-report.md"
+    SUITE_JSON="${LOG_STEM_NONE}-suite-report.json"
+    SUITE_RC=0
+    python3 "$ROOT/scripts/probe_suite.py" summarize \
+      --manifest "$SUITE_MANIFEST" \
+      --log "$LOG" \
+      --out-md "$SUITE_MD" \
+      --out-json "$SUITE_JSON" || SUITE_RC=$?
+    echo "==> Composite suite report ready: $SUITE_MD"
+    if [[ "$SUITE_RC" -ne 0 && "$STRICT_EXIT" -eq 1 && "$USBCON_RC" -eq 0 ]]; then
+      USBCON_RC="$SUITE_RC"
+    fi
+  fi
   exit "$USBCON_RC"
 fi
 
@@ -497,6 +529,13 @@ SUMMARY_PATH="${SUMMARY_OUT:-${LOG_STEM}-summary.md}"
 DECODED_PATH="${LOG_STEM}-decoded.txt"
 
 EFFECTIVE_MODE="$POST_DECODE"
+if [[ "$EFFECTIVE_MODE" == "auto" && -n "$SUITE_MANIFEST" && -f "$SUITE_MANIFEST" ]]; then
+  _SUITE_PD="$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).read()).get("post_decode","auto"))' "$SUITE_MANIFEST" 2>/dev/null || echo auto)"
+  if [[ -n "$_SUITE_PD" && "$_SUITE_PD" != "auto" && "$_SUITE_PD" != "none" ]]; then
+    EFFECTIVE_MODE="$_SUITE_PD"
+  fi
+  unset _SUITE_PD
+fi
 if [[ "$EFFECTIVE_MODE" == "auto" ]]; then
   _PROBE_BASE="$(basename "${PROBE_NAME%.steps}")"
   case "$_PROBE_BASE" in

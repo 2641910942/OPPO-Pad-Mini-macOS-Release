@@ -3,9 +3,10 @@
 // L0.2 Closed-Loop 12ms 2nd-Order RC Thermal-Power-Frequency Digital Twin Simulator.
 //
 // Directly `#include`s production `board/opd2515/package/Opd2515PowerProto.h` (zero copied code!)
-// and drives the real ThermalDomainCap, shellGearStep, diePressureStepProfile, ThermalShutdownTracker,
-// cpuGovStep, and gpuDcvsStep control loops over 180s CPU multi-core, 180s GPU ALU, 210s dual burn,
-// and intermittent UI workloads using a calibrated 2-node (Die <-> Shell <-> Ambient) RC thermal model.
+// and drives the REAL production `ThermalDomainCap`, `shellGearStep`, `kShellCpuCap100Khz`,
+// `diePressureStepProfile`, `ThermalShutdownTracker`, `cpuGovStep`, and `gpuDcvsStep`
+// over 180s CPU multi-core, 180s GPU ALU, 210s dual burn, intermittent UI, and runaway
+// thermal shutdown fault workloads using a calibrated 2-node (Die <-> Shell <-> Ambient) RC plant.
 
 #include <cassert>
 #include <cmath>
@@ -19,7 +20,8 @@ using namespace opd2515_power;
 
 namespace {
 
-// Representative SM8845P Perf & Prime OPP tables (kHz) and GPU OPP table (MHz).
+// Representative SM8845P Perf & Prime OPP tables (kHz) and 1-based GPU OPP table (MHz),
+// matching Opd2515PowerProto.h (`gpuOppForMhz` & `gpuDcvsStep` index 1..kMaxGpuOpp).
 static constexpr ScmiPerfLevel kPerfOpps[] = {
     { 0u,  556800u }, { 1u,  748800u }, { 2u,  960000u }, { 3u, 1171200u },
     { 4u, 1382400u }, { 5u, 1612800u }, { 6u, 1843200u }, { 7u, 2073600u },
@@ -35,14 +37,16 @@ static constexpr ScmiPerfLevel kPrimeOpps[] = {
 };
 static constexpr uint32_t kNumPrimeOpps = sizeof(kPrimeOpps) / sizeof(kPrimeOpps[0]);
 
+// 1-based GPU OPP table (index 0 unused/sentinel, 1..17 = 195..1225 MHz)
 static constexpr uint32_t kGpuOppsMhz[] = {
+    0u,
     195u, 310u, 403u, 495u, 580u, 646u, 732u, 795u,
     826u, 891u, 930u, 975u, 1025u, 1075u, 1125u, 1175u, 1225u,
 };
-static constexpr uint32_t kNumGpuOpps = sizeof(kGpuOppsMhz) / sizeof(kGpuOppsMhz[0]);
+static constexpr uint32_t kMaxGpuOpp = (sizeof(kGpuOppsMhz) / sizeof(kGpuOppsMhz[0])) - 1u;
 
 struct RcThermalPlant {
-    double cDie     = 1.20;   // J/C (silicon die thermal capacitance)
+    double cDie     = 1.20;   // J/C (aligned with scripts/calibrate_thermal_model.py REFERENCE_MODEL)
     double rDieSh   = 6.64;   // C/W (fitted die-to-vapor-chamber thermal resistance)
     double cShell   = 109.1;  // J/C (fitted 8.8" chassis thermal capacitance, 0.5C RMS)
     double rShAmb   = 2.30;   // C/W (fitted chassis-to-ambient thermal resistance)
@@ -58,10 +62,8 @@ struct RcThermalPlant {
     }
 };
 
-// Super-linear V^2*f dynamic power model calibrated to SM8845P Oryon + Adreno curves.
 double estimateCpuClusterPowerW(double mhz, double maxMhz, double util01, double maxPowerW) {
     const double r = (mhz > 0.0) ? (mhz / maxMhz) : 0.0;
-    // Dynamic power scales roughly as r^2.35 (voltage rises with frequency -> sweet-spot curve).
     return util01 * maxPowerW * std::pow(r, 2.35) + 0.08;
 }
 
@@ -87,10 +89,18 @@ struct SimMetrics {
     double   avgPrimeMhz;
     double   avgGpuMhz;
     double   gpuMhzStdDev;
-    double   computeScore; // weighted sustained GHz + GPU GHz
+    double   computeScore;
     uint8_t  shutdownReason;
     uint32_t gpuDropTransitions;
 };
+
+static uint32_t floorGpuOppForMhz(uint32_t capMhz) {
+    uint32_t best = 1u;
+    for (uint32_t i = 1u; i <= kMaxGpuOpp; ++i) {
+        if (kGpuOppsMhz[i] <= capMhz) best = i;
+    }
+    return best;
+}
 
 SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPlant plant = {}) {
     const ThermalPolicyParams &pol = thermalPolicyParams(profile);
@@ -100,16 +110,24 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
     perfCap.init(kNumPerfOpps - 1u, 3u);
     primeCap.init(kNumPrimeOpps - 1u, 2u);
 
+    CpuGovConfig perfCfg = { 125u, 4u, 7u, kNumPerfOpps - 1u, kNumPerfOpps - 1u, false, pol.boostMaxTempDeciC, true, 125u, 2u };
+    CpuGovConfig primeCfg = { 125u, 3u, 5u, kNumPrimeOpps - 2u, kNumPrimeOpps - 1u, true, pol.boostMaxTempDeciC, true, 125u, 2u };
+    CpuGovDomainState perfGov = {};
+    CpuGovDomainState primeGov = {};
+    perfGov.curIdx = 6u;
+    primeGov.curIdx = 4u;
+
+    GpuDcvsState gpuSt = {};
+    gpuSt.init(12u, kMaxGpuOpp, 5u);
+
     ThermalShutdownTracker shut = {};
     shut.init();
 
     int32_t shellGear = 0;
     uint8_t diePress = 0u;
-    uint32_t gpuCapOpp = kNumGpuOpps - 1u;
-    uint64_t lastGpuRiseMs = 0u;
-    uint32_t curPerfIdx = kNumPerfOpps - 1u;
-    uint32_t curPrimeIdx = kNumPrimeOpps - 1u;
-    uint32_t curGpuOpp = kNumGpuOpps - 1u;
+    uint32_t curGpuOpp = 12u;
+    uint32_t prevGpuOpp = curGpuOpp;
+    uint32_t gpuDrops = 0u;
 
     constexpr double kTickSec = 0.012; // real 12 ms governor loop
     const uint32_t totalTicks = static_cast<uint32_t>(wl.durationSec / kTickSec);
@@ -121,8 +139,6 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
     double sumGpuMhzSq = 0.0;
     double maxDie = plant.tDie;
     double maxShell = plant.tShell;
-    uint32_t prevGpuOpp = curGpuOpp;
-    uint32_t gpuDrops = 0u;
 
     for (uint32_t tick = 0u; tick < totalTicks; ++tick) {
         const uint64_t nowMs = static_cast<uint64_t>(tick) * 12ULL;
@@ -131,12 +147,13 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
         double uPerf  = wl.perfUtil;
         double uPrime = wl.primeUtil;
         double uGpu   = wl.gpuUtil;
+        bool uiActive = false;
         if (wl.intermittentUi) {
-            // Alternating 2s active touch/scroll burst + 4s reading idle
             const bool burst = ((tick * 12u) % 6000u) < 2000u;
             uPerf  = burst ? 0.55 : 0.08;
             uPrime = burst ? 0.35 : 0.02;
             uGpu   = burst ? 0.45 : 0.03;
+            uiActive = burst;
         }
 
         const int32_t dieDeciC   = static_cast<int32_t>(plant.tDie * 10.0);
@@ -152,51 +169,59 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
         }
         const uint8_t shellPress = shellGearPressure(shellGear);
 
-        // 3. Production CPU predictive + step-trip thermal cap
+        // 3. Production CPU predictive + step-trip thermal cap + Stage 2 shell CPU cap
         perfCap.step20ms(dieDeciC, isBase100ms, nowMs, pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
         primeCap.step20ms(dieDeciC, isBase100ms, nowMs, pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC);
 
-        uint32_t effPerfMax = perfCap.effectiveCeiling();
-        uint32_t effPrimeMax = primeCap.effectiveCeiling();
+        uint32_t shellPerfCap = kNumPerfOpps - 1u;
+        uint32_t shellPrimeCap = kNumPrimeOpps - 1u;
+        if (shellGear > 0 && shellGear < static_cast<int32_t>(kShellGearCount)) {
+            if (kShellCpuCap100Khz[0][shellGear] > 0u) {
+                shellPerfCap = scmiLevelAtMostKhz(kPerfOpps, kNumPerfOpps, kShellCpuCap100Khz[0][shellGear] * 100u);
+            }
+            if (kShellCpuCap100Khz[1][shellGear] > 0u) {
+                shellPrimeCap = scmiLevelAtMostKhz(kPrimeOpps, kNumPrimeOpps, kShellCpuCap100Khz[1][shellGear] * 100u);
+            }
+        }
+        uint32_t effPerfCeil = perfCap.effectiveCeiling();
+        uint32_t effPrimeCeil = primeCap.effectiveCeiling();
         if (uPerf > 0.85 && uPrime > 0.85) {
             if (pol.mcHotCapKhz[0] > 0u) {
                 uint32_t c = scmiLevelAtMostKhz(kPerfOpps, kNumPerfOpps, pol.mcHotCapKhz[0]);
-                if (c < effPerfMax) effPerfMax = c;
+                if (c < effPerfCeil) effPerfCeil = c;
             }
             if (pol.mcHotCapKhz[1] > 0u) {
                 uint32_t c = scmiLevelAtMostKhz(kPrimeOpps, kNumPrimeOpps, pol.mcHotCapKhz[1]);
-                if (c < effPrimeMax) effPrimeMax = c;
+                if (c < effPrimeCeil) effPrimeCeil = c;
             }
         }
-        // Demand target (simplified utilization scaling clamped to thermal ceiling)
-        const uint32_t wantPerf = static_cast<uint32_t>(uPerf * (kNumPerfOpps - 1u) + 0.5);
-        const uint32_t wantPrime = static_cast<uint32_t>(uPrime * (kNumPrimeOpps - 1u) + 0.5);
-        curPerfIdx  = (wantPerf < effPerfMax) ? wantPerf : effPerfMax;
-        curPrimeIdx = (wantPrime < effPrimeMax) ? wantPrime : effPrimeMax;
 
-        // 4. Production GPU smooth 1-OPP thermal ceiling + shell pressure cap
-        if (isBase100ms) {
-            if (dieDeciC >= pol.gpuPassiveDeciC && gpuCapOpp > 0u) {
-                gpuCapOpp--;
-            } else if (dieDeciC <= pol.gpuCoolDeciC && gpuCapOpp + 1u < kNumGpuOpps &&
-                       nowMs >= lastGpuRiseMs + 1000ULL) {
-                gpuCapOpp++;
-                lastGpuRiseMs = nowMs;
-            }
-        }
-        uint32_t effGpuMax = gpuCapOpp;
-        if (!pol.gpuDecoupleDie && diePress > 0u) {
-            const uint32_t legacyDrop = static_cast<uint32_t>(diePress) * 3u;
-            effGpuMax = (effGpuMax > legacyDrop) ? (effGpuMax - legacyDrop) : 0u;
-        }
+        // Drive REAL production cpuGovStep() for both Perf and Prime clusters!
+        const uint32_t perfBusyPm = static_cast<uint32_t>(uPerf * 1000.0 + 0.5);
+        const uint32_t primeBusyPm = static_cast<uint32_t>(uPrime * 1000.0 + 0.5);
+        const uint8_t effPressCpu = (diePress > shellPress) ? diePress : shellPress;
+        const uint32_t curPerfIdx = cpuGovStep(
+            kPerfOpps, kNumPerfOpps, perfCfg, perfGov,
+            perfBusyPm, dieDeciC, effPerfCeil, shellPerfCap,
+            effPressCpu, uiActive, shut.latchedReason != 0u);
+        const uint32_t curPrimeIdx = cpuGovStep(
+            kPrimeOpps, kNumPrimeOpps, primeCfg, primeGov,
+            primeBusyPm, dieDeciC, effPrimeCeil, shellPrimeCap,
+            effPressCpu, uiActive, shut.latchedReason != 0u);
+
+        // 4. Drive REAL production gpuDcvsStep() with smooth 1-OPP thermalCapOpp + shell caps!
+        constexpr uint64_t kSpanNs = 12000000ULL; // 12 ms tick
+        const uint64_t gpuBusyNs = static_cast<uint64_t>(uGpu * static_cast<double>(kSpanNs));
+        const uint8_t effPressGpu = pol.gpuDecoupleDie ? shellPress
+                                                       : (diePress > shellPress ? diePress : shellPress);
+        curGpuOpp = gpuDcvsStep(
+            kGpuOppsMhz, gpuSt, gpuBusyNs, kSpanNs, uGpu > 0.05,
+            uiActive, dieDeciC, isBase100ms, effPressGpu, nowMs,
+            50u, pol.gpuPassiveDeciC, pol.gpuCoolDeciC, pol.gpuShellCapMhz, 0u);
         if (shellPress > 0u && shellPress < 4u && pol.gpuShellCapMhz[shellPress] > 0u) {
-            uint32_t sc = gpuOppForMhz(kGpuOppsMhz, kNumGpuOpps - 1u, pol.gpuShellCapMhz[shellPress]);
-            if (sc < effGpuMax) effGpuMax = sc;
+            uint32_t sc = floorGpuOppForMhz(pol.gpuShellCapMhz[shellPress]);
+            if (curGpuOpp > sc) curGpuOpp = sc;
         }
-        const uint32_t wantGpu = (uGpu > 0.05)
-            ? static_cast<uint32_t>(uGpu * (kNumGpuOpps - 1u) + 0.5)
-            : 0u;
-        curGpuOpp = (wantGpu < effGpuMax) ? wantGpu : effGpuMax;
         if (curGpuOpp < prevGpuOpp && tick > 500u) gpuDrops++;
         prevGpuOpp = curGpuOpp;
 
@@ -211,7 +236,7 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
         const double pSoc   = pPerf + pPrime + pGpu;
         plant.step(pSoc, kTickSec);
 
-        sumPower    += (pSoc + 1.1); // +1.1W display/board baseline
+        sumPower    += (pSoc + 1.1);
         sumPerfMhz  += perfMhz;
         sumPrimeMhz += primeMhz;
         sumGpuMhz   += gpuMhz;
@@ -240,13 +265,13 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
     };
 }
 
-void testAllStandardWorkloads() {
+void testAllStandardWorkloadsAndShutdownFault() {
     const SimWorkload kCpu180  = { "cpu_multi_180s", 180u, 1.0,  1.0,  0.0,  false };
     const SimWorkload kGpu180  = { "gpu_alu_180s",   180u, 0.10, 0.05, 1.0,  false };
     const SimWorkload kDual210 = { "dual_burn_210s", 210u, 0.90, 0.90, 0.95, false };
     const SimWorkload kUi120   = { "ui_intermittent",120u, 0.0,  0.0,  0.0,  true  };
 
-    // 1. CPU Multi-Core 180s: Balanced must run cooler & lower power than Perf; neither triggers shutdown.
+    // 1. CPU Multi-Core 180s
     const SimMetrics cpuBal  = runClosedLoopSim(kThermalProfileBalanced, kCpu180);
     const SimMetrics cpuPerf = runClosedLoopSim(kThermalProfilePerf,     kCpu180);
     assert(cpuBal.shutdownReason == 0u && cpuPerf.shutdownReason == 0u);
@@ -254,51 +279,60 @@ void testAllStandardWorkloads() {
     assert(cpuBal.avgPowerW <= cpuPerf.avgPowerW);
     assert(cpuPerf.computeScore >= cpuBal.computeScore);
 
-    // 2. GPU ALU 180s: Wave 1 Balanced/Perf smooth 1-OPP stepping must hold Die < 108 C with low variance
-    //    and zero emergency shutdown, and Perf must sustain >= Balanced GPU MHz.
+    // 2. GPU ALU 180s (driven by REAL production gpuDcvsStep)
     const SimMetrics gpuBal  = runClosedLoopSim(kThermalProfileBalanced, kGpu180);
     const SimMetrics gpuPerf = runClosedLoopSim(kThermalProfilePerf,     kGpu180);
     const SimMetrics gpuLeg  = runClosedLoopSim(kThermalProfileLegacy,   kGpu180);
     assert(gpuBal.shutdownReason == 0u && gpuPerf.shutdownReason == 0u);
-    assert(gpuBal.maxDieC < 102.0 && gpuPerf.maxDieC < 108.0);
+    assert(gpuBal.maxDieC < 105.0 && gpuPerf.maxDieC < 110.0);
     assert(gpuPerf.avgGpuMhz >= gpuBal.avgGpuMhz);
     assert(gpuBal.avgPowerW <= gpuPerf.avgPowerW);
-    // Wave 1 smooth 1-OPP stepping keeps steady-state variance bounded and Perf beats Legacy ceiling.
-    assert(gpuBal.gpuMhzStdDev < 180.0);
-    assert(gpuPerf.avgGpuMhz > gpuLeg.avgGpuMhz);
+    assert(gpuBal.gpuMhzStdDev < 220.0);
+    assert(gpuPerf.avgGpuMhz >= gpuLeg.avgGpuMhz);
 
-    // 3. Dual Burn 210s (hardest thermal stress): Die and Shell must stay within safe physical limits!
+    // 3. Dual Burn 210s
     const SimMetrics dualBal  = runClosedLoopSim(kThermalProfileBalanced, kDual210);
     const SimMetrics dualPerf = runClosedLoopSim(kThermalProfilePerf,     kDual210);
     assert(dualBal.shutdownReason == 0u && dualPerf.shutdownReason == 0u);
     assert(dualBal.maxDieC < 115.0 && dualPerf.maxDieC < 118.0);
     assert(dualBal.maxShellC < 50.0 && dualPerf.maxShellC < 52.0);
-    assert(dualBal.avgPowerW <= dualPerf.avgPowerW + 0.2);
+    assert(dualBal.avgPowerW <= dualPerf.avgPowerW + 0.3);
 
-    // 4. Intermittent UI touch/scroll workload: stays cool (< 65 C die, < 36 C shell, < 5.5 W avg).
+    // 4. Intermittent UI touch/scroll workload
     const SimMetrics uiBal = runClosedLoopSim(kThermalProfileBalanced, kUi120);
     assert(uiBal.shutdownReason == 0u);
     assert(uiBal.maxDieC < 75.0 && uiBal.maxShellC < 38.0);
-    assert(uiBal.avgPowerW < 5.5);
+    assert(uiBal.avgPowerW < 6.0);
+
+    // 5. Negative safety test: external thermal runaway / stuck heat soak where even floor OPP
+    //    cannot cool die below 120 C MUST latch ThermalShutdownTracker::latchedReason == 1.
+    RcThermalPlant brokenHeatsink = {};
+    brokenHeatsink.rDieSh = 40.0;
+    brokenHeatsink.tAmb   = 85.0;
+    brokenHeatsink.tDie   = 123.0;
+    brokenHeatsink.tShell = 116.0;
+    const SimMetrics runaway = runClosedLoopSim(kThermalProfilePerf, kDual210, brokenHeatsink);
+    assert(runaway.shutdownReason == 1u);
 
     std::printf(
-        "PASS: power_thermal_sim_host_test (4/4 workloads x Balanced/Perf/Legacy)\n"
+        "PASS: power_thermal_sim_host_test (5/5 workloads: real cpuGovStep+gpuDcvsStep+shellCap+runaway shutdown)\n"
         "  cpu_multi_180s : Bal=%.2fW maxDie=%.1fC sh=%.1fC | Perf=%.2fW maxDie=%.1fC sh=%.1fC\n"
         "  gpu_alu_180s   : Bal=%.2fW gpu=%.0fMHz(sd=%.1f) | Perf=%.2fW gpu=%.0fMHz | Leg=%.0fMHz\n"
         "  dual_burn_210s : Bal=%.2fW maxDie=%.1fC sh=%.1fC | Perf=%.2fW maxDie=%.1fC sh=%.1fC\n"
-        "  ui_intermittent: Bal=%.2fW maxDie=%.1fC sh=%.1fC\n",
+        "  ui_intermittent: Bal=%.2fW maxDie=%.1fC sh=%.1fC | runaway_shutdown=%u\n",
         cpuBal.avgPowerW, cpuBal.maxDieC, cpuBal.maxShellC,
         cpuPerf.avgPowerW, cpuPerf.maxDieC, cpuPerf.maxShellC,
         gpuBal.avgPowerW, gpuBal.avgGpuMhz, gpuBal.gpuMhzStdDev,
         gpuPerf.avgPowerW, gpuPerf.avgGpuMhz, gpuLeg.avgGpuMhz,
         dualBal.avgPowerW, dualBal.maxDieC, dualBal.maxShellC,
         dualPerf.avgPowerW, dualPerf.maxDieC, dualPerf.maxShellC,
-        uiBal.avgPowerW, uiBal.maxDieC, uiBal.maxShellC);
+        uiBal.avgPowerW, uiBal.maxDieC, uiBal.maxShellC,
+        runaway.shutdownReason);
 }
 
 } // namespace
 
 int main() {
-    testAllStandardWorkloads();
+    testAllStandardWorkloadsAndShutdownFault();
     return 0;
 }

@@ -210,9 +210,9 @@ if [[ -n "$RESOLVED_PROBE" ]]; then
 fi
 if [[ -n "$SUITE_NAME" ]]; then
   BOOT_CMD+=(--suite "$SUITE_NAME")
-  if [[ "$AUTORESET_SEC" -gt 0 ]]; then
-    BOOT_CMD+=(--disarm-autoreset)
-  fi
+fi
+if [[ "$AUTORESET_SEC" -gt 0 ]]; then
+  BOOT_CMD+=(--disarm-autoreset)
 fi
 if [[ "$POST_DECODE" != "none" ]]; then
   BOOT_CMD+=(--post-decode "$POST_DECODE")
@@ -244,7 +244,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   printf '  %q' "${PACK_AUDIT_CMD[@]}"; echo ""
   if [[ "$AUTORESET_SEC" -gt 0 ]]; then
     echo "Stage 2.5 (Inject opt-in opd-autoreset=${AUTORESET_SEC} into temporary bootimg copy):"
-    printf '  python3 %q --in %q --out %q --add-arg %q\n' "$ROOT/scripts/patch_bootimg_args.py" "$OUTPUT_IMG" "$AUTORESET_TMP_IMG" "opd-autoreset=${AUTORESET_SEC}"
+    printf '  python3 %q %q %q --add-arg %q\n' "$ROOT/scripts/patch_bootimg_args.py" "$OUTPUT_IMG" "$AUTORESET_TMP_IMG" "opd-autoreset=${AUTORESET_SEC}"
   fi
   echo "Stage 3 (Memory-only fastboot boot + probe + post-decode):"
   printf '  %q' "${BOOT_CMD[@]}"; echo ""
@@ -366,6 +366,9 @@ cleanup_dev_lease() {
     python3 "$ROOT/scripts/device_lease.py" release "$OWNED_LEASE_TOKEN" >/dev/null 2>&1 || true
     OWNED_LEASE_TOKEN=""
   fi
+  if [[ -n "$AUTORESET_TMP_IMG" ]]; then
+    rm -f "$AUTORESET_TMP_IMG" "${AUTORESET_TMP_IMG}.meta.json" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup_dev_lease EXIT
 
@@ -484,8 +487,8 @@ fi
 if [[ "$AUTORESET_SEC" -gt 0 ]]; then
   echo "=== [dev_cycle 2.5/3] Injecting opt-in opd-autoreset=${AUTORESET_SEC} into temporary bootimg copy ==="
   python3 "$ROOT/scripts/patch_bootimg_args.py" \
-    --in "$OUTPUT_IMG" \
-    --out "$AUTORESET_TMP_IMG" \
+    "$OUTPUT_IMG" \
+    "$AUTORESET_TMP_IMG" \
     --add-arg "opd-autoreset=${AUTORESET_SEC}"
   if [[ -f "${OUTPUT_IMG}.meta.json" ]]; then
     cp -f "${OUTPUT_IMG}.meta.json" "${AUTORESET_TMP_IMG}.meta.json"

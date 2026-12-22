@@ -176,6 +176,18 @@ void testHilAutoResetWatchdog() {
     assert(!dyn.armed && dyn.deadlineSec == 0u);
     assert(bgAutoResetStep(dyn, 400u) == kBgAutoResetNone);
 
+    // Runtime arm with deltaSec < kBgAutoResetMinS clamps up to 60s; deltaSec == 0 disarms.
+    bgAutoResetArmFromNow(dyn, 100u, 10u);
+    assert(dyn.armed && dyn.deadlineSec == 100u + kBgAutoResetMinS);
+    bgAutoResetArmFromNow(dyn, 100u, 0u);
+    assert(!dyn.armed && !dyn.triggered && dyn.deadlineSec == 0u);
+
+    // Re-arming after a previous trigger resets triggered=false and fires again at new deadline.
+    bgAutoResetArmFromNow(st, 500u, 120u);
+    assert(st.armed && !st.triggered && st.deadlineSec == 620u);
+    assert(bgAutoResetStep(st, 619u) == kBgAutoResetNone);
+    assert(bgAutoResetStep(st, 620u) == kBgAutoResetReboot);
+
     // Overflow saturation near UINT32_MAX.
     bgAutoResetArmFromNow(dyn, UINT32_MAX - 10u, 300u);
     assert(dyn.armed && dyn.deadlineSec == UINT32_MAX);

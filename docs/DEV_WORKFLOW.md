@@ -9,7 +9,7 @@
 | 需求 | 直接查阅 |
 |---|---|
 | 安全红线、开发铁律与 PR 强制规范 | [AGENTS.md](../AGENTS.md) · [CONTRIBUTING.md](../CONTRIBUTING.md) |
-| 跨子系统硬坑与防重犯清单（`L-01`–`L-20`） | [docs/LESSONS_LEARNED.md](LESSONS_LEARNED.md) |
+| 跨子系统硬坑与防重犯清单（`L-01`–`L-21`） | [docs/LESSONS_LEARNED.md](LESSONS_LEARNED.md) |
 | SMMU 禁区、核心外设物理地址、串口/重启原语 | [docs/HARDWARE_REFERENCE.md](HARDWARE_REFERENCE.md) |
 | 从零搭建构建环境（3 源架构 & 7 个 Fork） | [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) |
 | 性能/发热/功耗/掉线/卡顿 RCA 证据门禁（E0–E3 + Skeptic） | [.agents/skills/opd2515-rca/SKILL.md](../.agents/skills/opd2515-rca/SKILL.md) |

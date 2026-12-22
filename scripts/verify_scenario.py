@@ -101,6 +101,7 @@ SCENARIOS: tuple[ScenarioSpec, ...] = (
         path_regex=r"Opd2515(ThermalPower|PowerProto|GpuProbe|Agx|HwMon)|scripts/(bench_stage7|bench_low_fps|daily_workload|calibrate_thermal_model|sweep_power_matrix)|tests/(power_host_test|power_thermal_sim|telemetry_host_test|test_daily_workload|test_sweep_power_matrix)",
         l0_commands=(
             ("rc_model_calibration", (sys.executable, "scripts/calibrate_thermal_model.py", "--out", "out/thermal-calibration/model.json")),
+            ("public_gate_c_power", (sys.executable, "scripts/preflight_audit.py", "--public", "--gate-c-only")),
             ("daily_workload_tests", (sys.executable, "-m", "unittest", "tests/test_daily_workload.py")),
             ("power_matrix_tests", (sys.executable, "-m", "unittest", "tests/test_sweep_power_matrix.py")),
         ),
@@ -115,6 +116,7 @@ SCENARIOS: tuple[ScenarioSpec, ...] = (
         title="Battery Endurance, Deep Sleep (C4/CL5/SS3/Screen-Off) & Wake Stability",
         path_regex=r"Opd2515(Lpm|Battery|Buttons|Backlight|Rtc)|scripts/(nightly_thermal_battery|bench_stage7)|scripts/probes/stage7_power\.steps|tests/(lpm_host_test|test_nightly_thermal_battery)",
         l0_commands=(
+            ("public_gate_c_lpm", (sys.executable, "scripts/preflight_audit.py", "--public", "--gate-c-only")),
             ("nightly_runner_tests", (sys.executable, "-m", "unittest", "tests/test_nightly_thermal_battery.py")),
         ),
         l1_hint="N/A (PSCI/RPMh/battery require SM8845P hardware)",
@@ -182,7 +184,7 @@ SCENARIOS: tuple[ScenarioSpec, ...] = (
         code="J",
         slug="build_supply",
         title="Build Pipeline, PR Hygiene, Policy, License Compliance & Runtime Inputs",
-        path_regex=r"scripts/(check_pr_hygiene|check_pr_policy|preflight_audit|prepare_runtime_inputs|extract_vendor_fw|ota_local_build|build_ota_manifest|verify_scenario)|\.github/workflows/|docs/VERIFICATION_ARCHITECTURE\.md|tests/test_(check_pr_hygiene|check_pr_policy|license_compliance|runtime_inputs_helper|ota_local_build)",
+        path_regex=r"scripts/(check_pr_hygiene|check_pr_policy|preflight_audit|prepare_runtime_inputs|extract_vendor_fw|ota_local_build|build_ota_manifest|verify_scenario)|\.github/workflows/|docs/VERIFICATION_ARCHITECTURE\.md|tests/test_(check_pr_hygiene|check_pr_policy|license_compliance|runtime_inputs_helper|ota_local_build|verify_scenario)",
         l0_commands=(
             ("hygiene_tests", (sys.executable, "-m", "unittest", "tests/test_check_pr_hygiene.py")),
             ("policy_tests", (sys.executable, "-m", "unittest", "tests/test_check_pr_policy.py")),
@@ -205,15 +207,32 @@ def lookup_scenario(key: str) -> ScenarioSpec:
     raise KeyError(f"Unknown scenario '{key}'. Use `verify_scenario.py list` to see A-J.")
 
 
-def detect_changed_files(base_ref: str) -> list[str]:
+def detect_changed_files(base_ref: str | None) -> list[str]:
+    candidates = [base_ref] if base_ref else ["main", "origin/main"]
+    resolved_ref: str | None = None
+    for cand in candidates:
+        chk = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"],
+            cwd=str(ROOT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if chk.returncode == 0:
+            resolved_ref = cand
+            break
+    if resolved_ref is None:
+        raise RuntimeError(f"Base git ref not found (tried: {', '.join(candidates)})")
+
     r = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "--name-only", f"{resolved_ref}...HEAD"],
         cwd=str(ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()] if r.returncode == 0 else []
+    if r.returncode != 0:
+        raise RuntimeError(f"git diff against '{resolved_ref}' failed: {r.stderr.strip()}")
+    files = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
     r2 = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=str(ROOT),
@@ -285,7 +304,7 @@ def main() -> int:
     sp_ls.add_argument("--json", action="store_true")
 
     sp_dt = sub.add_parser("detect", help="Detect impacted scenarios from git diff")
-    sp_dt.add_argument("--base", default="main")
+    sp_dt.add_argument("--base", default=None, help="Base git ref (default: auto main -> origin/main)")
     sp_dt.add_argument("--paths", nargs="*", default=None, help="Optional explicit file paths instead of git diff")
     sp_dt.add_argument("--json", action="store_true")
 

@@ -7,19 +7,17 @@ Automates long-running physical verification on OPD2515 without human supervisio
   1. Pure-battery deep-sleep stress loop (using software `chg_suspend` so USB-C
      stays plugged in while measuring true battery net discharge mW, then
      `chg_resume` between cycles to maintain 60-85% SoC):
-       - Runs N cycles of `s6 pm sleep <dur> chg` -> wake -> checks `fb hash`,
-         `lpm stats` (`aosd`/`cxsd`/`ddr`), Wi-Fi/BT liveness, and `smmu_err=0`.
-  2. Stock ColorOS thermal & sustained-performance alignment (`Balanced` + `Perf`)
-     with strict Thermal Precondition Gate (`tsens <= cool_tsens_c`, `shell <= cool_shell_c`)
-     between workloads.
-  3. Automatic E2 RCA escalation: if idle/sleep power regresses past threshold,
-     TSENS breaches thermal guardrail, or LPM residency stalls, triggers
-     `lpm stats` + `daily_workload.py profile-kernel` automatically and embeds
-     root-cause evidence in `NIGHTLY_REPORT.md`.
+       - Runs N cycles sequentially via `usb_console.py --step` (`exec:s6 pm sleep <dur> chg`
+         waiting for `[pm] sleep WAKE OK`, then `fb hash`, `lpm stats`, `lpm idle`, `sys snap`)
+         so serial RX never breaks `usbcon_set_quiet()` or triggers `[s7] busy` drops.
+       - Extracts real `sleep_mw=` directly from `[pm] sleep WAKE OK ... sleep_mw=<N>`.
+  2. Idle lit Stage 7 capture via `scripts/bench_stage7.sh --capture` (reading nested
+     `bench_data["metrics"]` cleanly and failing explicitly on capture failure).
+  3. Alignment table against `capture/android-bench/` (when present) or calibrated reference
+     targets, plus automatic E2 RCA escalation (`lpm stats` + `lpm idle` + `sys snap`)
+     whenever any Stage 7 guardrail or baseline delta is breached.
 
-Also supports `--offline-report` (deterministic comparison & escalation audit
-from recorded logs/JSON + `capture/android-bench/`) and `--dry-run`.
-Zero third-party Python dependencies.
+Also supports `--offline-report` and `--dry-run`. Zero third-party Python dependencies.
 """
 from __future__ import annotations
 
@@ -61,11 +59,37 @@ def parse_lpm_stats(text: str) -> dict:
     return {"rpmh": rpmh, "psci": psci}
 
 
+def parse_sleep_wake_line(text: str, expected_dur: int | None = None) -> dict:
+    """Parse `[pm] sleep WAKE OK dur=<N>s sleep_mw=<M> ...` emitted by Opd2515ThermalPower.cpp."""
+    dur_pat = str(expected_dur) if expected_dur is not None else r"\d+"
+    m = re.search(rf"\[pm\] sleep WAKE OK dur=({dur_pat})s([^\r\n]*)", text)
+    if not m:
+        return {"woke": False, "dur_s": None, "sleep_mw": None}
+    tail = m.group(2)
+    m_mw = re.search(r"\bsleep_mw=(\d+(?:\.\d+)?)", tail)
+    return {
+        "woke": True,
+        "dur_s": int(m.group(1)),
+        "sleep_mw": float(m_mw.group(1)) if m_mw else None,
+    }
+
+
+def extract_bench_stage7_metrics(bench_json: dict) -> dict:
+    """Extract Stage 7 metrics supporting both nested `{"metrics": {...}}` and flat dicts."""
+    if not isinstance(bench_json, dict):
+        return {}
+    metrics = bench_json.get("metrics")
+    if isinstance(metrics, dict):
+        return metrics
+    return bench_json
+
+
 def evaluate_regressions(
     current: dict,
     *,
     baseline: dict | None = None,
     thresholds: dict | None = None,
+    require_metrics: bool = False,
 ) -> dict:
     """Evaluate Stage 7 guardrails & deltas; determine whether automatic E2 escalation is required."""
     thr = dict(DEFAULT_THRESHOLDS)
@@ -80,7 +104,12 @@ def evaluate_regressions(
     fps_p99 = current.get("fps_p99_ms")
     smmu_err = int(current.get("smmu_err") or 0)
     sleep_wake_fails = int(current.get("sleep_wake_fails") or 0)
+    bench_rc = current.get("bench_rc")
 
+    if bench_rc is not None and int(bench_rc) != 0:
+        reasons.append(f"bench_stage7 failed (rc={bench_rc})")
+    if require_metrics and idle_mw is None and sleep_mw is None:
+        reasons.append("missing required power telemetry (power_idle_mw and sleep_mw both None)")
     if smmu_err > 0:
         reasons.append(f"smmu_err={smmu_err} > 0")
     if sleep_wake_fails > 0:
@@ -95,10 +124,11 @@ def evaluate_regressions(
         reasons.append(f"fps_p99_ms={fps_p99:.2f} > {thr['max_fps_p99_ms']:.2f}")
 
     if baseline:
-        b_idle = baseline.get("power_idle_mw")
+        b_metrics = extract_bench_stage7_metrics(baseline)
+        b_idle = b_metrics.get("power_idle_mw")
         if idle_mw is not None and b_idle is not None and (idle_mw - b_idle) > thr["max_idle_regression_mw"]:
             reasons.append(f"idle_delta=+{idle_mw - b_idle:.1f}mW > +{thr['max_idle_regression_mw']:.1f}mW")
-        b_sleep = baseline.get("sleep_mw")
+        b_sleep = b_metrics.get("sleep_mw")
         if sleep_mw is not None and b_sleep is not None and (sleep_mw - b_sleep) > thr["max_sleep_regression_mw"]:
             reasons.append(f"sleep_delta=+{sleep_mw - b_sleep:.1f}mW > +{thr['max_sleep_regression_mw']:.1f}mW")
 
@@ -185,13 +215,15 @@ def render_nightly_markdown(
     return "\n".join(lines) + "\n"
 
 
-def _serial_cmd(commands: list[str], *, seconds: float, port: str | None) -> str:
-    argv = [sys.executable, str(ROOT / "scripts/usb_console.py"), "--wait", "5", "--seconds", f"{seconds:.1f}"]
+def _serial_exec_steps(steps: list[tuple[str, str, int]], *, port: str | None) -> str:
+    argv = [sys.executable, str(ROOT / "scripts/usb_console.py"), "--wait", "5", "--tail", "0.5"]
     if port:
         argv.extend(["--port", port])
-    for cmd in commands:
-        argv.extend(["--send", cmd])
-    r = subprocess.run(argv, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=seconds + 25.0)
+    total_timeout = 15.0
+    for cmd, done_rx, tsec in steps:
+        argv.extend(["--step", f"exec?:{cmd}::{done_rx}::{tsec}"])
+        total_timeout += tsec + 3.0
+    r = subprocess.run(argv, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=total_timeout)
     return r.stdout + "\n" + r.stderr
 
 
@@ -202,7 +234,7 @@ def main() -> int:
     ap.add_argument("--sleep-dur", type=int, default=20, help="Seconds per deep-sleep cycle (default 20)")
     ap.add_argument("--cool-tsens-c", type=float, default=38.0)
     ap.add_argument("--cool-shell-c", type=float, default=34.0)
-    ap.add_argument("--baseline", type=Path, default=None, help="Optional previous nightly JSON baseline")
+    ap.add_argument("--baseline", type=Path, default=None, help="Optional previous nightly/bench_stage7 JSON baseline")
     ap.add_argument("--offline-report", type=Path, default=None, help="Evaluate an existing JSON metrics file offline")
     ap.add_argument("--bench-dir", type=Path, default=ROOT / "capture/android-bench")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "out/nightly")
@@ -238,10 +270,10 @@ def main() -> int:
             "thermal_gate": {"tsens_max_c": args.cool_tsens_c, "shell_c": args.cool_shell_c},
             "stock_model_source": stock_model["source"],
             "stages": [
-                f"1) Deep-sleep loop: {args.sleep_cycles}x `s6 pm sleep {args.sleep_dur} chg` + fb_hash + lpm stats + smmu_err=0",
+                f"1) Deep-sleep loop: {args.sleep_cycles}x sequential exec `s6 pm sleep {args.sleep_dur} chg` -> `fb hash` -> `lpm stats` -> `lpm idle` -> `sys snap`",
                 "2) Idle lit Stage 7 capture via `scripts/bench_stage7.sh --capture`",
-                "3) Cooldown gate -> Balanced/Perf workload alignment against stock Android bench",
-                "4) Automatic E2 escalation (`lpm stats` + `daily_workload.py profile-kernel`) if regression detected",
+                "3) Regression evaluation against Stage 7 guardrails & stock ColorOS Android baseline table",
+                "4) Automatic E2 escalation (`lpm stats` + `lpm idle` + `sys snap`) if regression detected",
             ],
         }
         if args.json:
@@ -261,14 +293,19 @@ def main() -> int:
     tsens_vals: list[float] = []
     lpm_log = ""
 
-    for idx in range(args.sleep_cycles):
-        out = _serial_cmd(
-            [f"s6 pm sleep {args.sleep_dur} chg", "fb hash", "lpm stats", "sys snap"],
-            seconds=float(args.sleep_dur) + 12.0,
+    for _ in range(args.sleep_cycles):
+        out = _serial_exec_steps(
+            [
+                (f"s6 pm sleep {args.sleep_dur} chg", rf"\[pm\] sleep WAKE OK dur={args.sleep_dur}s", args.sleep_dur + 30),
+                ("fb hash", r"\[fb-hash\]", 8),
+                ("lpm stats", r"\[lpm\]", 8),
+                ("lpm idle", r"\[lpm\] cnts:", 8),
+                ("sys snap", r"\[sys\] snap:", 8),
+            ],
             port=args.port,
         )
         lpm_log = out
-        woke = bool(re.search(rf"\[pm\] sleep WAKE OK dur={args.sleep_dur}s", out))
+        sw = parse_sleep_wake_line(out, expected_dur=args.sleep_dur)
         fb_ok = "[fb-hash]" in out
         snap = None
         for ln in reversed(out.splitlines()):
@@ -280,13 +317,13 @@ def main() -> int:
             smmu_errs += snap.smmu_err
             if snap.tsens_max_c is not None:
                 tsens_vals.append(snap.tsens_max_c)
-            if snap.power_mw is not None and snap.power_mw > 0:
-                sleep_mws.append(snap.power_mw)
-        if woke and fb_ok and (snap is None or snap.smmu_err == 0):
+        if sw["sleep_mw"] is not None:
+            sleep_mws.append(sw["sleep_mw"])
+        if sw["woke"] and fb_ok and (snap is None or snap.smmu_err == 0):
             sleep_passed += 1
         else:
             sleep_fails += 1
-        _serial_cmd(["s6 pm chg_resume"], seconds=2.0, port=args.port)
+        _serial_exec_steps([("s6 pm chg_resume", r"\[bat\]", 6)], port=args.port)
         time.sleep(3.0)
 
     bench_rc = subprocess.run(
@@ -297,13 +334,15 @@ def main() -> int:
         text=True,
     ).returncode
     bench_json_p = args.out_dir / f"{args.tag}.json"
-    bench_data = json.loads(bench_json_p.read_text(encoding="utf-8")) if (bench_rc == 0 and bench_json_p.is_file()) else {}
+    bench_raw = json.loads(bench_json_p.read_text(encoding="utf-8")) if (bench_rc == 0 and bench_json_p.is_file()) else {}
+    bm = extract_bench_stage7_metrics(bench_raw)
 
     current = {
-        "power_idle_mw": bench_data.get("power_idle_mw"),
-        "sleep_mw": round(sum(sleep_mws) / len(sleep_mws), 1) if sleep_mws else bench_data.get("sleep_mw"),
-        "tsens_max_c": max(tsens_vals) if tsens_vals else bench_data.get("tsens_max_c"),
-        "fps_p99_ms": bench_data.get("fps_p99_ms"),
+        "bench_rc": bench_rc,
+        "power_idle_mw": bm.get("power_idle_mw"),
+        "sleep_mw": round(sum(sleep_mws) / len(sleep_mws), 1) if sleep_mws else bm.get("sleep_mw"),
+        "tsens_max_c": max(tsens_vals) if tsens_vals else bm.get("tsens_max_c"),
+        "fps_p99_ms": bm.get("fps_p99_ms"),
         "smmu_err": smmu_errs,
         "sleep_wake_passed": sleep_passed,
         "sleep_wake_fails": sleep_fails,
@@ -312,10 +351,13 @@ def main() -> int:
         "workloads": {},
     }
 
-    verdict = evaluate_regressions(current, baseline=baseline_data)
+    verdict = evaluate_regressions(current, baseline=baseline_data, require_metrics=True)
     e2_evidence: dict | None = None
     if verdict["escalate_e2"]:
-        lpm_extra = _serial_cmd(["lpm stats", "lpm idle", "sys snap"], seconds=3.0, port=args.port)
+        lpm_extra = _serial_exec_steps(
+            [("lpm stats", r"\[lpm\]", 8), ("lpm idle", r"\[lpm\] cnts:", 8), ("sys snap", r"\[sys\] snap:", 8)],
+            port=args.port,
+        )
         (args.out_dir / "e2-lpm.log").write_text(lpm_extra, encoding="utf-8")
         e2_evidence = {
             "lpm_dump": str(args.out_dir / "e2-lpm.log"),

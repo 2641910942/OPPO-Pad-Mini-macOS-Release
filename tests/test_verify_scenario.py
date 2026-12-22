@@ -30,9 +30,16 @@ class VerifyScenarioTests(unittest.TestCase):
             "tools/tablet/OPDUnlock/OPDUnlockSystem.h",
             "board/opd2515/package/Opd2515ThermalPower.cpp",
             "board/opd2515/package/Opd2515Camera.cpp",
+            "tests/test_verify_scenario.py",
         ])
         codes = {s.code for s in matched}
-        self.assertTrue({"A", "C", "D", "H"}.issubset(codes))
+        self.assertTrue({"A", "C", "D", "H", "J"}.issubset(codes))
+
+    def test_scenarios_d_and_e_include_gate_c(self) -> None:
+        d_cmds = [label for label, _ in vs.lookup_scenario("D").l0_commands]
+        e_cmds = [label for label, _ in vs.lookup_scenario("E").l0_commands]
+        self.assertIn("public_gate_c_power", d_cmds)
+        self.assertIn("public_gate_c_lpm", e_cmds)
 
     def test_dry_run_all_l0(self) -> None:
         res = vs.run_scenario_l0(list(vs.SCENARIOS), dry_run=True)

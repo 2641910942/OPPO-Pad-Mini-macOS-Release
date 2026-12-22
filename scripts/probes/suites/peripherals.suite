@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Composite probe suite: USB-C, DP Alt Mode, FastChg, and Pen charger (Scenario I)
-@description Connectivity & peripherals suite: USB, DP, FastChg, Pen (Scenario I)
+# Composite probe suite: USB-C RO, FastChg, Pen charger, and DP Alt Mode (Scenario I)
+# Note: dp_s1_ro is placed LAST because it toggles USB OTG/DP enable state.
+@description Connectivity & peripherals suite: USB RO, FastChg, Pen, DP (Scenario I)
 @post-decode fastchg
 usb_a1_ro
-dp_s1_ro
 fastchg_s1
 pen_s1
+dp_s1_ro

@@ -26,7 +26,19 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-UNIXNU_DIR = ROOT / "work/UniXNU"
+
+
+def resolve_unixnu_dir(root: Path = ROOT) -> Path:
+    cand = root / "work/UniXNU"
+    if cand.is_dir():
+        return cand
+    alt = root.parent / "work/UniXNU"
+    if alt.is_dir():
+        return alt
+    return cand
+
+
+UNIXNU_DIR = resolve_unixnu_dir()
 PROBE_HVF_SCRIPT = UNIXNU_DIR / "scripts/probe-darwinboot-xnu.py"
 
 
@@ -95,22 +107,32 @@ def build_hvf_command(
     mode: str = "armvirt",
     extra_args: list[str] | None = None,
 ) -> list[str]:
+    if timeout_sec < 1 or timeout_sec > 300:
+        raise ValueError(f"--timeout must be between 1 and 300 seconds (got {timeout_sec})")
+    resolved_kernel = kernel.resolve()
+    resolved_out = output_dir.resolve()
+    extra = list(extra_args or [])
     argv = [
         sys.executable,
         str(PROBE_HVF_SCRIPT),
         "--qemu-accel", "hvf",
         "--qemu-vmm-present",
-        "--kernel", str(kernel),
-        "--output", str(output_dir),
+        "--kernel", str(resolved_kernel),
+        "--output", str(resolved_out),
         "--timeout", str(timeout_sec),
     ]
     if mode == "armvirt":
         argv.extend(["--armvirt", "--require-crypto14"])
     elif mode == "armdt":
-        argv.extend(["--armdt-platform", "--require-crypto14"])
+        # Upstream probe-darwinboot-xnu.py requires --armvirt with --qemu-accel hvf,
+        # --qemu-vmm-present, and --armdt-platform.
+        argv.extend(["--armvirt", "--armdt-platform", "--require-crypto14"])
     elif mode == "commpage":
         argv.extend(["--armvirt", "--check-commpage"])
-    argv.extend(extra_args or [])
+    elif mode == "custom":
+        if "--armvirt" not in extra:
+            argv.append("--armvirt")
+    argv.extend(extra)
     return argv
 
 
@@ -179,8 +201,9 @@ def main() -> int:
             return 0
         if not st["ready_for_hvf_boot"]:
             raise SystemExit("ERROR: HVF boot prerequisites missing (run `test_xnu_hvf.py status` to inspect)")
-        if not args.kernel.is_file():
-            raise SystemExit(f"ERROR: kernel file not found: {args.kernel}")
+        resolved_k = args.kernel.resolve()
+        if not resolved_k.is_file():
+            raise SystemExit(f"ERROR: kernel file not found: {resolved_k}")
         r = subprocess.run(argv, cwd=str(UNIXNU_DIR))
         return r.returncode
 

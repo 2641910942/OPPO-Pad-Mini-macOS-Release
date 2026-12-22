@@ -14,13 +14,23 @@ import hot_deploy as hd
 
 
 class HotDeployTests(unittest.TestCase):
-    def test_l21_atomic_swap_precedes_pkill(self) -> None:
+    def test_l21_atomic_swap_precedes_pkill_and_chown(self) -> None:
         spec = hd.resolve_companion("OPDTouchControl")
         script = hd.build_atomic_swap_shell(spec, "/tmp/opd-hot-OPDTouchControl.tar.gz")
         mv_idx = script.find("mv /tmp/opd-hot-OPDTouchControl.stage/OPDTouchControl.app /Applications/OPDTouchControl.app")
         pkill_idx = script.find("pkill -x OPDTouchControl")
         self.assertGreater(mv_idx, 0)
         self.assertGreater(pkill_idx, mv_idx, "L-21 VIOLATION: atomic mv MUST precede pkill!")
+
+        # System daemon (OPDUnlock / OPDUpdater) uses non-interactive sudo -n and chown root:wheel
+        spec_unlock = hd.resolve_companion("OPDUnlock")
+        s_unlock = hd.build_atomic_swap_shell(spec_unlock, "/tmp/opd-hot-OPDUnlock.tar.gz")
+        self.assertIn("sudo -n chown -R root:wheel", s_unlock)
+        self.assertEqual(spec_unlock.remote_binary_path, "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd")
+
+        spec_upd = hd.resolve_companion("OPDUpdater")
+        self.assertEqual(spec_upd.remote_binary_path, "/Library/Application Support/org.unixnu.OPDUpdater/opd-updater")
+        self.assertEqual(spec_upd.process_name, "opd-updater")
 
     def test_lsof_audit_rejects_ghost_old_inode(self) -> None:
         expected = "/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl"
@@ -38,10 +48,16 @@ class HotDeployTests(unittest.TestCase):
         self.assertFalse(res_ghost["ok"])
         self.assertEqual(len(res_ghost["ghost_old_paths"]), 1)
 
-    def test_all_companions_resolve(self) -> None:
-        for name in ("OPDTouchControl", "OPDUnlock", "OPDInputMethod", "OPDPenBridge", "OPDUpdater", "OPDMark"):
+        # Standalone daemon path verification (no Contents/MacOS/)
+        daemon_bin = "/Library/Application Support/org.unixnu.OPDUpdater/opd-updater"
+        daemon_lsof = f"opd-updat 555 root txt REG 1,14 123456 888 {daemon_bin}\n"
+        self.assertTrue(hd.parse_lsof_audit(daemon_lsof, daemon_bin)["ok"])
+
+    def test_all_companions_resolve_and_build_scripts_exist(self) -> None:
+        for name in ("OPDTouchControl", "OPDUnlock", "OPDUnlockPlugin", "OPDInputMethod", "OPDPenBridge", "OPDUpdater", "OPDMark"):
             spec = hd.resolve_companion(name)
             self.assertEqual(spec.name, name)
+            self.assertTrue((ROOT / spec.build_script).is_file(), f"Missing build_script for {name}: {spec.build_script}")
         with self.assertRaises(KeyError):
             hd.resolve_companion("NoSuchApp")
 

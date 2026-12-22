@@ -6,19 +6,16 @@
 Turns a single physical OPD2515 tablet into a shared, unattended FIFO test runner
 across multiple Git worktrees and parallel AI/developer branches.
 
-Features:
+Key robustness features:
   - Atomic file-backed FIFO queue (`flock`-serialized) under `out/hil-queue/` (or `--queue-dir`).
-  - Supports 4 job kinds:
-      * `dev_cycle`  : full build + 4-gate audit + optional `opd-autoreset` + 0-button boot
-                       + `--suite`/`--probe` + optional post-boot UI test command
-      * `hot_deploy` : L2 zero-reboot companion app atomic deploy + lsof/UI screenshot check
-      * `nightly`    : L4 overnight thermal/battery/deep-sleep regression + Android alignment
-      * `custom`     : any lease-guarded shell command
-  - Acquires `scripts/device_lease.py` automatically (respects other live tablet users).
-  - Writes a standardized per-job evidence bundle (`REPORT.md`, `result.json`, `stdout.log`,
-    `stderr.log`, plus links to suite reports and UI screenshots).
-  - Supports `--dry-run` and `--mock-exec` for fast, deterministic offline testing.
-  - Zero third-party Python dependencies.
+  - Tracks `worker_pid` + `worker_host` on `running` jobs and automatically reclaims
+    orphaned `running` jobs if a worker dies unexpectedly (SIGKILL / crash).
+  - Runs each stage in its own process group (`start_new_session=True`) and terminates
+    the entire process group (`os.killpg`) on timeout or Ctrl+C so `device_lease.py`
+    never leaks an orphaned tablet child.
+  - Preserves captured stdout/stderr even on `TimeoutExpired` (decoding bytes safely).
+  - Supports 4 job kinds (`dev_cycle`, `hot_deploy`, `nightly`, `custom`), `--dry-run`,
+    and `--mock-exec`. Zero third-party Python dependencies.
 """
 from __future__ import annotations
 
@@ -29,6 +26,8 @@ import fcntl
 import json
 import os
 import shlex
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -44,6 +43,20 @@ VALID_STATES = ("queued", "running", "passed", "failed", "cancelled")
 
 def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _queue_paths(queue_dir: Path) -> tuple[Path, Path, Path]:
@@ -91,6 +104,33 @@ def _list_jobs_unlocked(queue_dir: Path) -> list[dict]:
     return jobs
 
 
+def reclaim_stale_running_jobs(queue_dir: Path, *, requeue: bool = False) -> list[str]:
+    """Detect `running` jobs whose worker PID on this host is dead and mark failed (or requeue)."""
+    reclaimed: list[str] = []
+    this_host = socket.gethostname()
+    with _queue_lock(queue_dir):
+        jobs_dir, _, _ = _queue_paths(queue_dir)
+        for job in _list_jobs_unlocked(queue_dir):
+            if job.get("state") != "running":
+                continue
+            wpid = int(job.get("worker_pid") or 0)
+            whost = str(job.get("worker_host") or this_host)
+            if whost == this_host and not _pid_alive(wpid):
+                if requeue:
+                    job["state"] = "queued"
+                    job["worker_pid"] = None
+                    job["worker_host"] = None
+                    job["error"] = f"requeued after worker pid={wpid} died"
+                else:
+                    job["state"] = "failed"
+                    job["exit_code"] = 137
+                    job["finished_at"] = _utc_now()
+                    job["error"] = f"orphaned running job reclaimed (worker pid={wpid} dead)"
+                _atomic_write_json(jobs_dir / f"{job['id']}.json", job)
+                reclaimed.append(job["id"])
+    return reclaimed
+
+
 def enqueue_job(
     queue_dir: Path,
     *,
@@ -101,6 +141,8 @@ def enqueue_job(
     probe: str = "",
     autoreset_sec: int = 0,
     app: str = "",
+    bundle: str = "",
+    verify_only: bool = False,
     ui_cmd: str = "",
     custom_cmd: list[str] | None = None,
     priority: int = 50,
@@ -109,14 +151,20 @@ def enqueue_job(
 ) -> dict:
     if kind not in VALID_KINDS:
         raise ValueError(f"Unsupported job kind '{kind}' (expected one of {VALID_KINDS})")
-    if kind == "dev_cycle" and not suite and not probe:
-        raise ValueError("dev_cycle job requires --suite or --probe")
-    if kind == "hot_deploy" and not app:
-        raise ValueError("hot_deploy job requires --app")
+    if kind == "dev_cycle":
+        if suite and probe:
+            raise ValueError("dev_cycle job cannot specify both --suite and --probe")
+        if not suite and not probe:
+            raise ValueError("dev_cycle job requires --suite or --probe")
+    if kind == "hot_deploy":
+        if not app:
+            raise ValueError("hot_deploy job requires --app")
+        if not bundle and not verify_only:
+            raise ValueError("hot_deploy job requires --bundle <path> or --verify-only")
     if kind == "custom" and not custom_cmd:
         raise ValueError("custom job requires a command after --")
-    if autoreset_sec < 0 or autoreset_sec > 14400:
-        raise ValueError("--autoreset must be between 0 and 14400 seconds")
+    if autoreset_sec != 0 and (autoreset_sec < 60 or autoreset_sec > 14400):
+        raise ValueError("--autoreset must be 0 (off) or between 60 and 14400 seconds")
 
     wt = worktree.resolve()
     if not wt.is_dir():
@@ -138,6 +186,8 @@ def enqueue_job(
         "probe": probe,
         "autoreset_sec": int(autoreset_sec),
         "app": app,
+        "bundle": bundle,
+        "verify_only": bool(verify_only),
         "ui_cmd": ui_cmd,
         "custom_cmd": list(custom_cmd or []),
         "extra_args": list(extra_args or []),
@@ -145,6 +195,8 @@ def enqueue_job(
         "created_at": _utc_now(),
         "started_at": None,
         "finished_at": None,
+        "worker_pid": None,
+        "worker_host": None,
         "exit_code": None,
         "run_dir": None,
         "report_md": None,
@@ -189,7 +241,7 @@ def build_job_commands(job: dict, run_dir: Path) -> list[tuple[str, list[str], s
             argv.extend(["--autoreset", str(int(job["autoreset_sec"]))])
         argv.extend(["--lease-owner", f"hil_queue:{job['id']}"])
         argv.extend(job.get("extra_args") or [])
-        cmds.append(("dev_cycle", argv, "none"))  # dev_cycle manages its own build+boot lease
+        cmds.append(("dev_cycle", argv, "none"))
         if job.get("ui_cmd"):
             cmds.append(("post_ui", shlex.split(str(job["ui_cmd"])), "exclusive-ui"))
     elif kind == "hot_deploy":
@@ -200,6 +252,10 @@ def build_job_commands(job: dict, run_dir: Path) -> list[tuple[str, list[str], s
             "--report-dir",
             str(run_dir / "hot-deploy"),
         ]
+        if job.get("verify_only"):
+            argv.append("--verify-only")
+        elif job.get("bundle"):
+            argv.extend(["--bundle", str(job["bundle"])])
         argv.extend(job.get("extra_args") or [])
         cmds.append(("hot_deploy", argv, "exclusive-ui"))
         if job.get("ui_cmd"):
@@ -242,6 +298,56 @@ def _wrap_with_lease(wt: Path, argv: list[str], lease_mode: str, owner: str) -> 
     ]
 
 
+def _decode_output(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def _run_process_group(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: int,
+) -> tuple[int, str, str, str | None]:
+    """Run command in its own process group so timeout/Ctrl+C kills lease + grandchildren."""
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out_b, err_b = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, _decode_output(out_b), _decode_output(err_b), None
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            out_b, err_b = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out_b, err_b = proc.communicate()
+        return 124, _decode_output(out_b), _decode_output(err_b), f"timed out after {timeout_sec}s"
+    except KeyboardInterrupt:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        out_b, err_b = proc.communicate()
+        return 130, _decode_output(out_b), _decode_output(err_b), "interrupted by KeyboardInterrupt"
+
+
 def _write_job_report(job: dict, run_dir: Path, stage_results: list[dict]) -> Path:
     report_path = run_dir / "REPORT.md"
     lines = [
@@ -275,7 +381,6 @@ def _write_job_report(job: dict, run_dir: Path, stage_results: list[dict]) -> Pa
             f"| `{st['stage']}` | `{st['rc']}` | {st['duration_s']:.2f} | `{cmd_preview}` |"
         )
 
-    # Link any generated suite report or boot summary inside run_dir.
     artifacts = sorted(
         p.name for p in run_dir.iterdir()
         if p.is_file() and p.name not in ("REPORT.md",)
@@ -297,6 +402,8 @@ def run_next_job(
     no_lease: bool = False,
 ) -> dict | None:
     """Claim and execute the highest-priority queued job. Returns job dict or None if empty."""
+    reclaim_stale_running_jobs(queue_dir, requeue=False)
+
     claimed: dict | None = None
     with _queue_lock(queue_dir):
         jobs_dir, runs_dir, _ = _queue_paths(queue_dir)
@@ -306,6 +413,8 @@ def run_next_job(
                 if not dry_run:
                     claimed["state"] = "running"
                     claimed["started_at"] = _utc_now()
+                    claimed["worker_pid"] = os.getpid()
+                    claimed["worker_host"] = socket.gethostname()
                     run_dir = runs_dir / claimed["id"]
                     run_dir.mkdir(parents=True, exist_ok=True)
                     claimed["run_dir"] = str(run_dir)
@@ -348,34 +457,27 @@ def run_next_job(
 
         if mock_exec:
             rc = 0
-            stdout_p.write_text(f"[mock-exec] OK: {' '.join(final_argv)}\n", encoding="utf-8")
-            stderr_p.write_text("", encoding="utf-8")
+            out_txt = f"[mock-exec] OK: {' '.join(final_argv)}\n"
+            err_txt = ""
+            stage_err = None
         else:
             env = dict(os.environ)
             env["OPD_LEASE_OWNER"] = f"hil_queue:{claimed['id']}"
             try:
-                proc = subprocess.run(
+                rc, out_txt, err_txt, stage_err = _run_process_group(
                     final_argv,
-                    cwd=str(wt),
+                    cwd=wt,
                     env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=int(claimed.get("timeout_sec") or 1800),
+                    timeout_sec=int(claimed.get("timeout_sec") or 1800),
                 )
-                rc = proc.returncode
-                stdout_p.write_text(proc.stdout, encoding="utf-8")
-                stderr_p.write_text(proc.stderr, encoding="utf-8")
-            except subprocess.TimeoutExpired as exc:
-                rc = 124
-                err_msg = f"stage '{stage_name}' timed out after {claimed['timeout_sec']}s"
-                stdout_p.write_text((exc.stdout or "") if isinstance(exc.stdout, str) else "", encoding="utf-8")
-                stderr_p.write_text((exc.stderr or "") if isinstance(exc.stderr, str) else "", encoding="utf-8")
             except OSError as exc:
                 rc = 127
-                err_msg = f"stage '{stage_name}' exec error: {exc}"
-                stderr_p.write_text(str(exc) + "\n", encoding="utf-8")
+                out_txt = ""
+                err_txt = str(exc) + "\n"
+                stage_err = f"exec error: {exc}"
 
+        stdout_p.write_text(out_txt, encoding="utf-8")
+        stderr_p.write_text(err_txt, encoding="utf-8")
         dt = time.monotonic() - t0
         stage_results.append({
             "stage": stage_name,
@@ -385,8 +487,7 @@ def run_next_job(
         })
         if rc != 0:
             overall_rc = rc
-            if not err_msg:
-                err_msg = f"stage '{stage_name}' exited with rc={rc}"
+            err_msg = f"stage '{stage_name}' {stage_err}" if stage_err else f"stage '{stage_name}' exited with rc={rc}"
             break
 
     claimed["state"] = "passed" if overall_rc == 0 else "failed"
@@ -396,10 +497,7 @@ def run_next_job(
     report_path = _write_job_report(claimed, run_dir, stage_results)
     claimed["report_md"] = str(report_path)
 
-    result_payload = {
-        "job": claimed,
-        "stages": stage_results,
-    }
+    result_payload = {"job": claimed, "stages": stage_results}
     _atomic_write_json(run_dir / "result.json", result_payload)
     with _queue_lock(queue_dir):
         jobs_dir, _, _ = _queue_paths(queue_dir)
@@ -418,8 +516,10 @@ def main() -> int:
     sp_enq.add_argument("--tag", default="")
     sp_enq.add_argument("--suite", default="")
     sp_enq.add_argument("--probe", default="")
-    sp_enq.add_argument("--autoreset", type=int, default=0, help="Opt-in opd-autoreset seconds (0=off, 60..14400)")
+    sp_enq.add_argument("--autoreset", type=int, default=0, help="Opt-in opd-autoreset seconds (0=off, or 60..14400)")
     sp_enq.add_argument("--app", default="", help="Companion app name for hot_deploy jobs")
+    sp_enq.add_argument("--bundle", default="", help="Prebuilt bundle/binary path for hot_deploy jobs")
+    sp_enq.add_argument("--verify-only", action="store_true", help="Read-only hot_deploy verify mode")
     sp_enq.add_argument("--ui-cmd", default="", help="Optional post-boot/post-deploy UI test command")
     sp_enq.add_argument("--priority", type=int, default=50, help="Lower runs first (default 50)")
     sp_enq.add_argument("--timeout", type=int, default=1800, help="Per-stage timeout seconds (default 1800)")
@@ -432,6 +532,10 @@ def main() -> int:
 
     sp_st = sub.add_parser("status", help="Show queue summary counts")
     sp_st.add_argument("--json", action="store_true")
+
+    sp_rc = sub.add_parser("reclaim", help="Reclaim orphaned running jobs from dead workers")
+    sp_rc.add_argument("--requeue", action="store_true")
+    sp_rc.add_argument("--json", action="store_true")
 
     sp_cn = sub.add_parser("cancel", help="Cancel a queued job")
     sp_cn.add_argument("job_id")
@@ -471,6 +575,8 @@ def main() -> int:
             probe=args.probe,
             autoreset_sec=args.autoreset,
             app=args.app,
+            bundle=args.bundle,
+            verify_only=args.verify_only,
             ui_cmd=args.ui_cmd,
             custom_cmd=custom_cmd,
             priority=args.priority,
@@ -483,7 +589,16 @@ def main() -> int:
             print(f"Enqueued {job['id']} (kind={job['kind']} prio={job['priority']} tag={job['tag']})")
         return 0
 
+    if args.cmd == "reclaim":
+        reclaimed = reclaim_stale_running_jobs(qdir, requeue=args.requeue)
+        if args.json:
+            print(json.dumps({"reclaimed": reclaimed}, indent=2))
+        else:
+            print(f"Reclaimed {len(reclaimed)} stale job(s): {', '.join(reclaimed) or '(none)'}")
+        return 0
+
     if args.cmd == "list":
+        reclaim_stale_running_jobs(qdir, requeue=False)
         with _queue_lock(qdir):
             jobs = _list_jobs_unlocked(qdir)
         if args.state:
@@ -502,6 +617,7 @@ def main() -> int:
         return 0
 
     if args.cmd == "status":
+        reclaim_stale_running_jobs(qdir, requeue=False)
         with _queue_lock(qdir):
             jobs = _list_jobs_unlocked(qdir)
         counts = {st: sum(1 for j in jobs if j.get("state") == st) for st in VALID_STATES}

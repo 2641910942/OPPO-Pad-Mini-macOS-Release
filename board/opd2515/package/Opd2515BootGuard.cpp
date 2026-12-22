@@ -19,6 +19,7 @@
 #include "Opd2515BootGuardProto.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -59,10 +60,11 @@ struct BgDriverState {
     uint32_t         confirmUptimeS;
     BgWatchdogState  wdog;
     BgAutoResetState autoReset;
+    IOLock          *lock;
     volatile uint32_t busy;
     volatile uint32_t cmdReq;
     volatile uint32_t cmdArg;
-    volatile uint32_t monitorRunning;
+    bool             monitorRunning;
     bool             monitorInited;
 };
 
@@ -217,6 +219,12 @@ void formatStatus(char *buf, size_t cap) {
     const BgCellState st = bgClassify(gBg.lastRaw);
     BgRecord rec = {};
     const bool valid = bgUnpack(gBg.lastRaw, &rec);
+    uint32_t arDeadline = 0u;
+    if (gBg.lock) {
+        IOLockLock(gBg.lock);
+        arDeadline = gBg.autoReset.armed ? gBg.autoReset.deadlineSec : 0u;
+        IOLockUnlock(gBg.lock);
+    }
     snprintf(buf, cap,
              "sdam=%u sz=0x%02x wr=%u state=%s slot=%s pending=%u fails=%u tripped=%u wdog=%u timeout=%u autoreset=%u ws_pid=%d confirmed=%u raw=0x%08x",
              gBg.sdamOk ? 1u : 0u, gBg.sdamSize, gBg.sdamWrOk,
@@ -227,7 +235,7 @@ void formatStatus(char *buf, size_t cap) {
              valid && rec.fallbackTripped ? 1u : 0u,
              gBg.wdog.armed ? 1u : 0u,
              gBg.wdog.timeoutSec,
-             gBg.autoReset.armed ? gBg.autoReset.deadlineSec : 0u,
+             arDeadline,
              gBg.wsPid,
              gBg.wdog.confirmed ? 1u : 0u,
              gBg.lastRaw);
@@ -260,20 +268,35 @@ void bgCmdWorker(void *, wait_result_t) {
         (void)doArmNext(arg);
     } else if (req == kCmdAutoReset) {
         const uint32_t up = uptimeSeconds();
+        bool needStart = false;
+        uint32_t newDeadline = 0u;
+        if (gBg.lock) {
+            IOLockLock(gBg.lock);
+            if (arg == 0u) {
+                bgAutoResetDisarm(gBg.autoReset);
+            } else {
+                bgAutoResetArmFromNow(gBg.autoReset, up, arg);
+                newDeadline = gBg.autoReset.deadlineSec;
+                if (gBg.autoReset.armed && !gBg.monitorRunning) {
+                    gBg.monitorRunning = true;
+                    needStart = true;
+                }
+            }
+            IOLockUnlock(gBg.lock);
+        }
         if (arg == 0u) {
-            bgAutoResetDisarm(gBg.autoReset);
             sm8845_usbcon_printf("\r\n[boot-guard] autoreset DISARMED (up=%us)\r\n", up);
         } else {
-            bgAutoResetArmFromNow(gBg.autoReset, up, arg);
             sm8845_usbcon_printf("\r\n[boot-guard] autoreset ARMED: deadline=%us (up=%us)\r\n",
-                                 gBg.autoReset.deadlineSec, up);
-            // Relaunch monitor loop if passive boot-time monitor already exited.
-            if (__atomic_exchange_n(&gBg.monitorRunning, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                                 newDeadline, up);
+            if (needStart) {
                 thread_t th = nullptr;
                 if (kernel_thread_start(bgMonitorThread, nullptr, &th) == KERN_SUCCESS) {
                     thread_deallocate(th);
-                } else {
-                    __atomic_store_n(&gBg.monitorRunning, 0u, __ATOMIC_RELEASE);
+                } else if (gBg.lock) {
+                    IOLockLock(gBg.lock);
+                    gBg.monitorRunning = false;
+                    IOLockUnlock(gBg.lock);
                 }
             }
         }
@@ -306,13 +329,16 @@ void bgMonitorThread(void *, wait_result_t) {
         uint32_t timeoutSec = kBgDefaultTimeoutS;
         (void)PE_parse_boot_argn("boot-guard-timeout", &timeoutSec, sizeof(timeoutSec));
 
-        uint32_t autoResetSec = 0u; // strictly default OFF unless explicitly injected by HIL test runner
-        (void)PE_parse_boot_argn("opd-autoreset", &autoResetSec, sizeof(autoResetSec));
-        bgAutoResetInit(gBg.autoReset, autoResetSec);
-        if (gBg.autoReset.armed) {
+        uint32_t arDeadline = 0u;
+        if (gBg.lock) {
+            IOLockLock(gBg.lock);
+            arDeadline = gBg.autoReset.armed ? gBg.autoReset.deadlineSec : 0u;
+            IOLockUnlock(gBg.lock);
+        }
+        if (arDeadline > 0u) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET ARMED: deadline=%us (disarm via 'bootguard autoreset off')\r\n",
-                gBg.autoReset.deadlineSec);
+                arDeadline);
         }
 
         refreshSdamSnapshot();
@@ -352,21 +378,39 @@ void bgMonitorThread(void *, wait_result_t) {
                 break;
             }
         }
-        if (bgAutoResetStep(gBg.autoReset, up) == kBgAutoResetReboot) {
+
+        BgAutoResetAction arAct = kBgAutoResetNone;
+        uint32_t arDeadline = 0u;
+        bool shouldExit = false;
+        if (gBg.lock) {
+            IOLockLock(gBg.lock);
+            arDeadline = gBg.autoReset.deadlineSec;
+            arAct = bgAutoResetStep(gBg.autoReset, up);
+            if (arAct != kBgAutoResetReboot &&
+                (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) &&
+                !gBg.autoReset.armed) {
+                gBg.monitorRunning = false;
+                shouldExit = true;
+            }
+            IOLockUnlock(gBg.lock);
+        } else if (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) {
+            shouldExit = true;
+        }
+
+        if (arAct == kBgAutoResetReboot) {
             sm8845_usbcon_printf(
                 "\r\n[boot-guard] HIL AUTORESET TIMEOUT (%us >= %us) -> PSCI reset!\r\n",
-                up, gBg.autoReset.deadlineSec);
+                up, arDeadline);
             IOSleep(150);
             sm8845_usbcon_psci_reset();
             break;
         }
-        if ((wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) && !gBg.autoReset.armed) {
+        if (shouldExit) {
             break;
         }
         IOSleep(2000);
     }
 
-    __atomic_store_n(&gBg.monitorRunning, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
 
@@ -410,15 +454,20 @@ int opd2515BootGuardUsbconCmd(const char *line) {
         }
         uint32_t sec = 0u;
         bool hasDigit = false;
+        bool overflowed = false;
         while (*p >= '0' && *p <= '9') {
             hasDigit = true;
-            if (sec <= (UINT32_MAX - 9u) / 10u) {
-                sec = sec * 10u + static_cast<uint32_t>(*p - '0');
-            } else {
-                sec = kBgAutoResetMaxS;
+            if (!overflowed) {
+                if (sec <= (kBgAutoResetMaxS - static_cast<uint32_t>(*p - '0')) / 10u) {
+                    sec = sec * 10u + static_cast<uint32_t>(*p - '0');
+                } else {
+                    sec = kBgAutoResetMaxS;
+                    overflowed = true;
+                }
             }
             ++p;
         }
+        while (*p == ' ') ++p;
         if (hasDigit && *p == '\0') {
             launchBgCmd(kCmdAutoReset, sec);
             return 1;
@@ -454,12 +503,24 @@ extern "C" int opd2515_boot_guard_ctl(int op) {
 extern "C" void opd2515_boot_guard_init(void) {
     if (gBg.started) return;
     gBg.started = true;
+    gBg.lock = IOLockAlloc();
+    // Parse opt-in `opd-autoreset` BEFORE registering serial commands so an early
+    // `bootguard autoreset <sec>` can never be clobbered after the 8s boot sleep.
+    uint32_t autoResetSec = 0u;
+    (void)PE_parse_boot_argn("opd-autoreset", &autoResetSec, sizeof(autoResetSec));
+    bgAutoResetInit(gBg.autoReset, autoResetSec);
     sm8845_usbcon_register_cmd(opd2515BootGuardUsbconCmd);
-    __atomic_store_n(&gBg.monitorRunning, 1u, __ATOMIC_RELEASE);
+    if (gBg.lock) {
+        IOLockLock(gBg.lock);
+        gBg.monitorRunning = true;
+        IOLockUnlock(gBg.lock);
+    }
     thread_t th = nullptr;
     if (kernel_thread_start(bgMonitorThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);
-    } else {
-        __atomic_store_n(&gBg.monitorRunning, 0u, __ATOMIC_RELEASE);
+    } else if (gBg.lock) {
+        IOLockLock(gBg.lock);
+        gBg.monitorRunning = false;
+        IOLockUnlock(gBg.lock);
     }
 }

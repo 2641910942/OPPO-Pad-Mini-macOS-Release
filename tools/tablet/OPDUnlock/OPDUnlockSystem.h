@@ -541,24 +541,58 @@ class HidTouchModeGuard {
     static bool mockReadState(const char *path, uint32_t &mode, opd2515_touch::GestureConfig &cfg) {
         mode = opd2515_touch::kModeTrackpad;
         cfg = opd2515_touch::defaultGestureConfig();
-        std::string txt;
-        if (!readTextFile(path, txt) || txt.empty()) {
-            return true; // fresh mock file defaults to trackpad mode
+        struct stat st = {};
+        if (lstat(path, &st) != 0) {
+            return errno == ENOENT; // only missing file defaults to fresh state; other errors fail
         }
-        unsigned m = mode, rot = 0u, ar = 1u, rl = 0u, dv = 1u;
-        if (sscanf(txt.c_str(), "{\"mode\":%u,\"rot\":%u,\"auto_rot\":%u,\"rot_lock\":%u,\"dyn_vol\":%u}",
-                   &m, &rot, &ar, &rl, &dv) >= 1) {
-            mode = m;
-            cfg.displayRotation   = static_cast<uint8_t>((rot / 90u) & 3u);
-            cfg.autoRotateEnable  = (ar != 0u);
-            cfg.rotationLocked    = (rl != 0u);
-            cfg.dynamicVolumeKeys = (dv != 0u);
+        if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) {
+            return false; // refuse symlinks and non-regular files (root safety)
+        }
+        int fd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        std::string txt;
+        char buf[1024];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) {
+            txt.append(buf, static_cast<size_t>(n));
+            if (txt.size() > 65536u) { close(fd); return false; }
+        }
+        close(fd);
+        if (n < 0) return false;
+        if (txt.empty()) return false;
+
+        @autoreleasepool {
+            NSData *data = [NSData dataWithBytes:txt.data() length:txt.size()];
+            NSError *err = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+            if (!obj || ![obj isKindOfClass:[NSDictionary class]]) return false;
+            NSDictionary *dict = (NSDictionary *)obj;
+            if ([dict[@"mode"] isKindOfClass:[NSNumber class]]) {
+                mode = [dict[@"mode"] unsignedIntValue];
+            }
+            if ([dict[@"rot"] isKindOfClass:[NSNumber class]]) {
+                uint32_t norm = opd_unlock::normalizeDisplayRotationDeg([dict[@"rot"] intValue]);
+                cfg.displayRotation = static_cast<uint8_t>((norm / 90u) & 3u);
+            }
+            if ([dict[@"auto_rot"] isKindOfClass:[NSNumber class]]) {
+                cfg.autoRotateEnable = [dict[@"auto_rot"] boolValue];
+            }
+            if ([dict[@"rot_lock"] isKindOfClass:[NSNumber class]]) {
+                cfg.rotationLocked = [dict[@"rot_lock"] boolValue];
+            }
+            if ([dict[@"dyn_vol"] isKindOfClass:[NSNumber class]]) {
+                cfg.dynamicVolumeKeys = [dict[@"dyn_vol"] boolValue];
+            }
         }
         return true;
     }
 
     static bool mockWriteState(const char *path, uint32_t mode, const opd2515_touch::GestureConfig &cfg) {
-        char buf[160];
+        struct stat st = {};
+        if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) {
+            return false; // never follow or overwrite symlinks
+        }
+        char buf[192];
         int n = snprintf(buf, sizeof(buf),
                          "{\"mode\":%u,\"rot\":%u,\"auto_rot\":%u,\"rot_lock\":%u,\"dyn_vol\":%u}\n",
                          mode,
@@ -567,11 +601,31 @@ class HidTouchModeGuard {
                          cfg.rotationLocked ? 1u : 0u,
                          cfg.dynamicVolumeKeys ? 1u : 0u);
         if (n <= 0 || n >= static_cast<int>(sizeof(buf))) return false;
-        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+        std::string tmpPath = std::string(path) + ".tmp.XXXXXX";
+        std::vector<char> tmpl(tmpPath.begin(), tmpPath.end());
+        tmpl.push_back('\0');
+        int fd = mkstemp(tmpl.data());
         if (fd < 0) return false;
-        ssize_t w = write(fd, buf, static_cast<size_t>(n));
+        (void)fchmod(fd, 0600);
+        size_t off = 0u;
+        const size_t total = static_cast<size_t>(n);
+        while (off < total) {
+            ssize_t w = write(fd, buf + off, total - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                close(fd);
+                unlink(tmpl.data());
+                return false;
+            }
+            off += static_cast<size_t>(w);
+        }
         close(fd);
-        return w == n;
+        if (rename(tmpl.data(), path) != 0) {
+            unlink(tmpl.data());
+            return false;
+        }
+        return true;
     }
 
 public:

@@ -63,7 +63,10 @@ def run_matrix(*, require_local: bool = False, as_json: bool = False) -> int:
         })
 
         # 2. Local ColorOS 16.0.10.500 real partition images (if present in gitignored capture/)
-        ota500 = ROOT / "capture/ota-16.0.10.500/imgs"
+        capture_root = ROOT / "capture"
+        if not capture_root.is_dir() and (ROOT.parent / "capture").is_dir():
+            capture_root = ROOT.parent / "capture"
+        ota500 = capture_root / "ota-16.0.10.500/imgs"
         bt500 = ota500 / "bluetooth.img"
         modem500 = ota500 / "modem.img"
         if bt500.is_file() and modem500.is_file():

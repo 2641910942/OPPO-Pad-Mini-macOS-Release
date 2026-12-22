@@ -13,6 +13,9 @@
  *      Mounts genuine local Android partition images (e.g. ColorOS .500 bluetooth.img /
  *      modem.img from gitignored capture/) directly through production Opd2515Firmware.c!
  */
+#define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
+
 #include <assert.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -141,7 +144,7 @@ int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
                 memset(dst, 0, (size_t)blocks * 4096u);
                 size_t want = (size_t)blocks * 4096u;
                 size_t got = fread(dst, 1u, want, p->fp);
-                return (got > 0u) ? 1 : 0;
+                return (got > 0u && !ferror(p->fp)) ? 1 : 0;
             }
         }
     }
@@ -422,6 +425,20 @@ static void testDualSlotBtRampatchFallbackAndPin(void) {
     buf = NULL; sz = 0;
     assert(opd2515_fw_read_slot_file("bluetooth", "image/ornbtfw1.tlv", &buf, &sz, used, sizeof(used)) != 0);
     assert(buf == NULL && sz == 0);
+
+    /* Anti-mix invariant (OPD_FW_READ_FILE_MISSING): when active bluetooth_a has a VALID FAT volume
+     * that lacks .mbn (e.g. .310 slot_a + .500 slot_b), MUST NOT cross-slot fallback to bluetooth_b! */
+    halReset();
+    halInstallGpt(kSlotActiveAttrs, kSlotInactiveAttrs);
+    uint64_t blkA2 = 0, blkB2 = 0;
+    uint8_t *imgA2 = buildFat16Image(fA, 1u, &blkA2); /* only ornbtfw1.tlv, valid FAT */
+    uint8_t *imgB2 = buildFat16Image(fB, 3u, &blkB2); /* has ornbtfw1.mbn */
+    halAddMemPart("bluetooth_a", 10000u, imgA2, blkA2, true);
+    halAddMemPart("bluetooth_b", 20000u, imgB2, blkB2, true);
+    buf = NULL; sz = 0; used[0] = '\0';
+    assert(opd2515_fw_read_slot_file("bluetooth", "image/ornbtfw1.mbn", &buf, &sz, used, sizeof(used)) != 0);
+    assert(buf == NULL && sz == 0);
+    assert(strcmp(used, "bluetooth_a") == 0);
 }
 
 static void testSplitMdtReconstructionAndFaultInjection(void) {
@@ -447,6 +464,12 @@ static void testSplitMdtReconstructionAndFaultInjection(void) {
     assert(h != NULL && totalSz == 0x2080ULL);
 
     /* Parse joined split MDT through production qcom_mdt_parse via opd2515_fw_read */
+    QcomMdtImage mdt;
+    memset(&mdt, 0, sizeof(mdt));
+    assert(qcom_mdt_parse(&mdt, totalSz, opd2515_fw_read, h) == QcomMdtOk);
+    assert(mdt.elf64 == 0u && mdt.count == 3u && mdt.hash == 1 && mdt.relocatable == 1u);
+    assert(qcom_mdt_span(&mdt) >= 0x1000ULL);
+
     uint8_t readHash[64] = {0};
     uint8_t readSeg[128] = {0};
     uint8_t readGap[32]  = {0};
@@ -460,12 +483,20 @@ static void testSplitMdtReconstructionAndFaultInjection(void) {
     for (size_t i = 0; i < sizeof(readGap); ++i) assert(readGap[i] == 0u);
     opd2515_fw_close(h);
 
-    /* Fault injection: UFS read error during readPartFile must fail cleanly with 0 leaks (ASan). */
-    gHal.fail_read_countdown = 1;
-    uint8_t *badBuf = NULL;
-    uint32_t badSz = 0;
-    assert(opd2515_fw_read_part_file("modem_a", "image/wpss.b02", &badBuf, &badSz) != 0);
-    assert(badBuf == NULL && badSz == 0);
+    /* Fault injection across read countdowns 1..6 exercises BOTH fat_mount failure AND
+     * post-IOMallocData fat_read failure with 0 leaks under ASan. */
+    for (int cd = 1; cd <= 6; ++cd) {
+        gHal.fail_read_countdown = cd;
+        uint8_t *badBuf = NULL;
+        uint32_t badSz = 0;
+        int frc = opd2515_fw_read_part_file("modem_a", "image/wpss.b02", &badBuf, &badSz);
+        if (frc == 0) {
+            opd2515_fw_free_buf(badBuf, badSz);
+        } else {
+            assert(badBuf == NULL && badSz == 0);
+        }
+    }
+    gHal.fail_read_countdown = 0;
 }
 
 static int runRealPartitionMatrix(int argc, char **argv) {
@@ -492,8 +523,10 @@ static int runRealPartitionMatrix(int argc, char **argv) {
             halAddFilePart(pname, next_lba, eq + 1);
             next_lba += gHal.parts[gHal.part_count - 1].blocks + 1024u;
         } else if (strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
+            if (nprobes >= 16u) { fprintf(stderr, "Too many --open args\n"); halReset(); return 2; }
             probe_specs[nprobes++] = argv[++i];
         } else if (strcmp(argv[i], "--read-slot") == 0 && i + 1 < argc) {
+            if (nreads >= 16u) { fprintf(stderr, "Too many --read-slot args\n"); halReset(); return 2; }
             slot_reads[nreads++] = argv[++i]; /* format: base:path */
         }
     }
@@ -511,6 +544,7 @@ static int runRealPartitionMatrix(int argc, char **argv) {
         int rc = opd2515_fw_open(probe_specs[i], &h, &sz);
         if (rc != 0) {
             fprintf(stderr, "FAIL: opd2515_fw_open(%s) rc=%d\n", probe_specs[i], rc);
+            halReset();
             return 4;
         }
         QcomMdtImage mdt;
@@ -518,6 +552,7 @@ static int runRealPartitionMatrix(int argc, char **argv) {
         opd2515_fw_close(h);
         if (mrc != QcomMdtOk) {
             fprintf(stderr, "FAIL: qcom_mdt_parse(%s) rc=%d\n", probe_specs[i], mrc);
+            halReset();
             return 4;
         }
         printf("  OK open %-20s size=%llu KiB elf%u ph=%u reloc=%u span=0x%llx\n",
@@ -527,10 +562,10 @@ static int runRealPartitionMatrix(int argc, char **argv) {
 
     for (unsigned i = 0; i < nreads; ++i) {
         const char *colon = strchr(slot_reads[i], ':');
-        if (!colon) return 2;
+        if (!colon) { halReset(); return 2; }
         char base[32];
         size_t blen = (size_t)(colon - slot_reads[i]);
-        if (blen == 0 || blen >= sizeof(base)) return 2;
+        if (blen == 0 || blen >= sizeof(base)) { halReset(); return 2; }
         memcpy(base, slot_reads[i], blen);
         base[blen] = '\0';
         const char *fpath = colon + 1;
@@ -540,6 +575,7 @@ static int runRealPartitionMatrix(int argc, char **argv) {
         int rc = opd2515_fw_read_slot_file(base, fpath, &buf, &sz, used, sizeof(used));
         if (rc != 0 || !buf || sz == 0) {
             fprintf(stderr, "FAIL: opd2515_fw_read_slot_file(%s, %s) rc=%d\n", base, fpath, rc);
+            halReset();
             return 4;
         }
         printf("  OK read %-12s %-24s -> %s (%u B)\n", base, fpath, used, sz);

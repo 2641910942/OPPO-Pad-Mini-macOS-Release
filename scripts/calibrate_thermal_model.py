@@ -17,21 +17,23 @@ Zero third-party Python dependencies.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Anonymized calibrated OPD2515 (8.8" tablet, SM8845P) reference parameters.
+# Anonymized calibrated OPD2515 (8.8" tablet, SM8845P) reference parameters
+# (aligned with tests/power_thermal_sim_host_test.cpp RcThermalPlant).
 REFERENCE_MODEL: dict = {
     "source": "reference_opd2515_calibrated",
     "ambient_c": 26.0,
     "rc": {
-        "c_die_j_per_c": 1.65,
-        "r_die_shell_c_per_w": 5.35,
-        "c_shell_j_per_c": 145.0,
-        "r_shell_amb_c_per_w": 1.45,
+        "c_die_j_per_c": 1.20,
+        "r_die_shell_c_per_w": 6.64,
+        "c_shell_j_per_c": 109.1,
+        "r_shell_amb_c_per_w": 2.30,
     },
     "stock_targets": {
         "balanced": {
@@ -69,7 +71,11 @@ def load_ticks(ticks_path: Path) -> list[dict]:
         pwr = (obj.get("power") or {}).get("total_est_mw")
         th = obj.get("thermal") or {}
         die = th.get("tsens_max_c")
-        shell = th.get("board_ntc_c") or th.get("shell_front_c") or th.get("battery_tz_c")
+        shell = None
+        for skey in ("board_ntc_c", "shell_front_c", "battery_tz_c"):
+            if th.get(skey) is not None:
+                shell = th[skey]
+                break
         if pwr is None or die is None or shell is None:
             continue
         cpu = obj.get("cpu") or {}
@@ -146,10 +152,10 @@ def fit_from_android_bench(bench_root: Path) -> dict:
                 }
 
     if not traces:
-        return dict(REFERENCE_MODEL)
+        return copy.deepcopy(REFERENCE_MODEL)
 
     # Coordinate search over bounded physical RC ranges (deterministic, <0.5s, zero deps).
-    best = {"c_die": 1.65, "r_ds": 5.35, "c_shell": 145.0, "r_sa": 1.45, "t_amb": 26.0}
+    best = {"c_die": 1.20, "r_ds": 6.64, "c_shell": 109.1, "r_sa": 2.30, "t_amb": 26.0}
 
     def _loss(p: dict) -> tuple[float, float, float]:
         rd_list, rs_list = [], []
@@ -179,8 +185,10 @@ def fit_from_android_bench(bench_root: Path) -> dict:
     }
     for scale in (0.35, 0.15, 0.06, 0.02):
         improved = True
-        while improved:
+        iters = 0
+        while improved and iters < 64:
             improved = False
+            iters += 1
             for k, (lo, hi) in bounds.items():
                 cur = best[k]
                 step = max(0.05, cur * scale)

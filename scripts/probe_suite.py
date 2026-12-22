@@ -8,13 +8,16 @@ comma-separated list of `.steps` probe names into a single boot-ready `.steps`
 file so multiple non-conflicting probes execute sequentially in ONE tablet boot.
 
 Key guarantees:
+  - Supports both block (`@on-fail` / `@always` / `@main`) and single-line inline
+    (`@on-fail <step>` / `@always <step>`) directives.
   - Preserves every probe's `@fail-regex`, `@summary-regex`, `@on-fail`, and
-    `@always` directives (deduplicated while keeping declaration order).
-  - Deduplicates redundant initial boot `wait:` directives across chained probes
-    after the first probe completes (keeping probe-specific `wait:` lines).
-  - Inserts safe read-only `sys snap` phase checkpoints between probes and
-    produces a deterministic per-probe PASS/FAIL Markdown & JSON summary from
-    the captured serial log.
+    `@always` directives (deduplicated while keeping declaration order) and stores
+    `fail_regexes` in the `.manifest.json` so log summarization catches real
+    serial panics/SMMU faults directly in raw serial logs.
+  - Wraps each probe with unique `bench begin suite_p<N>_<name>` / `bench end`
+    serial boundary markers so per-probe PASS/FAIL assertions are strictly isolated
+    to each probe's own log window (preventing cross-probe false positives).
+  - Deduplicates redundant generic boot-readiness `wait:` steps across probes 2..N.
   - Zero third-party Python dependencies.
 """
 from __future__ import annotations
@@ -30,9 +33,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PROBES_DIR = ROOT / "scripts/probes"
 SUITES_DIR = PROBES_DIR / "suites"
 
-# Common boot-readiness wait patterns that only need to run once per boot.
+# Match generic boot-readiness wait steps in raw `.steps` source lines (where `[` is escaped as `\[`).
 _COMMON_BOOT_WAIT_RE = re.compile(
-    r"^wait\??:(?:agx: started|\[hwmon\] ready:|\[s6\]|\[wifi\] \(ready|loginwindow|OPD2515-VIDEO)"
+    r"^wait\??:(?:agx: started|\\\[hwmon\\\] ready:|\\\[s6\\\]|\\\[wifi\\\] \\\(ready|loginwindow|OPD2515-VIDEO)"
 )
 
 
@@ -87,11 +90,12 @@ def resolve_probe_path(probe_name: str, probes_dir: Path = PROBES_DIR) -> Path:
     cand = Path(probe_name)
     if cand.is_file():
         return cand
-    for p in (probes_dir / f"{probe_name}.steps", probes_dir / probe_name):
+    stem = probe_name[:-6] if probe_name.endswith(".steps") else probe_name
+    for p in (probes_dir / f"{stem}.steps", probes_dir / probe_name):
         if p.is_file():
             return p
     raise FileNotFoundError(
-        f"Probe '{probe_name}' not found (checked path and {probes_dir}/{probe_name}.steps)"
+        f"Probe '{probe_name}' not found (checked path and {probes_dir}/{stem}.steps)"
     )
 
 
@@ -101,7 +105,6 @@ def resolve_suite_spec(
     suites_dir: Path = SUITES_DIR,
     probes_dir: Path = PROBES_DIR,
 ) -> SuiteSpec:
-    # Comma-separated inline probe list: e.g. "hwmon_m1,ufs_qd32,usb_a1_ro"
     if "," in suite_arg:
         probes = [p.strip() for p in suite_arg.split(",") if p.strip()]
         if not probes:
@@ -145,8 +148,18 @@ def parse_steps_file(name: str, path: Path) -> ParsedSteps:
             ps.summary_regexes.append(line[len("@summary-regex "):].strip())
         elif line == "@on-fail":
             section = "on_fail"
+        elif line.startswith("@on-fail "):
+            step = line[len("@on-fail "):].strip()
+            if step:
+                ps.on_fail_steps.append(step)
         elif line == "@always":
             section = "always"
+        elif line.startswith("@always "):
+            step = line[len("@always "):].strip()
+            if step:
+                ps.always_steps.append(step)
+        elif line == "@main":
+            section = "main"
         elif section == "main":
             ps.main_steps.append(line)
         elif section == "on_fail":
@@ -164,6 +177,11 @@ def _dedup_preserve(items: list[str]) -> list[str]:
             seen.add(item)
             out.append(item)
     return out
+
+
+def _safe_marker_tag(idx: int, name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_")[:24]
+    return f"suite_p{idx}_{slug}"
 
 
 def compile_suite(
@@ -199,24 +217,35 @@ def compile_suite(
     boot_wait_seen = False
 
     for idx, ps in enumerate(parsed_list):
+        tag = _safe_marker_tag(idx + 1, ps.name)
         lines.append(f"# === SUITE PROBE {idx + 1}/{len(parsed_list)}: {ps.name} ===")
         emitted_steps: list[str] = []
+        leading_waits: list[str] = []
+        body_steps: list[str] = []
         skipped_leading_sleep = False
+
         for step in ps.main_steps:
-            # Skip redundant generic boot-readiness waits/sleeps on probes 2..N
-            # because probe 1 has already waited for desktop/drivers to settle.
-            if idx > 0 and boot_wait_seen:
-                if not emitted_steps and _COMMON_BOOT_WAIT_RE.match(step):
+            if idx > 0 and boot_wait_seen and not body_steps and not leading_waits:
+                if _COMMON_BOOT_WAIT_RE.match(step):
                     continue
-                if not emitted_steps and not skipped_leading_sleep and step.startswith("sleep:"):
+                if not skipped_leading_sleep and step.startswith("sleep:"):
                     skipped_leading_sleep = True
                     continue
             if _COMMON_BOOT_WAIT_RE.match(step):
                 boot_wait_seen = True
-            emitted_steps.append(step)
-            lines.append(step)
+                if not body_steps:
+                    leading_waits.append(step)
+                    continue
+            body_steps.append(step)
 
-        # Lightweight inter-probe health fence (read-only) between probes.
+        # Probe 1's boot-readiness waits run before its `bench begin` marker so the kernel
+        # serial command worker is ready to echo `[bench] BEGIN ...`.
+        lines.extend(leading_waits)
+        lines.append(f"exec?:bench begin {tag}::\\[bench\\] BEGIN {tag}::5")
+        lines.extend(body_steps)
+        lines.append(f"exec?:bench end {tag}::\\[bench\\] END {tag}::5")
+        emitted_steps = leading_waits + body_steps
+
         if idx < len(parsed_list) - 1:
             lines.append("exec:sys snap::\\[sys\\] snap:.*smmu_err=0::10")
         lines.append("")
@@ -224,6 +253,7 @@ def compile_suite(
         manifest_probes.append({
             "index": idx + 1,
             "name": ps.name,
+            "marker": tag,
             "source": str(ps.path),
             "step_count": len(emitted_steps),
             "steps": emitted_steps,
@@ -254,6 +284,7 @@ def compile_suite(
         "compiled_steps": str(out_steps),
         "probe_count": len(manifest_probes),
         "fail_regex_count": len(fail_rxs),
+        "fail_regexes": fail_rxs,
         "probes": manifest_probes,
     }
     manifest_path = out_steps.with_suffix(".manifest.json")
@@ -277,17 +308,49 @@ def _extract_step_regex(step: str) -> str | None:
     return None
 
 
+def _slice_probe_window(text: str, marker: str | None) -> tuple[str, bool]:
+    """Slice serial output between `[bench] BEGIN <marker>` and `[bench] END <marker>`.
+
+    Returns (window_text, isolated). If BEGIN marker is absent (e.g. boot crashed before
+    reaching this probe), returns ("", True) when other suite markers exist so downstream
+    probes can NEVER falsely inherit earlier probes' output.
+    """
+    if not marker:
+        return text, False
+    m_begin = re.search(rf"\[bench\] BEGIN {re.escape(marker)}\b", text)
+    if not m_begin:
+        if "[bench] BEGIN suite_p" in text:
+            return "", True
+        return text, False
+    start = m_begin.end()
+    m_end = re.search(rf"\[bench\] END {re.escape(marker)}\b", text[start:])
+    end = start + m_end.start() if m_end else len(text)
+    return text[start:end], True
+
+
 def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None = None, out_json: Path | None = None) -> dict:
     """Evaluate per-probe PASS/FAIL from a composite suite serial capture."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
 
-    fail_triggered = bool(re.search(r"FAIL-REGEX TRIGGERED|Probe Status:\s*FAIL", text))
+    matched_fail_rxs: list[str] = []
+    if re.search(r"FAIL-REGEX TRIGGERED|Probe Status:\s*FAIL", text, re.MULTILINE):
+        matched_fail_rxs.append("session-fail-marker")
+    for frx in manifest.get("fail_regexes", []):
+        try:
+            if re.search(frx, text, re.MULTILINE):
+                matched_fail_rxs.append(frx)
+        except re.error:
+            continue
+    fail_triggered = len(matched_fail_rxs) > 0
+
     probe_results: list[dict] = []
     passed = 0
     failed = 0
 
     for probe in manifest.get("probes", []):
+        marker = probe.get("marker")
+        window, isolated = _slice_probe_window(text, marker)
         required_rxs: list[str] = []
         matched_rxs: list[str] = []
         missing_rxs: list[str] = []
@@ -298,21 +361,25 @@ def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None
             if not rx:
                 continue
             required_rxs.append(rx)
+            # Boot-readiness waits (probe 1) happen before `bench begin`, so check full text for leading waits.
+            haystack = text if (isolated and st.startswith("wait:") and probe.get("index") == 1) else window
             try:
-                if re.search(rx, text):
+                if re.search(rx, haystack, re.MULTILINE):
                     matched_rxs.append(rx)
                 else:
                     missing_rxs.append(rx)
             except re.error:
                 missing_rxs.append(rx)
 
-        ok = (len(missing_rxs) == 0) and (not fail_triggered)
+        ok = (len(missing_rxs) == 0) and (not fail_triggered) and (len(text) > 0)
         if ok:
             passed += 1
         else:
             failed += 1
         probe_results.append({
             "name": probe["name"],
+            "marker": marker,
+            "isolated": isolated,
             "status": "PASS" if ok else "FAIL",
             "matched": len(matched_rxs),
             "required": len(required_rxs),
@@ -327,6 +394,7 @@ def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None
         "failed": failed,
         "total": len(probe_results),
         "fail_regex_or_session_failed": fail_triggered,
+        "matched_fail_regexes": matched_fail_rxs[:10],
         "log": str(log_path),
         "probes": probe_results,
     }
@@ -342,14 +410,18 @@ def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None
             f"- Overall: **{overall}** ({passed}/{len(probe_results)} probes passed)",
             f"- Log: `{log_path.name}`",
             f"- Session/Fail-Regex Triggered: `{fail_triggered}`",
-            "",
-            "| # | Probe | Status | Required Assertions Matched | Missing (first 3) |",
-            "|---|---|---|---|---|",
         ]
+        if matched_fail_rxs:
+            md.append(f"- Matched Fail Regexes: {', '.join(f'`{r}`' for r in matched_fail_rxs[:5])}")
+        md.extend([
+            "",
+            "| # | Probe | Status | Isolated | Required Assertions | Missing (first 3) |",
+            "|---|---|---|---|---|---|",
+        ])
         for idx, pr in enumerate(probe_results, 1):
             miss = ", ".join(f"`{m}`" for m in pr["missing"][:3]) if pr["missing"] else "-"
             md.append(
-                f"| {idx} | `{pr['name']}` | **{pr['status']}** | {pr['matched']}/{pr['required']} | {miss} |"
+                f"| {idx} | `{pr['name']}` | **{pr['status']}** | `{pr['isolated']}` | {pr['matched']}/{pr['required']} | {miss} |"
             )
         out_md.parent.mkdir(parents=True, exist_ok=True)
         out_md.write_text("\n".join(md) + "\n", encoding="utf-8")

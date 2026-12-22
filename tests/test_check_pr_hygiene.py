@@ -138,6 +138,34 @@ sleep:1
         ]
         self.assertEqual(cph._detect_driver_subsystems(multi), ["display", "camera", "power"])
 
+    def test_probe_suite_syntax_and_autoreset_board_toml_redline(self) -> None:
+        good_suite = b"@description Smoke\n@post-decode power\nhwmon_m1\nufs_qd32.steps\n"
+        self.assertEqual(
+            cph._check_probe_suite_syntax(
+                "scripts/probes/suites/smoke.suite",
+                good_suite,
+                lambda p: p in {"scripts/probes/hwmon_m1.steps", "scripts/probes/ufs_qd32.steps"},
+            ),
+            [],
+        )
+        # Empty suite, bad @post-decode, and missing probe must all be rejected
+        empty_errs = cph._check_probe_suite_syntax("scripts/probes/suites/empty.suite", b"# comment\n", lambda _: True)
+        self.assertTrue(any("0 probes" in e for e in empty_errs))
+        bad_errs = cph._check_probe_suite_syntax(
+            "scripts/probes/suites/bad.suite",
+            b"@post-decode bogus\nmissing_probe\n",
+            lambda _: False,
+        )
+        self.assertEqual(len(bad_errs), 2)
+
+        # Non-zero opd-autoreset in board.toml must be blocked; 0 or absent is allowed
+        bad_toml = b'[boot]\nkernel_args = ["serial=3", "opd-autoreset=300"]\n'
+        err = cph._check_board_toml_kernel_args("board/opd2515/board.toml", bad_toml)
+        self.assertIsNotNone(err)
+        self.assertIn("opd-autoreset", err or "")
+        ok_toml = b'[boot]\nkernel_args = ["serial=3"]\n'
+        self.assertIsNone(cph._check_board_toml_kernel_args("board/opd2515/board.toml", ok_toml))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -478,6 +478,13 @@ def _check_board_toml_kernel_args(path: str, data: bytes) -> str | None:
     kargs = _find_kargs(parsed)
     if not kargs:
         return None
+    for tok in kargs:
+        m_ar = re.match(r"^opd-autoreset=(.+)$", tok.strip())
+        if m_ar and m_ar.group(1) != "0":
+            return (
+                f"{path}: `kernel_args` must NEVER enable `{tok}` in board.toml "
+                "(opd-autoreset is strictly opt-in for temporary HIL test boot images only)"
+            )
     joined = " ".join(kargs)
     nbytes = len(joined.encode("utf-8"))
     if nbytes >= MAX_KERNEL_ARGS_BYTES:
@@ -486,6 +493,40 @@ def _check_board_toml_kernel_args(path: str, data: bytes) -> str | None:
             "DarwinBoot CommandLine[1024] aborts with EFI_BAD_BUFFER_SIZE at >= 1023 B — see docs/LESSONS_LEARNED.md L-18)"
         )
     return None
+
+
+VALID_SUITE_POST_DECODES = {"wifi", "bt", "power", "fastchg", "touch", "video", "general", "auto", "none"}
+
+
+def _check_probe_suite_syntax(
+    path: str,
+    data: bytes,
+    probe_exists_fn,
+) -> list[str]:
+    errs: list[str] = []
+    probe_count = 0
+    for lineno, raw in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("@description "):
+            continue
+        if s.startswith("@post-decode "):
+            mode = s[len("@post-decode "):].strip()
+            if mode not in VALID_SUITE_POST_DECODES:
+                errs.append(f"{path}:{lineno}: invalid @post-decode `{mode}` (expected one of {sorted(VALID_SUITE_POST_DECODES)})")
+            continue
+        if s.startswith("@"):
+            errs.append(f"{path}:{lineno}: unknown suite directive `{s}`")
+            continue
+        probe_count += 1
+        stem = s[:-6] if s.endswith(".steps") else s
+        probe_rel = f"scripts/probes/{stem}.steps"
+        if not probe_exists_fn(probe_rel):
+            errs.append(f"{path}:{lineno}: referenced probe `{probe_rel}` does not exist in HEAD")
+    if probe_count == 0:
+        errs.append(f"{path}: suite contains 0 probes (must list at least one probe)")
+    return errs
 
 
 def main() -> int:
@@ -668,18 +709,13 @@ def main() -> int:
         elif norm.startswith("scripts/probes/suites/") and ext == ".suite":
             data = _blob_bytes(repo, args.head, norm)
             if data is not None:
-                for lineno, raw in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-                    s = raw.strip()
-                    if not s or s.startswith("#"):
-                        continue
-                    if s.startswith(("@description ", "@post-decode ")):
-                        continue
-                    if s.startswith("@"):
-                        errors.append(f"{norm}:{lineno}: unknown suite directive `{s}`")
-                        continue
-                    probe_rel = f"scripts/probes/{s}.steps"
-                    if _blob_bytes(repo, args.head, probe_rel) is None and not (repo / probe_rel).is_file():
-                        errors.append(f"{norm}:{lineno}: referenced probe `{probe_rel}` does not exist")
+                errors.extend(
+                    _check_probe_suite_syntax(
+                        norm,
+                        data,
+                        lambda rel: _blob_bytes(repo, args.head, rel) is not None,
+                    )
+                )
         elif norm == "board/opd2515/board.toml":
             data = _blob_bytes(repo, args.head, norm)
             if data is not None:

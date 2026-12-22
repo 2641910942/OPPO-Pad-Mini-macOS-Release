@@ -94,14 +94,14 @@ bash scripts/dev_cycle.sh --suite smoke --autoreset 300 --dry-run
 
 # 3) 多 worktree 无人值守投递到后台 HIL 队列（自动抢 device_lease.py 并产出 REPORT.md）
 python3 scripts/hil_queue.py enqueue --kind dev_cycle --suite smoke --autoreset 300 --tag my-pr
-python3 scripts/hil_queue.py enqueue --kind hot_deploy --app OPDTouchControl --priority 10
+python3 scripts/hil_queue.py enqueue --kind hot_deploy --app OPDTouchControl --verify-only --priority 10
 python3 scripts/hil_queue.py worker --drain
 python3 scripts/hil_queue.py list
 ```
 
 ### L4：夜间续航 / 深睡 / 原厂对标回归
 ```bash
-# 夜间自动跑 30 轮 chg_suspend 净放电深睡唤醒 + Stage 7 基线 + 对齐原厂 ColorOS + 劣化自动 E2
+# 夜间自动跑 30 轮 chg_suspend 净放电深睡唤醒 + Stage 7 基线采集 + 原厂基线表输出 + 劣化自动 E2 采集
 python3 scripts/nightly_thermal_battery.py --sleep-cycles 30 --sleep-dur 20
 ```
 
