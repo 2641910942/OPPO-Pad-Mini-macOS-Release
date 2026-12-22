@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -27,6 +28,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    from device_lease import DeviceLease, EXIT_BUSY, LeaseBusyError, LeaseStrengthError
+except ImportError:
+    DeviceLease = None  # type: ignore[assignment]
+    LeaseBusyError = RuntimeError  # type: ignore[assignment]
+    LeaseStrengthError = RuntimeError  # type: ignore[assignment]
+    EXIT_BUSY = 75
+
+SYS_SNAP_DONE_RX = r"\[sys\] snap\x3a"
 
 DEFAULT_MATRIX: list[dict] = [
     {
@@ -209,14 +220,23 @@ def format_matrix_markdown(results: list[dict], *, cool_tsens_c: float, cool_she
     return "\n".join(lines) + "\n"
 
 
+def format_exec_step(cmd: str, done_rx: str, timeout_sec: float) -> str:
+    """Format an `exec?:` step for usb_console.py, preventing trailing `:` delimiter collisions."""
+    if done_rx.endswith(":"):
+        raise ValueError(f"usb_console.py regex must never end with literal ':' (got {done_rx!r}); use '\\x3a'")
+    return f"exec?:{cmd}::{done_rx}::{timeout_sec:.0f}"
+
+
 def _serial_exec_steps(steps: list[tuple[str, str]], *, port: str | None, timeout_per_step: float = 8.0) -> str:
     argv = [sys.executable, str(ROOT / "scripts/usb_console.py"), "--wait", "5", "--tail", "0.3"]
     if port:
         argv.extend(["--port", port])
     for cmd, done_rx in steps:
-        argv.extend(["--step", f"exec?:{cmd}::{done_rx}::{timeout_per_step:.0f}"])
+        argv.extend(["--step", format_exec_step(cmd, done_rx, timeout_per_step)])
     total_timeout = max(20.0, len(steps) * (timeout_per_step + 2.0) + 10.0)
     res = subprocess.run(argv, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=total_timeout)
+    if res.returncode != 0:
+        raise RuntimeError(f"usb_console.py failed (rc={res.returncode}): {res.stderr.strip()[-300:]}")
     return res.stdout + "\n" + res.stderr
 
 
@@ -231,7 +251,7 @@ def wait_for_thermal_cooldown(
     deadline = time.monotonic() + timeout_sec
     last: SnapSample | None = None
     while time.monotonic() < deadline:
-        out = _serial_exec_steps([("sys snap", r"\[sys\] snap:")], port=port, timeout_per_step=6.0)
+        out = _serial_exec_steps([("sys snap", SYS_SNAP_DONE_RX)], port=port, timeout_per_step=6.0)
         for ln in reversed(out.splitlines()):
             s = parse_sys_snap_line(ln)
             if s is not None:
@@ -254,6 +274,7 @@ def main() -> int:
     ap.add_argument("--port", default=None, help="Explicit /dev/cu.usbmodem* path")
     ap.add_argument("--parse-log", type=Path, default=None, help="Offline parse existing serial log containing [sys] snap: lines")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "out/power-matrix")
+    ap.add_argument("--no-lease", action="store_true", help="Bypass device_lease.py lock")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
@@ -296,6 +317,24 @@ def main() -> int:
                 print(f"  [{idx}] {pt['name']}: {' ; '.join(s[0] for s in pt['steps'])}")
         return 0
 
+    lease_ctx = None
+    if DeviceLease is not None and not args.no_lease and os.environ.get("OPD_LEASE_BYPASS") != "1":
+        est_ttl = max(300.0, len(matrix) * (args.duration + args.cool_timeout + 30.0))
+        lease_ctx = DeviceLease(
+            mode="exclusive-ui",
+            owner=os.environ.get("OPD_LEASE_OWNER") or "sweep_power_matrix",
+            wait_sec=180.0,
+            ttl_sec=est_ttl,
+        )
+        try:
+            lease_ctx.__enter__()
+        except LeaseBusyError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return EXIT_BUSY
+        except LeaseStrengthError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+            return 2
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []
     try:
@@ -311,7 +350,7 @@ def main() -> int:
                 _serial_exec_steps(pt["steps"], port=args.port)
                 end = time.monotonic() + args.duration
                 while time.monotonic() < end:
-                    out = _serial_exec_steps([("sys snap", r"\[sys\] snap:")], port=args.port, timeout_per_step=6.0)
+                    out = _serial_exec_steps([("sys snap", SYS_SNAP_DONE_RX)], port=args.port, timeout_per_step=6.0)
                     for ln in out.splitlines():
                         s = parse_sys_snap_line(ln)
                         if s is not None:
@@ -327,6 +366,8 @@ def main() -> int:
             _serial_exec_steps(RESTORE_STEPS, port=args.port)
         except Exception:
             pass
+        if lease_ctx is not None:
+            lease_ctx.__exit__(None, None, None)
 
     md = format_matrix_markdown(results, cool_tsens_c=args.cool_tsens_c, cool_shell_c=args.cool_shell_c)
     (args.out_dir / "matrix-report.md").write_text(md, encoding="utf-8")

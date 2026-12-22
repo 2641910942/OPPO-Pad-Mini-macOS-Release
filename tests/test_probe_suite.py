@@ -46,17 +46,19 @@ class ProbeSuiteTests(unittest.TestCase):
             m1 = manifest["probes"][0]["marker"]
             m2 = manifest["probes"][1]["marker"]
 
-            # 1) Genuine PASS case matching ALL required patterns of hwmon_m1 & usb_a1_ro inside their windows
+            # 1) Genuine PASS case: one-shot early-boot `[usb] pmic-glink state=UP` occurs BEFORE
+            #    `[bench] BEGIN m1` (as on real hardware!), while each probe's exec/assert lines
+            #    appear strictly inside its own BEGIN..END window.
             good_log = Path(td) / "good.log"
             good_log.write_text(
                 "[hwmon] ready: subsys=13\n"
+                "[usb] pmic-glink state=UP\n"
                 "[s6] online\n"
                 f"[bench] BEGIN {m1}\n"
                 "[sys] snap: uptime_ms=12345 tsens_max_c=42.0 smmu_err=0\n"
                 "[sys] health: fault_mask=0x0 smmu_err=0\n"
                 f"[bench] END {m1}\n"
                 f"[bench] BEGIN {m2}\n"
-                "[usb] pmic-glink state=UP\n"
                 "[usb] qs: 0x0\n"
                 "[usb] smmu: SMR[2]=0x80000040\n"
                 "[usb] rptr: ok\n"

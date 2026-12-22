@@ -612,8 +612,8 @@ class HidTouchModeGuard {
         const size_t total = static_cast<size_t>(n);
         while (off < total) {
             ssize_t w = write(fd, buf + off, total - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
                 close(fd);
                 unlink(tmpl.data());
                 return false;

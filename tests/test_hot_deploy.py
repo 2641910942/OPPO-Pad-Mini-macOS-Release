@@ -22,11 +22,20 @@ class HotDeployTests(unittest.TestCase):
         self.assertGreater(mv_idx, 0)
         self.assertGreater(pkill_idx, mv_idx, "L-21 VIOLATION: atomic mv MUST precede pkill!")
 
-        # System daemon (OPDUnlock / OPDUpdater) uses non-interactive sudo -n and chown root:wheel
+        # System daemon (OPDUnlock / OPDUpdater) wraps ALL privileged ops in ONE sudo subshell
         spec_unlock = hd.resolve_companion("OPDUnlock")
-        s_unlock = hd.build_atomic_swap_shell(spec_unlock, "/tmp/opd-hot-OPDUnlock.tar.gz")
-        self.assertIn("sudo -n chown -R root:wheel", s_unlock)
+        s_unlock = hd.build_atomic_swap_shell(spec_unlock, "/tmp/opd-hot-OPDUnlock.tar.gz", use_sudo_stdin=True)
+        self.assertEqual(s_unlock.count("sudo -S"), 1, "Must use ONE sudo -S subshell over non-TTY SSH")
+        self.assertIn("chown -R root:wheel", s_unlock)
         self.assertEqual(spec_unlock.remote_binary_path, "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd")
+
+        # Root daemon verify shell also runs stat + lsof under ONE sudo subshell
+        v_unlock = hd.build_verify_shell(spec_unlock, use_sudo_stdin=True)
+        self.assertTrue(v_unlock.startswith("sudo -S -p '' bash -euo pipefail -c "))
+        self.assertEqual(v_unlock.count("sudo -S"), 1)
+
+        # OPDInputMethod is on-demand InputMethodKit, not KeepAlive
+        self.assertFalse(hd.resolve_companion("OPDInputMethod").is_keepalive)
 
         spec_upd = hd.resolve_companion("OPDUpdater")
         self.assertEqual(spec_upd.remote_binary_path, "/Library/Application Support/org.unixnu.OPDUpdater/opd-updater")

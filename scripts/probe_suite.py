@@ -225,6 +225,10 @@ def compile_suite(
         skipped_leading_sleep = False
 
         for step in ps.main_steps:
+            if idx == 0 and not body_steps and step.startswith(("wait:", "wait?:")):
+                leading_waits.append(step)
+                boot_wait_seen = True
+                continue
             if idx > 0 and boot_wait_seen and not body_steps and not leading_waits:
                 if _COMMON_BOOT_WAIT_RE.match(step):
                     continue
@@ -233,7 +237,7 @@ def compile_suite(
                     continue
             if _COMMON_BOOT_WAIT_RE.match(step):
                 boot_wait_seen = True
-                if not body_steps:
+                if idx == 0 and not body_steps:
                     leading_waits.append(step)
                     continue
             body_steps.append(step)
@@ -308,24 +312,27 @@ def _extract_step_regex(step: str) -> str | None:
     return None
 
 
-def _slice_probe_window(text: str, marker: str | None) -> tuple[str, bool]:
-    """Slice serial output between `[bench] BEGIN <marker>` and `[bench] END <marker>`.
+def _slice_probe_window(text: str, marker: str | None) -> tuple[str, str, bool, bool]:
+    """Slice serial output for one probe using `[bench] BEGIN/END <marker>`.
 
-    Returns (window_text, isolated). If BEGIN marker is absent (e.g. boot crashed before
-    reaching this probe), returns ("", True) when other suite markers exist so downstream
-    probes can NEVER falsely inherit earlier probes' output.
+    Returns (window, prefix_to_end, reached, isolated):
+      - `window`: output strictly between BEGIN and END of this probe (used for `exec:`/`assert:`).
+      - `prefix_to_end`: output from boot start up to END of this probe (used for one-shot boot `wait:`,
+        faithful to `usb_console.py` start_off=0 without leaking future probes).
+      - `reached`: False if this probe's BEGIN marker is absent when other suite markers exist.
+      - `isolated`: True when suite boundary markers were used.
     """
     if not marker:
-        return text, False
+        return text, text, True, False
     m_begin = re.search(rf"\[bench\] BEGIN {re.escape(marker)}\b", text)
     if not m_begin:
         if "[bench] BEGIN suite_p" in text:
-            return "", True
-        return text, False
+            return "", "", False, True
+        return text, text, True, False
     start = m_begin.end()
     m_end = re.search(rf"\[bench\] END {re.escape(marker)}\b", text[start:])
     end = start + m_end.start() if m_end else len(text)
-    return text[start:end], True
+    return text[start:end], text[:end], True, True
 
 
 def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None = None, out_json: Path | None = None) -> dict:
@@ -350,7 +357,7 @@ def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None
 
     for probe in manifest.get("probes", []):
         marker = probe.get("marker")
-        window, isolated = _slice_probe_window(text, marker)
+        window, prefix_to_end, reached, isolated = _slice_probe_window(text, marker)
         required_rxs: list[str] = []
         matched_rxs: list[str] = []
         missing_rxs: list[str] = []
@@ -361,8 +368,12 @@ def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None
             if not rx:
                 continue
             required_rxs.append(rx)
-            # Boot-readiness waits (probe 1) happen before `bench begin`, so check full text for leading waits.
-            haystack = text if (isolated and st.startswith("wait:") and probe.get("index") == 1) else window
+            if not reached:
+                missing_rxs.append(rx)
+                continue
+            # One-shot boot `wait:` checks boot-to-probe-end prefix (matching usb_console.py start_off=0);
+            # `exec:` and `assert:` strictly check this probe's isolated window.
+            haystack = prefix_to_end if st.startswith("wait:") else window
             try:
                 if re.search(rx, haystack, re.MULTILINE):
                     matched_rxs.append(rx)
@@ -371,7 +382,7 @@ def summarize_suite_log(manifest_path: Path, log_path: Path, out_md: Path | None
             except re.error:
                 missing_rxs.append(rx)
 
-        ok = (len(missing_rxs) == 0) and (not fail_triggered) and (len(text) > 0)
+        ok = reached and (len(missing_rxs) == 0) and (not fail_triggered) and (len(text) > 0)
         if ok:
             passed += 1
         else:

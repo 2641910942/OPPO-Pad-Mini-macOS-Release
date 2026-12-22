@@ -485,6 +485,7 @@ static void testSplitMdtReconstructionAndFaultInjection(void) {
 
     /* Fault injection across read countdowns 1..6 exercises BOTH fat_mount failure AND
      * post-IOMallocData fat_read failure with 0 leaks under ASan. */
+    unsigned faultFailures = 0u;
     for (int cd = 1; cd <= 6; ++cd) {
         gHal.fail_read_countdown = cd;
         uint8_t *badBuf = NULL;
@@ -494,8 +495,10 @@ static void testSplitMdtReconstructionAndFaultInjection(void) {
             opd2515_fw_free_buf(badBuf, badSz);
         } else {
             assert(badBuf == NULL && badSz == 0);
+            faultFailures++;
         }
     }
+    assert(faultFailures >= 4u);
     gHal.fail_read_countdown = 0;
 }
 
@@ -514,10 +517,10 @@ static int runRealPartitionMatrix(int argc, char **argv) {
         } else if (strcmp(argv[i], "--real-part") == 0 && i + 1 < argc) {
             const char *spec = argv[++i];
             const char *eq = strchr(spec, '=');
-            if (!eq) { fprintf(stderr, "Bad --real-part: %s\n", spec); return 2; }
+            if (!eq) { fprintf(stderr, "Bad --real-part: %s\n", spec); halReset(); return 2; }
             char pname[48];
             size_t nlen = (size_t)(eq - spec);
-            if (nlen == 0 || nlen >= sizeof(pname)) return 2;
+            if (nlen == 0 || nlen >= sizeof(pname)) { halReset(); return 2; }
             memcpy(pname, spec, nlen);
             pname[nlen] = '\0';
             halAddFilePart(pname, next_lba, eq + 1);

@@ -6,14 +6,14 @@
 Enforces `docs/LESSONS_LEARNED.md` L-21 atomically:
   1. Stages a companion app bundle or standalone daemon binary into `/tmp/opd-hot-<name>.stage/`
      on the tablet (handling both `.app` bundles and standalone LaunchDaemons like `opd-unlockd`
-     and `opd-updater` accurately).
-  2. Atomically swaps the destination on disk BEFORE restarting the process (`pkill -x <proc>`)
-     so `KeepAlive` LaunchAgents/LaunchDaemons respawn a single clean instance with zero `.old`
-     ghost inodes and proper `root:wheel` ownership where required by macOS.
-  3. Verifies live mapped binary path via `lsof -p <pid>` (must match expected path and never
-     reference `.old`), verifies binary byte-size matches the deployed artifact (L-21), checks
+     and `opd-updater`, with `COPYFILE_DISABLE=1` to avoid `._*` AppleDouble pollution).
+  2. Atomically swaps the destination on disk BEFORE restarting the process (`pkill -x <proc>`),
+     wrapping all privileged operations in a SINGLE `sudo` subshell so non-TTY `--sudo-file`
+     works reliably without losing TTY tickets.
+  3. Verifies live mapped binary path via `lsof -p <pid>` (running under `sudo` for root
+     LaunchDaemons), verifies binary byte-size matches the deployed artifact (L-21), checks
      process count, and compares tablet-side `.ips` crash reports against a pre-deploy snapshot
-     (immune to host-vs-tablet clock skew!).
+     (immune to host-vs-tablet clock skew and failing loudly if SSH snapshot fails).
   4. Acquires `scripts/device_lease.py` (`exclusive-ui`) automatically on direct invocations.
   5. Supports `--verify-only` (100% read-only audit) and `--dry-run`.
 
@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import datetime
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -35,20 +36,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 try:
-    from device_lease import DeviceLease
+    from device_lease import DeviceLease, EXIT_BUSY, LeaseBusyError, LeaseStrengthError
 except ImportError:
     DeviceLease = None  # type: ignore[assignment]
+    LeaseBusyError = RuntimeError  # type: ignore[assignment]
+    LeaseStrengthError = RuntimeError  # type: ignore[assignment]
+    EXIT_BUSY = 75
 
 
 @dataclass(frozen=True)
 class CompanionSpec:
     name: str
-    artifact_name: str           # e.g. "OPDTouchControl.app" or "opd-updater"
-    process_name: str            # pgrep -x target
+    artifact_name: str
+    process_name: str
     source_dir: str
     build_script: str
     install_dir: str
-    binary_relpath: str          # relative to remote_artifact_path ("" for standalone binary)
+    binary_relpath: str
     is_bundle: bool = True
     needs_sudo: bool = False
     chown_root: bool = False
@@ -85,6 +89,7 @@ COMPANIONS: dict[str, CompanionSpec] = {
         binary_relpath="Contents/MacOS/OPDInputMethod",
         needs_sudo=True,
         chown_root=True,
+        is_keepalive=False,  # InputMethodKit launches on-demand when IMK activates
     ),
     "OPDPenBridge": CompanionSpec(
         name="OPDPenBridge",
@@ -153,38 +158,61 @@ def resolve_companion(name: str) -> CompanionSpec:
     raise KeyError(f"Unknown companion app '{name}'. Valid: {', '.join(sorted(COMPANIONS))}")
 
 
+def _wrap_single_sudo(inner_script: str, *, needs_sudo: bool, use_sudo_stdin: bool) -> str:
+    if not needs_sudo:
+        return inner_script
+    sudo_prefix = "sudo -S -p '' " if use_sudo_stdin else "sudo -n "
+    return f"{sudo_prefix}bash -euo pipefail -c {shlex.quote(inner_script)}"
+
+
 def build_atomic_swap_shell(spec: CompanionSpec, remote_tar: str, *, use_sudo_stdin: bool = False) -> str:
-    """Return L-21 compliant remote shell script: extract -> chown -> atomic swap -> pkill."""
+    """Return L-21 compliant remote shell script: extract -> chown -> atomic swap -> pkill.
+
+    All privileged operations run inside ONE `sudo` subshell so non-TTY SSH with
+    `--sudo-file` consumes the single password line cleanly.
+    """
     stage_dir = f"/tmp/opd-hot-{spec.name}.stage"
     staged_item = f"{stage_dir}/{spec.artifact_name}"
     dst = spec.remote_artifact_path
     old = f"{dst}.old"
-
-    if spec.needs_sudo:
-        sudo = "sudo -S -p '' " if use_sudo_stdin else "sudo -n "
-    else:
-        sudo = ""
-
     test_flag = "-d" if spec.is_bundle else "-f"
-    lines = [
-        "set -euo pipefail",
+
+    inner_lines = [
         f"rm -rf {shlex.quote(stage_dir)} && mkdir -p {shlex.quote(stage_dir)}",
         f"tar -xzf {shlex.quote(remote_tar)} -C {shlex.quote(stage_dir)}",
         f"test {test_flag} {shlex.quote(staged_item)}",
-        f"{sudo}mkdir -p {shlex.quote(spec.install_dir)}",
+        f"mkdir -p {shlex.quote(spec.install_dir)}",
     ]
     if spec.chown_root:
-        lines.append(f"{sudo}chown -R root:wheel {shlex.quote(staged_item)}")
-    lines.extend([
-        f"{sudo}rm -rf {shlex.quote(old)}",
-        f"if [ -e {shlex.quote(dst)} ]; then {sudo}mv {shlex.quote(dst)} {shlex.quote(old)}; fi",
-        f"{sudo}mv {shlex.quote(staged_item)} {shlex.quote(dst)}",
-        f"{sudo}rm -rf {shlex.quote(old)} {shlex.quote(stage_dir)} {shlex.quote(remote_tar)}",
+        inner_lines.append(f"chown -R root:wheel {shlex.quote(staged_item)}")
+    inner_lines.extend([
+        f"rm -rf {shlex.quote(old)}",
+        f"if [ -e {shlex.quote(dst)} ]; then mv {shlex.quote(dst)} {shlex.quote(old)}; fi",
+        f"mv {shlex.quote(staged_item)} {shlex.quote(dst)}",
+        f"rm -rf {shlex.quote(old)} {shlex.quote(stage_dir)} {shlex.quote(remote_tar)}",
     ])
     if spec.is_keepalive:
-        lines.append(f"{sudo}pkill -x {shlex.quote(spec.process_name)} || true")
-        lines.append("sleep 2")
-    return "\n".join(lines)
+        inner_lines.append(f"pkill -x {shlex.quote(spec.process_name)} || true")
+        inner_lines.append("sleep 2")
+
+    inner = "\n".join(inner_lines)
+    if spec.needs_sudo:
+        return _wrap_single_sudo(inner, needs_sudo=True, use_sudo_stdin=use_sudo_stdin)
+    return "set -euo pipefail\n" + inner
+
+
+def build_verify_shell(spec: CompanionSpec, *, use_sudo_stdin: bool = False) -> str:
+    """Build remote verification command (using a single sudo subshell for root daemons)."""
+    bin_path = spec.remote_binary_path
+    grep_pat = f"Contents/MacOS/|{re.escape(Path(bin_path).name)}"
+    inner = (
+        f"pids=$(pgrep -x {shlex.quote(spec.process_name)} || true)\n"
+        "echo PIDS:$pids\n"
+        f"if [ -f {shlex.quote(bin_path)} ]; then stat -f 'BYTES:%z' {shlex.quote(bin_path)}; fi\n"
+        "first=$(printf '%s\\n' $pids | head -n 1)\n"
+        f"if [ -n \"$first\" ]; then lsof -p \"$first\" 2>/dev/null | grep -E {shlex.quote(grep_pat)} || true; fi"
+    )
+    return _wrap_single_sudo(inner, needs_sudo=spec.needs_sudo, use_sudo_stdin=use_sudo_stdin)
 
 
 def parse_lsof_audit(lsof_output: str, expected_binary_path: str) -> dict:
@@ -239,8 +267,8 @@ def _pad_scp(local_path: Path, remote_path: str, *, timeout: float = 60.0) -> su
     )
 
 
-def snapshot_remote_ips() -> set[str]:
-    """Snapshot existing `.ips` filenames on the tablet (immune to host-vs-tablet clock skew)."""
+def snapshot_remote_ips() -> set[str] | None:
+    """Snapshot existing `.ips` filenames on the tablet. Returns None if SSH query fails."""
     cmd = (
         "python3 -c 'import glob,os; "
         "dirs=[\"/Library/Logs/DiagnosticReports\", os.path.expanduser(\"~/Library/Logs/DiagnosticReports\")]; "
@@ -248,7 +276,7 @@ def snapshot_remote_ips() -> set[str]:
     )
     res = _pad_ssh(cmd, timeout=15.0)
     if res.returncode != 0:
-        return set()
+        return None
     return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
 
 
@@ -257,17 +285,12 @@ def verify_live_process(
     *,
     baseline_ips: set[str] | None = None,
     expected_bytes: int | None = None,
+    sudo_pw: str | None = None,
 ) -> dict:
     """Read-only verification of live process count, lsof binary path, binary size, and new .ips crashes."""
     bin_path = spec.remote_binary_path
-    proc_cmd = (
-        f"pids=$(pgrep -x {shlex.quote(spec.process_name)} || true); "
-        "echo PIDS:$pids; "
-        f"if [ -f {shlex.quote(bin_path)} ]; then stat -f 'BYTES:%z' {shlex.quote(bin_path)}; fi; "
-        "first=$(printf '%s\\n' $pids | head -n 1); "
-        f"if [ -n \"$first\" ]; then lsof -p \"$first\" 2>/dev/null | grep -E 'Contents/MacOS/|{re.escape(Path(bin_path).name)}' || true; fi"
-    )
-    res = _pad_ssh(proc_cmd, timeout=20.0)
+    proc_cmd = build_verify_shell(spec, use_sudo_stdin=bool(sudo_pw))
+    res = _pad_ssh(proc_cmd, stdin_text=sudo_pw if spec.needs_sudo else None, timeout=20.0)
     if res.returncode != 0:
         return {
             "ok": False,
@@ -291,14 +314,19 @@ def verify_live_process(
     size_ok = (expected_bytes is None) or (remote_bytes == expected_bytes)
 
     new_ips: list[str] = []
+    ips_check_ok = True
     if baseline_ips is not None:
         after_ips = snapshot_remote_ips()
-        new_ips = sorted(after_ips - baseline_ips)
+        if after_ips is None:
+            ips_check_ok = False
+        else:
+            new_ips = sorted(after_ips - baseline_ips)
 
     ok = (
         (len(pids) == 1 if spec.is_keepalive else len(pids) <= 1)
         and (lsof_audit["ok"] if pids else (not spec.is_keepalive))
         and size_ok
+        and ips_check_ok
         and len(new_ips) == 0
     )
     return {
@@ -309,15 +337,9 @@ def verify_live_process(
         "expected_bytes": expected_bytes,
         "size_ok": size_ok,
         "lsof": lsof_audit,
+        "ips_check_ok": ips_check_ok,
         "new_ips": new_ips,
     }
-
-
-def _re_import_guard():
-    return None
-
-
-import re  # noqa: E402
 
 
 def main() -> int:
@@ -371,6 +393,7 @@ def main() -> int:
             "remote_artifact_path": spec.remote_artifact_path,
             "expected_binary_path": spec.remote_binary_path,
             "swap_script": swap_shell,
+            "verify_script": build_verify_shell(spec, use_sudo_stdin=bool(args.sudo_file)),
             "shot": args.shot,
             "ui_cmd": args.ui_cmd,
         }
@@ -395,13 +418,23 @@ def main() -> int:
             wait_sec=180.0,
             ttl_sec=180.0,
         )
-        lease_ctx.__enter__()
+        try:
+            lease_ctx.__enter__()
+        except LeaseBusyError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return EXIT_BUSY
+        except LeaseStrengthError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+            return 2
 
     try:
         args.report_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         baseline_ips = snapshot_remote_ips()
+        if baseline_ips is None:
+            raise SystemExit("ERROR: failed to snapshot tablet DiagnosticReports (.ips) over SSH")
         expected_bytes: int | None = None
+        sudo_pw = (args.sudo_file.read_text(encoding="utf-8").strip() + "\n") if args.sudo_file else None
 
         if not args.verify_only:
             bundle_path = args.bundle
@@ -425,20 +458,27 @@ def main() -> int:
 
             with tempfile.TemporaryDirectory(prefix="opd-hot-") as td:
                 tar_local = Path(td) / f"{spec.name}.tar.gz"
+                tar_env = dict(os.environ)
+                tar_env["COPYFILE_DISABLE"] = "1"
                 subprocess.run(
                     ["tar", "-czf", str(tar_local), "-C", str(bundle_path.parent), bundle_path.name],
+                    env=tar_env,
                     check=True,
                 )
                 scp_res = _pad_scp(tar_local, remote_tar)
                 if scp_res.returncode != 0:
                     raise SystemExit(f"ERROR: scp failed: {scp_res.stderr.strip()}")
 
-            sudo_pw = (args.sudo_file.read_text(encoding="utf-8").strip() + "\n") if args.sudo_file else None
-            swap_res = _pad_ssh(swap_shell, stdin_text=sudo_pw, timeout=45.0)
+            swap_res = _pad_ssh(swap_shell, stdin_text=sudo_pw if spec.needs_sudo else None, timeout=45.0)
             if swap_res.returncode != 0:
                 raise SystemExit(f"ERROR: atomic swap failed: {swap_res.stderr.strip()}")
 
-        verify = verify_live_process(spec, baseline_ips=baseline_ips, expected_bytes=expected_bytes)
+        verify = verify_live_process(
+            spec,
+            baseline_ips=baseline_ips,
+            expected_bytes=expected_bytes,
+            sudo_pw=sudo_pw,
+        )
 
         shot_path: str | None = None
         if args.shot:

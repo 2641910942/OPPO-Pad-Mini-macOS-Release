@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
@@ -34,6 +35,17 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import calibrate_thermal_model as cal_mod
 import sweep_power_matrix as sweep_mod
+try:
+    from device_lease import DeviceLease, EXIT_BUSY, LeaseBusyError, LeaseStrengthError
+except ImportError:
+    DeviceLease = None  # type: ignore[assignment]
+    LeaseBusyError = RuntimeError  # type: ignore[assignment]
+    LeaseStrengthError = RuntimeError  # type: ignore[assignment]
+    EXIT_BUSY = 75
+
+SYS_SNAP_DONE_RX = r"\[sys\] snap\x3a"
+LPM_STATS_DONE_RX = r"\[lpm\] ddr_stats"
+LPM_IDLE_DONE_RX = r"\[lpm\] cnts\x3a"
 
 DEFAULT_THRESHOLDS = {
     "max_idle_mw": 4000.0,
@@ -215,15 +227,35 @@ def render_nightly_markdown(
     return "\n".join(lines) + "\n"
 
 
+def build_sleep_cycle_steps(sleep_dur: int) -> list[tuple[str, str, int]]:
+    return [
+        (f"s6 pm sleep {sleep_dur} chg", rf"\[pm\] sleep WAKE OK dur={sleep_dur}s", sleep_dur + 30),
+        ("fb hash", r"\[fb-hash\]", 8),
+        ("lpm stats", LPM_STATS_DONE_RX, 8),
+        ("lpm idle", LPM_IDLE_DONE_RX, 8),
+        ("sys snap", SYS_SNAP_DONE_RX, 8),
+    ]
+
+
+def build_e2_escalation_steps() -> list[tuple[str, str, int]]:
+    return [
+        ("lpm stats", LPM_STATS_DONE_RX, 8),
+        ("lpm idle", LPM_IDLE_DONE_RX, 8),
+        ("sys snap", SYS_SNAP_DONE_RX, 8),
+    ]
+
+
 def _serial_exec_steps(steps: list[tuple[str, str, int]], *, port: str | None) -> str:
     argv = [sys.executable, str(ROOT / "scripts/usb_console.py"), "--wait", "5", "--tail", "0.5"]
     if port:
         argv.extend(["--port", port])
     total_timeout = 15.0
     for cmd, done_rx, tsec in steps:
-        argv.extend(["--step", f"exec?:{cmd}::{done_rx}::{tsec}"])
+        argv.extend(["--step", sweep_mod.format_exec_step(cmd, done_rx, float(tsec))])
         total_timeout += tsec + 3.0
     r = subprocess.run(argv, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=total_timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"usb_console.py failed (rc={r.returncode}): {r.stderr.strip()[-300:]}")
     return r.stdout + "\n" + r.stderr
 
 
@@ -231,7 +263,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tag", default=datetime.datetime.now().strftime("nightly-%Y%m%d-%H%M%S"))
     ap.add_argument("--sleep-cycles", type=int, default=10, help="Number of chg_suspend deep-sleep cycles (default 10)")
-    ap.add_argument("--sleep-dur", type=int, default=20, help="Seconds per deep-sleep cycle (default 20)")
+    ap.add_argument("--sleep-dur", type=int, default=20, help="Seconds per deep-sleep cycle (15..60; default 20)")
     ap.add_argument("--cool-tsens-c", type=float, default=38.0)
     ap.add_argument("--cool-shell-c", type=float, default=34.0)
     ap.add_argument("--baseline", type=Path, default=None, help="Optional previous nightly/bench_stage7 JSON baseline")
@@ -239,9 +271,15 @@ def main() -> int:
     ap.add_argument("--bench-dir", type=Path, default=ROOT / "capture/android-bench")
     ap.add_argument("--out-dir", type=Path, default=ROOT / "out/nightly")
     ap.add_argument("--port", default=None)
+    ap.add_argument("--no-lease", action="store_true", help="Bypass device_lease.py lock")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+
+    if args.sleep_cycles < 0:
+        ap.error("--sleep-cycles must be >= 0")
+    if args.sleep_cycles > 0 and (args.sleep_dur < 15 or args.sleep_dur > 60):
+        ap.error("--sleep-dur must be between 15 and 60 seconds (chg_suspend requires >=15s, kernel clamps <=60s)")
 
     stock_model = cal_mod.fit_from_android_bench(args.bench_dir)
     baseline_data = json.loads(args.baseline.read_text(encoding="utf-8")) if (args.baseline and args.baseline.is_file()) else None
@@ -284,96 +322,116 @@ def main() -> int:
                 print(f"  {s}")
         return 0
 
-    # Live execution on tablet
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    sleep_passed = 0
-    sleep_fails = 0
-    smmu_errs = 0
-    sleep_mws: list[float] = []
-    tsens_vals: list[float] = []
-    lpm_log = ""
-
-    for _ in range(args.sleep_cycles):
-        out = _serial_exec_steps(
-            [
-                (f"s6 pm sleep {args.sleep_dur} chg", rf"\[pm\] sleep WAKE OK dur={args.sleep_dur}s", args.sleep_dur + 30),
-                ("fb hash", r"\[fb-hash\]", 8),
-                ("lpm stats", r"\[lpm\]", 8),
-                ("lpm idle", r"\[lpm\] cnts:", 8),
-                ("sys snap", r"\[sys\] snap:", 8),
-            ],
-            port=args.port,
+    # Live execution on tablet (guarded by outer exclusive-boot lease across the full run)
+    lease_ctx = None
+    if DeviceLease is not None and not args.no_lease and os.environ.get("OPD_LEASE_BYPASS") != "1":
+        est_ttl = max(300.0, args.sleep_cycles * (args.sleep_dur + 45.0) + 180.0)
+        lease_ctx = DeviceLease(
+            mode="exclusive-boot",
+            owner=os.environ.get("OPD_LEASE_OWNER") or f"nightly:{args.tag}",
+            wait_sec=300.0,
+            ttl_sec=est_ttl,
         )
-        lpm_log = out
-        sw = parse_sleep_wake_line(out, expected_dur=args.sleep_dur)
-        fb_ok = "[fb-hash]" in out
-        snap = None
-        for ln in reversed(out.splitlines()):
-            s = sweep_mod.parse_sys_snap_line(ln)
-            if s:
-                snap = s
-                break
-        if snap:
-            smmu_errs += snap.smmu_err
-            if snap.tsens_max_c is not None:
-                tsens_vals.append(snap.tsens_max_c)
-        if sw["sleep_mw"] is not None:
-            sleep_mws.append(sw["sleep_mw"])
-        if sw["woke"] and fb_ok and (snap is None or snap.smmu_err == 0):
-            sleep_passed += 1
-        else:
-            sleep_fails += 1
-        _serial_exec_steps([("s6 pm chg_resume", r"\[bat\]", 6)], port=args.port)
-        time.sleep(3.0)
+        try:
+            lease_ctx.__enter__()
+        except LeaseBusyError as exc:
+            print(str(exc), file=sys.stderr, flush=True)
+            return EXIT_BUSY
+        except LeaseStrengthError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+            return 2
 
-    bench_rc = subprocess.run(
-        ["bash", str(ROOT / "scripts/bench_stage7.sh"), "--capture", args.tag, "--duration", "30", "--out-dir", str(args.out_dir)],
-        cwd=str(ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    ).returncode
-    bench_json_p = args.out_dir / f"{args.tag}.json"
-    bench_raw = json.loads(bench_json_p.read_text(encoding="utf-8")) if (bench_rc == 0 and bench_json_p.is_file()) else {}
-    bm = extract_bench_stage7_metrics(bench_raw)
+    try:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        sleep_passed = 0
+        sleep_fails = 0
+        smmu_errs = 0
+        sleep_mws: list[float] = []
+        tsens_vals: list[float] = []
+        lpm_log = ""
 
-    current = {
-        "bench_rc": bench_rc,
-        "power_idle_mw": bm.get("power_idle_mw"),
-        "sleep_mw": round(sum(sleep_mws) / len(sleep_mws), 1) if sleep_mws else bm.get("sleep_mw"),
-        "tsens_max_c": max(tsens_vals) if tsens_vals else bm.get("tsens_max_c"),
-        "fps_p99_ms": bm.get("fps_p99_ms"),
-        "smmu_err": smmu_errs,
-        "sleep_wake_passed": sleep_passed,
-        "sleep_wake_fails": sleep_fails,
-        "sleep_wake_total": args.sleep_cycles,
-        "lpm": parse_lpm_stats(lpm_log),
-        "workloads": {},
-    }
+        for _ in range(args.sleep_cycles):
+            out = _serial_exec_steps(build_sleep_cycle_steps(args.sleep_dur), port=args.port)
+            lpm_log = out
+            sw = parse_sleep_wake_line(out, expected_dur=args.sleep_dur)
+            fb_ok = "[fb-hash]" in out
+            snap = None
+            for ln in reversed(out.splitlines()):
+                s = sweep_mod.parse_sys_snap_line(ln)
+                if s:
+                    snap = s
+                    break
+            if snap:
+                smmu_errs += snap.smmu_err
+                if snap.tsens_max_c is not None:
+                    tsens_vals.append(snap.tsens_max_c)
+            if sw["sleep_mw"] is not None:
+                sleep_mws.append(sw["sleep_mw"])
+            if sw["woke"] and fb_ok and (snap is None or snap.smmu_err == 0):
+                sleep_passed += 1
+            else:
+                sleep_fails += 1
+            _serial_exec_steps([("s6 pm chg_resume", r"\[bat\]", 6)], port=args.port)
+            time.sleep(3.0)
 
-    verdict = evaluate_regressions(current, baseline=baseline_data, require_metrics=True)
-    e2_evidence: dict | None = None
-    if verdict["escalate_e2"]:
-        lpm_extra = _serial_exec_steps(
-            [("lpm stats", r"\[lpm\]", 8), ("lpm idle", r"\[lpm\] cnts:", 8), ("sys snap", r"\[sys\] snap:", 8)],
-            port=args.port,
-        )
-        (args.out_dir / "e2-lpm.log").write_text(lpm_extra, encoding="utf-8")
-        e2_evidence = {
-            "lpm_dump": str(args.out_dir / "e2-lpm.log"),
-            "rpmh_stats": parse_lpm_stats(lpm_extra)["rpmh"],
+        bench_cmd = [
+            "bash", str(ROOT / "scripts/bench_stage7.sh"),
+            "--capture", args.tag, "--duration", "30", "--out-dir", str(args.out_dir),
+        ]
+        if args.port:
+            bench_cmd.extend(["--port", args.port])
+        bench_rc = subprocess.run(
+            bench_cmd,
+            cwd=str(ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ).returncode
+        bench_json_p = args.out_dir / f"{args.tag}.json"
+        bench_raw = json.loads(bench_json_p.read_text(encoding="utf-8")) if (bench_rc == 0 and bench_json_p.is_file()) else {}
+        bm = extract_bench_stage7_metrics(bench_raw)
+
+        tsens_candidates = list(tsens_vals)
+        if bm.get("tsens_max_c") is not None:
+            tsens_candidates.append(float(bm["tsens_max_c"]))
+
+        current = {
+            "bench_rc": bench_rc,
+            "power_idle_mw": bm.get("power_idle_mw"),
+            "sleep_mw": round(sum(sleep_mws) / len(sleep_mws), 1) if sleep_mws else bm.get("sleep_mw"),
+            "tsens_max_c": max(tsens_candidates) if tsens_candidates else None,
+            "fps_p99_ms": bm.get("fps_p99_ms"),
+            "smmu_err": smmu_errs,
+            "sleep_wake_passed": sleep_passed,
+            "sleep_wake_fails": sleep_fails,
+            "sleep_wake_total": args.sleep_cycles,
+            "lpm": parse_lpm_stats(lpm_log),
+            "workloads": {},
         }
 
-    alignment = build_alignment_table(current, stock_model)
-    md = render_nightly_markdown(tag=args.tag, current=current, verdict=verdict, alignment=alignment, e2_evidence=e2_evidence)
-    (args.out_dir / "NIGHTLY_REPORT.md").write_text(md, encoding="utf-8")
-    out_payload = {"tag": args.tag, "verdict": verdict, "current": current, "alignment": alignment, "e2": e2_evidence}
-    (args.out_dir / "nightly.json").write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
-    if args.json:
-        print(json.dumps(out_payload, indent=2))
-    else:
-        print(md)
-    return 0 if verdict["ok"] else 4
+        verdict = evaluate_regressions(current, baseline=baseline_data, require_metrics=True)
+        e2_evidence: dict | None = None
+        if verdict["escalate_e2"]:
+            lpm_extra = _serial_exec_steps(build_e2_escalation_steps(), port=args.port)
+            (args.out_dir / "e2-lpm.log").write_text(lpm_extra, encoding="utf-8")
+            e2_evidence = {
+                "lpm_dump": str(args.out_dir / "e2-lpm.log"),
+                "rpmh_stats": parse_lpm_stats(lpm_extra)["rpmh"],
+            }
+
+        alignment = build_alignment_table(current, stock_model)
+        md = render_nightly_markdown(tag=args.tag, current=current, verdict=verdict, alignment=alignment, e2_evidence=e2_evidence)
+        (args.out_dir / "NIGHTLY_REPORT.md").write_text(md, encoding="utf-8")
+        out_payload = {"tag": args.tag, "verdict": verdict, "current": current, "alignment": alignment, "e2": e2_evidence}
+        (args.out_dir / "nightly.json").write_text(json.dumps(out_payload, indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps(out_payload, indent=2))
+        else:
+            print(md)
+        return 0 if verdict["ok"] else 4
+    finally:
+        if lease_ctx is not None:
+            lease_ctx.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

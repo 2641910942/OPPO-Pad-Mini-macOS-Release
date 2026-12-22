@@ -509,12 +509,12 @@ extern "C" void opd2515_boot_guard_init(void) {
     uint32_t autoResetSec = 0u;
     (void)PE_parse_boot_argn("opd-autoreset", &autoResetSec, sizeof(autoResetSec));
     bgAutoResetInit(gBg.autoReset, autoResetSec);
-    sm8845_usbcon_register_cmd(opd2515BootGuardUsbconCmd);
     if (gBg.lock) {
         IOLockLock(gBg.lock);
         gBg.monitorRunning = true;
         IOLockUnlock(gBg.lock);
     }
+    sm8845_usbcon_register_cmd(opd2515BootGuardUsbconCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(bgMonitorThread, nullptr, &th) == KERN_SUCCESS) {
         thread_deallocate(th);

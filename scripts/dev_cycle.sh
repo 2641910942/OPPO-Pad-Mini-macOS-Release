@@ -94,8 +94,8 @@ if ! [[ "$WAIT_FB" =~ ^[0-9]+$ ]] || [[ "$WAIT_FB" -lt 4 ]]; then
   exit 2
 fi
 
-if ! [[ "$AUTORESET_SEC" =~ ^[0-9]+$ ]]; then
-  echo "ERROR: --autoreset must be a non-negative integer (got '$AUTORESET_SEC')" >&2
+if ! [[ "$AUTORESET_SEC" =~ ^[0-9]+$ ]] || ( [[ "$AUTORESET_SEC" -ne 0 ]] && ( [[ "$AUTORESET_SEC" -lt 60 ]] || [[ "$AUTORESET_SEC" -gt 14400 ]] ) ); then
+  echo "ERROR: --autoreset must be 0 (off) or between 60 and 14400 seconds (got '$AUTORESET_SEC')" >&2
   exit 2
 fi
 

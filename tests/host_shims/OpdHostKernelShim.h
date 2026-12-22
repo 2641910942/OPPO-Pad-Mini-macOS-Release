@@ -41,9 +41,10 @@ static inline void IOSleep(unsigned ms) {
     (void)ms;
 }
 
-/* Provide strlcpy cleanly on platforms whose libc headers omit it under -std=c11,
- * without colliding with macOS or glibc >= 2.38 declarations. */
-#if !defined(__APPLE__) && !(defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38)))
+/* Provide strlcpy cleanly on platforms whose libc headers omit it under -std=c11
+ * (note: glibc >= 2.38 only declares strlcpy when __USE_MISC is active, NOT under
+ * strict -std=c11 / __STRICT_ANSI__!). */
+#if !defined(__APPLE__) && !(defined(__GLIBC__) && defined(__USE_MISC) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38)))
 static inline size_t opd_host_strlcpy(char *dst, const char *src, size_t cap) {
     size_t slen = strlen(src);
     if (cap > 0u) {

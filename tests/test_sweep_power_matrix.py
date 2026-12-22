@@ -52,6 +52,21 @@ class SweepPowerMatrixTests(unittest.TestCase):
         self.assertIn("**PASS**", md)
         self.assertIn("**FAIL**", md)
 
+    def test_emitted_exec_steps_parse_cleanly_under_usb_console_contract(self) -> None:
+        all_steps = [
+            ("sys snap", spm.SYS_SNAP_DONE_RX),
+            *spm.RESTORE_STEPS,
+            *[s for pt in spm.DEFAULT_MATRIX for s in pt["steps"]],
+        ]
+        for cmd, done_rx in all_steps:
+            step_str = spm.format_exec_step(cmd, done_rx, 8.0)
+            body = step_str.split(":", 1)[1]
+            parts = body.split("::")
+            self.assertEqual(len(parts), 3, f"Malformed step: {step_str}")
+            self.assertGreater(float(parts[2]), 0.0)
+        with self.assertRaises(ValueError):
+            spm.format_exec_step("sys snap", r"\[sys\] snap:", 8.0)
+
 
 if __name__ == "__main__":
     unittest.main()

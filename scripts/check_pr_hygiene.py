@@ -479,7 +479,7 @@ def _check_board_toml_kernel_args(path: str, data: bytes) -> str | None:
     if not kargs:
         return None
     for tok in kargs:
-        m_ar = re.match(r"^opd-autoreset=(.+)$", tok.strip())
+        m_ar = re.match(r"^opd-autoreset(?:=(.*))?$", tok.strip())
         if m_ar and m_ar.group(1) != "0":
             return (
                 f"{path}: `kernel_args` must NEVER enable `{tok}` in board.toml "

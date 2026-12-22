@@ -661,6 +661,8 @@ def main() -> int:
                 if res is not None:
                     ran += 1
                     print(f"[hil-worker] {res['id']} -> {res['state']} (rc={res['exit_code']})", flush=True)
+                    if res.get("exit_code") == 130:
+                        break
                     if args.max_jobs > 0 and ran >= args.max_jobs:
                         break
                     continue

@@ -63,6 +63,20 @@ class NightlyThermalBatteryTests(unittest.TestCase):
         self.assertTrue(v_bad["escalate_e2"])
         self.assertGreaterEqual(len(v_bad["reasons"]), 4)
 
+        # Missing both power metrics with require_metrics=True MUST fail!
+        v_miss = ntb.evaluate_regressions({"bench_rc": 0}, require_metrics=True)
+        self.assertFalse(v_miss["ok"])
+        self.assertTrue(v_miss["escalate_e2"])
+
+    def test_emitted_nightly_steps_parse_cleanly_under_usb_console_contract(self) -> None:
+        all_steps = ntb.build_sleep_cycle_steps(20) + ntb.build_e2_escalation_steps()
+        for cmd, done_rx, tsec in all_steps:
+            step_str = ntb.sweep_mod.format_exec_step(cmd, done_rx, float(tsec))
+            body = step_str.split(":", 1)[1]
+            parts = body.split("::")
+            self.assertEqual(len(parts), 3, f"Malformed step: {step_str}")
+            self.assertGreater(float(parts[2]), 0.0)
+
     def test_rc_fitter_recovers_synthetic_ticks_trace(self) -> None:
         # Generate a deterministic synthetic 2-node RC ticks.jsonl and verify fit_from_android_bench()
         with tempfile.TemporaryDirectory(prefix="opd-cal-fit-") as td:

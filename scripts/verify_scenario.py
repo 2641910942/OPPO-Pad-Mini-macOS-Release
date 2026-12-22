@@ -190,6 +190,7 @@ SCENARIOS: tuple[ScenarioSpec, ...] = (
             ("policy_tests", (sys.executable, "-m", "unittest", "tests/test_check_pr_policy.py")),
             ("license_tests", (sys.executable, "-m", "unittest", "tests/test_license_compliance.py")),
             ("runtime_inputs_tests", (sys.executable, "-m", "unittest", "tests/test_runtime_inputs_helper.py")),
+            ("verify_scenario_tests", (sys.executable, "-m", "unittest", "tests/test_verify_scenario.py")),
         ),
         l1_hint="python3 scripts/check_pr_hygiene.py --base origin/main --head HEAD",
         l2_hint="N/A (host-only supply chain & policy checks)",

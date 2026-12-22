@@ -158,11 +158,15 @@ sleep:1
         )
         self.assertEqual(len(bad_errs), 2)
 
-        # Non-zero opd-autoreset in board.toml must be blocked; 0 or absent is allowed
+        # Non-zero or bare opd-autoreset in board.toml must be blocked; 0 or absent is allowed
         bad_toml = b'[boot]\nkernel_args = ["serial=3", "opd-autoreset=300"]\n'
         err = cph._check_board_toml_kernel_args("board/opd2515/board.toml", bad_toml)
         self.assertIsNotNone(err)
         self.assertIn("opd-autoreset", err or "")
+        bare_toml = b'[boot]\nkernel_args = ["serial=3", "opd-autoreset"]\n'
+        self.assertIsNotNone(cph._check_board_toml_kernel_args("board/opd2515/board.toml", bare_toml))
+        zero_toml = b'[boot]\nkernel_args = ["serial=3", "opd-autoreset=0"]\n'
+        self.assertIsNone(cph._check_board_toml_kernel_args("board/opd2515/board.toml", zero_toml))
         ok_toml = b'[boot]\nkernel_args = ["serial=3"]\n'
         self.assertIsNone(cph._check_board_toml_kernel_args("board/opd2515/board.toml", ok_toml))
 
