@@ -28,6 +28,7 @@
 #include <string.h>
 #include "Opd2515PowerProto.h"
 #include "Opd2515DisplayProto.h"
+#include "Opd2515IdleDisplay.h"
 #include "Opd2515Backlight.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpProto.h"
@@ -274,6 +275,9 @@ static volatile uint32_t gSavedPhyClkLn = 0u;
 static IOLock *gDsiLock = nullptr;
 static IOLock *gCb3Lock = nullptr;
 static IOSimpleLock *gVblankSpinLock = nullptr;
+// Under gDsiLock. DMA completion is controller feedback, not a panel ACK.
+// Preserve the attempted entry mask even if recovery immediately exits ULPS.
+static OpdPanelResult gPanelResult = {0, 0, 0, 0, 0, false, false, "none", 0};
 static bool gPanelAsleep = false; // guarded by gDsiLock
 static opd2515_disp::DsiCmdBatch gFpsBatch;
 static opd2515_disp::DpuVblankState gVblank;
@@ -622,7 +626,7 @@ bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t 
 bool dsi0ExitUlpsLocked(volatile uint8_t *dsi, uint32_t lanes);
 
 bool dsi0EnterUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
-    if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) return true;
+    if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) return false;
     volatile uint8_t *phy = nullptr;
     IOMemoryMap *phyMap = mapMmio(opd2515_disp::kDsiPhy0Phys, opd2515_disp::kDsiPhy0Size, &phy);
     if (!phyMap) {
@@ -669,12 +673,13 @@ bool dsi0EnterUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
 
     uint32_t ulpsSt = mmioRd32(phy, opd2515_disp::kDsiPhyUlpsStatOff);
     uint32_t inUlps = opd2515_disp::dsiPhyLanesInUlps(ulpsSt);
-    bool ok = ((inUlps & lanes) == lanes);
+    gPanelResult.enterMask = inUlps;
+    const bool ok = opd_idle::fiveLanes(inUlps);
+    __atomic_store_n(&gUlpsActive, inUlps, __ATOMIC_RELEASE);
     if (tmpMdss) tmpMdss->release();
     phyMap->release();
 
     if (ok) {
-        __atomic_store_n(&gUlpsActive, inUlps, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gUlpsEnterCnt, 1u, __ATOMIC_RELAXED);
         sm8845_usbcon_printf("[dpu] ulps ENTER lanes=0x%02x -> OK (PHY_148=0x%08x inUlps=0x%02x clk414=0x%x)\r\n",
                              lanes, ulpsSt, inUlps, savedClk);
@@ -690,7 +695,8 @@ bool dsi0ExitUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
     (void)dsi;
     volatile uint8_t *phy = nullptr;
     IOMemoryMap *phyMap = mapMmio(opd2515_disp::kDsiPhy0Phys, opd2515_disp::kDsiPhy0Size, &phy);
-    uint32_t ulpsSt = 0, inUlps = 0;
+    const uint32_t previous = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
+    uint32_t ulpsSt = 0, inUlps = previous;
     bool ok = false;
     if (phyMap) {
         // dsi_phy_hw_v7_2_ulps_exit: restore CLK_LN(+0x414), EXIT(+0xa8)=lanes, 1.1ms, REQ=0, EXIT=0, CLR=lanes, CLR=0, 150us
@@ -708,7 +714,8 @@ bool dsi0ExitUlpsLocked(volatile uint8_t *dsi, uint32_t lanes) {
         phyMap->release();
     }
     __atomic_store_n(&gUlpsActive, inUlps, __ATOMIC_RELEASE);
-    if (ok) __atomic_fetch_add(&gUlpsExitCnt, 1u, __ATOMIC_RELAXED);
+    if (ok && opd_idle::fiveLanes(previous))
+        __atomic_fetch_add(&gUlpsExitCnt, 1u, __ATOMIC_RELAXED);
 
     volatile uint8_t *mdss = gDir.mdss;
     IOMemoryMap *tmpMdss = nullptr;
@@ -862,17 +869,33 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
         opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
 }
 
-void runDsiPanelSleep(bool sleepIn) {
+void recordDcs(bool sent, uint32_t bit, const char *stage) {
+    if (sent) gPanelResult.dcsMask |= bit;
+    else gPanelResult.lastFailure = stage;
+}
+
+bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     if (gDsiLock) IOLockLock(gDsiLock);
+    // Preserve a failed entry across its recovery wake. Retire old diagnostics
+    // only after a full five-lane sleep and a clean wake without retries.
+    bool cleanCycle = !sleepIn && gPanelResult.valid && gPanelResult.sleepIn &&
+        opd_idle::panelSleepComplete(gPanelResult.dcsMask, gPanelResult.enterMask,
+                                     __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
+    gPanelResult.epoch = epoch;
+    gPanelResult.dcsMask = 0;
+    gPanelResult.sleepIn = sleepIn;
+    gPanelResult.valid = true;
+    if (sleepIn) gPanelResult.enterMask = 0;
     volatile uint8_t *dsi = nullptr, *pkt = nullptr;
     IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
     IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
     if (!dsiMap || !pktMap) {
+        gPanelResult.lastFailure = "map";
         sm8845_usbcon_printf("[dpu] panel_sleep: map failed\r\n");
         if (dsiMap) dsiMap->release();
         if (pktMap) pktMap->release();
         if (gDsiLock) IOLockUnlock(gDsiLock);
-        return;
+        return false;
     }
     if (sleepIn) {
         gPanelAsleep = true;
@@ -880,29 +903,32 @@ void runDsiPanelSleep(bool sleepIn) {
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
         uint32_t dOff[1] = { 0x80050028u }; // DCS Display Off (0x28)
         uint32_t sIn[1]  = { 0x80050010u }; // DCS Sleep In (0x10)
-        (void)dsi0SendDma(dsi, pkt, bl0,  2u, 8u, "DCS_BL(0)");
+        recordDcs(dsi0SendDma(dsi, pkt, bl0,  2u, 8u, "DCS_BL(0)"), 1u, "bl0");
         IOSleep(16);
-        (void)dsi0SendDma(dsi, pkt, dOff, 1u, 4u, "DCS_DISPOFF(0x28)");
+        recordDcs(dsi0SendDma(dsi, pkt, dOff, 1u, 4u, "DCS_DISPOFF(0x28)"), 2u, "displayOff");
         IOSleep(20);
-        (void)dsi0SendDma(dsi, pkt, sIn,  1u, 4u, "DCS_SLPIN(0x10)");
+        recordDcs(dsi0SendDma(dsi, pkt, sIn,  1u, 4u, "DCS_SLPIN(0x10)"), 4u, "sleepIn");
         IOSleep(120);
-        if (__atomic_load_n(&gUlpsEnable, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
-            (void)dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
-        }
-        sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN done (bl=0, 0x28, 0x10, ulps=%u)\r\n",
-                             __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
+        if (!__atomic_load_n(&gUlpsEnable, __ATOMIC_ACQUIRE))
+            gPanelResult.lastFailure = "ulpsDisabled";
+        else if (!dsi0EnterUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5))
+            gPanelResult.lastFailure = "ulpsEnter";
+        sm8845_usbcon_printf("\r\n[dpu] panel SLEEP IN dma=0x%x (bl=0, 0x28, 0x10, ulps=%u)\r\n",
+                             gPanelResult.dcsMask, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     } else {
         if (__atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE)) {
             if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5)) {
+                cleanCycle = false;
                 IOSleep(5);
-                (void)dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5);
+                if (!dsi0ExitUlpsLocked(dsi, opd2515_disp::kDsiLanesAll5))
+                    gPanelResult.lastFailure = "ulpsExit";
             }
         }
         uint32_t sOut[1] = { 0x80050011u }; // DCS Sleep Out (0x11)
         uint32_t dOn[1]  = { 0x80050029u }; // DCS Display On (0x29)
-        (void)dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)");
+        recordDcs(dsi0SendDma(dsi, pkt, sOut, 1u, 4u, "DCS_SLPOUT(0x11)"), 1u, "sleepOut");
         IOSleep(120);
-        (void)dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)");
+        recordDcs(dsi0SendDma(dsi, pkt, dOn,  1u, 4u, "DCS_DISPON(0x29)"), 2u, "displayOn");
         IOSleep(20);
         int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
         if (pct < 5) pct = 55;
@@ -910,18 +936,28 @@ void runDsiPanelSleep(bool sleepIn) {
         if (lvl < 1u) lvl = 1u;
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
-        if (!dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)")) {
+        bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
+        if (!restored) {
+            cleanCycle = false;
+            gPanelResult.lastFailure = "restore";
             IOSleep(16);
-            (void)dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
+            restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(retry)");
         }
+        recordDcs(restored, 4u, "restoreRetry");
         gPanelAsleep = false;
         opd2515_disp::vblankResume(&gVblank);
-        sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT done (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
-                             pct, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
+        sm8845_usbcon_printf("\r\n[dpu] panel WAKE OUT dma=0x%x (0x11, 0x29, bl=%d%%, ulps=%u)\r\n",
+                             gPanelResult.dcsMask, pct, __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE));
     }
+    const uint32_t active = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
+    const bool complete = sleepIn
+        ? opd_idle::panelSleepComplete(gPanelResult.dcsMask, gPanelResult.enterMask, active)
+        : gPanelResult.dcsMask == 7u && active == 0;
+    if (complete && cleanCycle) gPanelResult.lastFailure = "none";
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    return complete;
 }
 
 __attribute__((noinline))
@@ -1459,8 +1495,23 @@ int opd2515_dpu_get_backlight_pct(void) {
     return pct;
 }
 
+void opd2515_dpu_panel_result(OpdPanelResult *out) {
+    *out = {};
+    out->lastFailure = "unavailable";
+    if (!gDsiLock || !IOLockTryLock(gDsiLock)) return;
+    *out = gPanelResult;
+    out->activeMask = __atomic_load_n(&gUlpsActive, __ATOMIC_ACQUIRE);
+    out->enterCount = __atomic_load_n(&gUlpsEnterCnt, __ATOMIC_RELAXED);
+    out->exitCount = __atomic_load_n(&gUlpsExitCnt, __ATOMIC_RELAXED);
+    IOLockUnlock(gDsiLock);
+}
+
+bool opd2515_dpu_panel_transition(bool sleep, uint64_t epoch) {
+    return runDsiPanelSleep(sleep, epoch);
+}
+
 void opd2515_dpu_set_panel_sleep(int sleep) {
-    runDsiPanelSleep(sleep != 0);
+    runDsiPanelSleep(sleep != 0, 0); // LPM stress test, outside the button state machine
 }
 
 bool opd2515_dpu_set_fps(uint32_t hz) {

@@ -15,6 +15,7 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <Security/Security.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -35,6 +36,7 @@ static constexpr const char *kBackupDir       = "/Library/Application Support/or
 static constexpr const char *kVaultPath       = "/Library/Application Support/org.unixnu.OPDUnlock/vault.json";
 static constexpr const char *kLockoutPath     = "/Library/Application Support/org.unixnu.OPDUnlock/lockout.json";
 static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
+static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/org.unixnu.OPDUnlock/idle_display.json";
 static constexpr const char *kSockPath            = "/var/run/org.unixnu.opdunlock.sock";
 static constexpr const char *kBootAutoLoginMarker = "/var/run/org.unixnu.opdunlock.boot_autologin_done";
 static constexpr const char *kKcPasswordPath      = "/etc/kcpassword";
@@ -104,25 +106,26 @@ inline bool readTextFile(const char *path, std::string &out) {
 
 inline bool writeTextFileAtomic(const char *path, const std::string &content, mode_t mode) {
     if (!ensureBaseDir()) return false;
-    std::string tmpPath = std::string(path) + ".tmp." + std::to_string(getpid());
-    int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+    std::string tmpPath = std::string(path) + ".tmp.XXXXXX";
+    int fd = mkstemp(tmpPath.data());
     if (fd < 0) return false;
-    fchmod(fd, mode);
-    fchown(fd, 0, 0);
-    size_t off = 0;
-    while (off < content.size()) {
-        ssize_t w = write(fd, content.data() + off, content.size() - off);
-        if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
-        off += static_cast<size_t>(w);
-    }
-    fsync(fd);
-    close(fd);
-    if (rename(tmpPath.c_str(), path) != 0) {
+    if (fchown(fd, 0, 0) != 0 || fchmod(fd, mode) != 0) {
+        close(fd);
         unlink(tmpPath.c_str());
         return false;
     }
-    chmod(path, mode);
-    chown(path, 0, 0);
+    size_t off = 0;
+    while (off < content.size()) {
+        ssize_t w = write(fd, content.data() + off, content.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { close(fd); unlink(tmpPath.c_str()); return false; }
+        off += static_cast<size_t>(w);
+    }
+    const bool synced = fsync(fd) == 0;
+    if (close(fd) != 0 || !synced || rename(tmpPath.c_str(), path) != 0) {
+        unlink(tmpPath.c_str());
+        return false;
+    }
     return true;
 }
 

@@ -5,6 +5,7 @@
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
 
 #include "../board/opd2515/package/Opd2515Backlight.h"
+#include "idle_display_cases.h"
 using namespace opd2515_disp;
 
 static void test_fps_modes_and_batches() {
@@ -404,6 +405,7 @@ int main() {
     testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
     test_dpu_vblank_irq_state_machine();
+    if (idle_display_tests::run() != 0) return 1;
     printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ)\n");
     return 0;
 }
