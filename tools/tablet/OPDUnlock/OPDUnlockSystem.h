@@ -20,6 +20,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <map>
+#include <cerrno>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -440,6 +442,125 @@ inline bool setAutoLogin(bool enable, const std::string &username = "macos") {
     }
 }
 
+inline bool ensureAuthDbBackupDir(std::string &errMsg) {
+    // Ensure the parent (/Library/Application Support/org.unixnu.OPDUnlock)
+    // first: mkdir(kBackupDir) alone fails ENOENT when the base dir is absent
+    // (standalone call / future vault-less mode).
+    if (!ensureBaseDir()) {
+        errMsg = std::string("ensure parent dir ") + kBaseDir + " failed";
+        return false;
+    }
+    if (mkdir(kBackupDir, 0700) != 0) {
+        if (errno != EEXIST) {
+            errMsg = std::string("mkdir ") + kBackupDir + " failed: " + std::strerror(errno);
+            return false;
+        }
+        // EEXIST: validate it is actually a directory (concurrent callers / a
+        // stray file must not make later backup writes fail obscurely).
+        struct stat st = {};
+        if (stat(kBackupDir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            errMsg = std::string(kBackupDir) + " exists and is not a directory";
+            return false;
+        }
+    }
+    (void)chmod(kBackupDir, 0700);
+    (void)chown(kBackupDir, 0, 0);
+    return true;
+}
+
+// Ensure the pristine AuthorizationDB backup for one right exists. An existing
+// backup is the immutable restore point and is never overwritten. When missing,
+// snapshot the LIVE right via `security authorizationdb read`; for
+// system.login.console the pure planConsoleBackup() policy refuses to snapshot
+// an already-plugin-modified DB (which would destroy the ability to restore the
+// stock mechanism). The blob is validated as a plist and written atomically
+// with 0600 root:wheel permissions. This closes the first-install gap where
+// enable-authdb required backups that no shipped step ever created.
+inline bool ensureAuthDbBackup(const char *right, const char *backupPath,
+                                std::string &errMsg) {
+    @autoreleasepool {
+        if (!right || !*right || !backupPath || !*backupPath) {
+            errMsg = "ensureAuthDbBackup: bad arguments";
+            return false;
+        }
+        // Self-contained: ensure the backup directory (and its parent) even if
+        // this helper is invoked without enableAuthDb()'s explicit preparation.
+        std::string dirErr;
+        if (!ensureAuthDbBackupDir(dirErr)) {
+            errMsg = dirErr;
+            return false;
+        }
+        // A backup is the immutable restore point: accept only a real,
+        // non-empty regular file. lstat (instead of fileExistsAtPath:) rejects
+        // a symlink/directory placeholder, and st_size>0 rejects truncated
+        // leftovers from a crashed writer. Anything else fails closed rather
+        // than being silently reused as the "pristine" restore point.
+        struct stat bakSt = {};
+        if (lstat(backupPath, &bakSt) == 0) {
+            if (S_ISREG(bakSt.st_mode) && bakSt.st_size > 0) return true;
+            errMsg = std::string("backup path ") + backupPath +
+                     " exists but is not a non-empty regular file; refusing to reuse";
+            return false;
+        } else if (errno != ENOENT) {
+            errMsg = std::string("lstat ") + backupPath + " failed: " + std::strerror(errno);
+            return false;
+        }
+
+        std::string xml;
+        if (!runTask(@"/usr/bin/security",
+                     @[@"authorizationdb", @"read", [NSString stringWithUTF8String:right]],
+                     nil, &xml) || xml.empty()) {
+            errMsg = std::string("failed to read current ") + right + " for pristine backup";
+            return false;
+        }
+
+        if (std::strcmp(right, "system.login.console") == 0) {
+            opd_unlock::AuthDbBackupPlan plan = opd_unlock::planConsoleBackup(
+                false, xml, "loginwindow:login", kPluginMechanism);
+            if (plan.action != opd_unlock::AuthDbBackupAction::CreateFromCurrent) {
+                errMsg = std::string("refusing to snapshot ") + right + " as pristine backup: " +
+                         (plan.reason ? plan.reason : "unrecognized authorizationdb");
+                return false;
+            }
+        }
+
+        NSData *data = [NSData dataWithBytes:xml.data() length:xml.size()];
+        NSError *perr = nil;
+        id plist = [NSPropertyListSerialization propertyListWithData:data
+                                                             options:0 format:nil error:&perr];
+        if (!plist) {
+            errMsg = std::string("current ") + right + " is not a valid plist: " +
+                     (perr ? perr.localizedDescription.UTF8String : "unknown error");
+            return false;
+        }
+        // Shape validation. Every authorizationdb right entry is a dictionary.
+        // system.login.console additionally carries the `mechanisms` array that
+        // enableAuthDb() rewrites. system.login.screensaver instead carries a
+        // `rule` array (verified verbatim on macOS 27), so requiring
+        // `mechanisms` for it would reject a valid stock screensaver backup.
+        if (![plist isKindOfClass:[NSDictionary class]]) {
+            errMsg = std::string("current ") + right + " plist is not a dictionary";
+            return false;
+        }
+        if (std::strcmp(right, "system.login.console") == 0) {
+            id mechanisms = [(NSDictionary *)plist objectForKey:@"mechanisms"];
+            if (![mechanisms isKindOfClass:[NSArray class]]) {
+                errMsg = "current system.login.console plist lacks an NSArray mechanisms";
+                return false;
+            }
+        }
+
+        // Atomic 0600 root:wheel write. writeTextFileAtomic() fchmod/fchown the
+        // temp fd BEFORE rename, so there is no transient world-readable 0644
+        // window (NSDataWritingAtomic + post-hoc chmod had one under umask).
+        if (!writeTextFileAtomic(backupPath, xml, 0600)) {
+            errMsg = std::string("failed writing backup ") + backupPath;
+            return false;
+        }
+        return true;
+    }
+}
+
 inline bool enableAuthDb(std::string &errMsg) {
     @autoreleasepool {
         // Safety check: refuse to enable if plugin bundle or backup is missing or no vault slot is enabled
@@ -447,15 +568,30 @@ inline bool enableAuthDb(std::string &errMsg) {
             errMsg = "OPDUnlockPlugin.bundle is not installed in /Library/Security/SecurityAgentPlugins/";
             return false;
         }
-        NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
-        NSData *bakData = [NSData dataWithContentsOfFile:bakPath];
-        if (!bakData) {
-            errMsg = "Missing backup system.login.console.plist";
-            return false;
-        }
         opd_unlock::VaultEnvelope env;
         if (!loadVault(env) || (!env.pinSlot.enabled && !env.patternSlot.enabled)) {
             errMsg = "No PIN or pattern configured in vault";
+            return false;
+        }
+
+        // Self-heal the pristine AuthDB backups. First-time installs used to
+        // fail here with "Missing backup ..." because no install step created
+        // them; snapshot the live stock rights now (never clobber an existing
+        // backup). Both rights are needed by restore_authdb.sh / disableAuthDb.
+        std::string backupErr;
+        const std::string consoleBak = std::string(kBackupDir) + "/system.login.console.plist";
+        const std::string screensaverBak = std::string(kBackupDir) + "/system.login.screensaver.plist";
+        if (!ensureAuthDbBackupDir(backupErr) ||
+            !ensureAuthDbBackup("system.login.console", consoleBak.c_str(), backupErr) ||
+            !ensureAuthDbBackup("system.login.screensaver", screensaverBak.c_str(), backupErr)) {
+            errMsg = backupErr;
+            return false;
+        }
+
+        NSString *bakPath = [NSString stringWithFormat:@"%s/system.login.console.plist", kBackupDir];
+        NSData *bakData = [NSData dataWithContentsOfFile:bakPath];
+        if (!bakData) {
+            errMsg = "Missing backup system.login.console.plist after auto-backup";
             return false;
         }
 

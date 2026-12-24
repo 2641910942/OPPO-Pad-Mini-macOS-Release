@@ -149,6 +149,49 @@ echo macos | sudo -S sh -c '
   chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock"
   chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock"
 
+  # Pristine AuthorizationDB backups required by `enable-authdb` and
+  # restore_authdb.sh. Snapshot the live stock rights only when absent so an
+  # existing restore point is never overwritten. (enableAuthDb also self-heals
+  # missing backups for kit/manual installs.)
+  mkdir -p "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/backup"
+  for right in system.login.console system.login.screensaver; do
+    bak="/Library/Application Support/org.unixnu.OPDUnlock/backup/$right.plist"
+    if [ ! -f "$bak" ]; then
+      tmp="$bak.tmp.$$"
+      /usr/bin/security authorizationdb read "$right" > "$tmp"
+      # Validate the snapshot is a parseable plist before it becomes the
+      # immutable restore point.
+      if ! /usr/bin/plutil -lint "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        echo "WARN: $right current authdb is not a valid plist; skipped pristine backup" >&2
+        continue
+      fi
+      # Never freeze an already-plugin-modified console DB as the "pristine"
+      # restore point. Match the exact XML <string> element (the bare token
+      # would also match loginwindow:login-extra / loginwindow:login,privileged)
+      # and reject any DB already carrying OPDUnlockPlugin:pin -- including the
+      # anomalous config where both mechanisms coexist (plugin check first).
+      if [ "$right" = "system.login.console" ]; then
+        if grep -q "<string>OPDUnlockPlugin:pin</string>" "$tmp"; then
+          rm -f "$tmp"
+          echo "WARN: $right already carries OPDUnlockPlugin:pin; skipped pristine backup" >&2
+          continue
+        fi
+        if ! grep -q "<string>loginwindow:login</string>" "$tmp"; then
+          rm -f "$tmp"
+          echo "WARN: $right already lacks loginwindow:login; skipped pristine backup" >&2
+          continue
+        fi
+      fi
+      # Lock down the temp file before the atomic rename into the backup dir.
+      chmod 0600 "$tmp"
+      chown root:wheel "$tmp"
+      mv "$tmp" "$bak"
+    fi
+  done
+
   rm -rf /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
   cp -R /tmp/opd_unlock_stage/OPDUnlockPlugin.bundle /Library/Security/SecurityAgentPlugins/
   chown -R root:wheel /Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle
