@@ -14,7 +14,7 @@
 | 从零搭建构建环境（3 源架构 & 7 个 Fork） | [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) |
 | 性能/发热/功耗/掉线/卡顿 RCA 证据门禁（E0–E3 + Skeptic） | [.agents/skills/opd2515-rca/SKILL.md](../.agents/skills/opd2515-rca/SKILL.md) |
 | 宿主机自动化操作平板 macOS GUI 与 E2E 测试（`pad_ui.py`） | [.agents/skills/opd2515-pad-gui/SKILL.md](../.agents/skills/opd2515-pad-gui/SKILL.md) |
-| 驱动 Bring-Up、离线缓存逆向与 0 按键真机迭代 Runbook | [.agents/skills/opd2515-fast-bringup/SKILL.md](../.agents/skills/opd2515-fast-bringup/SKILL.md) |
+| 驱动 Bring-Up、OPPO 官方内核参考源码、离线逆向与 0 按键真机迭代 | 本页 §5 · [.agents/skills/opd2515-fast-bringup/SKILL.md](../.agents/skills/opd2515-fast-bringup/SKILL.md) |
 | **L0–L4 全场景分层验证架构与 HIL 队列手册（A–J 路由）** | [docs/VERIFICATION_ARCHITECTURE.md](VERIFICATION_ARCHITECTURE.md) |
 | 一键脱敏诊断采集与 Issue 自动上报（`report_issue.py`） | [.agents/skills/opd2515-report-issue/SKILL.md](../.agents/skills/opd2515-report-issue/SKILL.md) |
 
@@ -132,12 +132,41 @@ python3 scripts/hw_monitor.py --port 8765
 
 ---
 
-## 5. 离线逆向分析工具矩阵（仅针对你本地提取的 gitignored `capture/`）
+## 5. 原厂开源内核参考源码与离线逆向分析工具矩阵
+
+### 5.1 OPPO 官方开源内核仓库（专对 OPPO Pad Mini / `SM8845P`）
+
+排查驱动、寄存器序列、电源/休眠（RPMh/LPM）或外设硬件细节时，建议**优先查阅 OPPO 官方开源内核源码**，再结合本地提取的 `.ko` 反编译缓存与运行态 Diff 核验实机二进制行为。以下三个仓库均使用分支 **`oppo/sm8845_b_16.0_pad_mini`**：
+
+| 仓库定位 | 仓库地址（分支：`oppo/sm8845_b_16.0_pad_mini`） | 主要参考价值 |
+|---|---|---|
+| **GKI 通用内核主干**（`kernel_common`） | <https://github.com/oppo-source/android_kernel_common_oppo_sm8845> | GKI 通用内核框架、核心电源/时钟/总线子系统与高通基础驱动实现 |
+| **内核构建入口 / 顶层工程** | <https://github.com/oppo-source/android_kernel_oppo_sm8845> | 顶层构建配置、defconfig、模块组装关系与编排入口 |
+| **外设驱动模块 + 设备树（DTS）** | <https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_sm8845> | 查平板屏幕、触控、电池/充电、音视频、传感器等具体硬件与设备树配置最有用 |
+
+```bash
+# 按需浅克隆到本地 gitignored 目录（capture/oppo-kernel/）供离线只读检索
+mkdir -p capture/oppo-kernel
+git clone --depth 1 -b oppo/sm8845_b_16.0_pad_mini \
+  https://github.com/oppo-source/android_kernel_common_oppo_sm8845.git \
+  capture/oppo-kernel/android_kernel_common_oppo_sm8845
+git clone --depth 1 -b oppo/sm8845_b_16.0_pad_mini \
+  https://github.com/oppo-source/android_kernel_oppo_sm8845.git \
+  capture/oppo-kernel/android_kernel_oppo_sm8845
+git clone --depth 1 -b oppo/sm8845_b_16.0_pad_mini \
+  https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_sm8845.git \
+  capture/oppo-kernel/android_kernel_modules_and_devicetree_oppo_sm8845
+```
+
+> **合规与许可提示**：上述仓库仅限放入本地 gitignored 目录（如 `capture/oppo-kernel/`）做离线只读对照参考，**严禁提交到本仓库**，且编写本仓开源驱动时须遵守对应许可证边界（不得将 GPL 代码直接粘贴入非兼容许可文件）。
+
+### 5.2 离线逆向分析工具矩阵（仅针对你本地提取的 gitignored `capture/`）
 
 > **版权与合规红线**：下述脚本仅用于分析你从**自己设备**提取到本地 gitignored `capture/` 的文件，或分析本机 macOS 系统框架。**严禁**将任何提取文件、缓存目录或反汇编产物提交到仓库。
 
 | 分析目标 | 标准工具与方法 | 严禁的慢做法 |
 |---|---|---|
+| 原厂开源内核 / 外设驱动 / DTS | 直接检索本地浅克隆的 `capture/oppo-kernel/`（见 §5.1，分支 `oppo/sm8845_b_16.0_pad_mini`） | 严禁未查原厂开源源码就盲猜寄存器/DTS 配置 |
 | 本地提取的高通 `.ko` | `python3 scripts/ko_decompile_cache.py`（Ghidra C 伪代码，多函数用 `batch`）+ `python3 scripts/ko_disasm_cache.py`（精确 ARM64 复核） | 严禁手动批量重复跑 `llvm-objdump` |
 | 本地提取的闭源固件 ELF & `Data.msc` | `python3 scripts/fw_cache.py`（`index`/`show`/`callers`/`grep`/`msc`/`decode`） | 严禁反复全量反汇编或手写一次性解码器 |
 | Apple macOS 用户态框架（dyld shared cache） | **单次 `lldb --batch -s <script>` 批量导出**到 `capture/.macos_re_cache/<topic>.txt` 后本地 `rg` 检索 | 严禁循环冷启 `lldb --batch`（`L-01`） |
@@ -172,6 +201,7 @@ EOF
 | **编译 `OPDInputMethod` 中文输入法**（可选） | `librime` + `rime-ice` 词库 | `brew install librime`（见 `tools/tablet/OPDInputMethod/`） |
 | **0 按键真机迭代 / GUI / RCA 测试** | `fastboot`、`adb`（切 Android 时）、`ssh`/`scp`、`sips`（macOS 内置） | Python 脚本全部零第三方 pip 依赖 |
 | **本地 `.ko` C 伪代码反编译缓存**（可选进阶） | Ghidra Headless（`GHIDRA_HOME` 或 Homebrew `ghidra`）+ 兼容 JDK | 仅 `scripts/ko_decompile_cache.py` 需要；`ko_disasm_cache.py` 与 `fw_cache.py` 仅需 `llvm-objdump` |
+| **原厂内核参考源码对照**（推荐） | `git` + `rg`（本地浅克隆 OPPO 官方 `SM8845P` 三仓，分支 `oppo/sm8845_b_16.0_pad_mini`） | 落盘到 gitignored `capture/oppo-kernel/`，详见本页 §5.1（严禁入仓） |
 | **原厂 Android 运行态抓取与 eBPF 动态轨迹**（可选进阶） | Root 权限原厂 Android + `adb`（eBPF 编译另需 `clang`/`llvm`） | 仅 `capture_android_runtime.sh` / `trace_android_live.sh` / `scripts/ebpf/` 需要 |
 
 ---
