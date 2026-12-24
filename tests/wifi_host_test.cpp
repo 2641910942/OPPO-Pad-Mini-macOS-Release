@@ -983,15 +983,25 @@ static void testWpa3Interop() {
         {kRsnAkmSae,       false, 0x0088, 141, "c55228aed7aa5b4e6b365987f5dca5a9"},
         {kRsnAkmSae,       true,  0x0088, 144, "f20803947cb53a3a5c081f5724fe8f62"},
         {kRsnAkmPskSha256, false, 0x008b, 141, "f31a5531de18f0322f19b9d7d916f499"},
+        {kRsnAkmEap,       false, 0x008a, 135, "c977316e427329efa334ee5b3aa6cdde"},
         {kRsnAkmPsk,       false, 0x008a, 135, "2b04071e9f0eb4c3e060beaf0f511f6e"}
     };
     for (const auto &v : cases) {
         Wpa2Session s{};
         uint8_t reply[256] = {}, scratch[512] = {};
-        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, v.akm != kRsnAkmPsk, v.h2e);
+        // PMF is an explicit AKM property for SAE/PSK-SHA256; ordinary WPA2-EAP
+        // follows the AP RSN capability and is false for the MFPC-only enterprise AP.
+        const bool pmfEnabled = (v.akm == kRsnAkmSae || v.akm == kRsnAkmPskSha256);
+        wpa2InitSession(&s, sta, ap, pmk, sn, kRsnCipherCcmp, v.akm, pmfEnabled, v.h2e);
         wrBe16(m1+19, v.info);
         auto a = wpa2ProcessEapol(&s, m1, sizeof(m1), reply, sizeof(reply), scratch);
         assert(a.sendReply && a.replyLen == v.len && hexEq(reply+95, v.mic, 16));
+        if (v.akm == kRsnAkmEap) {
+            // M2 must advertise 00:0F:AC:01 (802.1X/EAP), not clamp to PSK suite 02.
+            assert(reply[113u] == 48u && reply[114u] == 20u);
+            assert(reply[113u + 16u] == 0x00u && reply[113u + 17u] == 0x0fu &&
+                   reply[113u + 18u] == 0xacu && reply[113u + 19u] == kRsnAkmEap);
+        }
         if (v.akm == kRsnAkmSae) {
             // Independent M3/M4 fixture. AES key wrap of GTK 00..0f, replay counter 2.
             const uint8_t m3Body[] = {
@@ -1223,6 +1233,68 @@ static void testWpa3SaePmfAndHe160() {
     assert(sec.heOps == 0x07003ff4u);
     assert(sec.heMacCap0 == 0x1a080001u && sec.heMacCap1 == 0x1044u);
     assert(sec.hePhyCap[0] == 0x9202600eu && sec.hePhyCap[1] == 0x10af126eu && sec.hePhyCap[2] == 0x00000c00u);
+
+    // IEEE 802.11 RSN AKM suite 00-0F-AC:1 is WPA/WPA2 802.1X/EAP. This is the
+    // authoritative AKM value used by enterprise SSIDs such as Inspire Creativity.
+    const uint8_t wpa2EnterpriseIes[] = {
+        48u, 20u, 1u, 0u, 0x00,0x0f,0xac,0x04, 1u,0u, 0x00,0x0f,0xac,0x04,
+        1u,0u, 0x00,0x0f,0xac,0x01, 0x00u,0x00u,
+    };
+    auto entSec = parseApSecurity(wpa2EnterpriseIes, sizeof(wpa2EnterpriseIes));
+    assert(entSec.hasRsn && entSec.hasAkmEap && !entSec.hasAkmPsk && !entSec.hasAkmSae);
+    uint8_t assocEnterprise[256] = {};
+    uint32_t entLen = buildAssocReqFrame(assocEnterprise, sizeof(assocEnterprise), staMac, apMac,
+                                        ssid, 12u, true, true, 5u, kRsnCipherCcmp,
+                                        false, kRsnAkmEap, false, false, false, false);
+    assert(entLen >= 80u && entLen < 224u);
+    bool foundEapAkm = false;
+    for (uint32_t o = 28u; o + 2u <= entLen; ) {
+        uint8_t tag = assocEnterprise[o], elen = assocEnterprise[o + 1u];
+        if (tag == 48u && elen >= 20u) {
+            // RSN AKM suite starts after version(2)+group(4)+pairwise count(2)+pairwise(4)+AKM count(2)
+            const uint8_t *akm = assocEnterprise + o + 2u + 14u;
+            if (akm[0] == 0x00u && akm[1] == 0x0fu && akm[2] == 0xacu && akm[3] == kRsnAkmEap)
+                foundEapAkm = true;
+        }
+        o += 2u + elen;
+    }
+    assert(foundEapAkm);
+    // WCN7750 WMI auth enum from qca_cld3 disassembly/CLO fw-api:
+    // RSNA/EAP=0x06 and RSNA_PSK=0x0b.
+    assert(kWmiAuthWpa2Eap == 0x06u && kWmiAuthWpa2Psk == 0x0bu);
+    uint8_t paEap[512] = {};
+    assert(buildWmiPeerAssocCmd(paEap, sizeof(paEap), 0u, apMac, 4u, 0x0431u,
+                                true, true, true, false, false, false, false,
+                                0u, nullptr, kWmiAuthWpa2Eap) > 0u);
+    assert(opd2515_wmi::rdLe32(paEap + 0x0acu) == kWmiAuthWpa2Eap);
+
+    uint8_t eapStart[20] = {};
+    eapStart[12] = 0x88; eapStart[13] = 0x8e; eapStart[15] = kEapolTypeStart;
+    assert(isEapolFrame(eapStart, sizeof(eapStart)) && eapolType(eapStart, sizeof(eapStart)) == kEapolTypeStart);
+    assert(isEapSupplicantFrame(eapStart, sizeof(eapStart)));
+    uint8_t eapKey[20] = {};
+    eapKey[12] = 0x88; eapKey[13] = 0x8e; eapKey[15] = kEapolTypeKey;
+    assert(isEapolFrame(eapKey, sizeof(eapKey)) && !isEapSupplicantFrame(eapKey, sizeof(eapKey)));
+    uint8_t nonEapol[20] = {};
+    assert(!isEapolFrame(nonEapol, sizeof(nonEapol)) && eapolType(nonEapol, sizeof(nonEapol)) == 0xff);
+    // Round-2 TX gate: only enterprise + KEYS + supplicant EAP is allowed.
+    // EAPOL-Key (supplicant=false), personal PSK, and non-KEYS states reject.
+    assert(enterpriseUserspaceEapolTxAllowed(true, true, true));
+    assert(!enterpriseUserspaceEapolTxAllowed(true, true, false)); // EAPOL-Key
+    assert(!enterpriseUserspaceEapolTxAllowed(false, true, true)); // personal session
+    assert(!enterpriseUserspaceEapolTxAllowed(true, false, true)); // already UP / not KEYS
+    assert(!enterpriseUserspaceEapolTxAllowed(false, false, false));
+    static_assert(sizeof(Apple80211CipherKey) == 0x94u, "MSK descriptor ABI");
+    static_assert(__builtin_offsetof(Apple80211CipherKey, key_length) == 4u, "MSK length offset");
+    static_assert(__builtin_offsetof(Apple80211CipherKey, key) == 16u, "MSK key offset");
+    // Reverse-engineered from macOS 27 eapolclient's AUTH_UPPER acceptance
+    // branch; the live WPA2-Enterprise join required 0x80 to pass that gate.
+    assert(kAuthUpperWpa2Enterprise == 0x0080u);
+    assert((kAuthUpperEapFamilyMask & kAuthUpperWpa2Enterprise) != 0u);
+    assert(kAuthUpperWpa2Psk == 0x0010u && kAuthUpperWpa3Sae == 0x0040u);
+    assert(enterpriseRsnCapForPmf(false, false) == 0x000cu);
+    assert(enterpriseRsnCapForPmf(true, false) == 0x008cu);
+    assert(enterpriseRsnCapForPmf(true, true) == 0x00ccu);
 
     uint8_t assocHe160[256] = {};
     uint32_t aLen = buildAssocReqFrame(assocHe160, sizeof(assocHe160), staMac, apMac, ssid, 12u,
