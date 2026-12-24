@@ -918,6 +918,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    ota_manifest_test = ROOT / "tests/test_build_ota_manifest.py"
+    if run_portable and ota_manifest_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_build_ota_manifest",
+                ota_manifest_test,
+                [ROOT / "scripts/build_ota_manifest.py", ROOT / "scripts/prepare_esp_upgrade.py",
+                 ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py"],
+            )
+        )
+
     ota_local_test = ROOT / "tests/test_ota_local_build.py"
     if run_portable and ota_local_test.is_file():
         jobs.append(
