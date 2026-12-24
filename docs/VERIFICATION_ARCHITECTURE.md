@@ -8,7 +8,7 @@
 
 | 层级 | 运行位置 | 单次耗时 | 核心工具 | 拦截目标 |
 |---|---|---|---|---|
-| **L0 宿主机秒级真值层** | Mac 宿主机 | **< 2 秒** | `preflight_audit.py --public --gate-c-only`、`run_fw_replay_matrix.py`、`calibrate_thermal_model.py`、`power_thermal_sim_host_test` | 协议/算法、生产 `Opd2515Firmware.c` + `.310`/`.500` 真固件加载、12ms RC 热-功-频闭环仿真 |
+| **L0 宿主机秒级真值层** | Mac 宿主机 | **< 2 秒** | `preflight_audit.py --public --gate-c-only`、`run_fw_replay_matrix.py`、`calibrate_thermal_model.py`、`audit_oppo_dts_specs.py`、`power_thermal_sim_host_test` | 协议/算法、生产 `Opd2515Firmware.c` + `.310`/`.500` 真固件加载、12ms RC 热-功-频闭环仿真、DTS/生产/L0 硬件规格与 GPL 边界校验 |
 | **L1 宿主机双沙箱层** | Mac（`tart` VM + HVF/QEMU） | **15–60 秒** | `scripts/vm_sandbox.py`、`scripts/test_xnu_hvf.py` | 锁屏/AuthDB/随行 App/OTA（2 秒 APFS 快照回滚）；XNU 4K/DarwinBoot/Prelink/Root（HVF+GDB） |
 | **L2 真机零重启热层** | 平板（USB-C SSH / 串口） | **5–30 秒** | `scripts/hot_deploy.py`、`scripts/sweep_power_matrix.py` | 随行 App `L-21` 原子热更+`lsof`+读屏；单次开机带热平衡门控的调频/温控参数矩阵 |
 | **L3 真机无人值守 HIL 队列** | 平板（0 按键后台） | **2–5 分钟** | `scripts/probe_suite.py`、`scripts/dev_cycle.sh --suite --autoreset`、`scripts/hil_queue.py` | 单次开机复合探针套件、多 Worktree/AI 分支自动排队、看门狗 `opd-autoreset` 死锁自愈 |
@@ -41,7 +41,7 @@ python3 scripts/verify_scenario.py run all-l0
 | **C** | 随行 App / UI / 锁屏 AuthDB / OTA | **L1**：`vm_sandbox.py`（`tart` 2 秒快照回滚 + `OPD_UNLOCK_MOCK_HID_PATH`） | **L2**：`hot_deploy.py <App> --bundle <path> --shot` | `display_ui` |
 | **D** | 性能释放 & 温控权衡（对齐原厂 ColorOS） | **L0**：`calibrate_thermal_model.py` + `power_thermal_sim_host_test`（1 秒跑 180s/210s 工况） | **L2** `sweep_power_matrix.py` + **L4** `nightly_thermal_battery.py` | `power` |
 | **E** | 待机续航 / 深度睡眠（C4/CL5/SS3/真息屏） | **L0**：LPM/Power 协议单测 + **L2** 热开关验证 | **L4**：`nightly_thermal_battery.py --sleep-cycles 30`（`chg_suspend` 净放电 + 自动 E2） | `power` |
-| **F** | 新硬件 Bring-Up / SMMU / 闭源固件 RCA | 离线 `fw_cache.py` / `ko_decompile_cache.py` / `diff_runtime_trace.py` | **L3** 探针二分 + 严格 `opd2515-rca` E2/E3 门禁 | `smoke` |
+| **F** | 新硬件 Bring-Up / SMMU / 闭源固件 RCA | 优先查本地 `capture/oppo-kernel/`（OPPO 官方 SM8845P DTS & 外设驱动源码，见 `DEV_WORKFLOW.md §5.1`）+ `audit_oppo_dts_specs.py`，辅以 `fw_cache.py` / `ko_decompile_cache.py` / `diff_runtime_trace.py` | **L3** 探针二分 + 严格 `opd2515-rca` E2/E3 门禁 | `smoke` |
 | **G** | 多分支/多 Agent 并行回归 & 发版总门禁 | 各分支各自过 **L0 + L1** | **L3**：`hil_queue enqueue --suite full --autoreset 600` | `full` |
 | **H** | 媒体子系统：Iris VPU 视频 / Camera ISP / Audio | **L0**：Gate C（`iris_session_host_test`、`video`/`camera`/`flash`） | **L3**：`media` 套件（严格遵守 `L-19` 不中断活跃音频流） | `media` |
 | **I** | 外设连接：USB-C / DP Alt Mode / FastChg / Pen | **L0**：Gate C（`usb`/`dp`/`aux`/`fastchg`/`penchg`/`stylus`） | **L3**：`peripherals` 套件 | `peripherals` |
@@ -58,6 +58,7 @@ python3 scripts/run_fw_replay_matrix.py --require-local
 
 # 2) 用 capture/android-bench/ 拟合真实 2 阶 RC 热模型，并用 Gate C 跑 12ms 闭环数字孪生仿真
 python3 scripts/calibrate_thermal_model.py
+python3 scripts/audit_oppo_dts_specs.py          # 核验生产/L0 GPU OPP 规格一致性，并可选对照本地 live.dts / capture/oppo-kernel/
 python3 scripts/preflight_audit.py --public --gate-c-only --no-cache
 ```
 
@@ -110,7 +111,7 @@ python3 scripts/nightly_thermal_battery.py --sleep-cycles 30 --sleep-dur 20
 ## 4. 防“假绿”五条硬红线
 
 1. **绝不测抄写副本**：L0 回放与热仿真必须直接编译/包含生产源码（ASan+UBSan）。
-2. **输入必须来自真值**：固件回放吃真实 `.310`/`.500` 分区；热模型拟合自 `capture/android-bench/` 实测曲线。
+2. **输入必须来自真值且严守 GPL 隔离**：固件回放吃真实 `.310`/`.500` 分区；热模型拟合自 `capture/android-bench/` 实测曲线；硬件规格向量可用本地 `capture/live.dts` / `capture/oppo-kernel/` 经 `audit_oppo_dts_specs.py` 只读交叉核对，同时由 `check_pr_hygiene.py` 与 `test_license_compliance.py` 强制拦截原厂仓误入库或 GPL 代码污染非 GPL 源码树。
 3. **Act vs Assert 严格分离**：L1 VM 与 L2/L3 UI 测试动作走真实系统入口，调试后门仅用于只读断言。
 4. **物理测试锁死前置条件**：性能/功耗/温控对比必过热平衡冷却门控 + `daily_workload.py diff --strict`。
 5. **Opt-in 安全默认**：`opd-autoreset` 永远默认 OFF（严禁写入 `board/opd2515/board.toml`），`OPD_UNLOCK_MOCK_HID_PATH` 未设置时对实机零影响。

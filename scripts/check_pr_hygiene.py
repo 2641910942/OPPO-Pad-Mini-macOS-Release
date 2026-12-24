@@ -72,6 +72,18 @@ FORBIDDEN_RELEASE_PATTERNS = (
     re.compile(r"(^|/)OPDInputMethod\.app\.tar\.zst$", re.IGNORECASE),
 )
 
+FORBIDDEN_VENDOR_REPO_PATTERNS = (
+    re.compile(r"(^|/)android_kernel_(?:common_|modules_and_devicetree_)?oppo_sm8845(/|$)", re.IGNORECASE),
+    re.compile(r"(^|/)oppo-kernel(/|$)", re.IGNORECASE),
+)
+
+GPL_ISOLATED_PREFIXES = (
+    "board/opd2515/package/qcom_iris/",
+    "scripts/ebpf/",
+    "LICENSES/",
+    "board/opd2515/patches/",
+)
+
 LEGACY_PATCH_DIRS = (
     "board/opd2515/patches/unixnu/",
     "board/opd2515/patches/darwinboot/",
@@ -144,6 +156,11 @@ RE_RESERVED_MEM = re.compile(
 )
 RE_PERSONAL_HOST_PATH = re.compile(r"/Users/(?!macos\b|Shared\b|runner\b)[A-Za-z0-9_.-]+/")
 RE_PRIVATE_LAN_IP = re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")
+RE_GPL_SPDX_TOKEN = re.compile(r"\b(?:L?GPL|AGPL)-[23]\.0(?:-only|-or-later|\+)?\b")
+RE_PERMISSIVE_OR_DUAL = re.compile(
+    r"(?:\bOR\s+\(?(?:BSD-[A-Za-z0-9.-]+|MIT|Apache-2\.0|ISC|0BSD)\b|\b(?:BSD-[A-Za-z0-9.-]+|MIT|Apache-2\.0|ISC|0BSD)\)?\s+OR\b)"
+)
+RE_LINUX_KERNEL_MACRO = re.compile(r"\b(?:MODULE_LICENSE|EXPORT_SYMBOL_GPL)\s*\(")
 RE_HOST_TEST_FILE = re.compile(
     r"^tests/(?:.+_test\.(?:c|cc|cpp|cxx|mm|swift)|test_.+\.py)$"
 )
@@ -393,6 +410,57 @@ def _check_probe_steps_syntax(path: str, data: bytes) -> list[str]:
     return errs
 
 
+def _is_gpl_isolated_path(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    return any(norm.startswith(p) for p in GPL_ISOLATED_PREFIXES)
+
+
+def _is_non_gpl_code_path(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    if norm == "scripts/check_pr_hygiene.py" or _is_gpl_isolated_path(norm):
+        return False
+    if Path(norm).suffix.lower() not in SPDX_REQUIRED_EXTS:
+        return False
+    return norm.startswith(("board/opd2515/package/", "scripts/", "tools/"))
+
+
+def _is_copyleft_gpl_spdx_line(line: str) -> bool:
+    idx = line.find("SPDX-License-Identifier:")
+    if idx < 0:
+        return False
+    expr = line[idx + len("SPDX-License-Identifier:") :]
+    expr = re.sub(r"\*/.*$", "", expr).strip()
+    if not RE_GPL_SPDX_TOKEN.search(expr):
+        return False
+    return RE_PERMISSIVE_OR_DUAL.search(expr) is None
+
+
+def _check_gpl_boundary(path: str, data: bytes) -> str | None:
+    """Enforce GPL/vendor-kernel isolation boundary on non-GPL source trees (docs/DEV_WORKFLOW.md §5.1)."""
+    if not _is_non_gpl_code_path(path):
+        return None
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    for lineno, line in enumerate(lines[:25], 1):
+        if ALLOW_MARKER in line:
+            continue
+        if _is_copyleft_gpl_spdx_line(line):
+            return (
+                f"`{path}:{lineno}`: copyleft GPL SPDX header in non-GPL source tree "
+                "(only isolated `board/opd2515/package/qcom_iris/` and `scripts/ebpf/` may carry GPL code; "
+                "do not paste OPPO/Linux kernel source into BSD-2-Clause-Patent files — see docs/DEV_WORKFLOW.md §5.1)."
+            )
+    for lineno, line in enumerate(lines, 1):
+        if ALLOW_MARKER in line or _is_comment_line(path, line):
+            continue
+        if RE_LINUX_KERNEL_MACRO.search(line):
+            return (
+                f"`{path}:{lineno}`: Linux kernel module macro (`MODULE_LICENSE` / `EXPORT_SYMBOL_GPL`) "
+                "detected in non-GPL source tree (do not copy-paste stock OPPO/Linux kernel modules — "
+                "see docs/DEV_WORKFLOW.md §5.1)."
+            )
+    return None
+
+
 def _check_new_source_spdx(path: str, data: bytes) -> str | None:
     """Require SPDX-License-Identifier in the header of newly added source files."""
     if path.startswith("board/opd2515/patches/"):
@@ -571,6 +639,14 @@ def main() -> int:
                 errors.append(f"Forbidden proprietary/workspace path committed: `{norm}`")
                 continue
 
+            if any(pat.search(norm) for pat in FORBIDDEN_VENDOR_REPO_PATTERNS):
+                errors.append(
+                    f"Forbidden vendor/OPPO reference kernel repository path committed: `{norm}` "
+                    "(keep OPPO SM8845P reference repos under gitignored `capture/oppo-kernel/` only — "
+                    "see docs/DEV_WORKFLOW.md §5.1)."
+                )
+                continue
+
             if any(norm.startswith(p) for p in LEGACY_PATCH_DIRS):
                 errors.append(
                     f"Legacy submodule patch directory is forbidden (`{norm}`). "
@@ -662,8 +738,16 @@ def main() -> int:
         # 5. Syntax & structural checks (read-only, never executes code)
         ext = Path(norm).suffix.lower()
         head_blob: bytes | None = None
-        if status == "A" and (ext in SPDX_REQUIRED_EXTS or RE_HOST_TEST_FILE.match(norm)):
+        if _is_non_gpl_code_path(norm):
             head_blob = _blob_bytes(repo, args.head, norm)
+            if head_blob is not None:
+                gpl_err = _check_gpl_boundary(norm, head_blob)
+                if gpl_err:
+                    errors.append(gpl_err)
+
+        if status == "A" and (ext in SPDX_REQUIRED_EXTS or RE_HOST_TEST_FILE.match(norm)):
+            if head_blob is None:
+                head_blob = _blob_bytes(repo, args.head, norm)
             if head_blob is not None:
                 spdx_err = _check_new_source_spdx(norm, head_blob)
                 if spdx_err:

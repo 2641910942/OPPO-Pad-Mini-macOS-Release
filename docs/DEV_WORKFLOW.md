@@ -224,7 +224,7 @@ EOF
 | **0 按键闭环与连接** | `dev_cycle.sh`、`boot_and_probe.sh`、`reboot_to_android.sh` | 编译→0 按键重叠 `reboot gbl`→纯内存启动→声明式探针/复合套件（`--suite`/`--autoreset`）→摘要；0 按键回原厂 Android（`0x3e`） |
 | | `probe_suite.py`、`hil_queue.py`、`verify_scenario.py` | 复合探针编译与分项总结、`scripts/probes/suites/`、多 worktree 无人值守 HIL 队列、A–J 十大场景统一路由 |
 | | `hot_deploy.py`、`vm_sandbox.py`、`test_xnu_hvf.py` | L2 随行套件 `L-21` 零重启热部署、L1 Apple Silicon `tart` macOS VM 2 秒快照沙箱、L1 HVF+GDB 内核验证封装 |
-| | `run_fw_replay_matrix.py`、`calibrate_thermal_model.py`、`sweep_power_matrix.py`、`nightly_thermal_battery.py` | L0 生产 `Opd2515Firmware.c` 真固件回放、L0 2 阶 RC 热模型拟合、L2 热平衡参数矩阵扫描、L4 夜间续航深睡对标原厂回归 |
+| | `run_fw_replay_matrix.py`、`calibrate_thermal_model.py`、`audit_oppo_dts_specs.py`、`sweep_power_matrix.py`、`nightly_thermal_battery.py` | L0 生产 `Opd2515Firmware.c` 真固件回放、L0 2 阶 RC 热模型拟合、L0 生产/DTS/原厂仓规格只读核验、L2 热平衡参数矩阵扫描、L4 夜间续航深睡对标原厂回归 |
 | | `usb_console.py`、`pad_connect.py`、`device_lease.py` | USB-C CDC-ACM 串口探针终端、USB-C ECM IPv6 SSH/SCP/`build_id` 核验、跨 Worktree FIFO 租约锁 |
 | | `scripts/probes/`（24 个 `.steps`） | 各子系统声明式真机回归探针库（覆盖 `check_pr_hygiene.py` 全部 `PROBE_RULES`） |
 | **自动化 GUI 与读屏** | `pad_ui.py`、`ui_harness.py`、`fb_snap_decode.py`、`extract_ipados27_golden.py` | 宿主机自主 GUI 操作/测试 API（`PadUI`）、双通道连接基座、`fb snap` 旋正解码、iPadOS 27 黄金向量校验 |

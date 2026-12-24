@@ -38,8 +38,13 @@ class VerifyScenarioTests(unittest.TestCase):
     def test_scenarios_d_and_e_include_gate_c(self) -> None:
         d_cmds = [label for label, _ in vs.lookup_scenario("D").l0_commands]
         e_cmds = [label for label, _ in vs.lookup_scenario("E").l0_commands]
+        f_spec = vs.lookup_scenario("F")
+        f_cmds = [label for label, _ in f_spec.l0_commands]
         self.assertIn("public_gate_c_power", d_cmds)
+        self.assertIn("oppo_dts_spec_audit", d_cmds)
         self.assertIn("public_gate_c_lpm", e_cmds)
+        self.assertIn("oppo_dts_spec_audit", f_cmds)
+        self.assertIn("capture/oppo-kernel/", f_spec.l1_hint)
 
     def test_dry_run_all_l0(self) -> None:
         res = vs.run_scenario_l0(list(vs.SCENARIOS), dry_run=True)

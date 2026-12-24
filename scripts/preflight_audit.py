@@ -1060,6 +1060,7 @@ def gate_c_host_unit_test(
             ROOT / "releases/THIRD_PARTY_NOTICES.md",
             ROOT / "releases/efi/LICENSE",
             ROOT / "board/opd2515/package/qcom_iris/LICENSE",
+            ROOT / "scripts/check_pr_hygiene.py",
             ROOT / ".github/workflows/private-personal-build.yml",
             *sorted((ROOT / "LICENSES").glob("*.txt")),
         ]
@@ -1119,6 +1120,15 @@ def gate_c_host_unit_test(
             ["scripts/nightly_thermal_battery.py", "scripts/calibrate_thermal_model.py", "scripts/sweep_power_matrix.py"],
         ),
         ("test_verify_scenario", "tests/test_verify_scenario.py", ["scripts/verify_scenario.py", "scripts/probe_suite.py"]),
+        (
+            "test_audit_oppo_dts_specs",
+            "tests/test_audit_oppo_dts_specs.py",
+            [
+                "scripts/audit_oppo_dts_specs.py",
+                "board/opd2515/package/Opd2515GpuProbe.cpp",
+                "tests/power_thermal_sim_host_test.cpp",
+            ],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():

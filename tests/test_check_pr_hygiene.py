@@ -170,6 +170,60 @@ sleep:1
         ok_toml = b'[boot]\nkernel_args = ["serial=3"]\n'
         self.assertIsNone(cph._check_board_toml_kernel_args("board/opd2515/board.toml", ok_toml))
 
+    def test_vendor_kernel_repo_and_gpl_boundary_guardrails(self) -> None:
+        # Vendor OPPO kernel repo directories must be blocked anywhere in the tree
+        for bad_path in (
+            "android_kernel_common_oppo_sm8845/drivers/foo.c",
+            "android_kernel_oppo_sm8845/build.config",
+            "android_kernel_modules_and_devicetree_oppo_sm8845/qcom/foo.dtsi",
+            "vendor/oppo-kernel/arch/arm64/boot/dts/bar.dts",
+        ):
+            self.assertTrue(
+                any(p.search(bad_path) for p in cph.FORBIDDEN_VENDOR_REPO_PATTERNS),
+                f"Expected vendor kernel repo path to be rejected: {bad_path}",
+            )
+        self.assertFalse(
+            any(p.search("board/opd2515/package/Opd2515PowerProto.h") for p in cph.FORBIDDEN_VENDOR_REPO_PATTERNS)
+        )
+
+        # Copyleft GPL SPDX headers and Linux MODULE_LICENSE / EXPORT_SYMBOL_GPL must fail in non-GPL trees
+        gpl_src = b"// SPDX-License-Identifier: GPL-2.0-only\nint f(void) { return 0; }\n"
+        self.assertIsNotNone(cph._check_gpl_boundary("board/opd2515/package/Opd2515Foo.cpp", gpl_src))
+        self.assertIsNotNone(cph._check_gpl_boundary("scripts/foo.py", b"# SPDX-License-Identifier: GPL-3.0\n"))
+        self.assertIsNotNone(
+            cph._check_gpl_boundary(
+                "board/opd2515/package/Opd2515Foo.cpp",
+                b'// SPDX-License-Identifier: BSD-2-Clause-Patent\nMODULE_LICENSE("GPL v2");\n',
+            )
+        )
+        self.assertIsNotNone(
+            cph._check_gpl_boundary(
+                "board/opd2515/package/Opd2515Foo.cpp",
+                b"// SPDX-License-Identifier: BSD-2-Clause-Patent\nEXPORT_SYMBOL_GPL(opd_foo);\n",
+            )
+        )
+
+        # Permissive dual-license, BSD-2-Clause-Patent, GPLL0 hardware identifiers, and isolated GPL trees must pass
+        self.assertIsNone(
+            cph._check_gpl_boundary(
+                "board/opd2515/package/Opd2515Stage6.cpp",
+                b"// SPDX-License-Identifier: BSD-2-Clause-Patent\nconstexpr uint32_t kGccGpll0Vote = 1;\n",
+            )
+        )
+        self.assertIsNone(
+            cph._check_gpl_boundary(
+                "board/opd2515/package/Opd2515Dual.h",
+                b"/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */\nint ok = 1;\n",
+            )
+        )
+        self.assertIsNone(cph._check_gpl_boundary("board/opd2515/package/qcom_iris/src/IrisCore.c", gpl_src))
+        self.assertIsNone(
+            cph._check_gpl_boundary(
+                "scripts/ebpf/opd2515_trace.bpf.c",
+                b'/* SPDX-License-Identifier: GPL-2.0 */\nchar LICENSE[] = "GPL";\n',
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

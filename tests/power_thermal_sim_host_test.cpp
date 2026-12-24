@@ -37,11 +37,13 @@ static constexpr ScmiPerfLevel kPrimeOpps[] = {
 };
 static constexpr uint32_t kNumPrimeOpps = sizeof(kPrimeOpps) / sizeof(kPrimeOpps[0]);
 
-// 1-based GPU OPP table (index 0 unused/sentinel, 1..17 = 195..1225 MHz)
+// 1-based Adreno 829 (SM8845P) GPU OPP table (index 0 unused/sentinel, 1..17 = 195..1225 MHz),
+// aligned bit-for-bit with production `board/opd2515/package/Opd2515GpuProbe.cpp::kAlorGpuOpps`
+// and stock OPD2515 DTS (`qcom,gpu-freq`). Cross-checked by `scripts/audit_oppo_dts_specs.py`.
 static constexpr uint32_t kGpuOppsMhz[] = {
     0u,
-    195u, 310u, 403u, 495u, 580u, 646u, 732u, 795u,
-    826u, 891u, 930u, 975u, 1025u, 1075u, 1125u, 1175u, 1225u,
+    195u, 301u, 403u, 500u, 589u, 646u, 714u, 732u,
+    795u, 826u, 891u, 925u, 975u, 1025u, 1075u, 1150u, 1225u,
 };
 static constexpr uint32_t kMaxGpuOpp = (sizeof(kGpuOppsMhz) / sizeof(kGpuOppsMhz[0])) - 1u;
 
