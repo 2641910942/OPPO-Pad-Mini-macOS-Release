@@ -1167,6 +1167,21 @@ def gate_c_host_unit_test(
             )
         )
 
+    auto_assign_test = ROOT / "tests/test_auto_assign.py"
+    if run_portable and auto_assign_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_auto_assign",
+                auto_assign_test,
+                [
+                    ROOT / "scripts/auto_assign.py",
+                    ROOT / ".github/workflows/issue-triage.yml",
+                    ROOT / ".github/workflows/pr-policy.yml",
+                    ROOT / ".github/CODEOWNERS",
+                ],
+            )
+        )
+
     lease_test = ROOT / "tests/test_device_lease.py"
     if run_portable and lease_test.is_file():
         jobs.append(
