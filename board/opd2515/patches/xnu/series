@@ -38,3 +38,4 @@
 0041-opd2515-vmm-hide-1024-and-space-escape.patch
 0042-opd2515-hide-zero-cpu-frequency-sysctls.patch
 0043-opd2515-osproductversion-cap-proc-filter.patch
+0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch

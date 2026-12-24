@@ -187,6 +187,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "27.2",
                 "__builtin_arm_yield()",
             ],
+            "0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch": [
+                "cs_text_fixup_page_targeted",
+                "cs_timebase_page_has_fixup",
+                "fixup_skip_bitmap",
+                "CS_BITMAP_CHECK",
+                "CS_BITMAP_SET",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

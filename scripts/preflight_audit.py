@@ -1160,6 +1160,20 @@ def gate_c_host_unit_test(
             )
         )
 
+    cs_bitmap_test = ROOT / "tests/test_cs_bitmap_text_fixup.py"
+    if run_portable and cs_bitmap_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_cs_bitmap_text_fixup",
+                cs_bitmap_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
+                    ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
+                    ROOT / "board/opd2515/patches/xnu/series",
+                ],
+            )
+        )
+
     lic_test = ROOT / "tests/test_license_compliance.py"
     if run_portable and lic_test.is_file():
         lic_watched = [
