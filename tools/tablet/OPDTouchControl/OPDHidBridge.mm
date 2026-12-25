@@ -330,7 +330,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
 
     uint32_t _mode;
     uint32_t _modeSeq;
-    uint32_t _lastActionSeq;
+    opd2515_touch::KernelGestureActionSeqTracker _actionSeqTracker;
     int32_t  _imuOrient;
     uint32_t _imuOrientSeq;
     int32_t  _displayRotDeg;
@@ -1011,6 +1011,10 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     IOObjectRelease(iter);
 
     if (_ctrlService) {
+        // Seed gesture-action sequence BEFORE registering interest notifications so a
+        // boot-persistent `Opd2515GestureAction` (e.g. an earlier Power-key lock) is
+        // never replayed when the first IMU rotation fires kIOMessageServicePropertyChange.
+        [self seedKernelGestureActionBaseline];
         _notifyPort = IONotificationPortCreate(kIOMainPortDefault);
         if (_notifyPort) {
             CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_notifyPort), kCFRunLoopDefaultMode);
@@ -1018,6 +1022,19 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                                              onServiceInterest, (__bridge void *)self, &_interestNotif);
         }
     }
+}
+
+- (void)seedKernelGestureActionBaseline {
+    uint32_t curSeq = 0u;
+    if (_ctrlService) {
+        CFNumberRef sRef = (CFNumberRef)IORegistryEntryCreateCFProperty(
+            _ctrlService, CFSTR("Opd2515GestureActionSeq"), kCFAllocatorDefault, 0);
+        if (sRef && CFGetTypeID(sRef) == CFNumberGetTypeID()) {
+            CFNumberGetValue(sRef, kCFNumberSInt32Type, &curSeq);
+        }
+        if (sRef) CFRelease(sRef);
+    }
+    opd2515_touch::seedKernelGestureActionSeq(_actionSeqTracker, curSeq);
 }
 
 - (void)reconnectIOKitIfNeeded {
@@ -1063,21 +1080,17 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         uint32_t act = 0, seq = 0;
         CFNumberGetValue(aRef, kCFNumberSInt32Type, &act);
         CFNumberGetValue(sRef, kCFNumberSInt32Type, &seq);
-        if (seq != 0u && seq != _lastActionSeq) {
-            BOOL hadPrev = (_lastActionSeq != 0u);
-            _lastActionSeq = seq;
-            if (hadPrev || seq >= 1u) {
-                if (act == opd2515_touch::kGestKeyShowDesktop) {
-                    sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
-                } else if (act == opd2515_touch::kGestKeyLaunchpad) {
-                    sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
-                } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
-                    if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
-                } else if (act == opd2515_touch::kGestKeyControlCenter) {
-                    if (self.onTogglePanelRequested) self.onTogglePanelRequested();
-                } else if (act == opd2515_touch::kGestKeyLockScreen) {
-                    if (self.onLockScreenRequested) self.onLockScreenRequested();
-                }
+        if (opd2515_touch::consumeKernelGestureActionSeq(_actionSeqTracker, seq)) {
+            if (act == opd2515_touch::kGestKeyShowDesktop) {
+                sendCoreDockNotification(CFSTR("com.apple.showdesktop.awake"));
+            } else if (act == opd2515_touch::kGestKeyLaunchpad) {
+                sendCoreDockNotification(CFSTR("com.apple.launchpad.toggle"));
+            } else if (act == opd2515_touch::kGestKeyToggleKeyboard) {
+                if (self.onToggleKeyboardRequested) self.onToggleKeyboardRequested();
+            } else if (act == opd2515_touch::kGestKeyControlCenter) {
+                if (self.onTogglePanelRequested) self.onTogglePanelRequested();
+            } else if (act == opd2515_touch::kGestKeyLockScreen) {
+                if (self.onLockScreenRequested) self.onLockScreenRequested();
             }
         }
     }

@@ -1827,4 +1827,38 @@ inline GestureOutput processGestureFrame(
     return out;
 }
 
+// Tracks kernel `Opd2515GestureActionSeq` published on `Opd2515TouchHid` (0x9969).
+// Because `publishOrientProps`, `publishModeProps`, and `publishGestureActionProp`
+// share a single `kIOMessageServicePropertyChange` notification, user-space must
+// seed this tracker from the current IORegistry `Opd2515GestureActionSeq` on attach
+// (0 when absent on a fresh boot) so an existing stale action (such as an earlier
+// `kGestKeyLockScreen`) is never replayed when the first IMU rotation arrives after
+// relaunch or hot-deploy.
+struct KernelGestureActionSeqTracker {
+    uint32_t lastSeq = 0u;
+    bool     seeded  = false;
+};
+
+static inline void seedKernelGestureActionSeq(KernelGestureActionSeqTracker &tracker,
+                                              uint32_t currentSeq) {
+    tracker.lastSeq = currentSeq;
+    tracker.seeded = true;
+}
+
+static inline bool consumeKernelGestureActionSeq(KernelGestureActionSeqTracker &tracker,
+                                                 uint32_t seq) {
+    if (!tracker.seeded) {
+        // Defensive fallback if checked before explicit attach-time seed:
+        // record baseline without replaying a potentially stale boot-persistent event.
+        tracker.lastSeq = seq;
+        tracker.seeded = true;
+        return false;
+    }
+    if (seq == 0u || seq == tracker.lastSeq) {
+        return false;
+    }
+    tracker.lastSeq = seq;
+    return true;
+}
+
 } // namespace opd2515_touch

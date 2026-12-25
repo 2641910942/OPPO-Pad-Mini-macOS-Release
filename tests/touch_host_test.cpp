@@ -1364,6 +1364,54 @@ static void testGoodixHbpHeaderResetAndSpiPlan() {
     }
 }
 
+static void testKernelGestureActionSeqNoStaleReplay() {
+    // 20a. Fresh boot (no Opd2515GestureActionSeq in IORegistry yet -> seeded with 0):
+    //      IMU rotation before any action sees seq=0 (ignored); first real Power-key
+    //      lock (seq=1) fires immediately; subsequent IMU rotations at seq=1 do not replay.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        seedKernelGestureActionSeq(tr, 0u);
+        assert(!consumeKernelGestureActionSeq(tr, 0u));
+        assert(consumeKernelGestureActionSeq(tr, 1u));
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(consumeKernelGestureActionSeq(tr, 2u));
+        assert(!consumeKernelGestureActionSeq(tr, 2u));
+    }
+
+    // 20b. Relaunch / hot-deploy after an earlier boot lock left
+    //      Opd2515GestureAction=kGestKeyLockScreen (17), Opd2515GestureActionSeq=1:
+    //      first IMU rotation fires kIOMessageServicePropertyChange with seq=1 and MUST NOT
+    //      replay the stale lock screen; a subsequent genuine Power-key press (seq=2) fires.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        seedKernelGestureActionSeq(tr, 1u);
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(consumeKernelGestureActionSeq(tr, 2u));
+        assert(!consumeKernelGestureActionSeq(tr, 2u));
+    }
+
+    // 20c. Defensive unseeded fallback: if somehow polled before attach-time seeding,
+    //      first observation records baseline without replaying stale seq=1.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(tr.seeded && tr.lastSeq == 1u);
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+        assert(consumeKernelGestureActionSeq(tr, 2u));
+    }
+
+    // 20d. Wraparound safety: UINT32_MAX -> 1 dispatches, seq=0 never dispatches.
+    {
+        KernelGestureActionSeqTracker tr = {};
+        seedKernelGestureActionSeq(tr, 0xffffffffu);
+        assert(!consumeKernelGestureActionSeq(tr, 0xffffffffu));
+        assert(!consumeKernelGestureActionSeq(tr, 0u));
+        assert(consumeKernelGestureActionSeq(tr, 1u));
+        assert(!consumeKernelGestureActionSeq(tr, 1u));
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1384,6 +1432,7 @@ int main() {
     testTrackpadPostUnlockHoverStabilizerAndThreeFingerDragJitter();
     testFourWayTouchAndTrackpadGestureTrajectories();
     testGoodixHbpHeaderResetAndSpiPlan();
-    printf("PASS: touch_host_test (19/19 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan 100%% GREEN)\n");
+    testKernelGestureActionSeqNoStaleReplay();
+    printf("PASS: touch_host_test (20/20 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay 100%% GREEN)\n");
     return 0;
 }
