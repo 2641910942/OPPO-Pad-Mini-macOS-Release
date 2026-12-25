@@ -211,7 +211,7 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 ### 5.1 平板本机初始化免电脑源码构建工作区（只需执行一次）
 
-已经运行 macOS 27.3 并安装了新版 `OPDTouchControl.app`（内置 `opd-updater v2.0`）的用户，可在平板终端中运行一次初始化：
+安装新版 `OPDTouchControl.app` 和配套更新服务后，首次初始化请按[升级指南第 3.1 节](UPGRADE_GUIDE.md)指定 `--runtime-dir` 或 `--esp-dir`。仅当工作区已有第 4 步的三个运行时文件时，才可只提供固件目录。示例路径按实际账户调整。
 
 ```bash
 # 在平板 macOS 终端中执行（需先安装 Xcode Command Line Tools + Homebrew llvm/lld/dtc）
@@ -219,9 +219,9 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 ```
 
 初始化会自动：
-1. 在 `/var/db/opd-ota-builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
+1. 在默认工作区 `/Library/Application Support/OPDUpdater/builder/` 克隆 `GuangYiDing/UniXNU`（`opd2515` 分支）；
 2. 通过 HTTP Range 从 Apple 官方 CDN 拉取并校验 `26C5035r` 的 `k114cap` Erase 身份所指定的 KernelCache（当前为 `kernelcache.release.mac17j`，默认 SHA-256 锁定 `d1003b51…`；参见 [#78](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/78)）；
-3. 核验你本机提取并存放在 `--fw-dir` 中的 5 个构建期固件（`.pins` 校验）。
+3. 导入或复用 5 个构建期固件。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在，不能据此认定已通过 `.pins` 校验。
 
 之后每次项目发布新版源码，只需打开平板上的 **「OPPO Pad 控制中心 → 系统更新」** 点击一键更新，平板会自动下载几 MB 的已验签纯开源源码包，用 8 核 Oryon 在本机增量编译 + 纯 Python `XnuPrelink` 并经 `BootGuard` 自动写入 `p17` `macos-next` 槽位试飞！
 

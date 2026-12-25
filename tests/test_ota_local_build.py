@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import plistlib
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -292,7 +293,7 @@ class OtaDefconfigCacheTests(unittest.TestCase):
 
 
 class RuntimeDataSeedTests(unittest.TestCase):
-    def init(self, ws: Path, source: Path) -> dict:
+    def init(self, ws: Path, source: Path | None) -> dict:
         # Keep init from copying any firmware from the host's default directory.
         for group, files in (("gpu-firmware", ("gen80900_gmu.bin", "gen80900_sqe.fw", "gen80900_zap.mbn")),
                              ("wifi-bdf", ("bdwlan.elf", "regdb.bin"))):
@@ -306,6 +307,22 @@ class RuntimeDataSeedTests(unittest.TestCase):
             return olb.init_builder(workspace=ws, repo_dir=None, fw_dir=None, esp_dir=None,
                                     runtime_dir=source, ipsw_url="", kc_pin="",
                                     skip_clone=True, skip_kernelcache=True)
+
+    def test_missing_runtime_explains_init_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "Owner's builder"
+            status = self.init(ws, None)
+            self.assertFalse(status["ready"])
+            self.assertIn("runtime:gpu_addon", status["missing"])
+            self.assertIn("runtime:owner_trust_cache", status["missing"])
+            self.assertIn("runtime:data_ramdisk", status["missing"])
+            hint = next(part for part in status["remediation"].split("`") if part.startswith("sudo "))
+            command = shlex.split(hint)
+            self.assertEqual(command[:3], ["sudo", "opd-updater", "init-builder"])
+            self.assertIn("--workspace", command)
+            self.assertEqual(command[command.index("--workspace") + 1], str(ws))
+            for flag in ("--runtime-dir", "--esp-dir"):
+                self.assertIn(flag, status["remediation"])
 
     def test_init_preserves_final_data_seed_and_reuses_it(self) -> None:
         # BUILD_FROM_SOURCE.md step 4. build-data-seed also leaves a 2 GiB base.

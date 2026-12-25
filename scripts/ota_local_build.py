@@ -25,6 +25,7 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -311,9 +312,15 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     else:
         detail = "缺少本地增量构建所需依赖：" + ", ".join(missing[:6])
         remediation = (
-            f"在平板终端执行 `sudo opd-updater init-builder --workspace \"{workspace}\"` "
+            f"在平板终端执行 `sudo opd-updater init-builder --workspace {shlex.quote(str(workspace))}` "
             "以初始化本机 UniXNU 工作区、LLVM/dtc 工具链、Apple KernelCache、本机固件与 p17 运行时载荷（仅需执行一次）。"
         )
+        if any(item.startswith("runtime:") for item in missing):
+            remediation += (
+                "请在上述命令后加 `--runtime-dir <目录>`（本机 GPU 插件、信任缓存和一份匹配容量的 Data 种子）"
+                "或 `--esp-dir <目录>`（本机已有的 ESP 目录备份或只读挂载根目录）。"
+                "`--fw-dir` 只导入固件。"
+            )
     return {
         "ready": ready,
         "workspace": str(workspace),
