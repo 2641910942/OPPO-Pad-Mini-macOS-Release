@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -54,6 +55,121 @@ class ReportIssueTests(unittest.TestCase):
             collect_logs.compute_klog_delta(b_wrap, a_wrap, None, None),
             "newA\nnewB\n",
         )
+
+    @unittest.skipUnless(Path("/bin/sh").is_file(), "collector uses POSIX shell on the tablet")
+    def test_doctor_unhealthy_is_not_missing_and_repro_reads_health(self) -> None:
+        # Issue #140, tools/tablet/opd-hw-check.c: runDoctor returns 1 for UNHEALTHY.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tool = home / "bin/opd-hw-check"
+            tool.parent.mkdir()
+            tool.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = --json ]; then echo \"$SNAPSHOT\"; exit \"$STATUS\"; fi\n"
+                "echo '  [FAIL] SMMU error ledger == 1'\n"
+                "echo '         CB8 FSR=0x80000402'\n"
+                "echo 'Result: UNHEALTHY'\nexit 1\n", encoding="utf-8")
+            tool.chmod(0o700)
+            env = {"HOME": td, "PATH": td, "STATUS": "0", "SNAPSHOT": '{"health":{"smmuErrCount":1}}'}
+
+            def run(cmd, timeout):
+                script = cmd[-1]
+                if "=== opd-hw-check --doctor ===" not in script and "@@EPOCH=" not in script:
+                    return 0, "", ""
+                # Isolate the real shell payload from host utilities, files and SSH.
+                stubs = (
+                    'sysctl(){ [ "$2" = kern.opd2515.smmu_err ] && [ -n "$LEGACY" ] && echo "$LEGACY"; }; '
+                    'date(){ echo 1; }; head(){ :; }; ls(){ :; }; shasum(){ :; }; sort(){ :; }; '
+                )
+                script = script.replace("/usr/local/bin", "$HOME/empty")
+                p = subprocess.run(["/bin/sh", "-c", stubs + script], env=env, text=True,
+                                   capture_output=True, timeout=timeout)
+                return p.returncode, p.stdout, p.stderr
+
+            with patch.object(collect_logs, "run_cmd", side_effect=run), patch.object(Path, "home", return_value=home):
+                collect_logs.collect_local(home)
+                collect_logs.collect_ssh("fixture", home)
+                for name in ("local-diag.txt", "ssh-diag.txt"):
+                    with self.subTest(name=name):
+                        diag = (home / name).read_text(encoding="utf-8")
+                        self.assertIn("CB8 FSR=0x80000402", diag)
+                        self.assertNotIn("not installed", diag)
+                        self.assertIn("smmu_err=1", collect_logs.build_summary("stamp", "local", {}, home, ""))
+                for legacy, status, payload, want in (
+                    ("", "0", '{"health":{"smmuErrCount":1}}', 1),
+                    ("0", "0", '{"health":{"smmuErrCount":1}}', 0),
+                    ("", "2", '{"health":{"smmuErrCount":1}}', None),
+                    ("", "0", '{"health":{"smmuErrCount":true}}', None),
+                    ("", "0", '{"health":{"smmuErrCount":-1}}', None),
+                    ("", "0", '{"health":null}', None),
+                    ("", "0", '{"health":', None),
+                ):
+                    env.update(LEGACY=legacy, STATUS=status, SNAPSHOT=payload)
+                    with self.subTest(legacy=legacy, status=status, payload=payload):
+                        self.assertEqual(collect_logs._capture_repro_state(["fixture"])["smmu_err"], want)
+                env["SNAPSHOT"] = "@@WIFI_BEGIN@@\nprivate\n@@WIFI_END@@"
+                self.assertNotIn("private", collect_logs._capture_repro_state(None)["wifi_diag"])
+                env["SNAPSHOT"] = '{"health":{"smmuErrCount":1}}'
+                tool.unlink()
+                collect_logs.collect_local(home)
+                self.assertIn("not installed", (home / "local-diag.txt").read_text(encoding="utf-8"))
+                self.assertIsNone(collect_logs._capture_repro_state(None)["smmu_err"])
+
+    def test_repro_filenames_cannot_replace_a_sample(self) -> None:
+        output = '@@REPORTS_BEGIN@@\n@@SMMU=4\n@@REPORTS_END@@\n@@HEALTH_BEGIN@@\n{"health":{"smmuErrCount":1}}\n'
+        with patch.object(collect_logs, "run_cmd", return_value=(0, output, "")):
+            self.assertEqual(collect_logs._capture_repro_state(None)["smmu_err"], 1)
+
+    def test_interrupted_repro_snapshot_is_unknown(self) -> None:
+        for rc in (124, 255):
+            with self.subTest(rc=rc), patch.object(collect_logs, "run_cmd", return_value=(rc, "@@REPORTS_END@@\n@@HEALTH_BEGIN@@\n@@SMMU=1\n", "")):
+                self.assertIsNone(collect_logs._capture_repro_state(["fixture"])["smmu_err"])
+
+    def test_serial_and_repro_keep_peak_without_inferring_panic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td)
+            (stage / "serial-console.log").write_text(
+                "[sys] health: smmu_err=0\r\n[sys] snap: smmu_err=1\r\n[sys] health: smmu_err=0\r\n")
+            self.assertIn("smmu_err=1", collect_logs.build_summary("stamp", "serial", {}, stage, ""))
+            (stage / "repro-diff.txt").write_text("T0: t (smmu_err=2)\nT1: t (smmu_err=0)\n")
+            self.assertIn("smmu_err=2", collect_logs.build_summary("stamp", "ssh+serial", {}, stage, ""))
+            files = {p.name: p.read_text() for p in stage.iterdir()}
+            warnings = report_issue.run_local_triage(files, {})
+            self.assertEqual([f["code"] for f in warnings], ["smmu_fault"])
+            self.assertIn("smmu_err=2", warnings[0]["summary"])
+            files["serial-console.log"] += "NO_PANIC PANIC_COUNT=0\n"
+            self.assertEqual(report_issue.infer_topic("auto", files, "Wi-Fi", ""), "wifi")
+            files["serial-console.log"] += "PANIC\n"
+            self.assertEqual(report_issue.infer_topic("auto", files, "", ""), "crash")
+            self.assertEqual(report_issue.infer_topic("wifi", files, "", ""), "wifi")
+
+    def test_imported_doctor_and_swift_summary_report_warning_without_crash(self) -> None:
+        doctor = "=== opd-hw-check --doctor ===\n  [FAIL] SMMU error ledger == 1\n         CB8 FSR=0x80000402\n"
+        for name, value in (
+            ("ssh-diag.txt", doctor + "(opd-hw-check not installed)\n"),
+            ("local-diag.txt", doctor),
+            ("SUMMARY.md", "- **健康标记**: `SMMU_ERR=1` (CB8=0x80000402)"),
+            ("repro-diff.txt", "T0: t (smmu_err=0)\nT1: t (smmu_err=1, fault_mask=0x200)"),
+        ):
+            with self.subTest(name=name):
+                files = {name: value}
+                findings = report_issue.run_local_triage(files, {})
+                self.assertEqual([f["code"] for f in findings].count("smmu_fault"), 1)
+                self.assertNotIn("kernel_panic", [f["code"] for f in findings])
+                self.assertEqual(report_issue.infer_topic("auto", files, "Wi-Fi", ""), "wifi")
+
+    def test_smmu_unknown_and_unrelated_text_are_not_evidence(self) -> None:
+        for invalid in ("None", "-1", "0", "1x", "1.5", "4294967296", "9" * 5000):
+            with self.subTest(prefix=invalid[:12]):
+                files = {
+                    "SUMMARY.md": f"- **健康标记**: `smmu_err={invalid}`\n- **用户备注**: smmu_err=3",
+                    "serial-console.log": f"[sys] snap: smmu_err={invalid}",
+                    "ssh-diag.txt": "=== opd-hw-check --doctor ===\n  [PASS] SMMU error ledger == 0\n"
+                                    "=== wifi_diag ===\n  [FAIL] SMMU error ledger == 3\n",
+                }
+                self.assertNotIn("smmu_fault", [f["code"] for f in report_issue.run_local_triage(files, {})])
+                self.assertEqual(report_issue.infer_topic("auto", files, "", ""), "other")
+                self.assertEqual(report_issue.infer_topic("auto", {"SUMMARY.md": "smmu_err=None"}, "", ""), "other")
 
     def test_token_and_private_key_sanitization(self) -> None:
         raw = (

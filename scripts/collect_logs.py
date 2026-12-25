@@ -362,6 +362,14 @@ def _topic_shell_script(topic: str) -> str:
     return ""
 
 
+# Installed in ~/bin by FIRST_TIME_INSTALL.md. Exit 1 means UNHEALTHY, not missing.
+_HW_PATH = 'PATH="$PATH:/usr/local/bin:$HOME/bin"'
+_DOCTOR = (
+    f"({_HW_PATH}; if command -v opd-hw-check >/dev/null 2>&1; then "
+    "opd-hw-check --doctor --no-color; else echo '(opd-hw-check not installed)'; fi) 2>&1; "
+)
+
+
 def _parse_int_or_none(text: str) -> int | None:
     m = re.search(r"-?\d+", text or "")
     return int(m.group(0)) if m else None
@@ -379,16 +387,23 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
         "echo '@@ISO='$(date '+%Y-%m-%d %H:%M:%S'); "
         "echo '@@EPOCH='$(date +%s); "
         "echo '@@KLOG_HEAD='$(sysctl -n kern.opd2515.klog_head 2>/dev/null || echo ''); "
-        "echo '@@SMMU='$(sysctl -n kern.opd2515.smmu_err 2>/dev/null || echo ''); "
         "echo '@@WIFI_BEGIN@@'; sysctl -n kern.opd2515.wifi_diag 2>/dev/null | head -n 20; echo '@@WIFI_END@@'; "
         "echo '@@USB_BEGIN@@'; sysctl -n kern.opd2515.usb_status 2>/dev/null | head -n 20; echo '@@USB_END@@'; "
         "echo '@@REPORTS_BEGIN@@'; "
         "ls -1 /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired "
         "~/Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports/Retired 2>/dev/null | sort -u; "
-        "echo '@@REPORTS_END@@'"
+        "echo '@@REPORTS_END@@'; "
+        # Mainline exposes the ledger through telemetry. Honor a scalar OID where present.
+        "echo '@@HEALTH_BEGIN@@'; "
+        'if n=$(sysctl -n kern.opd2515.smmu_err 2>/dev/null) && [ -n "$n" ]; then '
+        'echo "@@SMMU=$n"; '
+        f'else {_HW_PATH} opd-hw-check --json 2>/dev/null; fi'
     )
-    _, out, _ = _run_remote_or_local(script, base_cmd, timeout=10.0)
+    rc, out, _ = _run_remote_or_local(script, base_cmd, timeout=10.0)
     _, klog_text, _ = _run_remote_or_local("sysctl -n kern.opd2515.klog 2>/dev/null", base_cmd, timeout=10.0)
+
+    # Keep even malformed helper output out of the other diagnostic sections.
+    out, _, snapshot = out.partition("\n@@HEALTH_BEGIN@@\n")
 
     def _grab(prefix: str) -> str:
         for ln in out.splitlines():
@@ -400,6 +415,20 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
         m = re.search(rf"@@{tag}_BEGIN@@\n(.*?)@@{tag}_END@@", out, re.S)
         return m.group(1).strip() if m else ""
 
+    # Keep only the uint32 sample. Never save the full JSON or turn errors into zero.
+    smmu = None
+    if rc == 0:
+        scalar = re.fullmatch(r"@@SMMU=([0-9]{1,10})", snapshot.strip())
+        if scalar:
+            smmu = int(scalar[1])
+        elif snapshot:
+            try:
+                data = json.loads(snapshot)
+                health = data.get("health") if isinstance(data, dict) else None
+                if isinstance(health, dict):
+                    smmu = health.get("smmuErrCount")
+            except (ValueError, RecursionError):
+                pass
     reports = {
         ln.strip()
         for ln in _section("REPORTS").splitlines()
@@ -409,7 +438,7 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
         "iso": _grab("@@ISO="),
         "epoch": _parse_int_or_none(_grab("@@EPOCH=")) or int(time.time()),
         "klog_head": _parse_int_or_none(_grab("@@KLOG_HEAD=")),
-        "smmu_err": _parse_int_or_none(_grab("@@SMMU=")),
+        "smmu_err": smmu if type(smmu) is int and 0 <= smmu <= 0xFFFFFFFF else None,
         "wifi_diag": _section("WIFI"),
         "usb_status": _section("USB"),
         "reports": reports,
@@ -523,8 +552,7 @@ def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
         "echo '=== build_info ==='; sysctl -n kern.opd2515.build_info 2>&1; "
         "echo '=== kern.version ==='; sysctl -n kern.version 2>&1; "
         "echo '=== kern.bootargs ==='; sysctl -n kern.bootargs 2>&1; "
-        "echo '=== opd-hw-check --doctor ==='; "
-        "(command -v opd-hw-check >/dev/null 2>&1 && opd-hw-check --doctor --no-color || echo '(opd-hw-check not installed)') 2>&1; "
+        f"echo '=== opd-hw-check --doctor ==='; {_DOCTOR}"
         "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1; "
         "echo '=== usb_status ==='; sysctl -n kern.opd2515.usb_status 2>&1; "
         "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1; "
@@ -1218,8 +1246,7 @@ def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]
         "echo '=== build_info ==='; sysctl -n kern.opd2515.build_info 2>&1; "
         "echo '=== kern.version ==='; sysctl -n kern.version 2>&1; "
         "echo '=== kern.bootargs ==='; sysctl -n kern.bootargs 2>&1; "
-        "echo '=== opd-hw-check --doctor ==='; "
-        "(command -v opd-hw-check >/dev/null 2>&1 && opd-hw-check --doctor --no-color || echo '(opd-hw-check not installed)') 2>&1; "
+        f"echo '=== opd-hw-check --doctor ==='; {_DOCTOR}"
         "echo '=== wifi_diag ==='; sysctl -n kern.opd2515.wifi_diag 2>&1; "
         "echo '=== fastchg_log ==='; sysctl -n kern.opd2515_fastchg_log 2>&1; "
         "echo '=== penchg_status ==='; sysctl -n kern.opd2515_penchg_status 2>&1; "
@@ -1354,6 +1381,36 @@ def collect_adb(stage: Path) -> dict[str, str]:
     return info
 
 
+def hw_check_section(diag_txt: str) -> str:
+    if "=== opd-hw-check --doctor ===" not in diag_txt:
+        return ""
+    sec = diag_txt.split("=== opd-hw-check --doctor ===", 1)[1]
+    sec = sec.split("\n=== ", 1)[0]
+    return sec.strip()
+
+
+def smmu_peak(serial: str, diag: str, repro: str, summary: str = "") -> int:
+    """Peak observed faulting channel count, not cumulative errors or a panic."""
+    token = re.compile(r"(?:^|[\s(,`])smmu_err=([0-9]{1,10})(?=$|[\s),`])", re.I)
+    ledger = re.compile(r"^[ \t]*\[FAIL\] SMMU error ledger == ([0-9]{1,10})[ \t\r]*$", re.M)
+
+    def peak(pattern: re.Pattern[str], text: str) -> int:
+        return max((n for m in pattern.finditer(text) if (n := int(m[1])) <= 0xFFFFFFFF), default=0)
+
+    highest = max(peak(token, serial), peak(ledger, hw_check_section(diag)))
+    for line in repro.splitlines():
+        if line.startswith(("T0:", "T1:")):
+            highest = max(highest, peak(token, line))
+    for line in summary.splitlines():
+        if line.startswith(("- **健康标记**", "- **自动分诊标记**")) or line.lstrip(" `").lower().startswith("smmu_err="):
+            highest = max(highest, peak(token, line))
+    return highest
+
+
+def serial_has_panic(serial: str) -> bool:
+    return bool(re.search(r"\b(?:KERNEL_)?PANIC\b|\bpanic\(", serial))
+
+
 def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[str]:
     flags: list[str] = []
     prod = meta.get("fastboot_product")
@@ -1361,26 +1418,29 @@ def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[
         flags.append(f"Fastboot `product={prod}`（不是 `canoe`，误进了原厂 ABL Fastboot）")
 
     serial_p = stage / "serial-console.log"
-    if serial_p.is_file():
-        st = serial_p.read_text(encoding="utf-8", errors="replace")
-        if "PANIC" in st or "panic(" in st:
-            flags.append("串口日志检测到 **PANIC**")
-        m = re.search(r"smmu_err=(\d+)", st)
-        if m and int(m.group(1)) > 0:
-            flags.append(f"`smmu_err={m.group(1)}`")
+    serial = serial_p.read_text(encoding="utf-8", errors="replace") if serial_p.is_file() else ""
+    if serial_has_panic(serial):
+        flags.append("串口日志检测到 **PANIC**")
+    repro_p = stage / "repro-diff.txt"
+    repro = repro_p.read_text(encoding="utf-8", errors="replace") if repro_p.is_file() else ""
+    diag = ""
 
     for diag_name in ("ssh-diag.txt", "local-diag.txt"):
         diag_p = stage / diag_name
         if diag_p.is_file():
-            st = diag_p.read_text(encoding="utf-8", errors="replace")
-            if "[FAIL]" in st:
+            diag = diag_p.read_text(encoding="utf-8", errors="replace")
+            if "[FAIL]" in diag:
                 flags.append("`opd-hw-check --doctor` 存在 `[FAIL]` 项")
             for fw in ("vpu40_1v.mbn", "sensors_registry.bin"):
-                if fw not in st:
+                if fw not in diag:
                     flags.append(f"可能缺少外置固件 `{fw}`")
-            if "dirty=1" in st or "-dirty" in st:
+            if "dirty=1" in diag or "-dirty" in diag:
                 flags.append("检测到本地未提交改动构建（`dirty build`）")
             break
+
+    peak = smmu_peak(serial, diag, repro)
+    if peak:
+        flags.append(f"`smmu_err={peak}`（采样峰值）")
 
     rep_p = stage / "reports-summary.txt"
     if rep_p.is_file():
