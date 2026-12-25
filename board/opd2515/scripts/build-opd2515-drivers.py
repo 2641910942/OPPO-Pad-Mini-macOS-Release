@@ -3174,6 +3174,7 @@ sources = [
     dpu_probe_src,
     hw_survey_src,
     buttons_src,
+    KITS / 'Opd2515ButtonsProto.h',
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515Dp.h',

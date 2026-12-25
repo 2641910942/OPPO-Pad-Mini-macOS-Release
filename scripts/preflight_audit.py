@@ -79,6 +79,7 @@ TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -703,6 +704,7 @@ def gate_c_host_unit_test(
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),

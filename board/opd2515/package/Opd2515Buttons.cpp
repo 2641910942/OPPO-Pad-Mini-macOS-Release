@@ -29,8 +29,10 @@
 #include "Opd2515Dp.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515Camera.h"
+#include "Opd2515ButtonsProto.h"
 
 extern "C" {
+int  reboot_kernel(int howto, char *message);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void opd2515_hid_consumer_set(uint16_t usage);
@@ -172,13 +174,51 @@ struct ButtonState {
     uint32_t pwrCount;
     uint32_t volUpCount;
     uint32_t volDownCount;
+    volatile uint32_t longPressMs;
+    opd2515_buttons::ButtonHoldState hold;
 };
 
 static ButtonState gBtn = {
     false, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0,
     nullptr, nullptr, 0, 0, 0, 1, 0, kPwrToggle, 1,
-    0, 0xff, 0, 0, 0, 0, 0, 0
+    0, 0xff, 0, 0, 0, 0, 0, 0,
+    opd2515_buttons::kDefaultPowerLongPressMs,
+    { 0u, false, false, false, 0ULL }
 };
+
+constexpr int kRbHalt = 0x08; // RB_HALT (bsd/sys/reboot.h)
+volatile uint32_t gLongPressShutdownStarted = 0;
+
+uint64_t btnNowNs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+void longPressShutdownThread(void *arg, wait_result_t) {
+    const uint32_t holdMs = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(arg));
+    sm8845_usbcon_printf("\r\n[btn] Power LONG PRESS (>=%u ms) -> clean macOS shutdown (RB_HALT)...\r\n", holdMs);
+    IOLog("OPD2515-BTN: Power long press (>=%u ms) triggering clean macOS shutdown (RB_HALT)\n", holdMs);
+    int rc = reboot_kernel(kRbHalt, nullptr);
+    if (rc != 0) {
+        sm8845_usbcon_printf("\r\n[btn] reboot_kernel(RB_HALT) returned rc=%d\r\n", rc);
+        __atomic_store_n(&gLongPressShutdownStarted, 0u, __ATOMIC_RELEASE);
+    }
+    thread_terminate(current_thread());
+}
+
+void triggerLongPressShutdown(uint32_t holdMs) {
+    if (__atomic_exchange_n(&gLongPressShutdownStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    thread_t th = nullptr;
+    if (kernel_thread_start(longPressShutdownThread,
+                            reinterpret_cast<void *>(static_cast<uintptr_t>(holdMs)),
+                            &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    } else {
+        sm8845_usbcon_printf("\r\n[btn] kernel_thread_start(longPressShutdownThread) failed\r\n");
+        __atomic_store_n(&gLongPressShutdownStarted, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 // Pure read-only discovery (0 MMIO writes). Safe to run automatically at boot.
 void discoverButtonsReadOnly() {
@@ -404,71 +444,62 @@ void idleWorker(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
+void handleButtonTransition(uint32_t prev, uint32_t now, opd2515_buttons::ButtonHoldState &hold, uint64_t nowNs) {
     recordInput();
-    const uint32_t pressed  = now & ~prev;
-    const uint32_t released = prev & ~now;
-    const bool pwrHeld = (now & 1u) != 0u;
+    const auto step = opd2515_buttons::stepButtonTransition(hold, prev, now, nowNs);
 
-    if (pressed & (1u << 0)) {
-        comboUsed = false;
+    if (step.powerPressedEdge) {
         gBtn.pwrCount++;
     }
-    if (pressed & (1u << 1)) {
+    if (step.triggerBrightUp) {
         gBtn.volUpCount++;
-        if (pwrHeld) {
-            comboUsed = true;
-            opd2515_dpu_step_backlight(+15);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> OLED brightness +15%%\r\n");
-        } else {
-            opd2515_hid_consumer_set(kHidVolUp);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolUp DOWN (HID 0x00e9)\r\n");
-        }
+        opd2515_dpu_step_backlight(+15);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolUp -> OLED brightness +15%%\r\n");
+    } else if (step.triggerVolUpDown) {
+        gBtn.volUpCount++;
+        opd2515_hid_consumer_set(kHidVolUp);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolUp DOWN (HID 0x00e9)\r\n");
     }
-    if (released & (1u << 1)) {
+    if (step.triggerVolUpUp) {
         opd2515_hid_consumer_set(0);
         if (gBtn.logEdges) sm8845_usbcon_printf("[btn] VolUp UP\r\n");
     }
-    if (pressed & (1u << 2)) {
+    if (step.triggerBrightDown) {
         gBtn.volDownCount++;
-        if (pwrHeld) {
-            comboUsed = true;
-            opd2515_dpu_step_backlight(-15);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> OLED brightness -15%%\r\n");
-        } else {
-            opd2515_hid_consumer_set(kHidVolDown);
-            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolDown DOWN (HID 0x00ea)\r\n");
-        }
+        opd2515_dpu_step_backlight(-15);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] COMBO Power+VolDown -> OLED brightness -15%%\r\n");
+    } else if (step.triggerVolDownDown) {
+        gBtn.volDownCount++;
+        opd2515_hid_consumer_set(kHidVolDown);
+        if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] VolDown DOWN (HID 0x00ea)\r\n");
     }
-    if (released & (1u << 2)) {
+    if (step.triggerVolDownUp) {
         opd2515_hid_consumer_set(0);
         if (gBtn.logEdges) sm8845_usbcon_printf("[btn] VolDown UP\r\n");
     }
-    if (released & (1u << 0)) {
-        if (!comboUsed) {
-            uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
-            if (pm == kPwrToggle) {
-                bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
-                applyScreenOffState(!wasOff, "btn");
-            } else if (pm == kPwrWake) {
-                if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
-                else opd2515_kbd_send_wake();
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> full display wake (PM+F19+nudge+BL)\r\n");
-            } else if (pm == kPwrLock) {
-                opd2515_hid_key_tap(0x09u, 0x14u); // Ctrl+Cmd+Q
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> Lock Screen (Ctrl+Cmd+Q)\r\n");
-            } else if (pm == kPwrHid) {
-                opd2515_hid_consumer_set(kHidPower);
-                IOSleep(25);
-                opd2515_hid_consumer_set(0);
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> HID Power (0x0030)\r\n");
-            } else if (pm == kPwrBl) {
-                static int32_t stepDir = 25;
-                if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
-                opd2515_dpu_step_backlight(stepDir);
-                stepDir = (stepDir > 0) ? -25 : 25;
-                if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> toggle OLED brightness\r\n");
-            }
+    if (step.triggerPowerShortTap) {
+        uint32_t pm = __atomic_load_n(&gBtn.pwrMode, __ATOMIC_ACQUIRE);
+        if (pm == kPwrToggle) {
+            bool wasOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0);
+            applyScreenOffState(!wasOff, "btn");
+        } else if (pm == kPwrWake) {
+            if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
+            else opd2515_kbd_send_wake();
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> full display wake (PM+F19+nudge+BL)\r\n");
+        } else if (pm == kPwrLock) {
+            opd2515_hid_key_tap(0x09u, 0x14u); // Ctrl+Cmd+Q
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> Lock Screen (Ctrl+Cmd+Q)\r\n");
+        } else if (pm == kPwrHid) {
+            opd2515_hid_consumer_set(kHidPower);
+            IOSleep(25);
+            opd2515_hid_consumer_set(0);
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> HID Power (0x0030)\r\n");
+        } else if (pm == kPwrBl) {
+            static int32_t stepDir = 25;
+            if (opd2515_buttons_is_screen_off()) applyScreenOffState(false, "btn");
+            opd2515_dpu_step_backlight(stepDir);
+            stepDir = (stepDir > 0) ? -25 : 25;
+            if (gBtn.logEdges) sm8845_usbcon_printf("\r\n[btn] Power tap -> toggle OLED brightness\r\n");
         }
     }
 }
@@ -476,13 +507,15 @@ void handleButtonTransition(uint32_t prev, uint32_t now, bool &comboUsed) {
 void buttonPollThread(void *, wait_result_t) {
     discoverButtonsReadOnly();
     uint32_t stableMask = 0, candMask = 0, candCnt = 0;
-    bool comboUsed = false;
-    sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d)\r\n",
-                         gBtn.ponApid, gBtn.volDownApid);
+    opd2515_buttons::initButtonHoldState(gBtn.hold);
+    const uint32_t initLpMs = __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("\r\n[btn] 40Hz SPMI v8 observer poll STARTED (PON=APID%d VOLDOWN=APID%d longPress=%ums)\r\n",
+                         gBtn.ponApid, gBtn.volDownApid, initLpMs);
     while (!__atomic_load_n(&gBtn.stopReq, __ATOMIC_ACQUIRE)) {
         uint8_t pon = 0, gpio = 0xff;
         int rcP = 0, rcG = 0;
         uint32_t raw = readLiveMask(pon, gpio, rcP, rcG);
+        const uint64_t nowNs = btnNowNs();
         gBtn.polls++;
         gBtn.lastPonSts = pon;
         gBtn.lastGpioSts = gpio;
@@ -505,18 +538,19 @@ void buttonPollThread(void *, wait_result_t) {
             uint32_t prev = stableMask;
             stableMask = candMask;
             gBtn.pressMask = stableMask;
-            handleButtonTransition(prev, stableMask, comboUsed);
+            handleButtonTransition(prev, stableMask, gBtn.hold, nowNs);
+        }
+        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
+        const uint32_t lpMs = __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE);
+        if (opd2515_buttons::checkPowerLongPress(gBtn.hold, nowNs, lpMs, screenOff)) {
+            triggerLongPressShutdown(lpMs);
         }
         const bool lpmSleep = (opd2515_lpm_is_sleeping() != 0);
-        const bool screenOff = (__atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE) != 0u);
-        uint32_t pollMs = 25u;
-        if (candMask != stableMask) {
-            pollMs = 15u; // Fast debounce confirmation once any edge is seen
-        } else if (lpmSleep) {
-            pollMs = 150u; // B5 LPM sleep benchmark backoff
-        } else if (screenOff) {
-            pollMs = 30u; // Responsive enough to catch short ~50-120ms power taps while screen is off
-        }
+        const uint32_t pollMs = opd2515_buttons::recommendedButtonPollMs(
+            candMask != stableMask,
+            (stableMask & opd2515_buttons::kBtnPowerBit) != 0u,
+            lpmSleep,
+            screenOff);
         IOSleep(pollMs);
     }
     opd2515_hid_consumer_set(0);
@@ -552,12 +586,13 @@ void btnCmdWorker(void *, wait_result_t) {
         uint32_t pm = gBtn.pwrMode < 5u ? gBtn.pwrMode : 0u;
         sm8845_usbcon_printf(
             "\r\n[btn] SPMI ver=0x%08x feat=0x%08x maxApids=%u valid=%u | PON=APID%d(map=0x%08x own=0x%x) VOLDOWN=APID%d(map=0x%08x own=0x%x)\r\n"
-            "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
+            "[btn] poll=%u polls=%u errs=%u raw=(pon=0x%02x gpio=0x%02x) mask=0x%x cnt=(pwr=%u up=%u dn=%u) pwrMode=%s longPressMs=%u screenOff=%u swap=%u dynVol=%u rot=%u\r\n",
             gBtn.spmiVer, gBtn.spmiFeat, gBtn.maxApids, gBtn.validApids,
             gBtn.ponApid, gBtn.ponMap, gBtn.ponOwner,
             gBtn.volDownApid, gBtn.volDownMap, gBtn.volDownOwner,
             gBtn.running, gBtn.polls, gBtn.readErrs, gBtn.lastPonSts, gBtn.lastGpioSts, gBtn.pressMask,
             gBtn.pwrCount, gBtn.volUpCount, gBtn.volDownCount, kPmNames[pm],
+            __atomic_load_n(&gBtn.longPressMs, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gScreenOff, __ATOMIC_ACQUIRE), gBtn.swapVol, gBtn.dynamicVol, gBtn.displayRot * 90u);
     } else if (mode == kCmdScan) {
         // Dump all SID 0 and SID 1 APIDs matching PON/GPIO ranges purely read-only
@@ -617,10 +652,12 @@ void btnCmdWorker(void *, wait_result_t) {
         }
         sm8845_usbcon_printf("[btn] Watch finished.\r\n");
     } else if (mode == kCmdTapPwr) {
-        bool combo = false;
-        handleButtonTransition(0u, 1u, combo);
+        opd2515_buttons::ButtonHoldState simHold = {};
+        opd2515_buttons::initButtonHoldState(simHold);
+        const uint64_t t0 = btnNowNs();
+        handleButtonTransition(0u, 1u, simHold, t0);
         IOSleep(40);
-        handleButtonTransition(1u, 0u, combo);
+        handleButtonTransition(1u, 0u, simHold, t0 + 40000000ULL);
     } else if (mode == kCmdRtcRo) {
         // Pure read-only SPMI v8 probe of pmk8550@0/rtc@6100 (PPID 0x061) & sdam@7100 (PPID 0x071)
         volatile uint8_t *cmap = nullptr, *own = nullptr;
@@ -724,6 +761,7 @@ int opd2515BtnUsbconCmd(const char *line) {
             "  btn watch        - live-print physical key presses for 8 seconds\r\n"
             "  btn start | stop - start/stop 40Hz native HID Volume/Power/Brightness polling\r\n"
             "  btn pwr <toggle|wake|lock|power|bl> - set Power short-press action (default: toggle)\r\n"
+            "  btn longpress <0|ms> - set screen-on Power long-press RB_HALT ms (default: 0 off, 1000..10000)\r\n"
             "  btn tap          - simulate a physical Power short-press\r\n"
             "  btn swap <0|1>   - swap VolUp/VolDown mapping\r\n");
         return 1;
@@ -763,6 +801,23 @@ int opd2515BtnUsbconCmd(const char *line) {
         else if (strcmp(m, "bl") == 0)    gBtn.pwrMode = kPwrBl;
         else { sm8845_usbcon_printf("\r\n[btn] usage: btn pwr <toggle|wake|lock|power|bl>\r\n"); return 1; }
         sm8845_usbcon_printf("\r\n[btn] pwrMode=%s\r\n", m);
+        return 1;
+    }
+    if (strncmp(arg, "longpress ", 10) == 0) {
+        const char *m = arg + 10;
+        while (*m == ' ') ++m;
+        uint32_t v = 0u;
+        if (*m < '0' || *m > '9') {
+            sm8845_usbcon_printf("\r\n[btn] usage: btn longpress <0|1000..10000>\r\n");
+            return 1;
+        }
+        while (*m >= '0' && *m <= '9') {
+            if (v < 100000u) v = v * 10u + static_cast<uint32_t>(*m - '0');
+            ++m;
+        }
+        const uint32_t clamped = opd2515_buttons::clampPowerLongPressMs(v);
+        __atomic_store_n(&gBtn.longPressMs, clamped, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[btn] longPressMs=%u\r\n", clamped);
         return 1;
     }
     sm8845_usbcon_printf("\r\n[btn] unknown subcommand; try 'btn help'\r\n");
