@@ -837,6 +837,12 @@ static void testApple80211Abi() {
     const uint8_t fakeIe[6] = { 0x30, 0x04, 1, 2, 3, 4 };
     stampScanResult(sr, fakeIe, sizeof(fakeIe), 500u, 10000000000ULL, kScanResultBytes);
     assert(sr.elements_length == 6u && sr.timestamp == 9500000000ULL);
+    // A smaller Apple80211 caller buffer must still contain complete 802.11 IEs.
+    const uint8_t ies[] = {0, 1, 'X', 3, 1, 6}; // SSID, DS Parameter Set
+    for (unsigned room = 0; room <= sizeof(ies); ++room) {
+        stampScanResult(sr, ies, sizeof(ies), 0, 1, kScanElementsOff + room);
+        assert(sr.elements_length == (room < 3 ? 0 : room < 6 ? 3 : 6));
+    }
 }
 
 static void testHttAddbaAndReoCmd() {
@@ -1096,9 +1102,24 @@ static void testWpa3SaePmfAndHe160() {
 
         // 4b. Commit exchange (STA sends commit with token -> AP sends commit -> both derive identical PMK/PMKID)
         uint8_t staCommit[256], apCommit[256];
+        assert(saeBuildCommitFrame(nullptr, staCommit, sizeof(staCommit), 2u) == 0u);
+        assert(saeBuildCommitFrame(&sta, nullptr, sizeof(staCommit), 2u) == 0u);
+        if (useH2e) {
+            assert(saeBuildCommitFrame(&sta, staCommit, 138u, 2u) == 0u); // cap == 138 must be rejected for 139B H2E frame
+        }
         uint32_t staCommitLen = saeBuildCommitFrame(&sta, staCommit, sizeof(staCommit), 2u);
         uint32_t apCommitLen  = saeBuildCommitFrame(&ap,  apCommit,  sizeof(apCommit),  2u);
-        assert(staCommitLen > 128u && apCommitLen == 128u);
+        assert(apCommitLen == 128u);
+        if (useH2e) {
+            // IEEE 802.11-2020 §12.4.7.4: H2E Anti-Clogging Container IE (255, len=9, ext=93, tok[0..7]) follows Scalar+Element
+            assert(staCommitLen == 139u);
+            assert(staCommit[128] == 255u && staCommit[129] == 9u && staCommit[130] == 93u);
+            for (int i = 0; i < 8; ++i) assert(staCommit[131 + i] == uint8_t(0xc0 + i));
+        } else {
+            // H&P places raw Anti-Clogging Token immediately after group at offset 32..39
+            assert(staCommitLen == 136u);
+            for (int i = 0; i < 8; ++i) assert(staCommit[32 + i] == uint8_t(0xc0 + i));
+        }
 
         // Strip STA's anti-clog token for simulated AP parsing (AP checks & strips token before commit parse)
         uint8_t staCommitClean[256];
@@ -2125,8 +2146,43 @@ static void testWpssRestart() {
     }
 }
 
+static void testHotspotScanCacheAndQueue() {
+    static_assert(kBssCacheMax == 256u, "dense-area BSS cache capacity");
+    constexpr uint64_t now = 500000;
+
+    // 1. All-zero hidden SSID beacons must be treated as empty so they never overwrite ProbeResp SSIDs
+    const uint8_t zeroSsid[6] = {0, 0, 0, 0, 0, 0};
+    const uint8_t realSsid[6] = {'i', 'P', 'h', 'o', 'n', 'e'};
+    const uint8_t embNul[3]   = {'a', 0, 'p'};
+    assert(isAllZeroSsid(zeroSsid, sizeof(zeroSsid)));
+    assert(!isAllZeroSsid(realSsid, sizeof(realSsid)));
+    assert(!isAllZeroSsid(embNul, sizeof(embNul)));
+    assert(!isAllZeroSsid(nullptr, 0));
+
+    // 2. Eviction policy: stale entries evicted first; among fresh entries, weakest RSSI evicted
+    //    before strong nearby hotspot (-20 dBm), and pinned BSSID is never evicted.
+    Opd2515WifiBss aps[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        aps[i].bssid[0] = 0x02;
+        aps[i].bssid[5] = static_cast<uint8_t>(i + 1);
+        aps[i].lastSeenMs = now - 1000;
+        aps[i].rssiDbm = -50;
+    }
+    aps[0].rssiDbm = -20; aps[0].lastSeenMs = now - 3000; // strong hotspot seen 3s ago
+    aps[1].rssiDbm = -91; aps[1].lastSeenMs = now - 500;  // weak office AP seen 0.5s ago
+    aps[2].rssiDbm = -40; aps[2].lastSeenMs = now - 70000; // stale entry (>60s)
+    aps[3].rssiDbm = -95; aps[3].lastSeenMs = now - 200;  // pinned AP
+
+    // Stale slot 2 must be evicted before any fresh slot
+    assert(selectBssEvictionSlot(aps, 4, aps[3].bssid, now) == 2u);
+    // Make slot 2 fresh; now weakest non-pinned fresh slot 1 (-91 dBm) must be evicted, not slot 0 (-20 dBm) or pinned slot 3 (-95 dBm)
+    aps[2].lastSeenMs = now - 400;
+    assert(selectBssEvictionSlot(aps, 4, aps[3].bssid, now) == 1u);
+}
+
 int main() {
     testJoinBssSelection();
+    testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();

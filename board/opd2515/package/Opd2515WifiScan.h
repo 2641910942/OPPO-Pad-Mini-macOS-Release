@@ -68,6 +68,7 @@ enum EvCode : uint32_t {
     kEvDriverAvailable = 55,
 };
 
+constexpr uint32_t kBssCacheMax = 256u;
 constexpr uint64_t kBssCacheMaxAgeMs = 60000ULL;
 
 inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = kBssCacheMaxAgeMs) {
@@ -76,6 +77,50 @@ inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = 
 
 inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
+}
+
+inline bool isAllZeroSsid(const uint8_t *ssid, uint8_t len) {
+    if (!ssid || len == 0u) return false;
+    for (uint8_t i = 0u; i < len; ++i) {
+        if (ssid[i] != 0u) return false;
+    }
+    return true;
+}
+
+// Select which BSS slot to evict when the cache is full:
+// 1) never evict pinnedBssid (connected/joining AP) when other slots exist;
+// 2) evict stale (> kBssCacheMaxAgeMs) entries first (oldest lastSeenMs, tie-break weakest RSSI);
+// 3) when all candidates are fresh, evict weakest RSSI (tie-break oldest lastSeenMs) so nearby
+//    hotspots survive dense -90 dBm office AP floods across 38-channel sweeps.
+inline uint32_t selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
+                                      const uint8_t *pinnedBssid, uint64_t nowMs) {
+    if (!aps || count == 0u) return 0u;
+    const bool hasPin = hasJoinBssid(pinnedBssid);
+    int bestStale = -1;
+    int bestFresh = -1;
+    int firstNonPin = -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto &ap = aps[i];
+        if (hasPin && memcmp(ap.bssid, pinnedBssid, 6u) == 0) continue;
+        if (firstNonPin < 0) firstNonPin = static_cast<int>(i);
+        const bool fresh = bssIsFresh(nowMs, ap.lastSeenMs);
+        if (!fresh) {
+            if (bestStale < 0 ||
+                ap.lastSeenMs < aps[bestStale].lastSeenMs ||
+                (ap.lastSeenMs == aps[bestStale].lastSeenMs && ap.rssiDbm < aps[bestStale].rssiDbm)) {
+                bestStale = static_cast<int>(i);
+            }
+        } else {
+            if (bestFresh < 0 ||
+                ap.rssiDbm < aps[bestFresh].rssiDbm ||
+                (ap.rssiDbm == aps[bestFresh].rssiDbm && ap.lastSeenMs < aps[bestFresh].lastSeenMs)) {
+                bestFresh = static_cast<int>(i);
+            }
+        }
+    }
+    if (bestStale >= 0) return static_cast<uint32_t>(bestStale);
+    if (bestFresh >= 0) return static_cast<uint32_t>(bestFresh);
+    return (firstNonPin >= 0) ? static_cast<uint32_t>(firstNonPin) : 0u;
 }
 
 // A non-null target pins the BSSID, including when a directed scan is needed.
@@ -529,7 +574,8 @@ inline void stampScanResult(ScanResult &r, const uint8_t *ies, uint32_t ieLen,
         uint32_t avail = reqBytes - kScanElementsOff;
         room = static_cast<uint16_t>(avail < kScanElementsMax ? avail : kScanElementsMax);
     }
-    uint16_t copyLen = static_cast<uint16_t>(ieLen < room ? ieLen : room);
+    // CoreWLAN parses this field as a sequence of complete information elements.
+    const uint16_t copyLen = static_cast<uint16_t>(trimIeToBoundary(ies, ieLen, room));
     r.age_ms = ageMs;
     const uint64_t ageNs = static_cast<uint64_t>(ageMs) * 1000000ULL;
     r.timestamp = nowNs > ageNs ? nowNs - ageNs : 0ULL;
