@@ -76,9 +76,10 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<REDACTED>"),
     (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"), "<REDACTED_API_KEY>"),
+    # Redact wifi_diag history before a key like token= in an SSID can consume its closing quote.
+    (re.compile(r"(#\d+:[A-Z_]+/\d+@\d+\([^)\r\n]*\)')[^'\r\n]*"), r"\1<SSID>"),
     (re.compile(r'(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r'(?i)\b(ssid|bssid)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
-    (re.compile(r"(#\d+:[A-Z]+/\d+@\d+\([^)]*\))'[^']*'"), r"\1'<SSID>'"),
     (re.compile(r"(\bJOIN:?\s+)'[^']*'"), r"\1'<SSID>'"),
     (re.compile(r"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"), r"\1<SSID>\3"),
     (re.compile(r'(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),

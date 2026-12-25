@@ -32,6 +32,19 @@ class CollectLogsTests(unittest.TestCase):
         self.assertEqual(collect_logs.sanitize_text("time=12:34:56.789 kernel=27.3 status=OK"),
                          "time=12:34:56.789 kernel=27.3 status=OK")
 
+    def test_wifi_join_history_redacts_failure_stages(self) -> None:
+        # Opd2515WifiDiagProto.h stage names and Opd2515Wifi.cpp wifi_diag history.
+        raw = ("hist=[#1:NO_AP/3@0(a0,e0/0)'Lab Home' #2:EAPOL_TO/1@5180(a2,e1/0)'Guest' "
+               "#3:OK/0@5180(a2,e2/2)'Cafe token=1']\nnext=42")
+        expected = ("hist=[#1:NO_AP/3@0(a0,e0/0)'<SSID>' #2:EAPOL_TO/1@5180(a2,e1/0)'<SSID>' "
+                    "#3:OK/0@5180(a2,e2/2)'<SSID>']\nnext=42")
+        self.assertEqual(collect_logs.sanitize_text(raw), expected)
+        self.assertEqual(collect_logs.sanitize_text(expected), expected)
+
+        clipped = "#4:NO_AP/0@0(a0,e0/0)'partial\r\n#5:OK/0@5180(a2,e2/2)'Guest'"
+        self.assertEqual(collect_logs.sanitize_text(clipped),
+                         "#4:NO_AP/0@0(a0,e0/0)'<SSID>\r\n#5:OK/0@5180(a2,e2/2)'<SSID>'")
+
     def test_host_home_paths(self) -> None:
         inputs = {
             r"repo=C:\Users\Fixture Owner\Projects\opd": r"repo=C:\Users\<user>\Projects\opd",

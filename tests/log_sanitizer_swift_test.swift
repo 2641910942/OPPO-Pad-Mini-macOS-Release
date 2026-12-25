@@ -76,6 +76,18 @@ struct LogSanitizerSwiftTest {
             "#1:STA/5180@80(ch36)'<SSID>'",
             "inline wifi_diag scan SSID"
         )
+        // Mixed wifi_diag history, including failed joins and an SSID resembling a log field.
+        let history = "hist=[#1:NO_AP/3@0(a0,e0/0)'Lab Home' #2:EAPOL_TO/1@5180(a2,e1/0)'Guest' "
+            + "#3:OK/0@5180(a2,e2/2)'Cafe token=1']\nnext=42"
+        let redacted = "hist=[#1:NO_AP/3@0(a0,e0/0)'<SSID>' #2:EAPOL_TO/1@5180(a2,e1/0)'<SSID>' "
+            + "#3:OK/0@5180(a2,e2/2)'<SSID>']\nnext=42"
+        checkEqual(OPDLogSanitizer.sanitize(history), redacted, "Wi-Fi join failure history")
+        checkEqual(OPDLogSanitizer.sanitize(redacted), redacted, "already sanitized Wi-Fi history")
+        checkEqual(
+            OPDLogSanitizer.sanitize("#4:NO_AP/0@0(a0,e0/0)'partial\r\n#5:OK/0@5180(a2,e2/2)'Guest'"),
+            "#4:NO_AP/0@0(a0,e0/0)'<SSID>\r\n#5:OK/0@5180(a2,e2/2)'<SSID>'",
+            "Wi-Fi join failure history clipped before next line"
+        )
         checkEqual(
             OPDLogSanitizer.sanitize("JOIN: 'OfficeNet' Link UP (OfficeNet, 5180 MHz)"),
             "JOIN: '<SSID>' Link UP (<SSID>, 5180 MHz)",
