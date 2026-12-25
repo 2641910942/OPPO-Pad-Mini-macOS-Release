@@ -1684,10 +1684,14 @@ static void testWifiDiagAndVrmAgg() {
         assert(oc.status == 0u && oc.pdevId == 1u);
         assert(!parseWmiOffchanDataTxComp(ev, 8u).valid);
 
-        assert(awdlSelectDataTxOffchan(0u, true));   // auto + MCC -> OFFCHAN 0x7009
-        assert(!awdlSelectDataTxOffchan(0u, false)); // auto + same-ch -> TCL RAW
-        assert(awdlSelectDataTxOffchan(1u, false));  // force OFFCHAN
-        assert(!awdlSelectDataTxOffchan(2u, true));  // force TCL
+        assert(awdlSelectDataTxOffchan(0u, true));         // auto + MCC -> OFFCHAN 0x7009
+        assert(!awdlSelectDataTxOffchan(0u, false));       // auto + same-ch unicast -> TCL RAW
+        assert(!awdlSelectDataTxOffchan(0u, false, false)); // explicit unicast same-ch -> TCL RAW
+        assert(awdlSelectDataTxOffchan(0u, false, true));  // auto + same-ch multicast -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(0u, true, true));   // auto + MCC multicast -> OFFCHAN 0x7009
+        assert(awdlSelectDataTxOffchan(1u, false));        // force OFFCHAN
+        assert(!awdlSelectDataTxOffchan(2u, true));        // force TCL
+        assert(!awdlSelectDataTxOffchan(2u, false, true)); // force TCL even for multicast
     }
 }
 

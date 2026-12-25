@@ -1320,13 +1320,15 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // AWDL data TX path selector:
-//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC, TCL Bank 1 RAW on same-channel.
+//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC or AWDL multicast/broadcast
+//                       (WCN7750 vdev 1 TCL Bank 1 RAW drops same-channel multicast without an AST peer),
+//                       keeping same-channel unicast on TCL Bank 1 RAW.
 //   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009).
 //   txMode == 2: force TCL Bank 1 RAW.
-inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan) {
+inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMulticast = false) {
     if (txMode == 1u) return true;
     if (txMode == 2u) return false;
-    return crossChan;
+    return crossChan || isMulticast;
 }
 
 } // namespace opd2515_wmi

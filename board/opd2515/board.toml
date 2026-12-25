@@ -184,6 +184,18 @@ text_fixups = [
   #    path at +0xd7428 over encrypted Rapport RPIdentity for wireless Continuity Camera.
   "rapportd,cf2ec,740500b5,2b000014",
   "rapportd,db3bc,c0110054,1f2003d5",
+  # rapportd AirDrop _appSvcPrePair._tcp bidirectional discovery fixups (26C5035r fat slice 0):
+  # 1. +0xf77cc (0x1000f37cc): `b.ne +0xb8` (c1050054 -> b.ne +0xc 61000054) in RPPairingClient
+  #    activeBrowserEndpoints update so SameAccountDevice (type==2) peers without BLE Type 16
+  #    fall through to the `identity == nil` PairingMode|AirDropUsable (0x8080000000) path
+  #    (accepted by sharingd isAirDropable) instead of being dropped.
+  # 2. +0x1290b4 (0x1001250b4): `mov x0, x26` (e0031aaa -> mov x0, xzr e0031faa) in
+  #    RPPairingDistributedActor Server PairVerifySign so _appSvcPrePair._tcp does not sign M2
+  #    with iCloud-synced RPIdentity-Self (which unpatched Mac/iPhone verify as SameAccountDevice
+  #    type==2 and drop at `cmp w0, #0xf; b.ne skip`), exposing Pad in Everyone mode without
+  #    touching CLinkD (port 49633).
+  "rapportd,f77cc,c1050054,61000054",
+  "rapportd,1290b4,e0031aaa,e0031faa",
 ]
 # Stage 3: ~10.32 GiB RAM, 8-core SMP, GopFramebuffer (CPU scanout), AppleKeyStoreState, SoftwareAES,
 # owner-verified RO UFS root windows (wr=0), 2 GiB volatile sparse Data RAM disk, apfs_boot_util shim,

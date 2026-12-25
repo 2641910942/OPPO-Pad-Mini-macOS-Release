@@ -7015,7 +7015,8 @@ extern "C" int opd2515_wifi_awdl_tx_eth(const uint8_t *eth, size_t len) {
     int rc = 0;
     const bool crossChan = (gWifi.staState >= OPD_STA_AUTH && gWifi.connFreqMhz != 0u &&
                             gWifi.connFreqMhz != gWifi.awdlFreqMhz);
-    const bool useOffchan = awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan);
+    const bool isMulticast = (eth[0] & 1u) != 0u;
+    const bool useOffchan = awdlSelectDataTxOffchan(gWifi.awdlDataTxMode, crossChan, isMulticast);
     if (useOffchan) {
         wifiEnsureLocks();
         IOLockLock(gWifi.lock);

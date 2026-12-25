@@ -569,6 +569,17 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             parsed[("rapportd", 0xDB3BC)],
             (bytes.fromhex("c0110054"), bytes.fromhex("1f2003d5")),
         )
+        # rapportd AirDrop _appSvcPrePair._tcp bidirectional discovery fixups
+        self.assertIn(("rapportd", 0xF77CC), parsed)
+        self.assertEqual(
+            parsed[("rapportd", 0xF77CC)],
+            (bytes.fromhex("c1050054"), bytes.fromhex("61000054")),
+        )
+        self.assertIn(("rapportd", 0x1290B4), parsed)
+        self.assertEqual(
+            parsed[("rapportd", 0x1290B4)],
+            (bytes.fromhex("e0031aaa"), bytes.fromhex("e0031faa")),
+        )
         # UniXNU 26C5035r profile includes zero-conflict USB-C networking / iOS host kexts when checked out
         prof_toml = UNIXNU_DIR / "profiles" / "os" / "macos-27.3-26C5035r" / "profile.toml"
         if prof_toml.is_file():
