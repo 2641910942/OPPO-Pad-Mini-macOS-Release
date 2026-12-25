@@ -389,14 +389,41 @@ _GPU_IOKIT_CLASSES = (
     "IOMemoryMap", "IOGeneralMemoryDescriptor", "IOSurface", "IOSurfaceClient",
 )
 _GPU_MEMORY_IDENTITY = ("build_id", "boot_time_seconds", "reported_metal_plugin")
+_GPU_BUILD_ID_PATTERN = r"[0-9a-f]{7,40}(?:-(?:clean|dirty|[0-9a-f]{7,40}))*"
+_GPU_PLUGINS = {"NativeAdrenoMetal", "NMAdrenoMetal"}
+_GPU_SYSCTL_METRICS = {
+    "hw.memsize": "physical_memory_bytes",
+    "kern.memorystatus_level": "memorystatus_level",
+    "kern.memorystatus_vm_pressure_level": "memorystatus_vm_pressure_level",
+}
+_GPU_VM_PAGES = {
+    "Pages wired down": "wired_bytes",
+    "Pages free": "free_page_bytes",
+    "Pages occupied by compressor": "compressor_page_bytes",
+}
+_GPU_MEMORY_METRICS = {
+    "vm_page_size_bytes", *_GPU_SYSCTL_METRICS.values(), *_GPU_VM_PAGES.values(),
+    *_GPU_IOKIT_ALLOCATIONS.values(), *(f"class_{key}" for key in _GPU_IOKIT_CLASSES),
+}
+_GPU_MEMORY_SOURCES = ("sysctl", "vm_stat", "iokit", "metal_plugin")
+
+
+def _gpu_count(value: object) -> bool:
+    # JSON booleans are not counts, even though bool subclasses int.
+    return type(value) is int and 0 <= value < 2**64
 
 
 def _plist_entries(text: str) -> list[dict]:
     """Accept ioreg's XML plist archive; never retain arbitrary registry data."""
     try:
         value = plistlib.loads(text.encode("utf-8"))
-    except (ValueError, TypeError, OverflowError, plistlib.InvalidFileException, ExpatError):
+    except (ValueError, TypeError, OverflowError, AttributeError, LookupError, RecursionError,
+            plistlib.InvalidFileException, ExpatError):
         return []
+    # Apple's ordinary archive_scan returns a root dict; the -r branch
+    # archive_search returns an array of matched root dictionaries.
+    if isinstance(value, dict):
+        return [value]
     return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
 
 
@@ -416,21 +443,19 @@ def _capture_gpu_memory(base_cmd: list[str] | None) -> dict:
         sources[name] = {"rc": rc, "status": "unavailable"}
         return rc, out
 
-    rc, out = query("sysctl", "sysctl kern.opd2515.build_info hw.memsize kern.boottime "
-                    "kern.memorystatus_level kern.memorystatus_vm_pressure_level")
-    # sysctl can return successful individual keys even when another is absent.
-    if rc in (0, 1):
+    keys = ("kern.opd2515.build_info", "kern.boottime", *_GPU_SYSCTL_METRICS)
+    rc, out = query("sysctl", "sysctl " + " ".join(keys))
+    # Apple sysctl sums per-key failures. Keep independent successes, but
+    # reject total failure, signals, timeouts (124) and SSH errors (255).
+    if 0 <= rc < len(keys):
         build = re.search(r"(?m)^kern\.opd2515\.build_info: .*?\bbuild_id="
-                          r"([0-9a-f]{7,40}(?:-(?:clean|dirty|[0-9a-f]{7,40}))*)"
-                          r"(?=\s|$)", out)
-        if build:
+                          rf"({_GPU_BUILD_ID_PATTERN})(?=\s|$)", out)
+        if build and len(build.group(1)) <= 128:
             identity["build_id"] = build.group(1)
         boot = re.search(r"(?m)^kern\.boottime: \{\s*sec\s*=\s*(\d+)\s*,", out)
         if boot:
             identity["boot_time_seconds"] = int(boot.group(1))
-        for key, label in (("hw.memsize", "physical_memory_bytes"),
-                           ("kern.memorystatus_level", "memorystatus_level"),
-                           ("kern.memorystatus_vm_pressure_level", "memorystatus_vm_pressure_level")):
+        for key, label in _GPU_SYSCTL_METRICS.items():
             match = re.search(rf"(?m)^{re.escape(key)}:[ \t]*(\d+)[ \t]*$", out)
             if match:
                 metrics[label] = int(match.group(1))
@@ -443,9 +468,7 @@ def _capture_gpu_memory(base_cmd: list[str] | None) -> dict:
         if page_size and int(page_size.group(1)) > 0:
             size = int(page_size.group(1))
             metrics["vm_page_size_bytes"] = size
-            for label, output_key in (("Pages wired down", "wired_bytes"),
-                                      ("Pages free", "free_page_bytes"),
-                                      ("Pages occupied by compressor", "compressor_page_bytes")):
+            for label, output_key in _GPU_VM_PAGES.items():
                 match = re.search(rf"(?m)^{re.escape(label)}:[ \t]*(\d+)\.[ \t]*$", out)
                 if match:
                     metrics[output_key] = int(match.group(1)) * size
@@ -459,13 +482,13 @@ def _capture_gpu_memory(base_cmd: list[str] | None) -> dict:
             diag = diags[0]
             for key, label in _GPU_IOKIT_ALLOCATIONS.items():
                 value = diag.get(key)
-                if type(value) is int and value >= 0:
+                if _gpu_count(value):
                     metrics[label] = value
             classes = diag.get("Classes")
             if isinstance(classes, dict):
                 for key in _GPU_IOKIT_CLASSES:
                     value = classes.get(key)
-                    if type(value) is int and value >= 0:
+                    if _gpu_count(value):
                         metrics[f"class_{key}"] = value
             if any(key.startswith(("iokit_", "class_")) for key in metrics):
                 sources["iokit"]["status"] = "ok"
@@ -476,7 +499,7 @@ def _capture_gpu_memory(base_cmd: list[str] | None) -> dict:
                    if isinstance(entry.get("MetalPluginName"), str)}
         # Per-process routing may answer a different name to other callers.
         # Record the observed label, never infer the backend from boot args.
-        if len(plugins) == 1 and plugins <= {"NativeAdrenoMetal", "NMAdrenoMetal"}:
+        if len(plugins) == 1 and plugins <= _GPU_PLUGINS:
             identity["reported_metal_plugin"] = plugins.pop()
             sources["metal_plugin"]["status"] = "ok"
 
@@ -493,10 +516,66 @@ def _compare_gpu_memory(before: dict, after: dict) -> dict:
     first, last = before["metrics"], after["metrics"]
     # Pressure state and memory capacity describe the two samples, not
     # additive memory changes. Leave them in the individual snapshots.
-    excluded = {"physical_memory_bytes", "vm_page_size_bytes", "memorystatus_level",
-                "memorystatus_vm_pressure_level"}
+    excluded = {"vm_page_size_bytes", *_GPU_SYSCTL_METRICS.values()}
     delta = {key: last[key] - first[key] for key in sorted((first.keys() & last.keys()) - excluded)}
     return {"status": "matched_sample_identity", "delta": delta}
+
+
+def _filter_gpu_memory_snapshot(value: object) -> dict | None:
+    """Keep only known counters and fixed-format source and identity fields."""
+    if not isinstance(value, dict) or not isinstance(value.get("metrics"), dict):
+        return None
+
+    identity: dict[str, object] = {}
+    raw_identity = value.get("identity")
+    if isinstance(raw_identity, dict):
+        build_id = raw_identity.get("build_id")
+        if isinstance(build_id, str) and len(build_id) <= 128 and re.fullmatch(_GPU_BUILD_ID_PATTERN, build_id):
+            identity["build_id"] = build_id
+        boot = raw_identity.get("boot_time_seconds")
+        if _gpu_count(boot):
+            identity["boot_time_seconds"] = boot
+        plugin = raw_identity.get("reported_metal_plugin")
+        if isinstance(plugin, str) and plugin in _GPU_PLUGINS:
+            identity["reported_metal_plugin"] = plugin
+
+    metrics = {key: count for key, count in value["metrics"].items()
+               if key in _GPU_MEMORY_METRICS and _gpu_count(count)}
+    sources: dict[str, dict] = {}
+    raw_sources = value.get("sources")
+    if isinstance(raw_sources, dict):
+        for name in _GPU_MEMORY_SOURCES:
+            source = raw_sources.get(name)
+            if not isinstance(source, dict):
+                continue
+            status, rc = source.get("status"), source.get("rc")
+            if (isinstance(status, str) and status in {"ok", "partial", "unavailable"}
+                    and type(rc) is int and -255 <= rc <= 255):
+                sources[name] = {"rc": rc, "status": status}
+    return {"identity": identity, "metrics": metrics, "sources": sources}
+
+
+def sanitize_gpu_memory_json(text: str, *, repro: bool = False) -> str:
+    """Rebuild shareable evidence from the same field names used by capture."""
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        return ""
+    if repro:
+        if not isinstance(value, dict):
+            return ""
+        before = _filter_gpu_memory_snapshot(value.get("before"))
+        after = _filter_gpu_memory_snapshot(value.get("after"))
+        if before is None or after is None:
+            return ""
+        # Do not trust a supplied delta or comparison status: recompute using
+        # the filtered values and the same identity checks as local capture.
+        clean = {"before": before, "after": after, "comparison": _compare_gpu_memory(before, after)}
+    else:
+        clean = _filter_gpu_memory_snapshot(value)
+        if clean is None:
+            return ""
+    return json.dumps(clean, indent=2) + "\n"
 
 
 def _write_gpu_memory(stage: Path, base_cmd: list[str] | None) -> None:

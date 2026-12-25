@@ -103,7 +103,7 @@ class CollectLogsTests(unittest.TestCase):
     def test_gpu_memory_snapshot_retains_only_allowlisted_numeric_evidence(self) -> None:
         # Synthetic values from the format documented by XNU's
         # IOKitDiagnostics::serialize and OSMetaClass::serializeClassDictionary.
-        fixture = plistlib.dumps([{
+        fixture = plistlib.dumps({
             "IOKitDiagnostics": {
                 "Pageable allocation": 8047435968,
                 "IOMalloc allocation": 266611910,
@@ -111,7 +111,7 @@ class CollectLogsTests(unittest.TestCase):
                             "IOBufferMemoryDescriptor": 9683, "PrivateClass": 42},
             },
             "private_property": "/Users/fixture-owner/secret",
-        }]).decode()
+        }).decode()
         plugin = plistlib.dumps([{"MetalPluginName": "NativeAdrenoMetal",
                                  "private": "fixture-owner"}]).decode()
         system = ("kern.opd2515.build_info: release=v0.5.2 git=974cccd7 build_id=974cccd7-clean\n"
@@ -125,6 +125,7 @@ class CollectLogsTests(unittest.TestCase):
         ]) as run:
             snapshot = collect_logs._capture_gpu_memory(None)
         self.assertEqual(snapshot["identity"]["build_id"], "974cccd7-clean")
+        self.assertEqual(snapshot["sources"]["sysctl"]["status"], "ok")
         self.assertEqual(snapshot["identity"]["reported_metal_plugin"], "NativeAdrenoMetal")
         self.assertEqual(snapshot["metrics"]["wired_bytes"], 2223918 * 4096)
         self.assertEqual(snapshot["metrics"]["iokit_pageable_allocation_bytes"], 8047435968)
@@ -151,6 +152,38 @@ class CollectLogsTests(unittest.TestCase):
         self.assertNotIn("fixture-owner", json.dumps(snapshot))
         self.assertEqual(snapshot["sources"]["iokit"]["status"], "unavailable")
         self.assertTrue(all(call.args[1] == base for call in run.call_args_list))
+
+    def test_sysctl_partial_results_exclude_failed_transports(self) -> None:
+        # Two unsupported pressure keys, three independently successful reads.
+        output = ("kern.opd2515.build_info: build_id=974cccd7-clean\n"
+                  "hw.memsize: 11073089536\n"
+                  "kern.boottime: { sec = 1760000000, usec = 0 }\n")
+        for rc in (2, 5, 124, 127, 255, -9):
+            replies = [(rc, output, ""), (1, "", ""), (1, "", ""), (1, "", "")]
+            with self.subTest(rc=rc), patch.object(collect_logs, "_run_remote_or_local", side_effect=replies):
+                sample = collect_logs._capture_gpu_memory(["ssh", "fixture"])
+                if rc == 2:
+                    self.assertEqual(sample["identity"], {"build_id": "974cccd7-clean",
+                                                          "boot_time_seconds": 1760000000})
+                    self.assertEqual(sample["metrics"], {"physical_memory_bytes": 11073089536})
+                    self.assertEqual(sample["sources"]["sysctl"]["status"], "partial")
+                else:
+                    self.assertEqual(sample["identity"], {})
+                    self.assertEqual(sample["metrics"], {})
+                    self.assertEqual(sample["sources"]["sysctl"]["status"], "unavailable")
+
+    def test_ioreg_archive_shapes_and_malformed_plists(self) -> None:
+        # Apple ioreg uses archive_scan (dict) by default and archive_search (array) with -r.
+        root = {"IOKitDiagnostics": {"Classes": {"AGXBoView": 5}}}
+        for shape in (root, [root]):
+            self.assertEqual(collect_logs._plist_entries(plistlib.dumps(shape).decode()), [root])
+        for malformed in (
+            '<?xml version="1.0"?><plist><dict><key>private</key><date>bad-date</date></dict></plist>',
+            '<?xml version="1.0"?><plist><key>orphan</key></plist>',
+            '<?xml version="1.0" encoding="x-unknown"?><plist><dict/></plist>',
+        ):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(collect_logs._plist_entries(malformed), [])
 
     def test_gpu_memory_delta_requires_matching_identity_and_intersecting_metrics(self) -> None:
         identity = {"build_id": "974cccd7-clean", "boot_time_seconds": 1760000000,
@@ -182,9 +215,9 @@ class CollectLogsTests(unittest.TestCase):
                 return 0, "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages wired down: 3.\n", ""
             if command == "ioreg -a -l -d 1 -p IOService":
                 count += 1
-                return 0, plistlib.dumps([{"IOKitDiagnostics": {
+                return 0, plistlib.dumps({"IOKitDiagnostics": {
                     "Classes": {"AGXDeviceUserClient": 1, "AGXBoView": count},
-                }, "private": "/Users/fixture-owner"}]).decode(), ""
+                }, "private": "/Users/fixture-owner"}).decode(), ""
             if command == "ioreg -a -l -r -c IOAccelerator -d 1":
                 return 0, plistlib.dumps([{"MetalPluginName": "NativeAdrenoMetal"}]).decode(), ""
             return 0, "", ""
@@ -210,6 +243,7 @@ class CollectLogsTests(unittest.TestCase):
                     self.assertEqual(payload["comparison"]["delta"]["class_AGXBoView"], 1)
                 else:
                     self.assertEqual(payload["metrics"]["wired_bytes"], 3 * 4096)
+                    self.assertIn("class_AGXBoView", payload["metrics"])
 
     def test_link_local_ssh_cmd_uses_ipv6_and_skips_known_hosts(self) -> None:
         cmd = collect_logs._build_ssh_base_cmd("macos@fe80::1234%en18")

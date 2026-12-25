@@ -119,6 +119,15 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_GPU_MEMORY_FILES = ("gpu-memory-repro.json", "gpu-memory.json")
+
+
+def _safe_gpu_memory_text(filename: str, text: str) -> str:
+    if not text:
+        return ""
+    return collect_logs.sanitize_gpu_memory_json(text, repro=filename == "gpu-memory-repro.json")
+
+
 def load_bundle_zip(zip_path: Path) -> tuple[dict[str, str], list[str], dict[str, Any]]:
     """Read text files and member list from a sanitized diagnostic .zip archive."""
     files: dict[str, str] = {}
@@ -138,7 +147,7 @@ def load_bundle_zip(zip_path: Path) -> tuple[dict[str, str], list[str], dict[str
             # Bound per-file read to 2 MiB in memory.
             raw = zf.read(info)[: 2 * 1024 * 1024]
             text = raw.decode("utf-8", errors="replace")
-            files[rel] = text
+            files[rel] = _safe_gpu_memory_text(rel, text) if rel in _GPU_MEMORY_FILES else text
             if rel == "manifest.json":
                 try:
                     parsed = json.loads(text)
@@ -700,9 +709,15 @@ def render_issue_markdown(
     if files.get("klog-delta.log", "").strip():
         evidence_sections.append(("复现窗口 `[T0, T1]` 内核增量日志 (`klog-delta.log`)", files["klog-delta.log"], 5000, True))
 
-    gpu_memory = _get_file(files, "gpu-memory-repro.json", "gpu-memory.json")
-    if gpu_memory:
-        evidence_sections.append(("GPU 内存采样（IOKit 全局计数与 VM 状态；非泄漏结论）", gpu_memory, 4500, False))
+    # Like the Gist helper, this entry point can receive a mapping directly.
+    for name in _GPU_MEMORY_FILES:
+        gpu_memory = _safe_gpu_memory_text(name, files.get(name, ""))
+        if gpu_memory:
+            evidence_sections.append(("GPU 内存采样（IOKit 全局计数与 VM 状态；非泄漏结论）", gpu_memory, 4500, False))
+            break
+    else:
+        if any(name in files for name in _GPU_MEMORY_FILES):
+            evidence_sections.append(("GPU 内存采样", "GPU 内存 JSON 无法识别，已省略。", 4500, False))
 
     reports_txt = _get_file(files, "reports-summary.txt", "ips-summary.txt")
     if reports_txt and "(no .ips crash reports found)" not in reports_txt:
@@ -906,8 +921,7 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
         "hang-summary.txt",
         "build-env.txt",
         "build-log-tail.txt",
-        "gpu-memory-repro.json",
-        "gpu-memory.json",
+        *_GPU_MEMORY_FILES,
         "gpu-metal-log-repro.txt",
         "gpu-metal-log.txt",
         "unified-log-repro.txt",
@@ -920,6 +934,8 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
         paths: list[str] = []
         for fname in wanted:
             content = files.get(fname, "").strip()
+            if fname in _GPU_MEMORY_FILES:
+                content = _safe_gpu_memory_text(fname, content)
             if not content:
                 continue
             clean = collect_logs.sanitize_text(content)[:512 * 1024]
