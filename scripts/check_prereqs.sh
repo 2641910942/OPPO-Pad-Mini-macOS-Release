@@ -152,6 +152,7 @@ fi
 echo ""
 echo "[2/3] 实机连接状态探测（只读，不阻塞）"
 DETECTED_MODE="none"
+DATA_STATE="unchecked"
 
 # 2A. Check Fastboot
 if command -v fastboot >/dev/null 2>&1; then
@@ -256,7 +257,6 @@ PY
                         fail "unixnu 容量为 ${P16_GIB} GiB，不足以容纳默认 306 GiB 种子（需 >= 327.01 GiB）"
                         info "若你使用的是 256 GB 机型或自定义分区，当前 unixnu 最大可容纳约 ${MAX_FIT_GIB} GiB Data 种子："
                         info "  体检: bash scripts/check_prereqs.sh --data-gib ${MAX_FIT_GIB}  (或 --seed data-${MAX_FIT_GIB}g.dbr.zst)"
-                        info "  启动: bash scripts/boot_macos.sh --seed data-<N>g.dbr.zst [--init-data]"
                         info "  详见: docs/FIRST_TIME_INSTALL.md（256 GB 机型说明）"
                     else
                         fail "unixnu 容量仅 ${P16_GIB} GiB（${DATA_GIB} GiB 种子要求 >= ${MIN_GIB} GiB / 建议 $((DATA_GIB + 22)) GiB；详见 docs/FIRST_TIME_INSTALL.md）"
@@ -268,20 +268,22 @@ PY
                 else
                     fail "unixnu 前端未检测到 SHNGROOT 镜像（当前魔数: '${ROOT_MAGIC:-empty}'）！请先按 docs/FIRST_TIME_INSTALL.md 第 4 步用 scripts/build_shngroot.py 构建并写入 16.4 GiB macOS 根镜像"
                 fi
-                # Offset 20 GiB = 5,242,880 * 4096 B blocks
-                DATA_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=4096 skip=5242880 count=1 2>/dev/null | head -c 8 | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
-                if [[ "$DATA_MAGIC" == "SHNGDATA" ]]; then
-                    if [[ "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
-                        ok "unixnu 中段持久化 Data 卷 (SHNGDATA) 已初始化，日常请运行 bash scripts/boot_macos.sh --seed <你的${DATA_GIB}G种子>"
-                    else
-                        ok "unixnu 中段 306 GiB 持久化 Data 卷 (SHNGDATA) 已初始化，日常可直接运行 bash scripts/boot_macos.sh"
-                    fi
+                # Read one block at 20 GiB. Keep dd as the only remote command so
+                # pipefail sees its exit status. Never put raw bytes in a shell variable.
+                if ! DATA_STATE=$(run_with_timeout 6 adb shell -T \
+                    "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 skip=5242880 count=1 2>/dev/null'" \
+                    2>/dev/null | python3 -c '
+import sys
+block = sys.stdin.buffer.read(4097)
+if len(block) != 4096:
+    sys.exit(1)
+print("present" if block.startswith(b"SHNGDATA") else "unknown")
+'); then
+                    fail "无法完整读取 unixnu 中段 SHNGDATA 头块。请停止操作，检查 ADB、Root 权限和存储状态，切勿初始化。"
+                elif [[ "$DATA_STATE" == "present" ]]; then
+                    ok "unixnu 中段检测到 SHNGDATA 标记（未验证 Data 卷完整性），请勿重新初始化"
                 else
-                    if [[ "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
-                        warn "unixnu 中段 SHNGDATA 尚未初始化（首次全新装机正常现象）：首次进入 GBL Fastboot 时请运行一次 bash scripts/boot_macos.sh --seed <你的${DATA_GIB}G种子> --init-data"
-                    else
-                        warn "unixnu 中段 SHNGDATA 尚未初始化（首次全新装机正常现象）：首次进入 GBL Fastboot 时请运行一次 bash scripts/boot_macos.sh --init-data"
-                    fi
+                    warn "unixnu 中段未识别到 SHNGDATA 标记，不能据此判定 Data 卷为空。若曾安装或不确定，请停止操作并核实备份。"
                 fi
             else
                 fail "未检测到 /dev/block/by-name/unixnu 分区！单靠 184 MiB boot.img 无法启动 macOS，请先按 docs/FIRST_TIME_INSTALL.md 完成分区与 16.4 GiB SHNGROOT 写入"
@@ -325,6 +327,12 @@ echo "------------------------------------------------------------------------"
 if [[ "$FAIL_CNT" -gt 0 ]]; then
     echo "  结论：存在未满足的硬性前置条件（FAIL），请先解决上述 [FAIL] 项后再执行引导！"
     exit 1
+elif [[ "$DATA_STATE" == "unknown" ]]; then
+    echo "  结论：Data 卷状态待确认。仅确认全新装机且无需保留旧数据时，才可按 docs/FIRST_TIME_INSTALL.md 第 6.2 节继续。"
+    exit 0
+elif [[ "$DATA_STATE" == "present" && "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
+    echo "  结论：日常引导请沿用原 Data 种子。若镜像未内置该种子，请用 bash scripts/boot_macos.sh --seed <原种子路径>。"
+    exit 0
 elif [[ "$DETECTED_MODE" == "fastboot" ]]; then
     if [[ -n "$SEED_FILE" ]]; then
         echo "  结论：前置条件已满足！可直接运行：bash scripts/boot_macos.sh --seed \"$SEED_FILE\""

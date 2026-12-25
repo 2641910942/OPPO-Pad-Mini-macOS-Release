@@ -351,7 +351,9 @@ bash scripts/check_prereqs.sh --data-gib 128
 预期看到：
 - `[PASS]` 机型 `OPD2515`、Bootloader 已解锁、GBL `BOOTENTRIES` 就绪；
 - `[PASS]` `unixnu` 容量达标、前端 `SHNGROOT` 魔数命中；
-- `[WARN]` `unixnu` 中段 `SHNGDATA` 尚未初始化（全新机器的正常提示）。
+- `[WARN]` 全新机器可能没有 `SHNGDATA` 标记。缺少标记不能证明 Data 卷为空。
+
+若读取头块失败（`[FAIL]`），请先检查 ADB、Root 权限和存储状态。若已检测到 `SHNGDATA`、曾安装过 macOS 或不确定是否有旧数据，请停止并核实备份，**不要执行第 6.2 节的初始化命令**。
 
 ### 6.2 首次进入 GBL Fastboot 并初始化持久化 `SHNGDATA`（仅需执行一次！）
 
