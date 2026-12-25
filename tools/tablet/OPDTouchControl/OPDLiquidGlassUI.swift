@@ -12,6 +12,59 @@ let kCCBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 // Matches macOS 27 ControlCenter.app dark crystal-clear Liquid Glass.
 let kCCGlassTint = Color.black.opacity(0.24)
 
+/// Resolves the built-in OPD2515 tablet OLED `CGDirectDisplayID` via `CGGetOnlineDisplayList`
+/// (including when an external DP/HDMI monitor is Main Display or Mirror Master).
+func opdResolveBuiltinDisplayID() -> CGDirectDisplayID {
+    var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 16)
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success, count > 0 else {
+        return CGMainDisplayID()
+    }
+    let mainID = CGMainDisplayID()
+    var descs: [OPDDisplayDescriptor] = []
+    descs.reserveCapacity(Int(count))
+    for i in 0..<Int(count) {
+        let d = ids[i]
+        let rot = opdNormalizeRotationDeg(Int(CGDisplayRotation(d).rounded()))
+        var curW = Int(CGDisplayPixelsWide(d))
+        var curH = Int(CGDisplayPixelsHigh(d))
+        if let mode = CGDisplayCopyDisplayMode(d) {
+            if mode.pixelWidth > 0 && mode.pixelHeight > 0 {
+                curW = mode.pixelWidth
+                curH = mode.pixelHeight
+            }
+        }
+        let swapped = (rot == 90 || rot == 270)
+        descs.append(OPDDisplayDescriptor(
+            id: d,
+            isBuiltin: CGDisplayIsBuiltin(d) != 0,
+            isMain: d == mainID,
+            isInMirrorSet: CGDisplayIsInMirrorSet(d) != 0,
+            rotationDeg: rot,
+            nativeWidth: swapped ? curH : curW,
+            nativeHeight: swapped ? curW : curH,
+            frame: .zero,
+            visibleFrame: .zero
+        ))
+    }
+    if let picked = opdSelectBuiltinDisplay(descs) {
+        return CGDirectDisplayID(picked.id)
+    }
+    return mainID
+}
+
+/// Returns the `NSScreen` corresponding to the built-in OPD2515 tablet display.
+@MainActor
+func opdBuiltinNSScreen(displayID: UInt32 = 0) -> NSScreen? {
+    let targetID = displayID != 0 ? displayID : UInt32(opdResolveBuiltinDisplayID())
+    if let match = NSScreen.screens.first(where: {
+        ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == targetID
+    }) {
+        return match
+    }
+    return NSScreen.screens.first ?? NSScreen.main
+}
+
 // -----------------------------------------------------------------------------
 // Observable ViewModel backed by OPDTouchBridge (IOKit HID + macOS Trackpad Sync)
 // -----------------------------------------------------------------------------
@@ -53,6 +106,8 @@ final class TouchControlStore: ObservableObject {
     @Published var fourFingerSingleTapToggle: Bool = false
 
     @Published var displayRotationDeg: Int32 = 0
+    @Published var hasExternalDisplay: Bool = false
+    @Published var externalDisplayRotationDeg: Int32 = 0
     @Published var autoRotateEnable: Bool = true
     @Published var rotationLocked: Bool = false
     @Published var dynamicVolumeKeys: Bool = true
@@ -166,6 +221,8 @@ final class TouchControlStore: ObservableObject {
         smartZoom = bridge.smartZoom
         fourFingerSingleTapToggle = bridge.fourFingerSingleTapToggle
         displayRotationDeg = bridge.displayRotationDeg
+        hasExternalDisplay = bridge.hasExternalDisplay
+        externalDisplayRotationDeg = bridge.externalDisplayRotationDeg
         autoRotateEnable = bridge.autoRotateEnable
         rotationLocked = bridge.rotationLocked
         dynamicVolumeKeys = bridge.dynamicVolumeKeys
@@ -351,7 +408,7 @@ final class OPDGlassHUDController {
         hideTimer?.invalidate()
         hideTimer = nil
         hosting.rootView = OPDGlassHUDView(content: content)
-        if let scr = NSScreen.main ?? NSScreen.screens.first {
+        if let scr = opdBuiltinNSScreen() {
             let vf = scr.visibleFrame
             panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 38)))
         }
@@ -388,7 +445,7 @@ final class OPDRotationTransitionController {
     private var overlayWindow: NSWindow?
 
     func performTransition(commit: @escaping () -> Void) {
-        guard let scr = NSScreen.main ?? NSScreen.screens.first else { commit(); return }
+        guard let scr = opdBuiltinNSScreen() else { commit(); return }
         let win = NSWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.isOpaque = false
         win.backgroundColor = NSColor.black.withAlphaComponent(0.01)
@@ -414,7 +471,7 @@ final class OPDRotationTransitionController {
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
                 commit()
-                if let newScr = NSScreen.main ?? NSScreen.screens.first {
+                if let newScr = opdBuiltinNSScreen() {
                     win.setFrame(newScr.frame, display: true)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {

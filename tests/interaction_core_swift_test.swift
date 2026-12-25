@@ -44,12 +44,13 @@ struct InteractionCoreSwiftTest {
         testClampOriginAfterResize()
         testDoubleTapDetector()
         testPointMatchesFocusedInput()
+        testMultiDisplayOrientationAndWindowScoping()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (6/6 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test 100% GREEN)")
+        print("PASS: interaction_core_swift_test (7/7 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -195,5 +196,66 @@ struct InteractionCoreSwiftTest {
         check(opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 190, y: 644), focusedFrame: box, tolerance: 16), "within tolerance")
         check(!opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 50, y: 100), focusedFrame: box, tolerance: 16), "outside box")
         check(opdPointMatchesFocusedInput(clickPoint: CGPoint(x: 50, y: 100), focusedFrame: .zero), "empty frame allowed")
+    }
+
+    private static func testMultiDisplayOrientationAndWindowScoping() {
+        let extMain = OPDDisplayDescriptor(
+            id: 2,
+            isBuiltin: false,
+            isMain: true,
+            isInMirrorSet: false,
+            rotationDeg: 0,
+            nativeWidth: 1920,
+            nativeHeight: 1080,
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1055)
+        )
+        let builtinSecondary = OPDDisplayDescriptor(
+            id: 1,
+            isBuiltin: true,
+            isMain: false,
+            isInMirrorSet: false,
+            rotationDeg: 270,
+            nativeWidth: 1680,
+            nativeHeight: 2520,
+            frame: CGRect(x: 1920, y: 0, width: 1260, height: 840),
+            visibleFrame: CGRect(x: 1920, y: 60, width: 1260, height: 756)
+        )
+
+        // 1. Always picks built-in display even when external DP is Main Display
+        let picked = opdSelectBuiltinDisplay([extMain, builtinSecondary])
+        check(picked?.id == 1, "selectBuiltinDisplay picks builtin id=1 over external main id=2")
+
+        // 2. Window adaptation scoping: windows on external monitor MUST NOT be resized when tablet rotates
+        let winOnExt = CGRect(x: 100, y: 100, width: 1400, height: 900)
+        let winOnBuiltin = CGRect(x: 2000, y: 100, width: 900, height: 600)
+        check(!opdShouldAdaptWindowOnBuiltinRotation(windowFrameAppKit: winOnExt, builtinScreenFrame: builtinSecondary.frame),
+              "window on external monitor must not be adapted on tablet rotation")
+        check(opdShouldAdaptWindowOnBuiltinRotation(windowFrameAppKit: winOnBuiltin, builtinScreenFrame: builtinSecondary.frame),
+              "window on built-in display should adapt on tablet rotation")
+
+        // 3. All 4 angles (0/90/180/270): standing 1920x1080 external monitor stays upright (0 deg)
+        for deg in [0, 90, 180, 270] {
+            let extExt = OPDDisplayDescriptor(
+                id: 2, isBuiltin: false, isMain: false, isInMirrorSet: false,
+                rotationDeg: 0, nativeWidth: 1920, nativeHeight: 1080,
+                frame: extMain.frame, visibleFrame: extMain.visibleFrame
+            )
+            check(opdExternalAlignedRotation(tabletRotationDeg: deg, ext: extExt, extPrevDeg: 0) == nil,
+                  "extended upright external stays untouched at tablet \(deg) deg")
+
+            // Mirror propagation (0 -> deg) must restore external to 0 deg for 90/180/270
+            let extMirroredDrifted = OPDDisplayDescriptor(
+                id: 2, isBuiltin: false, isMain: false, isInMirrorSet: true,
+                rotationDeg: deg, nativeWidth: 1920, nativeHeight: 1080,
+                frame: extMain.frame, visibleFrame: extMain.visibleFrame
+            )
+            let restore = opdExternalAlignedRotation(tabletRotationDeg: deg, ext: extMirroredDrifted, extPrevDeg: 0)
+            if deg == 0 {
+                check(restore == nil, "mirror 0 deg needs no restore")
+            } else {
+                check(restore == 0, "mirror propagation at \(deg) deg restores external to 0 deg")
+            }
+        }
     }
 }

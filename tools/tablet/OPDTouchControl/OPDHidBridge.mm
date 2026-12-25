@@ -20,6 +20,7 @@
 #include <vector>
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
+#include "Opd2515OrientProto.h"
 #include "OPDUnlockCore.h"
 #include "OPDIdleDisplayStatus.h"
 #include <notify.h>
@@ -155,8 +156,125 @@ static bool unlockDaemonRpc(const std::string &reqJson, std::string &respJson) {
     return !respJson.empty();
 }
 
+typedef CFUUIDRef (*CGDisplayCreateUUIDFromDisplayIDFn)(CGDirectDisplayID display);
+
+static std::vector<opd2515_orient::OnlineDisplayInfo> collectOnlineDisplays(void) {
+    std::vector<opd2515_orient::OnlineDisplayInfo> out;
+    CGDirectDisplayID ids[16] = {};
+    uint32_t count = 0u;
+    if (CGGetOnlineDisplayList(16u, ids, &count) != kCGErrorSuccess || count == 0u) {
+        return out;
+    }
+    const CGDirectDisplayID mainId = CGMainDisplayID();
+    out.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+        CGDirectDisplayID d = ids[i];
+        opd2515_orient::OnlineDisplayInfo info = {};
+        info.displayId        = static_cast<uint32_t>(d);
+        info.isBuiltin        = CGDisplayIsBuiltin(d) ? true : false;
+        info.isMain           = (d == mainId);
+        info.isInMirrorSet    = CGDisplayIsInMirrorSet(d) ? true : false;
+        info.mirrorsDisplayId = static_cast<uint32_t>(CGDisplayMirrorsDisplay(d));
+        info.rotationDeg      = opd2515_orient::normalizeDisplayRotDeg(static_cast<int32_t>(llround(CGDisplayRotation(d))));
+
+        uint32_t curW = static_cast<uint32_t>(CGDisplayPixelsWide(d));
+        uint32_t curH = static_cast<uint32_t>(CGDisplayPixelsHigh(d));
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
+        if (mode) {
+            const size_t pw = CGDisplayModeGetPixelWidth(mode);
+            const size_t ph = CGDisplayModeGetPixelHeight(mode);
+            if (pw > 0u && ph > 0u) {
+                curW = static_cast<uint32_t>(pw);
+                curH = static_cast<uint32_t>(ph);
+            }
+            CGDisplayModeRelease(mode);
+        }
+        opd2515_orient::unrotateDisplayDims(curW, curH, info.rotationDeg, &info.nativeWidth, &info.nativeHeight);
+        out.push_back(info);
+    }
+    return out;
+}
+
+static CGDirectDisplayID resolveBuiltinDisplayID(void) {
+    const auto list = collectOnlineDisplays();
+    return static_cast<CGDirectDisplayID>(
+        opd2515_orient::selectBuiltinDisplayId(list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID())));
+}
+
+static std::string copyBuiltinDisplayUuid(CGDirectDisplayID builtinId) {
+    static CGDisplayCreateUUIDFromDisplayIDFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/ColorSync.framework/ColorSync", RTLD_LAZY);
+        if (h) fn = (CGDisplayCreateUUIDFromDisplayIDFn)dlsym(h, "CGDisplayCreateUUIDFromDisplayID");
+        if (!fn) fn = (CGDisplayCreateUUIDFromDisplayIDFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateUUIDFromDisplayID");
+    });
+    if (fn && builtinId != kCGNullDirectDisplay) {
+        CFUUIDRef uuid = fn(builtinId);
+        if (uuid) {
+            CFStringRef s = CFUUIDCreateString(kCFAllocatorDefault, uuid);
+            CFRelease(uuid);
+            if (s) {
+                char buf[96] = {};
+                if (CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
+                    CFRelease(s);
+                    return std::string(buf);
+                }
+                CFRelease(s);
+            }
+        }
+    }
+    // Fallback: query non-external NativeLegacyDisplay IOMFBUUID directly from IORegistry
+    CFMutableDictionaryRef match = IOServiceMatching("NativeLegacyDisplay");
+    if (!match) return {};
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) return {};
+    std::string out;
+    io_service_t svc = 0;
+    while ((svc = IOIteratorNext(iter)) != 0) {
+        CFTypeRef extRef = IORegistryEntryCreateCFProperty(svc, CFSTR("external"), kCFAllocatorDefault, 0);
+        BOOL isExt = (extRef && CFGetTypeID(extRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)extRef));
+        if (extRef) CFRelease(extRef);
+        if (!isExt) {
+            CFTypeRef uRef = IORegistryEntryCreateCFProperty(svc, CFSTR("IOMFBUUID"), kCFAllocatorDefault, 0);
+            if (uRef && CFGetTypeID(uRef) == CFStringGetTypeID()) {
+                char buf[96] = {};
+                if (CFStringGetCString((CFStringRef)uRef, buf, sizeof(buf), kCFStringEncodingUTF8) && buf[0] != '\0') {
+                    out = buf;
+                }
+            }
+            if (uRef) CFRelease(uRef);
+            IOObjectRelease(svc);
+            if (!out.empty()) break;
+        } else {
+            IOObjectRelease(svc);
+        }
+    }
+    IOObjectRelease(iter);
+    return out;
+}
+
+static void guardExternalDisplaysAfterRotation(uint32_t tabletTargetDeg,
+                                               const std::vector<opd2515_orient::OnlineDisplayInfo> &beforeList) {
+    const auto afterList = collectOnlineDisplays();
+    for (const auto &ext : afterList) {
+        if (ext.isBuiltin) continue;
+        uint32_t prevDeg = ext.rotationDeg;
+        for (const auto &b : beforeList) {
+            if (b.displayId == ext.displayId) {
+                prevDeg = b.rotationDeg;
+                break;
+            }
+        }
+        const auto plan = opd2515_orient::planExternalDisplayPostRotation(tabletTargetDeg, ext, prevDeg);
+        if (plan.shouldApply) {
+            (void)callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(ext.displayId), plan.targetDeg);
+        }
+    }
+}
+
 static int32_t readCurrentDisplayRotationDeg(void) {
-    double r = CGDisplayRotation(CGMainDisplayID());
+    double r = CGDisplayRotation(resolveBuiltinDisplayID());
     return (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(r));
 }
 
@@ -215,6 +333,8 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint32_t _imuOrientSeq;
     int32_t  _displayRotDeg;
     uint32_t _displayScaleMilli;
+    BOOL     _hasExternalDisplay;
+    int32_t  _externalDisplayRotDeg;
     dispatch_queue_t _displaySyncQueue;
     dispatch_queue_t _hidIoQueue;
     BOOL     _rotationAnimation;
@@ -331,7 +451,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
     [self checkKernelOrientPropertyAnimated:NO];
-    _displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    _displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+    [self refreshExternalDisplaySummary];
     [self syncDisplayStateToUnlockDaemon];
     [self notifyStateChanged];
 
@@ -401,6 +522,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (BOOL)smartZoom                 { return _cfg.enableSmartZoom; }
 - (BOOL)fourFingerSingleTapToggle { return _cfg.fourFingerSingleTapToggle; }
 - (int32_t)displayRotationDeg     { return _displayRotDeg; }
+- (uint32_t)builtinDisplayID      { return static_cast<uint32_t>(resolveBuiltinDisplayID()); }
+- (BOOL)hasExternalDisplay        { return _hasExternalDisplay; }
+- (int32_t)externalDisplayRotationDeg { return _externalDisplayRotDeg; }
 - (BOOL)autoRotateEnable          { return _cfg.autoRotateEnable; }
 - (BOOL)rotationLocked            { return _cfg.rotationLocked; }
 - (BOOL)dynamicVolumeKeys         { return _cfg.dynamicVolumeKeys; }
@@ -497,7 +621,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
-    double savedScale = currentEffectiveScale(CGMainDisplayID());
+    const auto beforeDisplays = collectOnlineDisplays();
+    const CGDirectDisplayID builtinBefore = static_cast<CGDirectDisplayID>(
+        opd2515_orient::selectBuiltinDisplayId(beforeDisplays.data(), beforeDisplays.size(),
+                                               static_cast<uint32_t>(CGMainDisplayID())));
+    double savedScale = currentEffectiveScale(builtinBefore);
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
     }
@@ -510,15 +638,19 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             s->_rotationInFlight = NO;
             return;
         }
-        CGDirectDisplayID d = CGMainDisplayID();
+        CGDirectDisplayID d = resolveBuiltinDisplayID();
         CGError err = callSLSSetDisplayRotation(d, (uint32_t)norm);
         if (err == kCGErrorSuccess) {
-            if (savedScale > 0.5) {
+            if (savedScale > 0.5 &&
+                opd2515_orient::shouldPreserveBuiltinHiDpiScale(static_cast<uint32_t>(d),
+                                                                static_cast<uint32_t>(builtinBefore))) {
                 preserveHiDPIScale(d, savedScale);
             }
+            guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
             s->_displayScaleMilli = readCurrentEffectiveScaleMilli(d);
             s->_cfg.displayRotation = (uint8_t)((s->_displayRotDeg / 90) & 3);
+            [s refreshExternalDisplaySummary];
             [s pushConfigToKernelWithMode:0];
             [s writeSharedRotationState];
             [s syncDisplayStateToUnlockDaemon];
@@ -583,6 +715,38 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self notifyStateChanged];
 }
 
+- (void)refreshExternalDisplaySummary {
+    const auto list = collectOnlineDisplays();
+    BOOL hasExt = NO;
+    int32_t extRot = 0;
+    for (const auto &d : list) {
+        if (!d.isBuiltin) {
+            hasExt = YES;
+            extRot = static_cast<int32_t>(d.rotationDeg);
+            break;
+        }
+    }
+    _hasExternalDisplay = hasExt;
+    _externalDisplayRotDeg = extRot;
+}
+
+- (void)resetExternalDisplaysToUpright {
+    if (!isSessionOnConsole()) return;
+    const auto list = collectOnlineDisplays();
+    BOOL changed = NO;
+    for (const auto &d : list) {
+        if (!d.isBuiltin && d.rotationDeg != 0u) {
+            if (callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(d.displayId), 0u) == kCGErrorSuccess) {
+                changed = YES;
+            }
+        }
+    }
+    [self refreshExternalDisplaySummary];
+    if (changed) {
+        [self notifyStateChanged];
+    }
+}
+
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
     (void)note;
     _rotationInFlight = NO;
@@ -602,7 +766,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         // Reconcile locked/fixed desktop orientation first, then live IMU without a blur curtain
         [s reconcileDisplayStateFromUnlockDaemon];
         [s checkKernelOrientPropertyAnimated:NO];
-        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+        s->_displayScaleMilli = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+        [s refreshExternalDisplaySummary];
         [s syncDisplayStateToUnlockDaemon];
     });
 }
@@ -610,8 +775,20 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)onScreenParametersChanged:(NSNotification *)note {
     (void)note;
     if (!isSessionOnConsole()) return;
-    int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    const auto curDisplays = collectOnlineDisplays();
+    const CGDirectDisplayID builtinId = static_cast<CGDirectDisplayID>(
+        opd2515_orient::selectBuiltinDisplayId(curDisplays.data(), curDisplays.size(),
+                                               static_cast<uint32_t>(CGMainDisplayID())));
+    int32_t nowDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
+    // Heal mirrored landscape external displays that inherited a non-zero tablet rotation on hot-plug
+    if (!_rotationInFlight) {
+        guardExternalDisplaysAfterRotation(static_cast<uint32_t>(nowDeg), curDisplays);
+    }
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(builtinId);
+    const BOOL prevHasExt = _hasExternalDisplay;
+    const int32_t prevExtRot = _externalDisplayRotDeg;
+    [self refreshExternalDisplaySummary];
+    BOOL extChanged = (prevHasExt != _hasExternalDisplay) || (prevExtRot != _externalDisplayRotDeg);
     BOOL changed = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
     if (nowDeg != _displayRotDeg) {
         _displayRotDeg = nowDeg;
@@ -619,6 +796,8 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
         [self postOrientationDidChange];
+        [self notifyStateChanged];
+    } else if (extChanged) {
         [self notifyStateChanged];
     }
     if (nowScale != 0u) _displayScaleMilli = nowScale;
@@ -629,10 +808,12 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)syncDisplayStateToUnlockDaemon {
     if (!isSessionOnConsole() || !_displaySyncQueue) return;
-    int32_t liveDeg = readCurrentDisplayRotationDeg();
+    CGDirectDisplayID builtinId = resolveBuiltinDisplayID();
+    int32_t liveDeg = (int32_t)opd2515_kbd::normalizeRotationDeg((int)llround(CGDisplayRotation(builtinId)));
     uint32_t rotDeg = opd_unlock::normalizeDisplayRotationDeg((int)liveDeg);
-    uint32_t scaleMilli = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    uint32_t scaleMilli = readCurrentEffectiveScaleMilli(builtinId);
     if (scaleMilli == 0u) scaleMilli = _displayScaleMilli;
+    std::string builtinUuid = copyBuiltinDisplayUuid(builtinId);
     BOOL autoRot = _cfg.autoRotateEnable;
     BOOL locked  = _cfg.rotationLocked;
     BOOL dynVol  = _cfg.dynamicVolumeKeys;
@@ -642,7 +823,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
                           ",\"scaleMilli\":" + std::to_string(scaleMilli) +
                           ",\"autoRotateEnable\":" + (autoRot ? "true" : "false") +
                           ",\"rotationLocked\":" + (locked ? "true" : "false") +
-                          ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false") + "}";
+                          ",\"dynamicVolumeKeys\":" + (dynVol ? "true" : "false");
+        if (!builtinUuid.empty()) {
+            req += ",\"builtinDisplayUuid\":\"" + opd_unlock::json_detail::escape(builtinUuid) + "\"";
+        }
+        req += "}";
         std::string resp;
         (void)unlockDaemonRpc(req, resp);
     });
@@ -662,7 +847,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     saved.rotationLocked    = _cfg.rotationLocked ? true : false;
     saved.dynamicVolumeKeys = _cfg.dynamicVolumeKeys ? true : false;
 
-    CGDirectDisplayID d = CGMainDisplayID();
+    CGDirectDisplayID d = resolveBuiltinDisplayID();
     int32_t curDeg = readCurrentDisplayRotationDeg();
     if (opd_unlock::shouldReconcileDesktopOnResume(saved, curDeg)) {
         [self setDisplayRotationDeg:(int32_t)saved.rotationDeg fromUser:NO animated:NO];
@@ -732,7 +917,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
     if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
-        int rotDeg = (int)llround(CGDisplayRotation(CGMainDisplayID()));
+        int rotDeg = (int)llround(CGDisplayRotation(resolveBuiltinDisplayID()));
         uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);
         int32_t lx = 0, ly = 0, maxX = opd2515_touch::kPanelMaxX, maxY = opd2515_touch::kPanelMaxY;
         opd2515_touch::physToLogicalPx(firstX, firstY, rot, lx, ly);
@@ -1457,7 +1642,11 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if (!isSessionOnConsole()) return;
     [self checkKernelOrientProperty];
     int32_t nowDeg = readCurrentDisplayRotationDeg();
-    uint32_t nowScale = readCurrentEffectiveScaleMilli(CGMainDisplayID());
+    uint32_t nowScale = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
+    const BOOL prevHasExt = _hasExternalDisplay;
+    const int32_t prevExtRot = _externalDisplayRotDeg;
+    [self refreshExternalDisplaySummary];
+    BOOL extChanged = (prevHasExt != _hasExternalDisplay) || (prevExtRot != _externalDisplayRotDeg);
     BOOL dispChanged = (nowDeg != _displayRotDeg) || (nowScale != 0u && nowScale != _displayScaleMilli);
     if (nowDeg != _displayRotDeg) {
         _displayRotDeg = nowDeg;
@@ -1465,6 +1654,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         [self pushConfigToKernelWithMode:0];
         [self writeSharedRotationState];
         [self postOrientationDidChange];
+        [self notifyStateChanged];
+    } else if (extChanged) {
         [self notifyStateChanged];
     }
     if (nowScale != 0u) _displayScaleMilli = nowScale;

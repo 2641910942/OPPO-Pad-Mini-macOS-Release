@@ -975,7 +975,7 @@ private struct OPDDisplayStepView: View {
     }
 
     private func detectCurrentScaleFactor() -> Double {
-        guard let cur = CGDisplayCopyDisplayMode(CGMainDisplayID()) else { return 2.5 }
+        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.5 }
         let shortEdge = Double(min(cur.width, cur.height))
         guard shortEdge > 0 else { return 2.5 }
         let eff = 1680.0 / shortEdge
@@ -985,7 +985,7 @@ private struct OPDDisplayStepView: View {
     }
 
     private func applyHiDpiScale(_ factor: Double) {
-        let d = CGMainDisplayID()
+        let d = opdResolveBuiltinDisplayID()
         guard let cur = CGDisplayCopyDisplayMode(d) else { return }
         let landscape = cur.width > cur.height
         let (tw, th): (Int, Int)

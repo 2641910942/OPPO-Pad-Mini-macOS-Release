@@ -1894,7 +1894,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     var currentPanelFrame: NSRect { panel.frame }
 
     private func computeTargetFrame() -> NSRect {
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
 
@@ -1934,7 +1934,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func relayoutPanel(animated: Bool) {
         let target = computeTargetFrame()
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
         if let sf = scr?.frame {
             keyView.isPortrait = (sf.height >= sf.width)
         }
@@ -1964,9 +1964,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         if !force && (now - lastRectSyncTime) < (1.0 / 30.0) { return }
         lastRectSyncTime = now
 
-        let scr = NSScreen.main ?? NSScreen.screens.first
+        let builtinId = CGDirectDisplayID(bridge?.builtinDisplayID ?? 0)
+        let resolvedId = (builtinId != kCGNullDirectDisplay) ? builtinId : opdResolveBuiltinDisplayID()
+        let scr = opdBuiltinNSScreen(displayID: resolvedId)
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
-        let rot = Int32(CGDisplayRotation(CGMainDisplayID()).rounded())
+        let rot = Int32(CGDisplayRotation(resolvedId).rounded())
         if isVisible && presentationMode == .split {
             // Dual direct-touch hit zones (left 40.5% & right 40.5% wings); center 19% gap passes straight through!
             let wingW = round(targetFrame.width * 0.405)

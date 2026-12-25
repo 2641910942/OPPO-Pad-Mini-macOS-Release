@@ -103,10 +103,10 @@ final class OPDRotationWindowAdapter {
     /// Fast, non-blocking snapshot called right before SLSSetDisplayRotation runs.
     func capturePreRotationSnapshot() {
         guard isEnabled, Self.isSessionInteractive() else { return }
-        let deg = Self.currentMainRotationDeg()
-        guard let scr = Self.primaryScreen() else { return }
+        let deg = Self.currentBuiltinRotationDeg()
+        guard let scr = Self.builtinScreen() else { return }
         let vf = scr.visibleFrame
-        let maxY = scr.frame.maxY
+        let maxY = Self.quartzPrimaryMaxY()
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         var wins: [WindowSnapshot] = []
         if frontPid > 0 {
@@ -126,8 +126,8 @@ final class OPDRotationWindowAdapter {
     }
 
     private func refreshBaseline() {
-        lastSettledDeg = Self.currentMainRotationDeg()
-        lastSettledVisible = Self.primaryScreen()?.visibleFrame ?? .zero
+        lastSettledDeg = Self.currentBuiltinRotationDeg()
+        lastSettledVisible = Self.builtinScreen()?.visibleFrame ?? .zero
     }
 
     private func handleScreenParametersChanged() {
@@ -147,15 +147,16 @@ final class OPDRotationWindowAdapter {
 
     private func onScreenParametersSettled() {
         debounceWork = nil
-        guard let scr = Self.primaryScreen() else {
+        guard let scr = Self.builtinScreen() else {
             pendingOldDeg = nil
             pendingOldVisible = nil
             preSnapshot = nil
             return
         }
-        let newDeg = Self.currentMainRotationDeg()
+        let newDeg = Self.currentBuiltinRotationDeg()
         let newVisible = scr.visibleFrame
-        let primaryMaxY = scr.frame.maxY
+        let builtinFrame = scr.frame
+        let primaryMaxY = Self.quartzPrimaryMaxY()
 
         let oldDeg = pendingOldDeg ?? lastSettledDeg
         let oldVisible = pendingOldVisible ?? lastSettledVisible
@@ -189,6 +190,7 @@ final class OPDRotationWindowAdapter {
             newDeg: newDeg,
             oldVisible: effOldVisible,
             newVisible: newVisible,
+            builtinFrame: builtinFrame,
             primaryMaxY: primaryMaxY,
             snapshot: validSnap
         )
@@ -199,6 +201,7 @@ final class OPDRotationWindowAdapter {
         newDeg: Int,
         oldVisible: CGRect,
         newVisible: CGRect,
+        builtinFrame: CGRect,
         primaryMaxY: CGFloat,
         snapshot: PreRotationSnapshot?
     ) {
@@ -227,6 +230,10 @@ final class OPDRotationWindowAdapter {
             } else {
                 baseFrame = win.frame
             }
+            guard opdShouldAdaptWindowOnBuiltinRotation(
+                windowFrameAppKit: baseFrame,
+                builtinScreenFrame: builtinFrame
+            ) else { return }
             guard let target = opdComputeAdaptedWindowFrame(
                 current: baseFrame,
                 oldVisible: oldVisible,
@@ -258,6 +265,7 @@ final class OPDRotationWindowAdapter {
                 newDeg: newDeg,
                 oldVisible: oldVisible,
                 newVisible: newVisible,
+                builtinFrame: builtinFrame,
                 primaryMaxY: primaryMaxY,
                 snapWindows: snapWindows
             )
@@ -271,6 +279,7 @@ final class OPDRotationWindowAdapter {
         newDeg: Int,
         oldVisible: CGRect,
         newVisible: CGRect,
+        builtinFrame: CGRect,
         primaryMaxY: CGFloat,
         snapWindows: [WindowSnapshot]
     ) {
@@ -288,6 +297,11 @@ final class OPDRotationWindowAdapter {
         } else {
             baseFrame = liveAppKit
         }
+
+        guard opdShouldAdaptWindowOnBuiltinRotation(
+            windowFrameAppKit: baseFrame,
+            builtinScreenFrame: builtinFrame
+        ) else { return }
 
         guard let targetAppKit = opdComputeAdaptedWindowFrame(
             current: baseFrame,
@@ -419,12 +433,16 @@ final class OPDRotationWindowAdapter {
         return out
     }
 
-    private static func primaryScreen() -> NSScreen? {
-        NSScreen.screens.first ?? NSScreen.main
+    private static func quartzPrimaryMaxY() -> CGFloat {
+        (NSScreen.screens.first ?? NSScreen.main)?.frame.maxY ?? 0
     }
 
-    private static func currentMainRotationDeg() -> Int {
-        opdNormalizeRotationDeg(Int(CGDisplayRotation(CGMainDisplayID()).rounded()))
+    private static func builtinScreen() -> NSScreen? {
+        opdBuiltinNSScreen()
+    }
+
+    private static func currentBuiltinRotationDeg() -> Int {
+        opdNormalizeRotationDeg(Int(CGDisplayRotation(opdResolveBuiltinDisplayID()).rounded()))
     }
 
     private static func isSessionInteractive() -> Bool {

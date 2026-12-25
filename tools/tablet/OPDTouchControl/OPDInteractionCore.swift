@@ -247,3 +247,94 @@ public func opdPointMatchesFocusedInput(
     }
     return focusedFrame.insetBy(dx: -tolerance, dy: -tolerance).contains(clickPoint)
 }
+
+// MARK: - Multi-Display Built-in Selection & External Orientation Alignment
+
+public struct OPDDisplayDescriptor: Equatable, Sendable {
+    public let id: UInt32
+    public let isBuiltin: Bool
+    public let isMain: Bool
+    public let isInMirrorSet: Bool
+    public let rotationDeg: Int
+    public let nativeWidth: Int
+    public let nativeHeight: Int
+    public let frame: CGRect
+    public let visibleFrame: CGRect
+
+    public init(
+        id: UInt32,
+        isBuiltin: Bool,
+        isMain: Bool,
+        isInMirrorSet: Bool,
+        rotationDeg: Int,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        frame: CGRect,
+        visibleFrame: CGRect
+    ) {
+        self.id = id
+        self.isBuiltin = isBuiltin
+        self.isMain = isMain
+        self.isInMirrorSet = isInMirrorSet
+        self.rotationDeg = rotationDeg
+        self.nativeWidth = nativeWidth
+        self.nativeHeight = nativeHeight
+        self.frame = frame
+        self.visibleFrame = visibleFrame
+    }
+}
+
+/// Selects the built-in OPD2515 tablet display even when an external USB-C DP/HDMI monitor
+/// becomes the macOS Main Display (`Origin=(0,0)`) or Mirror Master.
+public func opdSelectBuiltinDisplay(_ displays: [OPDDisplayDescriptor]) -> OPDDisplayDescriptor? {
+    if let builtin = displays.first(where: { $0.isBuiltin }) {
+        return builtin
+    }
+    if let geom = displays.first(where: {
+        ($0.nativeWidth == 1680 && $0.nativeHeight == 2520) ||
+        ($0.nativeWidth == 2520 && $0.nativeHeight == 1680)
+    }) {
+        return geom
+    }
+    if let main = displays.first(where: { $0.isMain }) {
+        return main
+    }
+    return displays.first
+}
+
+/// Returns `true` only if `windowFrameAppKit` lives primarily on the built-in tablet screen.
+/// Prevents `OPDRotationWindowAdapter` from resizing/clamping windows open on an external monitor
+/// when the tablet rotates.
+public func opdShouldAdaptWindowOnBuiltinRotation(
+    windowFrameAppKit: CGRect,
+    builtinScreenFrame: CGRect
+) -> Bool {
+    guard !windowFrameAppKit.isEmpty, !builtinScreenFrame.isEmpty else { return false }
+    let center = CGPoint(x: windowFrameAppKit.midX, y: windowFrameAppKit.midY)
+    if builtinScreenFrame.contains(center) { return true }
+    let inter = windowFrameAppKit.intersection(builtinScreenFrame)
+    guard !inter.isNull, !inter.isEmpty else { return false }
+    let winArea = windowFrameAppKit.width * windowFrameAppKit.height
+    let interArea = inter.width * inter.height
+    return winArea > 0 && (interArea / winArea) >= 0.5
+}
+
+/// Computes whether an external display needs its WindowServer rotation restored after a
+/// built-in tablet rotation (or mirror-mode hot-plug). Returns `nil` when no change is needed.
+public func opdExternalAlignedRotation(
+    tabletRotationDeg: Int,
+    ext: OPDDisplayDescriptor,
+    extPrevDeg: Int
+) -> Int? {
+    guard !ext.isBuiltin else { return nil }
+    let cur = opdNormalizeRotationDeg(ext.rotationDeg)
+    let prev = opdNormalizeRotationDeg(extPrevDeg)
+    let tab = opdNormalizeRotationDeg(tabletRotationDeg)
+    if cur != prev {
+        return prev
+    }
+    if ext.isInMirrorSet && ext.nativeWidth > ext.nativeHeight && cur != 0 && cur == tab {
+        return 0
+    }
+    return nil
+}
