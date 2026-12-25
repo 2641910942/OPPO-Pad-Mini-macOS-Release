@@ -78,10 +78,15 @@ class ReportIssueTests(unittest.TestCase):
                     return 0, "", ""
                 # Isolate the real shell payload from host utilities, files and SSH.
                 stubs = (
-                    'sysctl(){ [ "$2" = kern.opd2515.smmu_err ] && [ -n "$LEGACY" ] && echo "$LEGACY"; }; '
-                    'date(){ echo 1; }; head(){ :; }; ls(){ :; }; shasum(){ :; }; sort(){ :; }; '
+                    'sysctl(){ case "$2" in kern.opd2515.wifi_diag) echo st=6 ;; '
+                    'kern.opd2515.smmu_err) [ -n "$LEGACY" ] && echo "$LEGACY" ;; '
+                    '*) echo partial; return 1 ;; esac; }; '
+                    'date(){ echo 1; }; head(){ while read -r line; do echo "$line"; done; }; shasum(){ :; }; '
+                    'ls(){ echo Retired; echo helper.txt; echo Old.ips; return "${LIST_RC:-0}"; }; '
+                    'sort(){ while read -r line; do echo "$line"; done; }; '
                 )
                 script = script.replace("/usr/local/bin", "$HOME/empty")
+                script = script.replace(" /Library/Logs/", ' "$HOME"/system/Library/Logs/')
                 p = subprocess.run(["/bin/sh", "-c", stubs + script], env=env, text=True,
                                    capture_output=True, timeout=timeout)
                 return p.returncode, p.stdout, p.stderr
@@ -108,9 +113,18 @@ class ReportIssueTests(unittest.TestCase):
                     with self.subTest(legacy=legacy, status=status, payload=payload):
                         self.assertEqual(collect_logs._capture_repro_state(["fixture"])["smmu_err"], want)
                 env["SNAPSHOT"] = "@@WIFI_BEGIN@@\nprivate\n@@WIFI_END@@"
-                self.assertNotIn("private", collect_logs._capture_repro_state(None)["wifi_diag"])
+                state = collect_logs._capture_repro_state(None)
+                self.assertEqual(state["wifi_diag"], "st=6")
+                self.assertIsNone(state["usb_status"])
                 env["SNAPSHOT"] = '{"health":{"smmuErrCount":1}}'
+                (home / "Library/Logs/DiagnosticReports").mkdir(parents=True)
+                env["STATUS"] = "2"
+                self.assertEqual(collect_logs._capture_repro_state(None)["reports"], {"Old.ips"})
+                env["LIST_RC"] = "1"
+                self.assertIsNone(collect_logs._capture_repro_state(None)["reports"])
+                env["LIST_RC"] = "0"
                 tool.unlink()
+                self.assertEqual(collect_logs._capture_repro_state(None)["reports"], {"Old.ips"})
                 collect_logs.collect_local(home)
                 self.assertIn("not installed", (home / "local-diag.txt").read_text(encoding="utf-8"))
                 self.assertIsNone(collect_logs._capture_repro_state(None)["smmu_err"])
@@ -124,6 +138,61 @@ class ReportIssueTests(unittest.TestCase):
         for rc in (124, 255):
             with self.subTest(rc=rc), patch.object(collect_logs, "run_cmd", return_value=(rc, "@@REPORTS_END@@\n@@HEALTH_BEGIN@@\n@@SMMU=1\n", "")):
                 self.assertIsNone(collect_logs._capture_repro_state(["fixture"])["smmu_err"])
+
+    def test_repro_deltas_require_two_successful_reads_per_source(self) -> None:
+        old = "Historical.ips\n"
+        log = "before\n"
+
+        def marker(i, names):
+            return (f"@@ISO=2026-01-02 03:04:0{i}\n@@EPOCH={100+i}\n@@KLOG_HEAD={7+4*i}\n"
+                    "@@WIFI_BEGIN@@\nst=6\n@@WIFI_END@@\n@@USB_BEGIN@@\nusb\n@@USB_END@@\n"
+                    f"@@REPORTS_BEGIN@@\n{names}@@REPORTS_END@@\n@@HEALTH_BEGIN@@\n@@SMMU=0\n")
+
+        for case in ("timeout", "disconnect", "partial", "list", "log0", "log1", "empty", "valid"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                stage = Path(td)
+                start = marker(0, "" if case == "empty" else old)
+                end = marker(1, old + ("New.spin\n" if case in ("valid", "log0", "log1") else ""))
+                reads = [(0, start, ""), (0, log, ""), (0, end, ""), (0, log + "new\n", "")]
+                if case == "timeout":
+                    reads[:2] = [(124, "", "timeout"), (255, "", "unreachable")]
+                elif case == "disconnect":
+                    reads[2:] = [(255, "", "unreachable"), (124, "partial", "timeout")]
+                elif case == "partial":
+                    reads[0] = (124, marker(0, ""), "timeout")
+                elif case == "list":
+                    reads[0] = (0, start.replace("@@REPORTS_END@@", ""), "")
+                elif case == "log0":
+                    reads[1] = (255, "", "unreachable")
+                elif case == "log1":
+                    reads[3] = (124, "partial", "timeout")
+                elif case == "empty":
+                    reads[0] = (0, start.replace("HEAD=7", "HEAD=0"), "")
+                    reads[1] = (0, "", "")
+                    reads[3] = (0, "new\n", "")
+                with patch.object(collect_logs, "run_cmd", side_effect=reads + [(0, "", "")] * 2), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    meta = collect_logs._collect_repro_window(stage, ["fixture"], str, 0.001, "")
+                diff = (stage / "repro-diff.txt").read_text()
+                codes = {f["code"] for f in report_issue.run_local_triage({}, {"meta": meta})}
+                if case in ("timeout", "disconnect", "partial", "list"):
+                    self.assertNotIn("repro_new_reports_count", meta)
+                    self.assertNotIn("repro_new_crashes", codes)
+                    self.assertNotIn("Historical.ips", diff)
+                    self.assertIn("New DiagnosticReports: unavailable", diff)
+                else:
+                    self.assertEqual(meta["repro_new_reports_count"], "1")
+                    self.assertIn("repro_new_crashes", codes)
+                delta = stage / "klog-delta.log"
+                if case in ("timeout", "disconnect", "log0", "log1"):
+                    self.assertFalse(delta.exists())
+                    self.assertNotIn("repro_klog_delta_bytes", meta)
+                else:
+                    self.assertEqual(delta.read_text(), "new\n")
+                if case in ("timeout", "disconnect", "partial"):
+                    self.assertNotIn("repro_duration_sec", meta)
+                    self.assertNotIn("wifi_diag changed", diff)
+                self.assertEqual("repro_incomplete" in codes, case not in ("valid", "empty"))
 
     def test_serial_and_repro_keep_peak_without_inferring_panic(self) -> None:
         with tempfile.TemporaryDirectory() as td:

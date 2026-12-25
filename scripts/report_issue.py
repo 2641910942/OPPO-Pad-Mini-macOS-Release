@@ -378,7 +378,15 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
             }
         )
 
-    # 8. Repro window new crashes
+    # 8. A missing report list or log is not a zero delta.
+    if meta.get("repro_incomplete"):
+        findings.append({
+            "code": "repro_incomplete",
+            "severity": "warning",
+            "suppress_new_issue": False,
+            "summary": "复现窗口采样不完整，部分增量不可用。",
+            "remediation": "请查看 repro-diff.txt 和诊断摘要中的缺失项。",
+        })
     repro_cnt = int(str(meta.get("repro_new_reports_count") or "0") or "0")
     if repro_cnt > 0:
         findings.append(
@@ -387,7 +395,7 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
                 "severity": "warning",
                 "suppress_new_issue": False,
                 "summary": f"复现录制窗口 `[T0, T1]` 内新产生 {repro_cnt} 份崩溃/卡死报告：`{meta.get('repro_new_reports', '')}`。",
-                "remediation": "高价值现场！已优先提取新增崩溃栈与 `[T0, T1]` 增量日志。",
+                "remediation": "请按新增文件名核对对应报告和可用日志。",
             }
         )
 

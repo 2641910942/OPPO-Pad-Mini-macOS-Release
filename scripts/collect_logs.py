@@ -386,24 +386,32 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
     script = (
         "echo '@@ISO='$(date '+%Y-%m-%d %H:%M:%S'); "
         "echo '@@EPOCH='$(date +%s); "
-        "echo '@@KLOG_HEAD='$(sysctl -n kern.opd2515.klog_head 2>/dev/null || echo ''); "
-        "echo '@@WIFI_BEGIN@@'; sysctl -n kern.opd2515.wifi_diag 2>/dev/null | head -n 20; echo '@@WIFI_END@@'; "
-        "echo '@@USB_BEGIN@@'; sysctl -n kern.opd2515.usb_status 2>/dev/null | head -n 20; echo '@@USB_END@@'; "
+        'if v=$(sysctl -n kern.opd2515.klog_head 2>/dev/null); then echo "@@KLOG_HEAD=$v"; fi; '
+        # sysctl can fail with partial output. Check its status before truncating.
+        'if v=$(sysctl -n kern.opd2515.wifi_diag 2>/dev/null); then '
+        'echo "@@WIFI_BEGIN@@"; printf "%s\\n" "$v" | head -n 20 && echo "@@WIFI_END@@"; fi; '
+        'if v=$(sysctl -n kern.opd2515.usb_status 2>/dev/null); then '
+        'echo "@@USB_BEGIN@@"; printf "%s\\n" "$v" | head -n 20 && echo "@@USB_END@@"; fi; '
         "echo '@@REPORTS_BEGIN@@'; "
-        "ls -1 /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired "
-        "~/Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports/Retired 2>/dev/null | sort -u; "
-        "echo '@@REPORTS_END@@'; "
+        # Missing optional roots are normal. A failed listing must not look empty.
+        '(found=0; for d in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired '
+        '"$HOME/Library/Logs/DiagnosticReports" "$HOME/Library/Logs/DiagnosticReports/Retired"; do '
+        '[ -d "$d" ] || continue; found=1; ls -1p "$d" 2>/dev/null || exit 1; '
+        "done; [ $found = 1 ]) && echo '@@REPORTS_END@@'; "
         # Mainline exposes the ledger through telemetry. Honor a scalar OID where present.
         "echo '@@HEALTH_BEGIN@@'; "
         'if n=$(sysctl -n kern.opd2515.smmu_err 2>/dev/null) && [ -n "$n" ]; then '
         'echo "@@SMMU=$n"; '
-        f'else {_HW_PATH} opd-hw-check --json 2>/dev/null; fi'
+        # A missing/failed optional helper must not invalidate the report list.
+        f'elif hw=$({_HW_PATH} opd-hw-check --json 2>/dev/null); then printf "%s\\n" "$hw"; fi'
     )
     rc, out, _ = _run_remote_or_local(script, base_cmd, timeout=10.0)
-    _, klog_text, _ = _run_remote_or_local("sysctl -n kern.opd2515.klog 2>/dev/null", base_cmd, timeout=10.0)
+    klog_rc, klog_text, _ = _run_remote_or_local("sysctl -n kern.opd2515.klog 2>/dev/null", base_cmd, timeout=10.0)
 
     # Keep even malformed helper output out of the other diagnostic sections.
-    out, _, snapshot = out.partition("\n@@HEALTH_BEGIN@@\n")
+    out, boundary, snapshot = out.partition("\n@@HEALTH_BEGIN@@\n")
+    if rc != 0 or not boundary:
+        out = snapshot = ""  # SSH and timeout failures can still return partial stdout.
 
     def _grab(prefix: str) -> str:
         for ln in out.splitlines():
@@ -411,38 +419,39 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
                 return ln[len(prefix):].strip()
         return ""
 
-    def _section(tag: str) -> str:
+    def _section(tag: str) -> str | None:
         m = re.search(rf"@@{tag}_BEGIN@@\n(.*?)@@{tag}_END@@", out, re.S)
-        return m.group(1).strip() if m else ""
+        return m.group(1).strip() if m else None
 
     # Keep only the uint32 sample. Never save the full JSON or turn errors into zero.
     smmu = None
-    if rc == 0:
-        scalar = re.fullmatch(r"@@SMMU=([0-9]{1,10})", snapshot.strip())
-        if scalar:
-            smmu = int(scalar[1])
-        elif snapshot:
-            try:
-                data = json.loads(snapshot)
-                health = data.get("health") if isinstance(data, dict) else None
-                if isinstance(health, dict):
-                    smmu = health.get("smmuErrCount")
-            except (ValueError, RecursionError):
-                pass
-    reports = {
-        ln.strip()
-        for ln in _section("REPORTS").splitlines()
-        if ln.strip() and not ln.endswith(":")
+    scalar = re.fullmatch(r"@@SMMU=([0-9]{1,10})", snapshot.strip())
+    if scalar:
+        smmu = int(scalar[1])
+    elif snapshot:
+        try:
+            data = json.loads(snapshot)
+            health = data.get("health") if isinstance(data, dict) else None
+            if isinstance(health, dict):
+                smmu = health.get("smmuErrCount")
+        except (ValueError, RecursionError):
+            pass
+    listing = _section("REPORTS")
+    reports = None if listing is None else {
+        name for name in listing.splitlines()
+        if name.endswith((".ips", ".spin", ".hang", ".diag", ".crash", ".panic"))
     }
+    epoch = _parse_int_or_none(_grab("@@EPOCH="))
     return {
-        "iso": _grab("@@ISO="),
-        "epoch": _parse_int_or_none(_grab("@@EPOCH=")) or int(time.time()),
+        # Expose a timestamp only when both representations came from the target.
+        "iso": (_grab("@@ISO=") or None) if epoch is not None else None,
+        "epoch": epoch if epoch is not None else 0,
         "klog_head": _parse_int_or_none(_grab("@@KLOG_HEAD=")),
         "smmu_err": smmu if type(smmu) is int and 0 <= smmu <= 0xFFFFFFFF else None,
         "wifi_diag": _section("WIFI"),
         "usb_status": _section("USB"),
         "reports": reports,
-        "klog": klog_text,
+        "klog": klog_text if klog_rc == 0 else None,
     }
 
 
@@ -484,23 +493,28 @@ def _collect_repro_window(
     t1 = _capture_repro_state(base_cmd)
     info["repro_t1"] = str(t1["iso"] or "")
     dur = max(0, int(t1["epoch"]) - int(t0["epoch"]))  # type: ignore[arg-type]
-    info["repro_duration_sec"] = str(dur)
+    if info["repro_t0"] and info["repro_t1"]:
+        info["repro_duration_sec"] = str(dur)
 
-    delta_klog = compute_klog_delta(
-        str(t0["klog"]),
-        str(t1["klog"]),
-        t0["klog_head"],  # type: ignore[arg-type]
-        t1["klog_head"],  # type: ignore[arg-type]
-    )
-    (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
-    info["repro_klog_delta_bytes"] = str(len(delta_klog))
+    # Each source needs both endpoints. A successful empty read is still a sample.
+    missing = [f"{label} {field}" for label, state in (("T0", t0), ("T1", t1))
+               for field in ("iso", "reports", "klog") if state[field] is None]
+    if isinstance(t0["klog"], str) and isinstance(t1["klog"], str):
+        delta_klog = compute_klog_delta(
+            t0["klog"], t1["klog"],
+            t0["klog_head"],  # type: ignore[arg-type]
+            t1["klog_head"],  # type: ignore[arg-type]
+        )
+        (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
+        info["repro_klog_delta_bytes"] = str(len(delta_klog.encode("utf-8")))
 
-    t0_reports: set[str] = t0["reports"]  # type: ignore[assignment]
-    t1_reports: set[str] = t1["reports"]  # type: ignore[assignment]
-    new_reports = sorted(t1_reports - t0_reports)
-    info["repro_new_reports_count"] = str(len(new_reports))
-    if new_reports:
-        info["repro_new_reports"] = ", ".join(new_reports[:10])
+    reports_line = "New DiagnosticReports: unavailable"
+    if isinstance(t0["reports"], set) and isinstance(t1["reports"], set):
+        new_reports = sorted(t1["reports"] - t0["reports"])
+        info["repro_new_reports_count"] = str(len(new_reports))
+        if new_reports:
+            info["repro_new_reports"] = sanitizer(", ".join(new_reports[:10]))
+        reports_line = f"New DiagnosticReports ({len(new_reports)}): " + (", ".join(new_reports) or "(none)")
 
     # Extract focused unified & GPU/Metal logs strictly for the [T0, T1] window.
     t0_iso = str(t0["iso"] or "")
@@ -532,14 +546,20 @@ def _collect_repro_window(
         f"=== Repro Capture Window (T0 -> T1) ===",
         f"T0: {t0_iso or 'unknown'} (klog_head={t0['klog_head']}, smmu_err={t0['smmu_err']})",
         f"T1: {t1_iso or 'unknown'} (klog_head={t1['klog_head']}, smmu_err={t1['smmu_err']})",
-        f"Duration: {dur}s",
-        f"klog_delta_bytes: {len(delta_klog)}",
-        f"New DiagnosticReports ({len(new_reports)}): " + (", ".join(new_reports) if new_reports else "(none)"),
+        f"Duration: {dur}s" if t0_iso and t1_iso else "Duration: unavailable",
+        f"klog_delta_bytes: {info.get('repro_klog_delta_bytes', 'unavailable')}",
+        reports_line,
     ]
-    if t0["wifi_diag"] != t1["wifi_diag"]:
-        diff_lines += ["", "--- wifi_diag changed ---", "[T0]", str(t0["wifi_diag"]), "[T1]", str(t1["wifi_diag"])]
-    if t0["usb_status"] != t1["usb_status"]:
-        diff_lines += ["", "--- usb_status changed ---", "[T0]", str(t0["usb_status"]), "[T1]", str(t1["usb_status"])]
+    for field in ("wifi_diag", "usb_status"):
+        if t0[field] == t1[field]:
+            continue
+        if t0[field] is None or t1[field] is None:
+            missing.append(("T0 " if t0[field] is None else "T1 ") + field)
+            diff_lines.append(f"{field}: unavailable")
+        else:
+            diff_lines += ["", f"--- {field} changed ---", "[T0]", str(t0[field]), "[T1]", str(t1[field])]
+    if missing:
+        info["repro_incomplete"] = ", ".join(missing)
     (stage / "repro-diff.txt").write_text(sanitizer("\n".join(diff_lines) + "\n"), encoding="utf-8")
     return info
 
@@ -1450,6 +1470,8 @@ def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[
 
     if meta.get("pins_mismatch"):
         flags.append(f"本地固件与 `.pins` 校验不一致：`{meta['pins_mismatch']}`")
+    if meta.get("repro_incomplete"):
+        flags.append("复现窗口采样不完整，部分增量不可用")
     if meta.get("repro_new_reports_count") and int(meta["repro_new_reports_count"]) > 0:
         flags.append(f"复现窗口 `[T0, T1]` 新增崩溃/卡死报告：`{meta.get('repro_new_reports', meta['repro_new_reports_count'])}`")
 
