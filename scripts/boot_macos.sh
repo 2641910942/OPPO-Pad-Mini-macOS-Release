@@ -123,23 +123,25 @@ if [[ -n "$CUSTOM_SEED" ]]; then
         echo "ERROR: Custom seed file not found: $CUSTOM_SEED" >&2
         exit 1
     fi
-    SEED_GIB=$(python3 - "$CUSTOM_SEED" <<'PY'
-import pathlib, shutil, struct, subprocess, sys
-p = pathlib.Path(sys.argv[1])
-hdr = p.read_bytes()[:4]
-if p.suffix == ".zst" or hdr == b"\x28\xb5\x2f\xfd":
-    if not shutil.which("zstd"):
-        sys.exit("ERROR: zstd required to inspect .dbr.zst")
-    proc = subprocess.run(["zstd", "-d", "-c", "-q", str(p)], capture_output=True)
-    data = proc.stdout[:32]
-else:
-    data = p.read_bytes()[:32]
-if len(data) < 32 or data[:8] != b"DBRDISK1":
-    sys.exit("ERROR: invalid DBRDISK1 seed")
-logical = struct.unpack_from("<Q", data, 16)[0]
-print(logical // (1024**3))
+    if [[ -z "$TMP_DIR" ]]; then
+        TMP_DIR="$(mktemp -d)"
+    fi
+    SEED_GIB=$(python3 - "$CUSTOM_SEED" "$TMP_DIR" "${REPO_DIR}/scripts" <<'PY'
+import pathlib, sys
+sys.path.insert(0, sys.argv[3])
+import patch_bootimg_args as p
+try:
+    plain = p.materialize_seed(pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]))
+    meta = p.inspect_dbr(plain)
+except (OSError, RuntimeError) as exc:
+    sys.exit(f"ERROR: {exc}")
+print(meta["logical_bytes"] // (1024**3))
 PY
     )
+    PATCH_SEED="$CUSTOM_SEED"
+    if [[ -f "$TMP_DIR/seed.dbr" ]]; then
+        PATCH_SEED="$TMP_DIR/seed.dbr"
+    fi
     SEED_LABEL="${SEED_GIB} GiB (custom seed: $(basename "$CUSTOM_SEED"))"
     echo "  Custom Data seed: ${SEED_LABEL}"
 fi
@@ -170,7 +172,7 @@ if [[ "$INIT_DATA" -eq 1 || -n "$CUSTOM_SEED" ]]; then
     BOOT_IMG="${TMP_DIR}/opd2515-macos-27.3-boot-patched.img"
     PATCH_ARGS=()
     if [[ -n "$CUSTOM_SEED" ]]; then
-        PATCH_ARGS+=(--replace-seed "$CUSTOM_SEED")
+        PATCH_ARGS+=(--replace-seed "$PATCH_SEED")
     fi
     if [[ "$INIT_DATA" -eq 1 ]]; then
         PATCH_ARGS+=(--add-arg "data-reset=1")

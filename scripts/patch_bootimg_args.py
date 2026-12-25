@@ -16,6 +16,7 @@ Linux/macOS with an automatic macOS `hdiutil` fallback.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 import platform
@@ -53,30 +54,39 @@ def min_unixnu_bytes(logical_bytes: int) -> int:
     return (20 << 30) + window_bytes + (1 << 30)
 
 
+def _is_zstd_seed(src, path: Path) -> bool:
+    compressed = path.suffix == ".zst" or src.read(4) == b"\x28\xb5\x2f\xfd"
+    src.seek(0)
+    return compressed
+
+
+@contextmanager
+def _decode_seed(src, path: Path):
+    if not shutil.which("zstd"):
+        raise RuntimeError("zstd is required to decompress .dbr.zst seed files")
+    with subprocess.Popen(["zstd", "-d", "-c", "-q"], stdin=src, stdout=subprocess.PIPE) as proc:
+        try:
+            yield proc.stdout
+        except BaseException:
+            proc.kill()  # Stop on invalid input without draining the remaining output.
+            raise
+        if proc.wait() != 0:
+            raise RuntimeError(f"Could not decompress seed {path}")
+
+
 def inspect_dbr(
     path: Path, expected_uuid: str | None = DEFAULT_DATA_VOLUME_UUID, *, allow_zstd: bool = False,
 ) -> dict:
     """Validate a packed seed. Preflight may stream a compressed seed directly."""
     # Don't read ahead on the descriptor passed to zstd after checking the magic.
     with path.open("rb", buffering=0) as src:
-        if not allow_zstd:
-            return _inspect_dbr(src, path, expected_uuid)
-        compressed = path.suffix == ".zst" or src.read(4) == b"\x28\xb5\x2f\xfd"
-        src.seek(0)
-        if not compressed:
-            return _inspect_dbr(src, path, expected_uuid)
-        with subprocess.Popen(["zstd", "-d", "-c", "-q"], stdin=src, stdout=subprocess.PIPE) as proc:
-            try:
-                meta = _inspect_dbr(proc.stdout, path, expected_uuid)
-            except BaseException:
-                proc.kill()  # Stop on invalid input without draining the remaining output.
-                raise
-            if proc.wait() != 0:
-                raise RuntimeError(f"Could not decompress seed {path}")
-            return meta
+        if allow_zstd and _is_zstd_seed(src, path):
+            with _decode_seed(src, path) as stream:
+                return _inspect_dbr(stream, path, expected_uuid)
+        return _inspect_dbr(src, path, expected_uuid)
 
 
-def _inspect_dbr(stream, path: Path, expected_uuid: str | None) -> dict:
+def _inspect_dbr(stream, path: Path, expected_uuid: str | None, *, copy_to=None) -> dict:
     digest = hashlib.sha256()
 
     def read_exact(size: int) -> bytes:
@@ -84,6 +94,11 @@ def _inspect_dbr(stream, path: Path, expected_uuid: str | None) -> dict:
         if len(chunk) != size:
             raise RuntimeError(f"Seed {path} is truncated")
         digest.update(chunk)
+        if copy_to is not None:
+            if chunk == bytes(PAGE):
+                copy_to.seek(PAGE, os.SEEK_CUR)  # Keep zero pages sparse.
+            else:
+                copy_to.write(chunk)
         return chunk
 
     magic, version, page, logical, count = struct.unpack("<8sIIQQ", read_exact(32))
@@ -140,16 +155,26 @@ def _inspect_dbr(stream, path: Path, expected_uuid: str | None) -> dict:
 
 
 def materialize_seed(seed_path: Path, td: Path) -> Path:
-    """Return a plain .dbr path, transparently decompressing .dbr.zst if needed."""
+    """Use plain seeds in place. Stream compressed seeds to a private, bounded copy."""
     if not seed_path.is_file():
         raise RuntimeError(f"Seed file not found: {seed_path}")
-    if seed_path.suffix == ".zst" or seed_path.read_bytes()[:4] == b"\x28\xb5\x2f\xfd":
-        if not shutil.which("zstd"):
-            raise RuntimeError("`zstd` is required to decompress .dbr.zst seed files")
+    with seed_path.open("rb", buffering=0) as src:
+        if not _is_zstd_seed(src, seed_path):
+            if os.fstat(src.fileno()).st_size > MAX_DBR_INPUT:
+                raise RuntimeError(f"Seed {seed_path} exceeds the packed size limit")
+            return seed_path
         out = td / "seed.dbr"
-        subprocess.run(["zstd", "-d", "-f", "-q", str(seed_path), "-o", str(out)], check=True)
+        dest = out.open("xb")
+        try:
+            with dest, _decode_seed(src, seed_path) as stream:
+                # Validate structure as we write. The caller checks the requested
+                # UUID and hashes the completed file before using it.
+                _inspect_dbr(stream, seed_path, None, copy_to=dest)
+                dest.truncate()
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
         return out
-    return seed_path
 
 
 def patch_toml_args(toml_text: str, add_args: list[str], remove_args: list[str]) -> str:

@@ -145,6 +145,67 @@ class DataProbeTests(unittest.TestCase):
                 self.assertEqual("自定义种子校验通过" in result.stdout, status == 0)
                 self.assertNotIn("Traceback", result.stderr)
 
+    def test_boot_preparation_validates_before_reporting_and_decodes_once(self):
+        # Non-bootable local fixture. Only emulate seed copy and readback.
+        tools = self.root / "bin"
+        for name in ("wc", "mktemp", "rm"):
+            (tools / name).symlink_to(shutil.which(name))
+        for name, body in {
+            "zstd": 'echo decode >> calls\nif [ "$5" = -o ]; then cat decoded > "$6"; else cat decoded; fi\nexit "$DECODER_STATUS"',
+            "mcopy": 'if [ "$1" = -o ]; then cat "$4" > copied; else cat copied > "$4"; fi',
+            "fastboot": 'echo unexpected >> calls\nexit 99',
+        }.items():
+            target = tools / name
+            target.write_text("#!/bin/sh\n" + body + "\n")
+            target.chmod(0o755)
+        shutil.copyfile(SCRIPT.with_name("boot_macos.sh"), self.root / "scripts/boot_macos.sh")
+        header = struct.pack("<8s9I", b"ANDROID!", 4, 0, 4096, 0, 0, 0, 0, 4096, 0)
+        image = header.ljust(3 * 4096, b"\0")
+        (self.root / "fixture.img").write_bytes(image)
+        (self.root / "input.dbr.zst").write_bytes(b"stub")
+        tmp = self.root / "scratch"
+        tmp.mkdir()
+        seed = self.seed()
+        for data, status in ((seed, 0), (seed, 1), (seed[:-1], 0), (seed.replace(b"APSB", b"xxxx"), 0)):
+            with self.subTest(size=len(data), status=status, uuid=b"APSB" in data):
+                (self.root / "calls").write_bytes(b"")
+                (self.root / "decoded").write_bytes(data)
+                result = subprocess.run(
+                    [shutil.which("bash"), "scripts/boot_macos.sh", "--decompress-only",
+                     "--image", "fixture.img", "--seed", "input.dbr.zst"], cwd=self.root,
+                    env=dict(PATH=str(tools), TMPDIR=str(tmp), DECODER_STATUS=str(status)),
+                    capture_output=True, text=True, timeout=15,
+                )
+                good = data == seed and status == 0
+                self.assertEqual((self.root / "calls").read_text().splitlines(), ["decode"])
+                self.assertEqual(result.returncode == 0, good, result.stderr)
+                self.assertEqual("Custom Data seed:" in result.stdout, good)
+                self.assertEqual((self.root / "fixture.img").read_bytes(), image)
+                self.assertEqual(list(tmp.iterdir()), [])
+                if good:
+                    self.assertEqual((self.root / "copied").read_bytes(), seed)
+
+    def test_materialize_limits_plain_seed(self):
+        path = self.root / "data.dbr"
+        seed = self.seed()
+        path.write_bytes(seed)
+        with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed) - 1):
+            with self.assertRaises(RuntimeError):
+                seed_tools.materialize_seed(path, self.root)
+
+    @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
+    def test_materialize_limits_compressed_seed_and_cleans_up(self):
+        path = self.root / "data.dbr"
+        seed = self.seed()
+        path.write_bytes(subprocess.check_output(["zstd", "-q", "-c"], input=seed))
+        with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed) - 1):
+            with self.assertRaises(RuntimeError):
+                seed_tools.materialize_seed(path, self.root)
+        self.assertFalse((self.root / "seed.dbr").exists())
+        with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed)):
+            plain = seed_tools.materialize_seed(path, self.root)
+        self.assertEqual(plain.read_bytes(), seed)
+
     def test_read_errors_do_not_suggest_initialization(self):
         for header, status in ((b"", 1), (b"", 124), (PRESENT, 1), (b"", 0),
                                (PRESENT[:8], 0), (PRESENT[:-1], 0), (PRESENT + b"x", 0)):
