@@ -1033,6 +1033,7 @@ public final class OPDUpdaterEngine {
             "Payloads/kernel-next.macho.vroot",
             "Payloads/kernel-next.macho.trustcache",
             "Payloads/kernel-next.macho.gpuaddon",
+            "UniXNU.efi",
             "Drivers/DarwinBoot.efi",
         ]
         var out: [String: String] = [:]
@@ -1217,13 +1218,13 @@ public final class OPDUpdaterEngine {
             ossOnly: ossOnly,
             includeComponents: includeComps
         )
-        let newer = OPDSemVer.compare(manifest.release, st.buildInfo.release) > 0 ||
-            (!manifest.gitSha.isEmpty && !st.buildInfo.git.hasPrefix(manifest.gitSha))
         return OPDCheckResult(
             source: "github_releases",
             releaseTag: fetched.tag,
             signatureVerified: true,
-            updateAvailable: newer,
+            updateAvailable: manifest.hasUpdate(
+                for: st.buildInfo, diff: diff, installedCompanionHashes: state.installedCompanionSha256
+            ),
             canInstall: blockers.isEmpty,
             manifest: manifest,
             blockers: blockers,
