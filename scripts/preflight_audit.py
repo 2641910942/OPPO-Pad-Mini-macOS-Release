@@ -974,6 +974,11 @@ def gate_c_host_unit_test(
     if run_macos and swift_onboard.is_file() and swift_onboard_test.is_file():
         jobs.append(lambda: _run_swift("onboarding_core_swift_test", [swift_onboard, swift_onboard_test]))
 
+    swift_lock_policy = ROOT / "tools/tablet/OPDTouchControl/OPDLockScreenPolicyCore.swift"
+    swift_lock_policy_test = ROOT / "tests/lock_screen_policy_swift_test.swift"
+    if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
+        jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))
+
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"
     if run_macos and swift_sanitizer.is_file() and swift_sanitizer_test.is_file():

@@ -88,7 +88,9 @@ final class OPDFocusMonitor {
     private(set) var lastInputContextKind: OPDInputContextKind = .normal
     var onFocusedElementChanged: ((OPDInputContextKind) -> Void)?
     var onScreenLockedDetected: (() -> Void)?
+    var onScreenUnlockedDetected: (() -> Void)?
     private var wasScreenLocked: Bool = false
+    private var wasSessionScreenLocked: Bool = false
 
     private var hideWork: DispatchWorkItem?
     private var mouseDownCheckWork: DispatchWorkItem?
@@ -454,29 +456,67 @@ final class OPDFocusMonitor {
         secureWatchTimer = nil
     }
 
-    private func isSessionScreenLocked() -> Bool {
-        guard geteuid() >= 500,
-              let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
+    private func currentSessionLockSnapshot() -> OPDSessionLockSnapshot {
+        guard geteuid() >= 500 else {
+            return .valid(onConsole: true, screenIsLocked: false)
         }
-        return (dict["CGSSessionScreenIsLocked"] as? Bool) == true
-            || (dict["CGSSessionScreenIsLocked"] as? Int) == 1
+        let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return OPDSessionLockSnapshot.fromCGSessionDictionary(dict)
+    }
+
+    private func isSessionScreenLocked() -> Bool {
+        if case .valid(_, let screenIsLocked) = currentSessionLockSnapshot() {
+            return screenIsLocked
+        }
+        return false
     }
 
     /// Zero-TCC detection of macOS password dialogs (SecurityAgent / NSSecureTextField):
     /// pops keyboard on Secure Event Input rising edge (false -> true) and auto-hides when
-    /// the password prompt closes (true -> false).
+    /// the password prompt closes (true -> false). Also monitors CGSSessionScreenIsLocked
+    /// rising AND falling edges (plus verified unlocked reconciliation) as a fallback when
+    /// distnoted delays or drops notifications, while remaining conservative on `.unknown`.
     private func checkSecureInputTransition(trigger: String) {
         let nowSecure = IsSecureEventInputEnabled()
-        let locked = nowSecure && isSessionScreenLocked()
+        let snapshot = currentSessionLockSnapshot()
+        let prevCGLocked = wasSessionScreenLocked
+        let isValidOnConsole: Bool
+        let isCGLocked: Bool
+        switch snapshot {
+        case .valid(let onConsole, let screenIsLocked):
+            isValidOnConsole = onConsole
+            isCGLocked = screenIsLocked
+            if onConsole {
+                wasSessionScreenLocked = screenIsLocked
+                if prevCGLocked && !screenIsLocked {
+                    onScreenUnlockedDetected?()
+                }
+            } else {
+                // Session switched off-console (e.g. Path 2B LoginWindow); do not synthesize an
+                // Aqua unlock here—returning to console resets via sessionDidBecomeActiveNotification.
+                wasSessionScreenLocked = false
+            }
+            // Reconcile any timed-out `.pending` native cycle (after an `.unknown` 1.5 s check)
+            // or stale `.confirmed` native cycle (fast unlock between 500 ms polls + dropped unlock).
+            _ = OPDUnlockDaemonClient.reconcileNativeLockCycle(
+                snapshot: snapshot,
+                source: "secure_watch_poll"
+            )
+        case .unknown:
+            // Failed/incomplete CGSession query: NEVER treat as unlocked or synthesize a falling edge.
+            isValidOnConsole = false
+            isCGLocked = prevCGLocked
+        }
+
+        let locked = nowSecure && isCGLocked
         let prevLocked = wasScreenLocked
         wasScreenLocked = locked
-        // If native LockScreen (e.g. Ctrl+Cmd+Q) is active, notify on rising edge ONLY
-        // (fallback in case distnoted delayed com.apple.screenIsLocked) and skip showing
-        // the hidden Aqua keyboard.
-        if locked {
+        // If native LockScreen (e.g. Ctrl+Cmd+Q / SACLockScreenImmediate) is active, notify on
+        // rising edge (fallback in case distnoted delayed com.apple.screenIsLocked) and skip
+        // showing the hidden Aqua keyboard.
+        if locked || isCGLocked {
             wasSecureInputActive = nowSecure
-            if !prevLocked {
+            if (!prevLocked && locked) || (isValidOnConsole && !prevCGLocked && isCGLocked) {
                 onScreenLockedDetected?()
             }
             return
@@ -761,6 +801,10 @@ final class OPDFocusMonitor {
         if kbd.silenceOnExternalKeyboard && (bridge?.hasExternalHardwareKeyboard ?? false) {
             pendingDoubleTapUpCheck = false
             opdKbdPerfLog("[kbd-focus] dbltap skip: external keyboard")
+            return
+        }
+        if isSessionScreenLocked() {
+            pendingDoubleTapUpCheck = false
             return
         }
         if IsSecureEventInputEnabled() {
@@ -1127,8 +1171,8 @@ final class OPDFocusMonitor {
 
         if res.editable {
             // Never pop the Aqua-session virtual keyboard over macOS's native LockScreen
-            // (e.g. spurious AXTextField focus on loginwindow while switching to OPDUnlock).
-            if (trigger == "ax_focus" || IsSecureEventInputEnabled()) && isSessionScreenLocked() {
+            // (whether staying on Native Aqua LockScreen or switching to OPDUnlock).
+            if isSessionScreenLocked() {
                 return false
             }
             lastFocusedElement = res.element

@@ -80,12 +80,26 @@ final class OPDUnlockDaemonClient {
         return obj
     }
 
+    static let preferNativeAquaLockScreenKey = kOPDPreferNativeAquaLockScreenKey
+
+    /// User-explicit opt-in (default `false`): keep lock screen in the Aqua desktop session
+    /// (`SACLockScreenImmediate()`) instead of Path 2B (`SACSwitchToLoginWindow()`) so remote
+    /// desktop clients are not disconnected across lock/unlock.
+    static var preferNativeAquaLockScreen: Bool {
+        get { OPDLockScreenPreference.isNativeAquaPreferred() }
+        set { OPDLockScreenPreference.setNativeAquaPreferred(newValue) }
+    }
+
     private static let cacheLock = NSLock()
     private static var cachedAuthDBEnabled: Bool?
-    /// Latched `true` once per lock cycle so `SACSwitchToLoginWindow()` can NEVER be
-    /// re-entered while a prior 3–5 s Fast User Switching transition is still in flight.
-    /// Cleared only on `com.apple.screenIsUnlocked` or `sessionDidBecomeActiveNotification`.
-    private static var switchedForCurrentLock: Bool = false
+    /// Per-lock-cycle frozen decision state machine so a lock cycle can NEVER re-enter
+    /// `SACSwitchToLoginWindow()` or switch lock strategies mid-cycle if preferences change
+    /// before unlock. Cleared on unlock notifications, CG watcher falling edge, or verified
+    /// live CGSession unlocked reconciliation before active lock triggers.
+    private static var lockCycleState = OPDLockScreenCycleState()
+    /// Active delayed confirmation timer for a `.pending` native Aqua lock (protected by `cacheLock`).
+    private static var pendingConfirmWork: DispatchWorkItem?
+    private static var pendingConfirmCycleID: UInt64?
 
     typealias SACVoidFn = @convention(c) () -> Void
     private static let loginFrameworkHandle: UnsafeMutableRawPointer? =
@@ -98,6 +112,20 @@ final class OPDUnlockDaemonClient {
         guard let h = loginFrameworkHandle, let ptr = dlsym(h, "SACLockScreenImmediate") else { return nil }
         return unsafeBitCast(ptr, to: SACVoidFn.self)
     }()
+
+    private static func currentSessionLockSnapshot() -> OPDSessionLockSnapshot {
+        let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return OPDSessionLockSnapshot.fromCGSessionDictionary(dict)
+    }
+
+    private static func cancelPendingConfirmWorkLocked(matchingCycleID: UInt64? = nil) {
+        if let matchingCycleID, pendingConfirmCycleID != matchingCycleID {
+            return
+        }
+        pendingConfirmWork?.cancel()
+        pendingConfirmWork = nil
+        pendingConfirmCycleID = nil
+    }
 
     static func setCachedAuthDBEnabled(_ enabled: Bool) {
         cacheLock.lock()
@@ -112,29 +140,123 @@ final class OPDUnlockDaemonClient {
         return v
     }
 
-    static func resetLockSwitchLatch(source: String = "unlock") {
+    private static let nativeLockConfirmDelaySec: TimeInterval = 1.5
+
+    static func resetLockSwitchLatch(
+        source: String = "unlock",
+        onlyDecision: OPDLockCycleDecision? = nil
+    ) {
         cacheLock.lock()
-        let was = switchedForCurrentLock
-        switchedForCurrentLock = false
+        let prev = lockCycleState.resetCycle(onlyDecision: onlyDecision)
+        if prev != nil {
+            cancelPendingConfirmWorkLocked()
+        }
         cacheLock.unlock()
-        if was {
-            print(String(format: "[%.3f] [kbd-lock] resetLockSwitchLatch src=%@", CACurrentMediaTime(), source))
+        if let prev {
+            print(String(format: "[%.3f] [kbd-lock] resetLockSwitchLatch src=%@ prev=%@",
+                         CACurrentMediaTime(), source, prev.rawValue))
             fflush(stdout)
         }
     }
 
-    private static func tryAcquireLockSwitchLatch() -> Bool {
+    /// Reconciles an active `.nativeAqua` cycle against a fresh `OPDSessionLockSnapshot`:
+    /// - Timed-out `.pending` (whose 1.5 s confirmation check encountered `.unknown`):
+    ///   rolls back on valid unlocked, promotes to `.confirmed` on valid locked/off-console.
+    /// - Stale `.confirmed` (fast unlock between 500 ms polls + missed unlock notification):
+    ///   clears on valid on-console unlocked.
+    /// - Strictly no-op on `.unknown`.
+    @discardableResult
+    static func reconcileNativeLockCycle(
+        snapshot: OPDSessionLockSnapshot,
+        source: String
+    ) -> OPDNativeCycleReconcileOutcome {
         cacheLock.lock()
-        defer { cacheLock.unlock() }
-        if switchedForCurrentLock { return false }
-        switchedForCurrentLock = true
-        return true
+        let outcome = lockCycleState.reconcileNativeCycle(snapshot: snapshot)
+        switch outcome {
+        case .clearedStaleConfirmed(let cycleID),
+             .rolledBackTimedOutPending(let cycleID),
+             .confirmedTimedOutPending(let cycleID):
+            cancelPendingConfirmWorkLocked(matchingCycleID: cycleID)
+        case .unchanged:
+            break
+        }
+        cacheLock.unlock()
+
+        switch outcome {
+        case .clearedStaleConfirmed(let cycleID):
+            print(String(format: "[%.3f] [kbd-lock] clearStaleConfirmedNative src=%@ cycle=%llu",
+                         CACurrentMediaTime(), source, cycleID))
+            fflush(stdout)
+        case .rolledBackTimedOutPending(let cycleID):
+            print(String(format: "[%.3f] [kbd-lock] rollbackTimedOutPendingNative src=%@ cycle=%llu",
+                         CACurrentMediaTime(), source, cycleID))
+            fflush(stdout)
+        case .confirmedTimedOutPending(let cycleID):
+            print(String(format: "[%.3f] [kbd-lock] confirmTimedOutPendingNative src=%@ cycle=%llu",
+                         CACurrentMediaTime(), source, cycleID))
+            fflush(stdout)
+        case .unchanged:
+            break
+        }
+        return outcome
     }
 
-    /// Warms `authdbEnabled` cache and `login.framework` symbol off the main thread so
+    private static func rollbackPendingLockCycle(cycleID: UInt64, reason: String) {
+        cacheLock.lock()
+        let rolled = lockCycleState.rollbackPending(cycleID: cycleID)
+        cancelPendingConfirmWorkLocked(matchingCycleID: cycleID)
+        cacheLock.unlock()
+        if let rolled {
+            print(String(format: "[%.3f] [kbd-lock] rollbackPending cycle=%llu prev=%@ reason=%@",
+                         CACurrentMediaTime(), cycleID, rolled.rawValue, reason))
+            fflush(stdout)
+        }
+    }
+
+    private static func schedulePendingNativeLockConfirmation(cycleID: UInt64) {
+        let work = DispatchWorkItem {
+            let snapshot = currentSessionLockSnapshot()
+            cacheLock.lock()
+            let rolled = lockCycleState.confirmOrRollbackPending(
+                cycleID: cycleID,
+                snapshot: snapshot
+            )
+            if pendingConfirmCycleID == cycleID {
+                pendingConfirmWork = nil
+                pendingConfirmCycleID = nil
+            }
+            cacheLock.unlock()
+            if let rolled {
+                let lockedFlag: Int
+                let onConsoleFlag: Int
+                if case .valid(let onConsole, let locked) = snapshot {
+                    onConsoleFlag = onConsole ? 1 : 0
+                    lockedFlag = locked ? 1 : 0
+                } else {
+                    onConsoleFlag = -1
+                    lockedFlag = -1
+                }
+                print(String(format: "[%.3f] [kbd-lock] confirmTimeoutRollback cycle=%llu prev=%@ onConsole=%d locked=%d",
+                             CACurrentMediaTime(), cycleID, rolled.rawValue, onConsoleFlag, lockedFlag))
+                fflush(stdout)
+            }
+        }
+        cacheLock.lock()
+        cancelPendingConfirmWorkLocked()
+        pendingConfirmWork = work
+        pendingConfirmCycleID = cycleID
+        cacheLock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + nativeLockConfirmDelaySec,
+            execute: work
+        )
+    }
+
+    /// Warms `authdbEnabled` cache and `login.framework` symbols off the main thread so
     /// subsequent `com.apple.screenIsLocked` / Power-key lock triggers incur 0 ms I/O.
     static func primeCacheAsync() {
         _ = sacSwitchToLoginWindowFn
+        _ = sacLockScreenImmediateFn
         OPDObserveIdleLock {
             // The daemon binds the one-shot claim to this executable, UID and
             // audit session. Never do socket I/O on the main dispatch queue.
@@ -152,61 +274,157 @@ final class OPDUnlockDaemonClient {
         }
     }
 
-    // Invoked by Power key (kGestKeyLockScreen) or "立即锁屏" button:
-    //   - If OPDUnlock AuthDB is active -> Path 2B SACSwitchToLoginWindow() (zero double-lock!)
+    // Invoked by Power key (kGestKeyLockScreen), Hall lid, or "立即锁屏" button:
+    //   - If user opted into Native Aqua LockScreen -> stock SACLockScreenImmediate() (even if AuthDB is enabled)
+    //   - Else if OPDUnlock AuthDB is active -> Path 2B SACSwitchToLoginWindow() (zero double-lock!)
     //   - Otherwise -> stock SACLockScreenImmediate()
+    // Decision is frozen per lock cycle until unlock to prevent mid-cycle re-entry or hijacking,
+    // with automatic rollback on missing/failed SAC calls and live CGSession reconciliation for
+    // stale confirmed native cycles after missed unlock notifications.
     static func triggerLockScreen() {
-        // Guard: NEVER call SACSwitchToLoginWindow() if session is already off-console (prevents stacked loginwindows)
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-           let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
-           !onConsole {
+        let snapshot = currentSessionLockSnapshot()
+        // Reconcile timed-out `.pending` or stale `.confirmed` `.nativeAqua` cycles before
+        // checking off-console or daemon cache, so locked/off-console snapshots promote timed-out
+        // pending to `.confirmed` and unlocked snapshots clear stale state before fresh policy lookup.
+        _ = reconcileNativeLockCycle(snapshot: snapshot, source: "triggerLockScreen")
+        // Guard: NEVER lock/switch if session is explicitly off-console (prevents stacked loginwindows)
+        if case .valid(false, _) = snapshot { return }
+
+        let preferNative = preferNativeAquaLockScreen
+        let needDaemonQuery: Bool = {
+            if preferNative { return false }
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            return lockCycleState.frozenDecision == nil && cachedAuthDBEnabled == nil
+        }()
+        if needDaemonQuery {
+            _ = send(["cmd": "status"])
+        }
+
+        let authdbEnabled: Bool
+        let transition: OPDLockTransition
+        do {
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            authdbEnabled = cachedAuthDBEnabled ?? false
+            transition = lockCycleState.beginTriggerLockScreen(
+                snapshot: snapshot,
+                authdbEnabled: authdbEnabled,
+                preferNativeAqua: preferNative
+            )
+            if transition.action != .noop {
+                cancelPendingConfirmWorkLocked()
+            }
+        }
+
+        switch transition.action {
+        case .callSwitchToLoginWindow:
+            guard let switchFn = sacSwitchToLoginWindowFn else {
+                if let cycleID = transition.cycleID {
+                    rollbackPendingLockCycle(cycleID: cycleID, reason: "missing_SACSwitchToLoginWindow")
+                }
+                return
+            }
+            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
+            print(String(format: "[%.3f] [kbd-lock] triggerLockScreen action=switchToLoginWindow cycle=%llu preferNative=0 authdb=%d",
+                         CACurrentMediaTime(), transition.cycleID ?? 0, authdbEnabled ? 1 : 0))
+            fflush(stdout)
+            switchFn()
+        case .callLockScreenImmediate:
+            guard let lockFn = sacLockScreenImmediateFn else {
+                if let cycleID = transition.cycleID {
+                    rollbackPendingLockCycle(cycleID: cycleID, reason: "missing_SACLockScreenImmediate")
+                }
+                return
+            }
+            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
+            print(String(format: "[%.3f] [kbd-lock] triggerLockScreen action=lockScreenImmediate cycle=%llu preferNative=%d authdb=%d",
+                         CACurrentMediaTime(), transition.cycleID ?? 0, preferNative ? 1 : 0, authdbEnabled ? 1 : 0))
+            fflush(stdout)
+            lockFn()
+            if let cycleID = transition.cycleID {
+                schedulePendingNativeLockConfirmation(cycleID: cycleID)
+            }
+        case .noop:
             return
-        }
-        let useSwitch: Bool
-        if let cached = getCachedAuthDBEnabled() {
-            useSwitch = cached
-        } else {
-            let status = send(["cmd": "status"])
-            useSwitch = (status?["authdbEnabled"] as? Bool) ?? false
-        }
-        if useSwitch {
-            guard tryAcquireLockSwitchLatch() else { return }
-            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
-            sacSwitchToLoginWindowFn?()
-        } else {
-            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
-            sacLockScreenImmediateFn?()
         }
     }
 
     // Invoked on `com.apple.screenIsLocked` (`.deliverImmediately`), `Ctrl+Cmd+Q`, or
     // `CGSSessionScreenIsLocked` rising edge:
-    // macOS's native LockScreen shield blocks all Aqua-session virtual keyboard windows.
-    // Strictly latched ONCE per lock cycle (`tryAcquireLockSwitchLatch`) so we never
-    // re-enter `SACSwitchToLoginWindow()` and cause SecurityAgent respawn storms.
+    //   - If user opted into Native Aqua LockScreen -> freeze `.nativeAqua` and NEVER hijack
+    //     to `SACSwitchToLoginWindow()`.
+    //   - Otherwise (default), if AuthDB is enabled -> strictly latched ONCE per lock cycle
+    //     to switch into LoginWindow without SecurityAgent respawn storms.
     static func switchToLoginWindowIfAuthDBEnabled(source: String = "unknown") {
-        if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
-           let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
-           !onConsole {
+        let snapshot = currentSessionLockSnapshot()
+        let isActiveShortcut = (source == "ctrl_cmd_q")
+        if isActiveShortcut {
+            _ = reconcileNativeLockCycle(snapshot: snapshot, source: source)
+        }
+        if case .valid(false, _) = snapshot { return }
+
+        let preferNative = preferNativeAquaLockScreen
+        let wasCached: Bool
+        let needDaemonQuery: Bool
+        do {
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            wasCached = (cachedAuthDBEnabled != nil)
+            needDaemonQuery = !preferNative && lockCycleState.frozenDecision == nil && cachedAuthDBEnabled == nil
+        }
+        if needDaemonQuery {
+            _ = send(["cmd": "status"])
+        }
+
+        let freezeNative = !isActiveShortcut
+        let prevFrozen: OPDLockCycleDecision?
+        let transition: OPDLockTransition
+        let newFrozen: OPDLockCycleDecision?
+        do {
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            prevFrozen = lockCycleState.frozenDecision
+            let prevPhase = lockCycleState.phase
+            let enabled = cachedAuthDBEnabled ?? false
+            transition = lockCycleState.beginSwitchFromNativeLock(
+                snapshot: snapshot,
+                authdbEnabled: enabled,
+                preferNativeAqua: preferNative,
+                freezeNativeAqua: freezeNative,
+                allowClearStaleConfirmedNative: isActiveShortcut
+            )
+            newFrozen = lockCycleState.frozenDecision
+            if (prevPhase == .pending && lockCycleState.phase == .confirmed) || transition.action != .noop {
+                cancelPendingConfirmWorkLocked()
+            }
+        }
+
+        switch transition.action {
+        case .callSwitchToLoginWindow:
+            guard let switchFn = sacSwitchToLoginWindowFn else {
+                if let cycleID = transition.cycleID {
+                    rollbackPendingLockCycle(cycleID: cycleID, reason: "missing_SACSwitchToLoginWindow")
+                }
+                return
+            }
+            OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
+            let now = CACurrentMediaTime()
+            let wallMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            print(String(format: "[%.3f] [kbd-lock] switchToLoginWindow src=%@ cycle=%llu wall_ms=%lld cached=%d",
+                         now, source, transition.cycleID ?? 0, wallMs, wasCached ? 1 : 0))
+            fflush(stdout)
+            switchFn()
+        case .callLockScreenImmediate:
+            return
+        case .noop:
+            if preferNative && prevFrozen == nil && newFrozen == .nativeAqua {
+                print(String(format: "[%.3f] [kbd-lock] stayNativeAquaLock src=%@ preferNative=1",
+                             CACurrentMediaTime(), source))
+                fflush(stdout)
+            }
             return
         }
-        let wasCached = getCachedAuthDBEnabled() != nil
-        let enabled: Bool
-        if let cached = getCachedAuthDBEnabled() {
-            enabled = cached
-        } else {
-            let status = send(["cmd": "status"])
-            enabled = (status?["authdbEnabled"] as? Bool) ?? false
-        }
-        guard enabled else { return }
-        guard tryAcquireLockSwitchLatch() else { return }
-        OPDKeySoundAudioCore.suspendAllSync(timeout: 0.5)
-        let now = CACurrentMediaTime()
-        let wallMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        print(String(format: "[%.3f] [kbd-lock] switchToLoginWindow src=%@ wall_ms=%lld cached=%d",
-                     now, source, wallMs, wasCached ? 1 : 0))
-        fflush(stdout)
-        sacSwitchToLoginWindowFn?()
     }
 }
 
@@ -227,11 +445,23 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var failCount: Int = 0
     @Published var cooldownRemaining: Int = 0
     @Published var forceNativePassword: Bool = false
+    @Published var preferNativeAquaLockScreen: Bool = OPDUnlockDaemonClient.preferNativeAquaLockScreen
     @Published var feedbackText: String = ""
     @Published var feedbackIsError: Bool = false
     @Published var busy: Bool = false
 
+    func setPreferNativeAquaLockScreen(_ enabled: Bool) {
+        OPDUnlockDaemonClient.preferNativeAquaLockScreen = enabled
+        if preferNativeAquaLockScreen != enabled {
+            preferNativeAquaLockScreen = enabled
+        }
+    }
+
     func refresh() {
+        let latestPreferNative = OPDUnlockDaemonClient.preferNativeAquaLockScreen
+        if preferNativeAquaLockScreen != latestPreferNative {
+            preferNativeAquaLockScreen = latestPreferNative
+        }
         Task.detached(priority: .userInitiated) {
             let resp = OPDUnlockDaemonClient.send(["cmd": "status"])
             await MainActor.run {
@@ -539,14 +769,20 @@ struct OPDUnlockControlCard: View {
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
 
+    private var cardPresentation: OPDUnlockCardPresentation {
+        OPDUnlockCardPresentation.resolve(
+            daemonReachable: unlockStore.daemonReachable,
+            authdbEnabled: unlockStore.authdbEnabled,
+            pinEnabled: unlockStore.pinEnabled,
+            patternEnabled: unlockStore.patternEnabled,
+            defaultMode: unlockStore.defaultMode,
+            pinLength: unlockStore.pinLength,
+            preferNativeAquaLockScreen: unlockStore.preferNativeAquaLockScreen
+        )
+    }
+
     private var subtitleText: String {
-        if !unlockStore.daemonReachable { return "后台服务未连接" }
-        if !unlockStore.authdbEnabled {
-            if unlockStore.pinEnabled || unlockStore.patternEnabled { return "已配置 · 未启用" }
-            return "未配置"
-        }
-        let modeName = unlockStore.defaultMode == "pattern" ? "九宫格手势" : "\(unlockStore.pinLength) 位 PIN"
-        return "已启用 · \(modeName)"
+        cardPresentation.subtitleText
     }
 
     var body: some View {
@@ -650,6 +886,28 @@ struct OPDUnlockControlCard: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
+                    }
+
+                    if cardPresentation.showsNativeAquaLockToggle {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("原生 Aqua 锁屏")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.95))
+                                Text("保留远程桌面连接。锁屏后需用远程或外接键盘输入系统密码，无法使用触控 PIN 或手势。")
+                                    .font(.system(size: 10.2))
+                                    .foregroundStyle(.white.opacity(0.74))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("原生 Aqua 锁屏", isOn: Binding(
+                                get: { unlockStore.preferNativeAquaLockScreen },
+                                set: { unlockStore.setPreferNativeAquaLockScreen($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                        }
                     }
 
                     // Default Unlock Method picker

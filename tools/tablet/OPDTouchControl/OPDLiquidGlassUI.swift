@@ -638,6 +638,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
+        focus.onScreenUnlockedDetected = {
+            OPDUnlockDaemonClient.resetLockSwitchLatch(
+                source: "secure_watch_unlock",
+                onlyDecision: .nativeAqua
+            )
+        }
         kbd.onVisibilityChanged = { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.syncControlWidgets()
@@ -795,10 +801,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { _ in
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
         }
-        // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen
+        // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen.
+        // Strictly skipped when the user opted into Native Aqua LockScreen so macOS handles
+        // lock natively without hijacking to LoginWindow.
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if ev.keyCode == 12 && flags == [.control, .command] {
+                guard !OPDUnlockDaemonClient.preferNativeAquaLockScreen else { return }
                 Task { @MainActor [weak self] in
                     self?.redirectNativeLockToOPDUnlock(source: "ctrl_cmd_q")
                 }
