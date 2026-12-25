@@ -43,7 +43,12 @@ Every claim in an RCA report or PR description **must** carry an explicit grade.
 | High power, unknown subsystem | Single-variable ablation sweep (`gpu dcvs/ifpc`, `s6 wifi ps`, `ddr vote`, `freq gov`, `usbcon quiet`, `batt suspend`) | E3 delta per knob; add a minimal hot-toggle if a suspect lacks one |
 | Derived display/driver counter looks odd | Read the producer function in `board/opd2515/package/` or `work/UniXNU/drivers/` | Confirm exact sampling/trigger conditions (see `docs/LESSONS_LEARNED.md` L-17) |
 | AirDrop / AWDL / BLE Continuity failure | `python3 scripts/diag_airdrop.py [--out-dir out/rca-airdrop]` (`--matrix` for single-turn multi-knob A/B) | 10-second 5-layer health dashboard (`wifip2pd`/`awdl0`, BT `0x200B/0x2005`, `awdl0` data plane, `sharingd`/`rapportd`/IDS `6001`, host `ndp`) surfacing all red layers in one pass |
-| Host ↔ firmware protocol mismatch | Dual read-only subagents (Consumer `fw_cache.py` vs Producer `ko_decompile_cache.py`) on your locally extracted `capture/` | Shared contract field-by-field sign-off |
+| Host ↔ firmware protocol mismatch | Follow **L1 → L2 → L3** (`docs/DEV_WORKFLOW.md` §5.1–§5.2): **Producer** checks OPPO SM8845P open-source kernel/WLAN repos (`capture/oppo-kernel/` or read-only `gh api` on `oppo-source/*`, e.g. `vendor/qcom/opensource/wlan/{fw-api,qca-wifi-host-cmn,qcacld-3.0}`) first, then verifies `.ko` parity via `ko_decompile_cache.py`; **Consumer** checks firmware handling via `fw_cache.py` using Producer's exact IDs | Shared contract field-by-field sign-off without blind firmware disassembly |
+
+> **Source Priority Ladder (`L1 → L2 → L3`, see `docs/DEV_WORKFLOW.md` §5.1–§5.2):**
+> 1. **L1 — Stock Open-Source First (seconds):** Always inspect `oppo/sm8845_b_16.0_pad_mini` (`capture/oppo-kernel/` in current worktree → shared parent `capture/oppo-kernel/` → read-only `gh api` on `oppo-source/*`) before touching binary disassembly for WMI/QMI enums, host driver sequences, clocks/power, or DTS.
+> 2. **L2 — Local `.ko` Binary Parity (minutes):** Use `scripts/ko_decompile_cache.py` / `ko_disasm_cache.py` only to verify whether stock `.310`/`.500` binaries carry closed-source patches or struct offsets beyond L1.
+> 3. **L3 — Targeted Firmware Consumer Check (`fw_cache.py`):** Use exact command/parameter IDs from L1/L2 to inspect how firmware consumes them; **never** blind-scan firmware assembly jump tables to guess host-visible parameter IDs.
 
 > **Sudo discipline:** never ask for a password in chat or put it in CLI args, git commits, or PR logs. Pass `--sudo-file <private_temp_file>` (outside the repository) or `sudo -S -p '' ... < "$file"`.
 
@@ -54,10 +59,13 @@ Every claim in an RCA report or PR description **must** carry an explicit grade.
 Never weaken E2/E3 rigor to go faster; instead eliminate serial round-trips and rework:
 
 1. **Full-stack snapshot first (no onion-peeling reboots):** For multi-layer features (e.g. AirDrop = BLE + Wi-Fi/AWDL + Apple frameworks; Audio = ADSP + CoreAudio + HAL), run ONE unified cross-layer diagnostic (such as `scripts/diag_airdrop.py`) at the start so every broken layer surfaces upfront.
-2. **Immediate multi-subsystem fan-out:** As soon as the initial snapshot flags `>= 2` suspect subsystems, investigate each subsystem in parallel (or Consumer `fw_cache.py` vs Producer `ko_decompile_cache.py`) rather than serially peeling one subsystem per reboot.
+2. **Immediate multi-subsystem fan-out:** As soon as the initial snapshot flags `>= 2` suspect subsystems, investigate each subsystem in parallel — or split **Producer** (L1 OPPO open-source repos in `docs/DEV_WORKFLOW.md` §5.1 + L2 `ko_decompile_cache.py` parity) vs **Consumer** (L3 `fw_cache.py` keyed by Producer's exact IDs) — rather than serially peeling one subsystem per reboot.
 3. **Single-turn matrix probe for multi-knob A/B tests:** Whenever testing `>= 2` runtime knobs (e.g. `ps off`, `he off`, same-channel, `txmode=1`), bundle the entire ablation sweep into **one** script invocation that restores defaults and prints a structured comparison table.
 4. **Evidence-sufficient stop rule:** Once an E3 A/B toggle proves a production path works cleanly, verify the chosen fix path's contract & stability rather than over-disassembling every secondary error code of the bypassed path.
-5. **Pre-submit 30-second self-check + pipeline overlap:**
+5. **Anti-stall time-box & pivot (pair with `docs/DEV_WORKFLOW.md` §5.1–§5.2):**
+   - **Protocol lookup cap:** Before issuing more than 3 `fw_cache.py` queries to determine a WMI/QMI/register parameter's meaning, confirm L1 (`oppo-source/*` `oppo/sm8845_b_16.0_pad_mini`) was checked first.
+   - **Round / time cap:** After 3 consecutive live probe rounds or >10 minutes on the same unclosed sub-problem without new E2 closure, pause to report a concise intermediate evidence table (confirmed / excluded / contradiction) and pivot to a higher-leverage reference (L1 open-source host driver or Android runtime diff via `capture_android_runtime.sh` / `trace_android_live.sh`).
+6. **Pre-submit 30-second self-check + pipeline overlap:**
    - Before running the Skeptic review, mechanically verify every cited `file:line` and downgrade any post-fix-pending claim to `E2`.
    - While an independent Skeptic audits an E2/E3-evidenced report, prepare standalone Gate C unit tests or probe scripts so implementation starts immediately upon verdict.
 

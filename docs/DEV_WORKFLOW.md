@@ -142,7 +142,7 @@ python3 scripts/hw_monitor.py --port 8765
 |---|---|---|
 | **GKI 通用内核主干**（`kernel_common`） | <https://github.com/oppo-source/android_kernel_common_oppo_sm8845> | GKI 通用内核框架、核心电源/时钟/总线子系统与高通基础驱动实现 |
 | **内核构建入口 / 顶层工程** | <https://github.com/oppo-source/android_kernel_oppo_sm8845> | 顶层构建配置、defconfig、模块组装关系与编排入口 |
-| **外设驱动模块 + 设备树（DTS）** | <https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_sm8845> | 查平板屏幕、触控、电池/充电、音视频、传感器等具体硬件与设备树配置最有用 |
+| **外设驱动模块 + 设备树（DTS）** | <https://github.com/oppo-source/android_kernel_modules_and_devicetree_oppo_sm8845> | 查屏幕、触控、电池/充电、音视频、传感器与设备树配置；另含完整高通 WLAN 驱动与固件接口（`vendor/qcom/opensource/wlan/{fw-api,qca-wifi-host-cmn,qcacld-3.0,wlan-devicetree}`，可直接查阅 `WMI_*`/`AP_PS`/`RESMGR_OCS`/`MCC` 枚举与宿主机逻辑） |
 
 ```bash
 # 按需浅克隆到本地 gitignored 目录（capture/oppo-kernel/）供离线只读检索
@@ -158,17 +158,24 @@ git clone --depth 1 -b oppo/sm8845_b_16.0_pad_mini \
   capture/oppo-kernel/android_kernel_modules_and_devicetree_oppo_sm8845
 ```
 
+> **多 Worktree 共享查找与免克隆兜底**：Agent 与开发者查阅原厂开源源码时按以下顺序定位：① 当前 worktree 的 `capture/oppo-kernel/` → ② 宿主机共享 `capture/oppo-kernel/`（如多 worktree 共用的上级/主仓只读 `capture/`，避免每个 worktree 重复克隆）→ ③ 若本地尚未克隆，可直接用 `gh api` 只读检索 `oppo-source/*` 的 `oppo/sm8845_b_16.0_pad_mini` 分支，零写盘秒级拿到真值定义。
+
 > **合规与许可提示**：上述仓库仅限放入本地 gitignored 目录（如 `capture/oppo-kernel/`）做离线只读对照参考，**严禁提交到本仓库**，且编写本仓开源驱动时须遵守对应许可证边界（不得将 GPL 代码直接粘贴入非兼容许可文件）。
 
 ### 5.2 离线逆向分析工具矩阵（仅针对你本地提取的 gitignored `capture/`）
 
 > **版权与合规红线**：下述脚本仅用于分析你从**自己设备**提取到本地 gitignored `capture/` 的文件，或分析本机 macOS 系统框架。**严禁**将任何提取文件、缓存目录或反汇编产物提交到仓库。
+>
+> **RCA / 逆向真值优先级（L1 → L2 → L3，与 `/opd2515-rca` 强制联动）**：
+> - **L1（先查原厂开源仓）**：优先查 §5.1 的 `oppo/sm8845_b_16.0_pad_mini`（`fw-api`、`qcacld-3.0`、内核驱动、DTS，本地未克隆时先 `gh api` 只读查）；
+> - **L2（再核对本地 `.ko` 差异）**：用 `ko_decompile_cache.py` / `ko_disasm_cache.py` 验证实机 `.310`/`.500` 二进制是否存在闭源补丁或偏移差异；
+> - **L3（最后定向查闭源固件）**：拿着 L1/L2 拿到的精确命令号/参数 ID，再用 `fw_cache.py` 核对固件消费端状态机；**严禁跳过 L1 直接在闭源固件汇编里盲反推 WMI/QMI/寄存器参数定义**。
 
 | 分析目标 | 标准工具与方法 | 严禁的慢做法 |
 |---|---|---|
-| 原厂开源内核 / 外设驱动 / DTS | 直接检索本地浅克隆的 `capture/oppo-kernel/`（见 §5.1，分支 `oppo/sm8845_b_16.0_pad_mini`） | 严禁未查原厂开源源码就盲猜寄存器/DTS 配置 |
+| 原厂开源内核 / 外设驱动 / DTS | 直接检索本地浅克隆的 `capture/oppo-kernel/`（含共享目录或 `gh api` 只读查 `oppo-source/*`，见 §5.1） | 严禁未查原厂开源源码就盲猜寄存器/WMI/DTS 配置 |
 | 本地提取的高通 `.ko` | `python3 scripts/ko_decompile_cache.py`（Ghidra C 伪代码，多函数用 `batch`）+ `python3 scripts/ko_disasm_cache.py`（精确 ARM64 复核） | 严禁手动批量重复跑 `llvm-objdump` |
-| 本地提取的闭源固件 ELF & `Data.msc` | `python3 scripts/fw_cache.py`（`index`/`show`/`callers`/`grep`/`msc`/`decode`） | 严禁反复全量反汇编或手写一次性解码器 |
+| 本地提取的闭源固件 ELF & `Data.msc` | `python3 scripts/fw_cache.py`（`index`/`show`/`callers`/`grep`/`msc`/`decode`） | 严禁跳过 §5.1 原厂开源仓直接用固件汇编反推 WMI/QMI/参数定义；严禁反复全量反汇编或手写一次性解码器 |
 | Apple macOS 用户态框架（dyld shared cache） | **单次 `lldb --batch -s <script>` 批量导出**到 `capture/.macos_re_cache/<topic>.txt` 后本地 `rg` 检索 | 严禁循环冷启 `lldb --batch`（`L-01`） |
 | 本地 `kernelcache.decompressed` | 单次 Python 脚本批量导出目标 kext 符号/引用/反汇编到 `capture/.macos_re_cache/` | 严禁反复冷读整个 kernelcache（`L-02`） |
 | 原厂 Android 运行态对比 | `bash scripts/capture_android_runtime.sh` + `bash scripts/trace_android_live.sh` + `python3 scripts/diff_runtime_trace.py` | 严禁连续 2 次 Boot 停滞后继续盲猜 |
