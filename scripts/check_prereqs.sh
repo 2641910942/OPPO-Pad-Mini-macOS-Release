@@ -141,25 +141,35 @@ DATA_STATE="unchecked"
 
 # 2A. Check Fastboot
 if command -v fastboot >/dev/null 2>&1; then
-    FB_DEVS=$(run_with_timeout 4 fastboot devices 2>/dev/null | awk 'NF >= 2 {print $0}' || true)
-    if [[ -n "$FB_DEVS" ]]; then
+    if ! FB_DEVS=$(run_with_timeout 4 fastboot devices 2>/dev/null | awk 'NF >= 2'); then
+        fail "fastboot devices 执行失败或超时，请检查 USB 连接和访问权限"
+    elif [[ -n "$FB_DEVS" ]]; then
         DETECTED_MODE="fastboot"
-        ok "检测到 Fastboot 设备: ${FB_DEVS}"
-        FB_PROD=$(run_with_timeout 4 fastboot getvar product 2>&1 | awk -F': ' '/product:/ {print $2; exit}' | tr -d '\r' || true)
-        FB_UNLOCK=$(run_with_timeout 4 fastboot getvar unlocked 2>&1 | awk -F': ' '/unlocked:/ {print $2; exit}' | tr -d '\r' || true)
-        if [[ "$FB_PROD" == "canoe" ]]; then
-            ok "Fastboot product = canoe（确认为 GBL/SuperFb Fastboot，支持直接 fastboot boot！）"
-        elif [[ -n "$FB_PROD" ]]; then
-            fail "Fastboot product = '${FB_PROD}'（疑似原厂 ABL Fastboot 或非 OPD2515 设备！请确认已部署 GBL 并用「电源键 + 音量上键」进入 GBL Fastboot）"
+        info "Fastboot 设备列表: ${FB_DEVS}"
+        if ! FB_PROD=$(run_with_timeout 4 fastboot getvar product 2>&1 | awk '
+            sub(/^[[:space:]]*(\(bootloader\)[[:space:]]+)?product:[[:space:]]*/, "") {
+                sub(/[[:space:]]+$/, ""); print
+            }'); then
+            fail "fastboot getvar product 执行失败或超时，请检查 USB 连接和访问权限"
+        elif [[ "$FB_PROD" != "canoe" ]]; then
+            fail "Fastboot product = '${FB_PROD:-unknown}'（请确认已部署 GBL 并用「电源键 + 音量上键」进入 GBL Fastboot）"
         else
-            warn "无法读取 fastboot product，请确认数据线连接稳定且处于 GBL Fastboot"
-        fi
-        if [[ "$FB_UNLOCK" == "yes" ]]; then
-            ok "Bootloader 解锁状态: unlocked = yes"
-        elif [[ -n "$FB_UNLOCK" ]]; then
-            fail "Bootloader 状态 unlocked = ${FB_UNLOCK}（必须先解锁 Bootloader）"
-        else
-            info "GBL Fastboot 未返回 unlocked 字段（通常 GBL 环境已处于解锁态）"
+            ok "Fastboot product = canoe（确认为 GBL/SuperFb Fastboot）"
+            # GBL may omit this variable. A timeout or a failed partial value is not proof of unlock.
+            FB_UNLOCK_STATUS=0
+            FB_UNLOCK=$(run_with_timeout 4 fastboot getvar unlocked 2>&1 | awk '
+                sub(/^[[:space:]]*(\(bootloader\)[[:space:]]+)?unlocked:[[:space:]]*/, "") {
+                    sub(/[[:space:]]+$/, ""); print
+                }') || FB_UNLOCK_STATUS=$?
+            if [[ "$FB_UNLOCK_STATUS" -eq 124 || ( "$FB_UNLOCK_STATUS" -ne 0 && -n "$FB_UNLOCK" ) ]]; then
+                fail "fastboot getvar unlocked 超时或未完整返回，请检查连接后重试"
+            elif [[ "$FB_UNLOCK" == "yes" ]]; then
+                ok "Bootloader 解锁状态: unlocked = yes"
+            elif [[ -n "$FB_UNLOCK" ]]; then
+                fail "Bootloader 状态 unlocked = ${FB_UNLOCK}（必须先解锁 Bootloader）"
+            else
+                info "GBL Fastboot 未返回 unlocked 字段，未确认解锁状态"
+            fi
         fi
     fi
 fi

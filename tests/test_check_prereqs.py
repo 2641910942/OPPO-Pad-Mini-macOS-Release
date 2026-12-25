@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, OPPO Pad Mini (OPD2515) Native macOS Port contributors. All rights reserved.
-"""Exercise the read-only installer check with a synthetic Root ADB device."""
+"""Exercise the read-only installer check with synthetic ADB and Fastboot devices."""
 from __future__ import annotations
 
 import hashlib
@@ -63,6 +63,72 @@ class DataProbeTests(unittest.TestCase):
             tool = tools / name
             tool.write_text(ADB if name == "adb" else "#!/bin/sh\nexit 0\n")
             tool.chmod(0o755)
+
+    def fastboot_probe(self, script, product, *, devices="printf 'fixture\\tfastboot\\n'", unlocked="exit 1"):
+        tools = self.root / "bin"
+        for name in ("wc", "sleep"):
+            if not (tools / name).exists():
+                (tools / name).symlink_to(shutil.which(name))
+        (tools / "adb").write_text("#!/bin/sh\nexit 0\n")
+        (tools / "fastboot").write_text(
+            '#!/bin/sh\necho "$*" >> calls\ncase "$*" in\n'
+            f'  devices) {devices} ;;\n  "getvar product") {product} ;;\n'
+            f'  "getvar unlocked") {unlocked} ;;\n  *) exit 99 ;;\nesac\n'
+        )
+        calls = self.root / "calls"
+        calls.write_text("")
+        args = []
+        if script == "boot_macos.sh":
+            shutil.copyfile(SCRIPT.with_name(script), self.root / "scripts" / script)
+            (self.root / "fixture.img").write_bytes(b"fixture")
+            args = ["--image", "fixture.img", "--dry-run"]
+        result = subprocess.run(
+            [shutil.which("bash"), "scripts/" + script, *args], cwd=self.root,
+            env={"PATH": str(tools)}, text=True, encoding="utf-8", capture_output=True, timeout=12,
+        )
+        self.assertLessEqual(set(calls.read_text().splitlines()), {"devices", "getvar product", "getvar unlocked"})
+        return result
+
+    def test_fastboot_requires_successful_readiness_probes(self):
+        for script in ("check_prereqs.sh", "boot_macos.sh"):
+            for product, devices in (
+                ("echo 'product: canoe' >&2; exit 1", "echo 'fixture fastboot'"),
+                ("echo 'product: canoe' >&2", "echo 'fixture fastboot'; exit 1"),
+                ("echo '< waiting for any device >' >&2; exit 124", "echo 'no permissions  fastboot'"),
+                ("exit 0", "echo 'fixture fastboot'"),
+                ("echo 'product: other'", "echo 'fixture fastboot'"),
+                ("echo 'other-product: canoe'", "echo 'fixture fastboot'"),
+            ):
+                with self.subTest(script=script, product=product, devices=devices):
+                    result = self.fastboot_probe(script, product, devices=devices)
+                    self.assertNotIn("前置条件已满足", result.stdout)
+                    self.assertNotIn("Dry-run OK", result.stdout)
+                    self.assertNotEqual(result.returncode, 0)
+
+    def test_fastboot_product_timeout_discards_partial_output(self):
+        result = self.fastboot_probe("boot_macos.sh", "echo 'product: canoe' >&2; exec sleep 7")
+        self.assertNotIn("Dry-run OK", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("timed out", result.stderr)
+
+    def test_fastboot_unlock_timeout_or_failed_value_is_not_a_pass(self):
+        for reply in ("exit 124", "echo 'unlocked: yes'; exit 1", "echo 'unlocked: no'; exit 1"):
+            with self.subTest(reply=reply):
+                result = self.fastboot_probe("check_prereqs.sh", "echo 'product: canoe'", unlocked=reply)
+                self.assertNotIn("前置条件已满足", result.stdout)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_fastboot_custom_interface_and_optional_unlocked(self):
+        for script, ready in (("check_prereqs.sh", "前置条件已满足"), ("boot_macos.sh", "Dry-run OK")):
+            result = self.fastboot_probe(
+                script, "printf '(bootloader) product: canoe\\r\\nFinished.\\n' >&2",
+                devices="printf 'fixture\\tAndroid Bootloader Interface\\n'",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(ready, result.stdout)
+        locked = self.fastboot_probe("check_prereqs.sh", "echo 'product: canoe'", unlocked="echo 'unlocked: no'")
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertNotIn("前置条件已满足", locked.stdout)
 
     def run_check(self, header, *, status=0, p16=328, args=()):
         (self.root / "header").write_bytes(header)
