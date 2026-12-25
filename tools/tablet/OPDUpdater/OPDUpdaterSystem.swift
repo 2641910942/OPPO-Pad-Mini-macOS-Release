@@ -66,8 +66,15 @@ public enum OPDProcessRunner {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
+        // A verbose child can fill stderr while keeping stdout open. Drain
+        // both pipes concurrently, keeping diagnostics out of JSON stdout.
+        var errData = Data()
+        let readError = DispatchWorkItem {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        }
+        DispatchQueue.global().async(execute: readError)
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        readError.wait()
         proc.waitUntilExit()
         return Output(
             exitCode: proc.terminationStatus,

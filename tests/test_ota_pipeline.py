@@ -186,6 +186,35 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
             payload = {"raw_stdout": r.stdout, "raw_stderr": r.stderr}
         return r.returncode, payload
 
+    def test_init_builder_drains_both_pipes_before_exit(self) -> None:
+        # A verbose clone can fill stderr before the helper closes stdout.
+        # Reverse the write order on success to catch a sequential read in either order.
+        script = self.td / "verbose builder.py"
+        script.write_text(
+            """import json, sys
+if "--skip-clone" in sys.argv:
+    print("diagnostic:" + "e" * (2 ** 20) + ":last", file=sys.stderr, flush=True)
+    print("stdout-marker", flush=True)
+    sys.exit(23)
+print(json.dumps({"ready": True, "pad": "o" * (2 ** 20)}), flush=True)
+print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
+""",
+            encoding="utf-8",
+        )
+        env = dict(os.environ, OPD_OTA_BUILDER_SCRIPT=str(script))
+        cmd = [str(self.bin_path), "init-builder", "--workspace", str(self.td), "--json"]
+        failed = subprocess.run(cmd + ["--skip-clone"], env=env, capture_output=True, timeout=15)
+        self.assertEqual(failed.returncode, 1)
+        error = json.loads(failed.stdout)
+        self.assertFalse(error["ok"])
+        self.assertIn("exited 23: diagnostic:", error["detail"])
+        self.assertTrue(error["detail"].endswith(":last\n stdout-marker"))
+
+        good = subprocess.run(cmd, env=env, capture_output=True, timeout=15, check=True)
+        result = json.loads(good.stdout)
+        self.assertTrue(result["ready"])
+        self.assertEqual(len(result["pad"]), 2 ** 20)
+
     def test_full_dual_slot_fat32_lifecycle_and_gates(self) -> None:
         work = self.td / "lifecycle"
         work.mkdir()
