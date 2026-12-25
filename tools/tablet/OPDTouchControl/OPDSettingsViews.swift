@@ -344,11 +344,10 @@ struct OPDDisplaySensorsSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(store.externalDisplayRotationDeg == 0 ? Color.secondary : Color.orange)
                         Spacer()
-                        if store.externalDisplayRotationDeg != 0 {
-                            Button("重置外接屏为 0°") {
-                                store.bridge.resetExternalDisplaysToUpright()
-                            }
+                        Button("重置外接屏为 0°") {
+                            store.bridge.resetExternalDisplaysToUpright()
                         }
+                        .disabled(store.externalDisplayRotationDeg == 0)
                     }
                 }
             }

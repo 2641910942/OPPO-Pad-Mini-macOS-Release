@@ -359,6 +359,20 @@ static void testMultiDisplayOrientationSync() {
         CHECK(selectBuiltinDisplayId(geomFallback, 2u, 2u) == 3u,
               "falls back to 1680x2520 native panel geometry");
 
+        // Defensive: even if macOS reports isBuiltin=true on both NativeLegacyDisplay instances,
+        // native 1680x2520 geometry STILL picks the tablet OLED and marks DELL 1920x1080 as external!
+        const OnlineDisplayInfo bothFlaggedBuiltin[2] = {
+            { 2u, true, true,  true, 0u, 270u, 1920u, 1080u }, // DELL D2421H mistakenly flagged builtin
+            { 1u, true, false, true, 2u, 270u, 1680u, 2520u }, // Built-in BOE OLED
+        };
+        const uint32_t pickedBoth = selectBuiltinDisplayId(bothFlaggedBuiltin, 2u, 2u);
+        CHECK(pickedBoth == 1u, "geometry tiebreaker beats duplicate isBuiltin flag");
+        CHECK(isExternalOnlineDisplay(bothFlaggedBuiltin[0], pickedBoth), "DELL treated as external by ID");
+        CHECK(!isExternalOnlineDisplay(bothFlaggedBuiltin[1], pickedBoth), "OLED not external");
+        const ExternalRotationPlan healBoth = planExternalDisplayPostRotation(270u, bothFlaggedBuiltin[0], 0u, pickedBoth);
+        CHECK(healBoth.shouldApply && healBoth.targetDeg == 0u,
+              "heals external display even if macOS flagged it isBuiltin=true");
+
         // Standalone single built-in display
         const OnlineDisplayInfo standalone[1] = {
             { 1u, true, true, false, 0u, 270u, 1680u, 2520u },

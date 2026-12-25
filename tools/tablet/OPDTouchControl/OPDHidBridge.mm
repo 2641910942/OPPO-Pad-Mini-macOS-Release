@@ -257,8 +257,10 @@ static std::string copyBuiltinDisplayUuid(CGDirectDisplayID builtinId) {
 static void guardExternalDisplaysAfterRotation(uint32_t tabletTargetDeg,
                                                const std::vector<opd2515_orient::OnlineDisplayInfo> &beforeList) {
     const auto afterList = collectOnlineDisplays();
+    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
+        afterList.data(), afterList.size(), static_cast<uint32_t>(CGMainDisplayID()));
     for (const auto &ext : afterList) {
-        if (ext.isBuiltin) continue;
+        if (!opd2515_orient::isExternalOnlineDisplay(ext, builtinId)) continue;
         uint32_t prevDeg = ext.rotationDeg;
         for (const auto &b : beforeList) {
             if (b.displayId == ext.displayId) {
@@ -266,7 +268,7 @@ static void guardExternalDisplaysAfterRotation(uint32_t tabletTargetDeg,
                 break;
             }
         }
-        const auto plan = opd2515_orient::planExternalDisplayPostRotation(tabletTargetDeg, ext, prevDeg);
+        const auto plan = opd2515_orient::planExternalDisplayPostRotation(tabletTargetDeg, ext, prevDeg, builtinId);
         if (plan.shouldApply) {
             (void)callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(ext.displayId), plan.targetDeg);
         }
@@ -717,10 +719,12 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)refreshExternalDisplaySummary {
     const auto list = collectOnlineDisplays();
+    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
+        list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID()));
     BOOL hasExt = NO;
     int32_t extRot = 0;
     for (const auto &d : list) {
-        if (!d.isBuiltin) {
+        if (opd2515_orient::isExternalOnlineDisplay(d, builtinId)) {
             hasExt = YES;
             extRot = static_cast<int32_t>(d.rotationDeg);
             break;
@@ -733,9 +737,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)resetExternalDisplaysToUpright {
     if (!isSessionOnConsole()) return;
     const auto list = collectOnlineDisplays();
+    const uint32_t builtinId = opd2515_orient::selectBuiltinDisplayId(
+        list.data(), list.size(), static_cast<uint32_t>(CGMainDisplayID()));
     BOOL changed = NO;
     for (const auto &d : list) {
-        if (!d.isBuiltin && d.rotationDeg != 0u) {
+        if (opd2515_orient::isExternalOnlineDisplay(d, builtinId) && d.rotationDeg != 0u) {
             if (callSLSSetDisplayRotation(static_cast<CGDirectDisplayID>(d.displayId), 0u) == kCGErrorSuccess) {
                 changed = YES;
             }

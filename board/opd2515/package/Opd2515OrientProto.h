@@ -1044,13 +1044,15 @@ static inline bool matchesOpdBuiltinGeometry(uint32_t w, uint32_t h) {
 }
 
 // Always select the built-in tablet OLED from CGGetOnlineDisplayList (which includes
-// mirror slaves even when "Optimize for External Display" makes an external monitor Main).
+// mirror slaves even when "Optimize for External Display" makes an external monitor Main,
+// and even if macOS reports CGDisplayIsBuiltin==true on a second NativeLegacyDisplay).
 static inline uint32_t selectBuiltinDisplayId(const OnlineDisplayInfo *displays,
                                               size_t count,
                                               uint32_t fallbackMainId) {
     if (!displays || count == 0u) return fallbackMainId;
     for (size_t i = 0u; i < count; ++i) {
-        if (displays[i].isBuiltin && displays[i].displayId != 0u) {
+        if (displays[i].isBuiltin && displays[i].displayId != 0u &&
+            matchesOpdBuiltinGeometry(displays[i].nativeWidth, displays[i].nativeHeight)) {
             return displays[i].displayId;
         }
     }
@@ -1061,11 +1063,22 @@ static inline uint32_t selectBuiltinDisplayId(const OnlineDisplayInfo *displays,
         }
     }
     for (size_t i = 0u; i < count; ++i) {
+        if (displays[i].isBuiltin && displays[i].displayId != 0u) {
+            return displays[i].displayId;
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
         if (displays[i].isMain && displays[i].displayId != 0u) {
             return displays[i].displayId;
         }
     }
     return displays[0].displayId ? displays[0].displayId : fallbackMainId;
+}
+
+static inline bool isExternalOnlineDisplay(const OnlineDisplayInfo &d, uint32_t builtinDisplayId) {
+    if (d.displayId == 0u) return false;
+    if (builtinDisplayId != 0u) return d.displayId != builtinDisplayId;
+    return !d.isBuiltin;
 }
 
 // Guard an external display after rotating the built-in OLED (or on hot-plug/mirror change):
@@ -1078,11 +1091,12 @@ static inline uint32_t selectBuiltinDisplayId(const OnlineDisplayInfo *displays,
 //   - Otherwise leaves external displays untouched (preserving Extended mode & user pivot settings).
 static inline ExternalRotationPlan planExternalDisplayPostRotation(uint32_t tabletTargetDeg,
                                                                    const OnlineDisplayInfo &ext,
-                                                                   uint32_t extPrevDeg) {
+                                                                   uint32_t extPrevDeg,
+                                                                   uint32_t builtinDisplayId = 0u) {
     const uint32_t curNorm  = normalizeDisplayRotDeg(static_cast<int32_t>(ext.rotationDeg));
     const uint32_t prevNorm = normalizeDisplayRotDeg(static_cast<int32_t>(extPrevDeg));
     const uint32_t tabNorm  = normalizeDisplayRotDeg(static_cast<int32_t>(tabletTargetDeg));
-    if (ext.isBuiltin) {
+    if (!isExternalOnlineDisplay(ext, builtinDisplayId)) {
         return { false, curNorm };
     }
     if (curNorm != prevNorm) {

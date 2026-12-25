@@ -287,14 +287,18 @@ public struct OPDDisplayDescriptor: Equatable, Sendable {
 /// Selects the built-in OPD2515 tablet display even when an external USB-C DP/HDMI monitor
 /// becomes the macOS Main Display (`Origin=(0,0)`) or Mirror Master.
 public func opdSelectBuiltinDisplay(_ displays: [OPDDisplayDescriptor]) -> OPDDisplayDescriptor? {
-    if let builtin = displays.first(where: { $0.isBuiltin }) {
-        return builtin
-    }
-    if let geom = displays.first(where: {
+    let matchesOpdPanel: (OPDDisplayDescriptor) -> Bool = {
         ($0.nativeWidth == 1680 && $0.nativeHeight == 2520) ||
         ($0.nativeWidth == 2520 && $0.nativeHeight == 1680)
-    }) {
+    }
+    if let exact = displays.first(where: { $0.isBuiltin && matchesOpdPanel($0) }) {
+        return exact
+    }
+    if let geom = displays.first(where: matchesOpdPanel) {
         return geom
+    }
+    if let builtin = displays.first(where: { $0.isBuiltin }) {
+        return builtin
     }
     if let main = displays.first(where: { $0.isMain }) {
         return main
