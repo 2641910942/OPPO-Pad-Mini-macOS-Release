@@ -4,15 +4,24 @@
 """Exercise the read-only installer check with a synthetic Root ADB device."""
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import io
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_prereqs.sh"
+_spec = importlib.util.spec_from_file_location("seed_tools", SCRIPT.with_name("patch_bootimg_args.py"))
+seed_tools = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(seed_tools)
+
 PRESENT = b"SHNGDATA\r\n\xff".ljust(4096, b"\0")
 ADB = r"""#!/bin/sh
 case "$*" in
@@ -43,10 +52,11 @@ class DataProbeTests(unittest.TestCase):
         for name in ("scripts", "releases", "bin"):
             (self.root / name).mkdir()
         shutil.copyfile(SCRIPT, self.root / "scripts/check_prereqs.sh")
+        shutil.copyfile(SCRIPT.with_name("patch_bootimg_args.py"), self.root / "scripts/patch_bootimg_args.py")
         (self.root / "releases/SHA256SUMS.txt").touch()
         # Restrict PATH so no real Android tools can run, even on a developer machine.
         tools = self.root / "bin"
-        for name in ("awk", "cat", "dirname", "grep", "head", "tr"):
+        for name in ("awk", "basename", "cat", "dirname", "grep", "head", "tr"):
             (tools / name).symlink_to(shutil.which(name))
         (tools / "python3").symlink_to(sys.executable)
         for name in ("adb", "fastboot", "zstd", "shasum"):
@@ -54,18 +64,86 @@ class DataProbeTests(unittest.TestCase):
             tool.write_text(ADB if name == "adb" else "#!/bin/sh\nexit 0\n")
             tool.chmod(0o755)
 
-    def check(self, header, *, status=0, p16=328, args=()):
+    def run_check(self, header, *, status=0, p16=328, args=()):
         (self.root / "header").write_bytes(header)
-        result = subprocess.run(
+        return subprocess.run(
             [shutil.which("bash"), "scripts/check_prereqs.sh", *args], cwd=self.root,
             env=dict(PATH=str(self.root / "bin"), P16_BYTES=str(p16 << 30), ADB_STATUS=str(status)),
             text=True, encoding="utf-8", capture_output=True, timeout=15,
         )
+
+    def check(self, *args, **kwargs):
+        result = self.run_check(*args, **kwargs)
         self.assertEqual(result.stderr, "")
         self.assertIn("SHNGROOT", result.stdout)
         self.assertIn("SHNGDATA", result.stdout)
         self.assertNotIn("--init-data", result.stdout)
         return result
+
+    @staticmethod
+    def seed():
+        # Two non-contiguous extents. The only matching APSB is on the last page.
+        table = struct.pack("<8sIIQQQQQQ", b"DBRDISK1", 1, 4096, 96 << 30, 2,
+                            0, 4096, 8192, 4096)
+        pages = bytearray(8192)
+        pages[4128:4132] = b"APSB"
+        pages[4336:4352] = bytes.fromhex("5D3CFD95EC1B400C9CB958D9ADC72197")
+        return table + pages
+
+    def test_seed_reader_never_requests_the_whole_file(self):
+        class BoundedReader(io.BytesIO):
+            def read(self, size=-1):
+                if not 0 <= size <= 1024**2:
+                    raise AssertionError(f"unbounded seed read of {size}")
+                return super().read(size)
+
+        seed = self.seed()
+        with mock.patch.object(Path, "open", return_value=BoundedReader(seed)):
+            meta = seed_tools.inspect_dbr(Path("data.dbr"))
+        self.assertEqual(meta["encoded_sha256"], hashlib.sha256(seed).hexdigest())
+        self.assertEqual(meta["encoded_bytes"], len(seed))
+        self.assertEqual(meta["logical_bytes"], 96 << 30)
+
+    def test_seed_validation_rejects_corruption(self):
+        seed = self.seed()
+        path = self.root / "seed.dbr"
+        for name, data in (
+            ("truncated", seed[:-1]), ("extra", seed + b"x"),
+            ("overlap", seed[:48] + bytes(8) + seed[56:]),
+            ("wrong UUID", seed[:4400] + bytes(16) + seed[4416:]),
+        ):
+            with self.subTest(case=name):
+                path.write_bytes(data)
+                with self.assertRaises(RuntimeError):
+                    seed_tools.inspect_dbr(path)
+        path.write_bytes(seed)
+        # Use a complete, valid file to isolate the cumulative encoded size limit.
+        with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed) - 1):
+            with self.assertRaises(RuntimeError):
+                seed_tools.inspect_dbr(path)
+        with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed)):
+            self.assertEqual(seed_tools.inspect_dbr(path)["encoded_bytes"], len(seed))
+        result = self.check(PRESENT, p16=118, args=("--seed", str(path)))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("96 GiB", result.stdout)
+
+    def test_compressed_seed_checked_once_and_decoder_must_succeed(self):
+        (self.root / "decoded").write_bytes(self.seed())
+        calls = self.root / "decodes"
+        for filename, prefix, status in (("data file.zst", b"stub", 0),
+                                         ("data.dbr", b"\x28\xb5\x2f\xfd", 0),
+                                         ("bad.zst", b"stub", 1)):
+            with self.subTest(filename=filename):
+                calls.write_bytes(b"")
+                (self.root / filename).write_bytes(prefix)
+                (self.root / "bin/zstd").write_text(
+                    "#!/bin/sh\necho decode >> decodes\ncat decoded\nexit %d\n" % status
+                )
+                result = self.run_check(PRESENT, p16=118, args=("--seed", filename))
+                self.assertEqual(calls.read_text().splitlines(), ["decode"])
+                self.assertEqual(result.returncode == 0, status == 0)
+                self.assertEqual("自定义种子校验通过" in result.stdout, status == 0)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_read_errors_do_not_suggest_initialization(self):
         for header, status in ((b"", 1), (b"", 124), (PRESENT, 1), (b"", 0),

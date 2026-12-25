@@ -44,20 +44,17 @@ if [[ -n "$SEED_FILE" ]]; then
         echo "ERROR: Seed file not found: $SEED_FILE" >&2
         exit 2
     fi
-    DATA_GIB=$(python3 - "$SEED_FILE" <<'PY'
-import pathlib, shutil, struct, subprocess, sys
-p = pathlib.Path(sys.argv[1])
-if p.suffix == ".zst" or p.read_bytes()[:4] == b"\x28\xb5\x2f\xfd":
-    if not shutil.which("zstd"):
-        sys.exit("ERROR: zstd is required to inspect .dbr.zst")
-    data = subprocess.run(["zstd", "-d", "-c", "-q", str(p)], capture_output=True).stdout[:32]
-else:
-    data = p.read_bytes()[:32]
-if len(data) < 32 or data[:8] != b"DBRDISK1":
-    sys.exit("ERROR: invalid DBRDISK1 seed header")
-print(struct.unpack_from("<Q", data, 16)[0] // (1024**3))
+    DATA_GIB=$(python3 - "$SEED_FILE" "${REPO_DIR}/scripts" <<'PY'
+import pathlib, sys
+sys.path.insert(0, sys.argv[2])
+import patch_bootimg_args as p
+try:
+    seed = p.inspect_dbr(pathlib.Path(sys.argv[1]), allow_zstd=True)
+except (OSError, RuntimeError):
+    sys.exit(f"ERROR: 自定义种子校验失败，请检查文件、zstd、DBRDISK1 格式及 UUID {p.DEFAULT_DATA_VOLUME_UUID}")
+print(seed["logical_bytes"] // (1024**3))
 PY
-    )
+    ) || exit 1
 fi
 
 if ! [[ "$DATA_GIB" =~ ^[0-9]+$ ]] || [[ "$DATA_GIB" -lt 3 || "$DATA_GIB" -gt 1024 ]]; then
@@ -132,19 +129,7 @@ else
 fi
 
 if [[ -n "$SEED_FILE" ]]; then
-    if python3 - "$SEED_FILE" "${REPO_DIR}/scripts" <<'PY' >/dev/null 2>&1
-import pathlib, sys, tempfile
-sys.path.insert(0, sys.argv[2])
-import patch_bootimg_args as p
-with tempfile.TemporaryDirectory() as td:
-    plain = p.materialize_seed(pathlib.Path(sys.argv[1]), pathlib.Path(td))
-    p.inspect_dbr(plain)
-PY
-    then
-        ok "自定义种子校验通过: $(basename "$SEED_FILE") (${DATA_GIB} GiB, UUID 匹配)"
-    else
-        fail "自定义种子校验失败: $SEED_FILE（请确认是合法 DBRDISK1 且 UUID 为 5D3CFD95-EC1B-400C-9CB9-58D9ADC72197）"
-    fi
+    ok "自定义种子校验通过: $(basename "$SEED_FILE") (${DATA_GIB} GiB, UUID 匹配)"
 elif [[ "$DATA_GIB_EXPLICIT" -eq 1 ]]; then
     info "已指定自定义目标 Data 容量: ${DATA_GIB} GiB"
 fi

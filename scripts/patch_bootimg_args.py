@@ -53,13 +53,40 @@ def min_unixnu_bytes(logical_bytes: int) -> int:
     return (20 << 30) + window_bytes + (1 << 30)
 
 
-def inspect_dbr(path: Path, expected_uuid: str | None = DEFAULT_DATA_VOLUME_UUID) -> dict:
-    """Validate a DBRDISK1 sparse seed and verify its APFS Data volume UUID."""
-    blob = path.read_bytes()
-    size = len(blob)
-    if size < 32 or size > MAX_DBR_INPUT:
-        raise RuntimeError(f"Seed {path} size out of bounds ({size} B)")
-    magic, version, page, logical, count = struct.unpack_from("<8sIIQQ", blob, 0)
+def inspect_dbr(
+    path: Path, expected_uuid: str | None = DEFAULT_DATA_VOLUME_UUID, *, allow_zstd: bool = False,
+) -> dict:
+    """Validate a packed seed. Preflight may stream a compressed seed directly."""
+    # Don't read ahead on the descriptor passed to zstd after checking the magic.
+    with path.open("rb", buffering=0) as src:
+        if not allow_zstd:
+            return _inspect_dbr(src, path, expected_uuid)
+        compressed = path.suffix == ".zst" or src.read(4) == b"\x28\xb5\x2f\xfd"
+        src.seek(0)
+        if not compressed:
+            return _inspect_dbr(src, path, expected_uuid)
+        with subprocess.Popen(["zstd", "-d", "-c", "-q"], stdin=src, stdout=subprocess.PIPE) as proc:
+            try:
+                meta = _inspect_dbr(proc.stdout, path, expected_uuid)
+            except BaseException:
+                proc.kill()  # Stop on invalid input without draining the remaining output.
+                raise
+            if proc.wait() != 0:
+                raise RuntimeError(f"Could not decompress seed {path}")
+            return meta
+
+
+def _inspect_dbr(stream, path: Path, expected_uuid: str | None) -> dict:
+    digest = hashlib.sha256()
+
+    def read_exact(size: int) -> bytes:
+        chunk = stream.read(size)
+        if len(chunk) != size:
+            raise RuntimeError(f"Seed {path} is truncated")
+        digest.update(chunk)
+        return chunk
+
+    magic, version, page, logical, count = struct.unpack("<8sIIQQ", read_exact(32))
     if (
         magic != b"DBRDISK1"
         or version != 1
@@ -67,31 +94,31 @@ def inspect_dbr(path: Path, expected_uuid: str | None = DEFAULT_DATA_VOLUME_UUID
         or not (0 < logical <= MAX_DBR_LOGICAL)
         or (logical % PAGE) != 0
         or count > 65536
-        or count > (size - 32) // 16
     ):
         raise RuntimeError(f"Seed {path} is not a valid DBRDISK1 packed RAM disk")
 
-    cursor = 32 + 16 * count
+    table = read_exact(16 * count)  # At most 1 MiB.
+    cursor = 32 + len(table)
     end = 0
     found_uuids: set[str] = set()
     for i in range(count):
-        offset, length = struct.unpack_from("<QQ", blob, 32 + 16 * i)
+        offset, length = struct.unpack_from("<QQ", table, 16 * i)
         if (
             length == 0
             or ((offset | length) % PAGE) != 0
             or offset < end
             or offset > logical
             or length > logical - offset
-            or length > size - cursor
+            or length > MAX_DBR_INPUT - cursor
         ):
             raise RuntimeError(f"Seed {path} has invalid extent #{i}")
-        for at in range(0, length, PAGE):
-            blk = blob[cursor + at : cursor + at + PAGE]
+        for _ in range(0, length, PAGE):
+            blk = read_exact(PAGE)
             if blk[32:36] == b"APSB":
                 found_uuids.add(str(uuid.UUID(bytes=blk[240:256])).upper())
         end = offset + length
         cursor += length
-    if cursor != size:
+    if stream.read(1):
         raise RuntimeError(f"Seed {path} has trailing bytes after extents")
 
     if expected_uuid:
@@ -105,8 +132,8 @@ def inspect_dbr(path: Path, expected_uuid: str | None = DEFAULT_DATA_VOLUME_UUID
     return {
         "logical_bytes": logical,
         "logical_gib": logical / (1024**3),
-        "encoded_bytes": size,
-        "encoded_sha256": hashlib.sha256(blob).hexdigest(),
+        "encoded_bytes": cursor,
+        "encoded_sha256": digest.hexdigest(),
         "uuids": sorted(found_uuids),
         "min_unixnu_bytes": min_unixnu_bytes(logical),
     }
