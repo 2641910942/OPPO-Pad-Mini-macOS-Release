@@ -1267,6 +1267,7 @@ def gate_c_host_unit_test(
                 "tests/power_thermal_sim_host_test.cpp",
             ],
         ),
+        ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
