@@ -700,6 +700,10 @@ def render_issue_markdown(
     if files.get("klog-delta.log", "").strip():
         evidence_sections.append(("复现窗口 `[T0, T1]` 内核增量日志 (`klog-delta.log`)", files["klog-delta.log"], 5000, True))
 
+    gpu_memory = _get_file(files, "gpu-memory-repro.json", "gpu-memory.json")
+    if gpu_memory:
+        evidence_sections.append(("GPU 内存采样（IOKit 全局计数与 VM 状态；非泄漏结论）", gpu_memory, 4500, False))
+
     reports_txt = _get_file(files, "reports-summary.txt", "ips-summary.txt")
     if reports_txt and "(no .ips crash reports found)" not in reports_txt:
         evidence_sections.append(("崩溃 / 内核 Panic 现场 (`reports-summary.txt`)", reports_txt, 6000, False))
@@ -902,6 +906,8 @@ def _create_secret_gist(files: dict[str, str], bundle_name: str) -> tuple[str | 
         "hang-summary.txt",
         "build-env.txt",
         "build-log-tail.txt",
+        "gpu-memory-repro.json",
+        "gpu-memory.json",
         "gpu-metal-log-repro.txt",
         "gpu-metal-log.txt",
         "unified-log-repro.txt",

@@ -24,6 +24,7 @@ import ipaddress
 import json
 import os
 import platform
+import plistlib
 import re
 import select
 import shutil
@@ -32,6 +33,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from xml.parsers.expat import ExpatError
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -373,6 +375,136 @@ def _run_remote_or_local(cmd_str: str, base_cmd: list[str] | None, timeout: floa
     return run_cmd(base_cmd + [cmd_str], timeout=timeout)
 
 
+# XNU IOKitDiagnostics::serialize (IOKitDebug.cpp) publishes global byte
+# counters, and OSMetaClass::serializeClassDictionary publishes instance counts.
+# Neither is a per-process allocation ledger; never label their total as GPU RAM.
+_GPU_IOKIT_ALLOCATIONS = {
+    "Instance allocation": "iokit_instance_allocation_bytes",
+    "Container allocation": "iokit_container_allocation_bytes",
+    "IOMalloc allocation": "iokit_iomalloc_allocation_bytes",
+    "Pageable allocation": "iokit_pageable_allocation_bytes",
+}
+_GPU_IOKIT_CLASSES = (
+    "AGXDeviceUserClient", "AGXBoView", "IOBufferMemoryDescriptor",
+    "IOMemoryMap", "IOGeneralMemoryDescriptor", "IOSurface", "IOSurfaceClient",
+)
+_GPU_MEMORY_IDENTITY = ("build_id", "boot_time_seconds", "reported_metal_plugin")
+
+
+def _plist_entries(text: str) -> list[dict]:
+    """Accept ioreg's XML plist archive; never retain arbitrary registry data."""
+    try:
+        value = plistlib.loads(text.encode("utf-8"))
+    except (ValueError, TypeError, OverflowError, plistlib.InvalidFileException, ExpatError):
+        return []
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
+def _capture_gpu_memory(base_cmd: list[str] | None) -> dict:
+    """Collect opt-in, bounded, read-only GPU memory evidence on the tablet.
+
+    All retained fields are allowlisted integers or fixed-format identity
+    values. Unavailable observations are omitted, not converted to zero.
+    The Metal plugin read by ioreg describes that caller, not every process.
+    """
+    identity: dict[str, object] = {}
+    metrics: dict[str, int] = {}
+    sources: dict[str, dict] = {}
+
+    def query(name: str, command: str) -> tuple[int, str]:
+        rc, out, _ = _run_remote_or_local(command, base_cmd, timeout=5.0)
+        sources[name] = {"rc": rc, "status": "unavailable"}
+        return rc, out
+
+    rc, out = query("sysctl", "sysctl kern.opd2515.build_info hw.memsize kern.boottime "
+                    "kern.memorystatus_level kern.memorystatus_vm_pressure_level")
+    # sysctl can return successful individual keys even when another is absent.
+    if rc in (0, 1):
+        build = re.search(r"(?m)^kern\.opd2515\.build_info: .*?\bbuild_id="
+                          r"([0-9a-f]{7,40}(?:-(?:clean|dirty|[0-9a-f]{7,40}))*)"
+                          r"(?=\s|$)", out)
+        if build:
+            identity["build_id"] = build.group(1)
+        boot = re.search(r"(?m)^kern\.boottime: \{\s*sec\s*=\s*(\d+)\s*,", out)
+        if boot:
+            identity["boot_time_seconds"] = int(boot.group(1))
+        for key, label in (("hw.memsize", "physical_memory_bytes"),
+                           ("kern.memorystatus_level", "memorystatus_level"),
+                           ("kern.memorystatus_vm_pressure_level", "memorystatus_vm_pressure_level")):
+            match = re.search(rf"(?m)^{re.escape(key)}:[ \t]*(\d+)[ \t]*$", out)
+            if match:
+                metrics[label] = int(match.group(1))
+        if identity or metrics:
+            sources["sysctl"]["status"] = "ok" if rc == 0 else "partial"
+
+    rc, out = query("vm_stat", "vm_stat")
+    if rc == 0:
+        page_size = re.search(r"page size of (\d+) bytes", out)
+        if page_size and int(page_size.group(1)) > 0:
+            size = int(page_size.group(1))
+            metrics["vm_page_size_bytes"] = size
+            for label, output_key in (("Pages wired down", "wired_bytes"),
+                                      ("Pages free", "free_page_bytes"),
+                                      ("Pages occupied by compressor", "compressor_page_bytes")):
+                match = re.search(rf"(?m)^{re.escape(label)}:[ \t]*(\d+)\.[ \t]*$", out)
+                if match:
+                    metrics[output_key] = int(match.group(1)) * size
+            sources["vm_stat"]["status"] = "ok" if "wired_bytes" in metrics else "partial"
+
+    rc, out = query("iokit", "ioreg -a -l -d 1 -p IOService")
+    if rc == 0:
+        diags = [entry["IOKitDiagnostics"] for entry in _plist_entries(out)
+                 if isinstance(entry.get("IOKitDiagnostics"), dict)]
+        if len(diags) == 1:
+            diag = diags[0]
+            for key, label in _GPU_IOKIT_ALLOCATIONS.items():
+                value = diag.get(key)
+                if type(value) is int and value >= 0:
+                    metrics[label] = value
+            classes = diag.get("Classes")
+            if isinstance(classes, dict):
+                for key in _GPU_IOKIT_CLASSES:
+                    value = classes.get(key)
+                    if type(value) is int and value >= 0:
+                        metrics[f"class_{key}"] = value
+            if any(key.startswith(("iokit_", "class_")) for key in metrics):
+                sources["iokit"]["status"] = "ok"
+
+    rc, out = query("metal_plugin", "ioreg -a -l -r -c IOAccelerator -d 1")
+    if rc == 0:
+        plugins = {entry.get("MetalPluginName") for entry in _plist_entries(out)
+                   if isinstance(entry.get("MetalPluginName"), str)}
+        # Per-process routing may answer a different name to other callers.
+        # Record the observed label, never infer the backend from boot args.
+        if len(plugins) == 1 and plugins <= {"NativeAdrenoMetal", "NMAdrenoMetal"}:
+            identity["reported_metal_plugin"] = plugins.pop()
+            sources["metal_plugin"]["status"] = "ok"
+
+    return {"identity": identity, "metrics": metrics, "sources": sources}
+
+
+def _compare_gpu_memory(before: dict, after: dict) -> dict:
+    """Compare matched observation identities, not a proof of a GPU leak."""
+    a, b = before["identity"], after["identity"]
+    if any(key not in a or key not in b for key in _GPU_MEMORY_IDENTITY):
+        return {"status": "identity_unavailable"}
+    if any(a[key] != b[key] for key in _GPU_MEMORY_IDENTITY):
+        return {"status": "identity_mismatch"}
+    first, last = before["metrics"], after["metrics"]
+    # Pressure state and memory capacity describe the two samples, not
+    # additive memory changes. Leave them in the individual snapshots.
+    excluded = {"physical_memory_bytes", "vm_page_size_bytes", "memorystatus_level",
+                "memorystatus_vm_pressure_level"}
+    delta = {key: last[key] - first[key] for key in sorted((first.keys() & last.keys()) - excluded)}
+    return {"status": "matched_sample_identity", "delta": delta}
+
+
+def _write_gpu_memory(stage: Path, base_cmd: list[str] | None) -> None:
+    # JSON contains only explicitly selected counters; no raw ioreg output.
+    sample = _capture_gpu_memory(base_cmd)
+    (stage / "gpu-memory.json").write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
+
+
 def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
     """Capture a lightweight T0/T1 marker snapshot on the tablet (SSH or local)."""
     script = (
@@ -423,12 +555,14 @@ def _collect_repro_window(
     sanitizer: Callable[[str], str],
     repro_wait: float,
     repro_cmd: str,
+    topic: str = "auto",
 ) -> dict[str, str]:
     """Run Before (T0) -> Action -> After (T1) differential capture on tablet."""
     info: dict[str, str] = {"repro_mode": "ssh" if base_cmd is not None else "local"}
     print("[repro] Capturing T0 baseline on tablet...")
     t0 = _capture_repro_state(base_cmd)
     info["repro_t0"] = str(t0["iso"] or "")
+    gpu_t0 = _capture_gpu_memory(base_cmd) if topic == "gpu" else None
 
     if repro_cmd:
         print(f"[repro] Running trigger command between T0 and T1...")
@@ -454,6 +588,14 @@ def _collect_repro_window(
     print("[repro] Capturing T1 delta on tablet...")
     t1 = _capture_repro_state(base_cmd)
     info["repro_t1"] = str(t1["iso"] or "")
+    if gpu_t0 is not None:
+        gpu_t1 = _capture_gpu_memory(base_cmd)
+        comparison = _compare_gpu_memory(gpu_t0, gpu_t1)
+        (stage / "gpu-memory-repro.json").write_text(
+            json.dumps({"before": gpu_t0, "after": gpu_t1, "comparison": comparison}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        info["gpu_memory_comparison"] = comparison["status"]
     dur = max(0, int(t1["epoch"]) - int(t0["epoch"]))  # type: ignore[arg-type]
     info["repro_duration_sec"] = str(dur)
 
@@ -606,6 +748,9 @@ def collect_local(stage: Path, topic: str = "auto") -> dict[str, str]:
         except Exception:
             (stage / "reports-summary.txt").write_text(sanitize_text(rout), encoding="utf-8")
 
+    if topic == "gpu" and not (stage / "gpu-memory-repro.json").exists():
+        _write_gpu_memory(stage, None)
+        info["gpu_memory_snapshot"] = "gpu-memory.json"
     t_script = _topic_shell_script(topic)
     if t_script:
         _, tout, terr = run_cmd(["/bin/sh", "-c", t_script], timeout=12.0)
@@ -1294,6 +1439,9 @@ def collect_ssh(target: str, stage: Path, topic: str = "auto") -> dict[str, str]
                     info["raw_crashes_count"] = str(len(raw_crashes))
             except Exception:
                 (stage / "reports-summary.txt").write_text(_sanitize_ssh_text(rout, target), encoding="utf-8")
+        if topic == "gpu" and not (stage / "gpu-memory-repro.json").exists():
+            _write_gpu_memory(stage, base_cmd)
+            info["gpu_memory_snapshot"] = "gpu-memory.json"
         t_script = _topic_shell_script(topic)
         if t_script:
             _, tout, terr = run_cmd(base_cmd + [t_script], timeout=12.0)
@@ -1473,7 +1621,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.local and not args.serial_only:
             print("[1/3] Collecting directly on local OPD2515 tablet...")
             if args.repro:
-                meta.update(_collect_repro_window(stage, None, sanitize_text, args.repro_wait, args.repro_cmd))
+                meta.update(_collect_repro_window(stage, None, sanitize_text, args.repro_wait, args.repro_cmd, args.topic))
                 repro_done = True
             meta.update(collect_local(stage, topic=args.topic))
             modes.append("local")
@@ -1495,6 +1643,7 @@ def main(argv: list[str] | None = None) -> int:
                             lambda t, tgt=ssh_target: _sanitize_ssh_text(t, tgt),
                             args.repro_wait,
                             args.repro_cmd,
+                            args.topic,
                         )
                     )
                     repro_done = True

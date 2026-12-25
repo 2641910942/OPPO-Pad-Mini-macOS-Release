@@ -142,6 +142,10 @@ class ReportIssueTests(unittest.TestCase):
                         }
                     ),
                     "repro-diff.txt": "=== Repro Capture Window (T0 -> T1) ===\nDuration: 5s\nNew DiagnosticReports (1): FlClash-2026-12-21.ips\n",
+                    "gpu-memory-repro.json": json.dumps({"before": {"metrics": {"class_AGXBoView": 30}},
+                                                          "after": {"metrics": {"class_AGXBoView": 31}},
+                                                          "comparison": {"status": "matched_sample_identity",
+                                                                         "delta": {"class_AGXBoView": 1}}}),
                     "klog-delta.log": big_klog,
                     "gpu-metal-log-repro.txt": big_klog,
                     "reports-summary.txt": "=== .ips Crash Overview (total=1, panics=0, distinct=1) ===\n  - FlClash count=1 latest=FlClash-2026-12-21.ips (EXC_CRASH SIGABRT)\n",
@@ -193,6 +197,8 @@ class ReportIssueTests(unittest.TestCase):
             self.assertIn("2. 等待主窗口渲染", draft)
             self.assertIn("尚未经维护者证实", draft)
             self.assertIn("klog-delta.log", draft)
+            self.assertIn("GPU 内存采样", draft)
+            self.assertIn("class_AGXBoView", draft)
 
     def test_web_prefill_sanitizes_imported_summary_before_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
