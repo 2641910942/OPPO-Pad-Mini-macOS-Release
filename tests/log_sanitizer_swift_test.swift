@@ -93,6 +93,31 @@ struct LogSanitizerSwiftTest {
             "JOIN: '<SSID>' Link UP (<SSID>, 5180 MHz)",
             "inline JOIN and Link UP SSID"
         )
+        let link = "[wifi] WPA2-PSK 4-WAY COMPLETE! Link UP ("
+        let status = "[wifi] state=6 mgmt=1(drop=0/0/0/0,offCh=0) ssid="
+        let tail = ", 5180 MHz, bw=80 he=1 pmf=1 igtk=1 AID=3)\r\n"
+        let stats = " freq=5180 bw=80 he=1 akm=2 pmf=1 igtk=1 rssi=-44\r\n"
+        let raw = link + "Lab (East), token=1" + tail + status + "'Pat's Desk'" + stats
+        let clean = link + "<SSID>" + tail + status + "<REDACTED>" + stats
+        checkEqual(OPDLogSanitizer.sanitize(raw), clean, "Wi-Fi console raw SSIDs")
+        checkEqual(OPDLogSanitizer.sanitize(clean), clean, "already sanitized Wi-Fi console")
+        checkEqual(
+            OPDLogSanitizer.sanitize(link + "Partial,\r\n" + status + "'Pat's\r\nnext=42"),
+            link + "<SSID>\r\n" + status + "<REDACTED>\r\nnext=42",
+            "Wi-Fi console clipped before next line"
+        )
+        let multi = link + "Desk,\nEast" + tail + status + "'Pat's\nDesk'" + stats
+        checkEqual(OPDLogSanitizer.sanitize(multi), clean, "Wi-Fi console multiline SSID")
+        checkEqual(
+            OPDLogSanitizer.sanitize(link + "Room\r\nnext=42, 2412 MHz, bw=20 he=1"),
+            link + "<SSID>\r\nnext=42, 2412 MHz, bw=20 he=1",
+            "Wi-Fi console clipped before unrelated frequency"
+        )
+        checkEqual(
+            OPDLogSanitizer.sanitize("Link UP (Lab\nDesk, 2422 MHz)"),
+            "Link UP (<SSID>, 2422 MHz)",
+            "legacy Link UP format"
+        )
         checkEqual(
             OPDLogSanitizer.sanitize("ro.boot.serialno=LAB0001234 ecid=0x0123456789ABCDEF"),
             "ro.boot.serialno=<REDACTED> ecid=<REDACTED>",

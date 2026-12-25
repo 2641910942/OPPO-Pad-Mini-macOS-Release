@@ -17,6 +17,10 @@ enum OPDLogSanitizer {
         (#"\bgithub_pat_[A-Za-z0-9_]{20,}\b"#, "<REDACTED_GH_TOKEN>"),
         (#"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"#, "$1<REDACTED>"),
         (#"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"#, "<REDACTED_API_KEY>"),
+        // The console prints up to 32 SSID bytes verbatim, including punctuation and newlines.
+        // Match the final driver fields. On a clipped record, stop at the line boundary.
+        (#"(4-WAY COMPLETE! Link UP \()(?:[\s\S]{0,32}(?=, \d+ MHz, bw=\d+ he=\d+ pmf=\d+ igtk=\d+ AID=)|[^\r\n]*)"#, "$1<SSID>"),
+        (#"(\boffCh=\d+\) ssid=)'(?:[\s\S]{0,32}'(?= freq=\d+ bw=\d+ he=\d+ akm=\d+ pmf=\d+ igtk=)|[^\r\n]*)"#, "$1<REDACTED>"),
         // Redact wifi_diag history before a key like token= in an SSID can consume its closing quote.
         (#"(#\d+:[A-Z_]+/\d+@\d+\([^)\r\n]*\)')[^'\r\n]*"#, "$1<SSID>"),
         // Key-value secrets / Wi-Fi identifiers / hardware serials
@@ -24,7 +28,7 @@ enum OPDLogSanitizer {
         (#"(?i)\b(ssid|bssid)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
         // OPD2515 Wi-Fi driver / wifi_diag inline SSID formats
         (#"(\bJOIN:?\s+)'[^']*'"#, "$1'<SSID>'"),
-        (#"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"#, "$1<SSID>$3"),
+        (#"(?<!4-WAY COMPLETE! )(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"#, "$1<SSID>$3"),
         (#"(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*(\"[^\"]*\"|'[^']*'|\S+)"#, "$1$2<REDACTED>"),
         // Emails / Apple IDs
         (#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#, "<EMAIL>"),

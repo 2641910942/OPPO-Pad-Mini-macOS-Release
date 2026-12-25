@@ -76,12 +76,16 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<REDACTED>"),
     (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"), "<REDACTED_API_KEY>"),
+    # The console prints up to 32 SSID bytes verbatim, including punctuation and newlines.
+    # Match the final driver fields. On a clipped record, stop at the line boundary.
+    (re.compile(r"(4-WAY COMPLETE! Link UP \()(?:[\s\S]{0,32}(?=, \d+ MHz, bw=\d+ he=\d+ pmf=\d+ igtk=\d+ AID=)|[^\r\n]*)"), r"\1<SSID>"),
+    (re.compile(r"(\boffCh=\d+\) ssid=)'(?:[\s\S]{0,32}'(?= freq=\d+ bw=\d+ he=\d+ akm=\d+ pmf=\d+ igtk=)|[^\r\n]*)"), r"\1<REDACTED>"),
     # Redact wifi_diag history before a key like token= in an SSID can consume its closing quote.
     (re.compile(r"(#\d+:[A-Z_]+/\d+@\d+\([^)\r\n]*\)')[^'\r\n]*"), r"\1<SSID>"),
     (re.compile(r'(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r'(?i)\b(ssid|bssid)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r"(\bJOIN:?\s+)'[^']*'"), r"\1'<SSID>'"),
-    (re.compile(r"(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"), r"\1<SSID>\3"),
+    (re.compile(r"(?<!4-WAY COMPLETE! )(\bLink UP \()([^,\)]+)(,\s*\d+\s*MHz)"), r"\1<SSID>\3"),
     (re.compile(r'(?i)\b(serialno|serial-number|ro\.serialno|ro\.boot\.serialno|uniquechipid|unique-chip-id|ecid|mlbsn|mlb-serial-number)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
     (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"), "<EMAIL>"),
     (re.compile(r"(?i)(\b[A-Z]:[\\/]Users[\\/])[^\\/\r\n<>\"']+(?=[\\/\r\n]|$)"), r"\1<user>"),

@@ -45,6 +45,30 @@ class CollectLogsTests(unittest.TestCase):
         self.assertEqual(collect_logs.sanitize_text(clipped),
                          "#4:NO_AP/0@0(a0,e0/0)'<SSID>\r\n#5:OK/0@5180(a2,e2/2)'<SSID>'")
 
+    def test_wifi_console_redacts_raw_ssids(self) -> None:
+        # Opd2515Wifi.cpp prints the raw SSID in these two console records.
+        link = "[wifi] WPA2-PSK 4-WAY COMPLETE! Link UP ("
+        status = "[wifi] state=6 mgmt=1(drop=0/0/0/0,offCh=0) ssid="
+        tail = ", 5180 MHz, bw=80 he=1 pmf=1 igtk=1 AID=3)\r\n"
+        stats = " freq=5180 bw=80 he=1 akm=2 pmf=1 igtk=1 rssi=-44\r\n"
+        raw = link + "Lab (East), token=1" + tail + status + "'Pat's Desk'" + stats
+        clean = link + "<SSID>" + tail + status + "<REDACTED>" + stats
+        self.assertEqual(collect_logs.sanitize_text(raw), clean)
+        self.assertEqual(collect_logs.sanitize_text(clean), clean)
+        clipped = link + "Partial,\r\n" + status + "'Pat's\r\nnext=42"
+        self.assertEqual(collect_logs.sanitize_text(clipped),
+                         link + "<SSID>\r\n" + status + "<REDACTED>\r\nnext=42")
+
+        # An intact 32-byte SSID can contain line breaks. A clipped record must
+        # not borrow an unrelated frequency on the next line.
+        multi = link + "Desk,\nEast" + tail + status + "'Pat's\nDesk'" + stats
+        self.assertEqual(collect_logs.sanitize_text(multi), clean)
+        self.assertEqual(collect_logs.sanitize_text(link + "Room\r\nnext=42, 2412 MHz, bw=20 he=1"),
+                         link + "<SSID>\r\nnext=42, 2412 MHz, bw=20 he=1")
+
+        self.assertEqual(collect_logs.sanitize_text("Link UP (Lab\nDesk, 2422 MHz)"),
+                         "Link UP (<SSID>, 2422 MHz)")
+
     def test_host_home_paths(self) -> None:
         inputs = {
             r"repo=C:\Users\Fixture Owner\Projects\opd": r"repo=C:\Users\<user>\Projects\opd",
