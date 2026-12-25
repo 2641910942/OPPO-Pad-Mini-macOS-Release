@@ -286,39 +286,35 @@ def compute_klog_delta(
     after_text: str,
     before_head: int | None = None,
     after_head: int | None = None,
-) -> str:
-    """Compute newly appended klog bytes/lines between T0 and T1.
+) -> str | None:
+    """Return the observed text delta, or None if the boundary is unknown.
 
-    Uses `klog_head` byte delta when available and trustworthy, falling back to
-    longest suffix/prefix overlap on the captured ring buffer text.
+    klog_head counts raw ring bytes and is read separately. Text-mode capture
+    folds CRLF and may replace invalid UTF-8. Slicing by the cursor difference
+    can expose part of an old record without its redaction context.
     """
-    if not after_text:
-        return ""
-    if not before_text:
-        return after_text
-    if before_head is not None and after_head is not None and after_head >= before_head:
-        delta_bytes = after_head - before_head
-        if delta_bytes == 0:
-            return ""
-        raw_after = after_text.encode("utf-8", "replace")
-        if delta_bytes < len(raw_after):
-            return raw_after[-delta_bytes:].decode("utf-8", "replace")
-        return after_text
-
+    # copy_at can skip overwritten bytes after sysctlKlog sizes its read.
+    # Even an exact prefix may end inside an SSID. Never export a fragment.
+    if any(text and not text.endswith("\n") for text in (before_text, after_text)):
+        return None
+    if before_head is not None and after_head is not None:
+        if after_head < before_head or (after_head > before_head and after_text == before_text):
+            return None
     if after_text.startswith(before_text):
         return after_text[len(before_text):]
 
-    b_lines = before_text.splitlines(keepends=True)
-    a_lines = after_text.splitlines(keepends=True)
-    # Match the trailing anchor window of T0 inside T1 to handle ring wraparound.
-    anchor_len = min(8, len(b_lines))
-    while anchor_len > 0:
-        anchor = b_lines[-anchor_len:]
-        for idx in range(len(a_lines) - anchor_len, -1, -1):
-            if a_lines[idx : idx + anchor_len] == anchor:
-                return "".join(a_lines[idx + anchor_len :])
-        anchor_len -= 1
-    return after_text
+    # After wrap, a unique trailing anchor must also match the entire retained
+    # prefix of T1. Do not label the whole ring as new if overlap was lost.
+    lines = before_text.splitlines(keepends=True)
+    for count in range(min(8, len(lines)), 0, -1):
+        anchor = "".join(lines[-count:])
+        pos = after_text.find(anchor)
+        if pos < 0:
+            continue
+        end = pos + len(anchor)
+        if before_text.endswith(after_text[:end]) and after_text.find(anchor, pos + 1) < 0:
+            return after_text[end:]
+    return None
 
 
 def _topic_shell_script(topic: str) -> str:
@@ -451,7 +447,9 @@ def _capture_repro_state(base_cmd: list[str] | None) -> dict[str, object]:
         "wifi_diag": _section("WIFI"),
         "usb_status": _section("USB"),
         "reports": reports,
-        "klog": klog_text if klog_rc == 0 else None,
+        # Apple sysctl -n appends one LF even to an empty string. A failed
+        # show_var can return status 0 without printing anything.
+        "klog": klog_text[:-1] if klog_rc == 0 and klog_text.endswith("\n") else None,
     }
 
 
@@ -505,8 +503,11 @@ def _collect_repro_window(
             t0["klog_head"],  # type: ignore[arg-type]
             t1["klog_head"],  # type: ignore[arg-type]
         )
-        (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
-        info["repro_klog_delta_bytes"] = str(len(delta_klog.encode("utf-8")))
+        if delta_klog is None:
+            missing.append("klog boundary")
+        else:
+            (stage / "klog-delta.log").write_text(sanitizer(delta_klog), encoding="utf-8")
+            info["repro_klog_delta_bytes"] = str(len(delta_klog.encode("utf-8")))
 
     reports_line = "New DiagnosticReports: unavailable"
     if isinstance(t0["reports"], set) and isinstance(t1["reports"], set):

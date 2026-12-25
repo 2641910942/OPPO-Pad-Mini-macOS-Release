@@ -56,6 +56,45 @@ class ReportIssueTests(unittest.TestCase):
             "newA\nnewB\n",
         )
 
+    def test_klog_delta_uses_observed_text_not_raw_cursors(self) -> None:
+        # The kernel counts CRLF as two bytes. subprocess text mode receives one LF.
+        raw = "ssid='PrivateMarker'\r\n"
+        added = "[wifi] status\r\n" * 24
+        before = raw.replace("\r\n", "\n")
+        new = added.replace("\r\n", "\n")
+        for head in (len(raw), len(raw + added), None):
+            with self.subTest(head=head):
+                self.assertEqual(collect_logs.compute_klog_delta(
+                    before, before + new, len(raw), head), new)
+        # A wrapped ring may begin inside a line. Only a verified overlap
+        # identifies the new tail, not an unrelated copy of the last message.
+        self.assertEqual(collect_logs.compute_klog_delta(
+            "old\nkept\nlast\n", "pt\nlast\nnew\n", 100, 105), "new\n")
+        self.assertIsNone(collect_logs.compute_klog_delta(
+            "old\nlast\n", "unrelated\nlast\nnew\n", 100, 120))
+        self.assertIsNone(collect_logs.compute_klog_delta("old\n", "new\n", 100, 110))
+        self.assertIsNone(collect_logs.compute_klog_delta("old\n", "old\n", 100, 104))
+        self.assertIsNone(collect_logs.compute_klog_delta(
+            "old\nlast\n", "last\nnew\nlast\n", 100, 110))
+        self.assertIsNone(collect_logs.compute_klog_delta("old\n", "old\nnew\n", 100, 12))
+
+    def test_klog_delta_does_not_export_a_split_record(self) -> None:
+        # The ring can advance between the size snapshot and the first copy.
+        # Even an atomic Wi-Fi write can then straddle the end of a sample.
+        partial = "[wifi-net] link UP posted to en0 + airportd (connId=7 ssid='Begin LeftHalf"
+        record = partial + "RightHalf' freq=5180)\n"
+        for start, end in (
+            ("old\n" + partial, "old\n" + record),
+            ("old\nkept\n" + partial, "kept\n" + record + "next\n"),
+            ("old\n", "old\n" + partial),
+        ):
+            with self.subTest(start=start, end=end):
+                self.assertIsNone(collect_logs.compute_klog_delta(start, end))
+        delta = collect_logs.compute_klog_delta("old\n", "old\n" + record + "next\n")
+        self.assertEqual(delta, record + "next\n")
+        self.assertEqual(collect_logs.sanitize_text(delta),
+                         "[wifi-net] link UP posted to en0 + airportd (connId=7 ssid=<REDACTED> freq=5180)\nnext\n")
+
     @unittest.skipUnless(Path("/bin/sh").is_file(), "collector uses POSIX shell on the tablet")
     def test_doctor_unhealthy_is_not_missing_and_repro_reads_health(self) -> None:
         # Issue #140, tools/tablet/opd-hw-check.c: runDoctor returns 1 for UNHEALTHY.
@@ -148,12 +187,16 @@ class ReportIssueTests(unittest.TestCase):
                     "@@WIFI_BEGIN@@\nst=6\n@@WIFI_END@@\n@@USB_BEGIN@@\nusb\n@@USB_END@@\n"
                     f"@@REPORTS_BEGIN@@\n{names}@@REPORTS_END@@\n@@HEALTH_BEGIN@@\n@@SMMU=0\n")
 
-        for case in ("timeout", "disconnect", "partial", "list", "log0", "log1", "empty", "valid"):
+        bad_log = ("log0", "log1", "silent0", "silent1", "wrapped", "split0", "split1")
+        for case in ("timeout", "disconnect", "partial", "list", *bad_log, "empty", "valid"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
                 stage = Path(td)
                 start = marker(0, "" if case == "empty" else old)
-                end = marker(1, old + ("New.spin\n" if case in ("valid", "log0", "log1") else ""))
-                reads = [(0, start, ""), (0, log, ""), (0, end, ""), (0, log + "new\n", "")]
+                add_report = case == "valid" or case in bad_log
+                end = marker(1, old + ("New.spin\n" if add_report else ""))
+                # Apple sysctl -n appends one LF to a successful string read,
+                # including an empty ring. A failed show_var can return 0 with no output.
+                reads = [(0, start, ""), (0, log + "\n", ""), (0, end, ""), (0, log + "new\n\n", "")]
                 if case == "timeout":
                     reads[:2] = [(124, "", "timeout"), (255, "", "unreachable")]
                 elif case == "disconnect":
@@ -166,10 +209,23 @@ class ReportIssueTests(unittest.TestCase):
                     reads[1] = (255, "", "unreachable")
                 elif case == "log1":
                     reads[3] = (124, "partial", "timeout")
+                elif case == "silent0":
+                    reads[1] = (0, "", "")
+                elif case == "silent1":
+                    reads[3] = (0, "", "")
+                elif case == "wrapped":
+                    reads[3] = (0, "unrelated\n\n", "")
+                elif case in ("split0", "split1"):
+                    partial = log + "ssid='Begin LeftHalf"
+                    if case == "split0":
+                        reads[1] = (0, partial + "\n", "")
+                        reads[3] = (0, partial + "RightHalf'\n\n", "")
+                    else:
+                        reads[3] = (0, partial + "\n", "")
                 elif case == "empty":
                     reads[0] = (0, start.replace("HEAD=7", "HEAD=0"), "")
-                    reads[1] = (0, "", "")
-                    reads[3] = (0, "new\n", "")
+                    reads[1] = (0, "\n", "")
+                    reads[3] = (0, "new\n\n", "")
                 with patch.object(collect_logs, "run_cmd", side_effect=reads + [(0, "", "")] * 2), \
                      contextlib.redirect_stdout(io.StringIO()):
                     meta = collect_logs._collect_repro_window(stage, ["fixture"], str, 0.001, "")
@@ -184,7 +240,7 @@ class ReportIssueTests(unittest.TestCase):
                     self.assertEqual(meta["repro_new_reports_count"], "1")
                     self.assertIn("repro_new_crashes", codes)
                 delta = stage / "klog-delta.log"
-                if case in ("timeout", "disconnect", "log0", "log1"):
+                if case in ("timeout", "disconnect") or case in bad_log:
                     self.assertFalse(delta.exists())
                     self.assertNotIn("repro_klog_delta_bytes", meta)
                 else:
