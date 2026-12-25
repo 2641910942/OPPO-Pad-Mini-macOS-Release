@@ -118,6 +118,23 @@ struct LogSanitizerSwiftTest {
             "Link UP (<SSID>, 2422 MHz)",
             "legacy Link UP format"
         )
+        let scan = "[wifi]  1  -47  5180   36  WPA/WPA2    "
+        let airport = "[wifi-net] link UP posted to en0 + airportd (connId=7 ssid="
+        let rows = scan + "02:00:00:00:00:01  Lab, North\r\n"
+            + scan + "<MAC>  Desk\nEast\r\n"
+            + airport + "'Pat's Room' freq=5180)\r\n"
+        let safeRows = String(repeating: scan + "<MAC>  <SSID>\r\n", count: 2)
+            + airport + "<REDACTED> freq=5180)\r\n"
+        checkEqual(OPDLogSanitizer.sanitize(rows), safeRows, "Wi-Fi scan SSIDs and airportd link")
+        checkEqual(OPDLogSanitizer.sanitize(safeRows), safeRows, "already sanitized scan rows")
+        checkEqual(OPDLogSanitizer.sanitize(airport + "<REDACTED>s Room' freq=5180)\n"),
+                   airport + "<REDACTED> freq=5180)\n", "old archive with partially masked SSID")
+        checkEqual(OPDLogSanitizer.sanitize(airport + "'Pat's\nRoom' freq=5180)\n"),
+                   airport + "<REDACTED> freq=5180)\n", "airportd multiline SSID")
+        checkEqual(OPDLogSanitizer.sanitize(airport + "'Cut's' freq=7) Private\r\nnext=42"),
+                   airport + "<REDACTED>\r\nnext=42", "clipped airportd link")
+        checkEqual(OPDLogSanitizer.sanitize(scan + "<MAC>  Lab\nnext=42"),
+                   scan + "<MAC>  <SSID>\nnext=42", "LF scan row")
         checkEqual(
             OPDLogSanitizer.sanitize("ro.boot.serialno=LAB0001234 ecid=0x0123456789ABCDEF"),
             "ro.boot.serialno=<REDACTED> ecid=<REDACTED>",

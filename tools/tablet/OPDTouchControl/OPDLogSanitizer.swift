@@ -21,6 +21,9 @@ enum OPDLogSanitizer {
         // Match the final driver fields. On a clipped record, stop at the line boundary.
         (#"(4-WAY COMPLETE! Link UP \()(?:[\s\S]{0,32}(?=, \d+ MHz, bw=\d+ he=\d+ pmf=\d+ igtk=\d+ AID=)|[^\r\n]*)"#, "$1<SSID>"),
         (#"(\boffCh=\d+\) ssid=)'(?:[\s\S]{0,32}'(?= freq=\d+ bw=\d+ he=\d+ akm=\d+ pmf=\d+ igtk=)|[^\r\n]*)"#, "$1<REDACTED>"),
+        (#"(\bconnId=\d+ ssid=)(?:'|<REDACTED>(?! freq=\d+\)(?:[\r\n]|$)))(?:[\s\S]{0,32}'(?= freq=\d+\)(?:[\r\n]|$))|[^\r\n]*)"#, "$1<REDACTED>"),
+        // Scan rows end in a raw SSID and CRLF. Older bundles already mask the BSSID.
+        (#"(\[wifi\][ \t]+\d+[ \t]+-?\d+[ \t]+\d+[ \t]+\d+[ \t]+[A-Z0-9/-]+[ \t]+)(?:(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|<MAC>)[ \t]+(?:[\s\S]{0,32}?(?=\r\n)|[^\r\n]*)"#, "$1<MAC>  <SSID>"),
         // Redact wifi_diag history before a key like token= in an SSID can consume its closing quote.
         (#"(#\d+:[A-Z_]+/\d+@\d+\([^)\r\n]*\)')[^'\r\n]*"#, "$1<SSID>"),
         // Key-value secrets / Wi-Fi identifiers / hardware serials

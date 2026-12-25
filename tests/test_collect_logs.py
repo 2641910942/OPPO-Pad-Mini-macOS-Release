@@ -69,6 +69,26 @@ class CollectLogsTests(unittest.TestCase):
         self.assertEqual(collect_logs.sanitize_text("Link UP (Lab\nDesk, 2422 MHz)"),
                          "Link UP (<SSID>, 2422 MHz)")
 
+    def test_wifi_scan_redacts_ssids_and_airportd_link(self) -> None:
+        # Opd2515Wifi.cpp scan table and Opd2515WifiNet.cpp onConnectDone.
+        scan = "[wifi]  1  -47  5180   36  WPA/WPA2    "
+        link = "[wifi-net] link UP posted to en0 + airportd (connId=7 ssid="
+        raw = (scan + "02:00:00:00:00:01  Lab, North\r\n"
+               + scan + "<MAC>  Desk\nEast\r\n"
+               + link + "'Pat's Room' freq=5180)\r\n")
+        clean = (scan + "<MAC>  <SSID>\r\n") * 2 + link + "<REDACTED> freq=5180)\r\n"
+        self.assertEqual(collect_logs.sanitize_text(raw), clean)
+        self.assertEqual(collect_logs.sanitize_text(clean), clean)
+        # Old archives can contain only the replacement and an exposed suffix.
+        self.assertEqual(collect_logs.sanitize_text(link + "<REDACTED>s Room' freq=5180)\n"),
+                         link + "<REDACTED> freq=5180)\n")
+        self.assertEqual(collect_logs.sanitize_text(link + "'Pat's\nRoom' freq=5180)\n"),
+                         link + "<REDACTED> freq=5180)\n")
+        self.assertEqual(collect_logs.sanitize_text(link + "'Cut's' freq=7) Private\r\nnext=42"),
+                         link + "<REDACTED>\r\nnext=42")
+        self.assertEqual(collect_logs.sanitize_text(scan + "<MAC>  Lab\nnext=42"),
+                         scan + "<MAC>  <SSID>\nnext=42")
+
     def test_host_home_paths(self) -> None:
         inputs = {
             r"repo=C:\Users\Fixture Owner\Projects\opd": r"repo=C:\Users\<user>\Projects\opd",

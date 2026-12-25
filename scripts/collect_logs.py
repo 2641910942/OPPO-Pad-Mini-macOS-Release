@@ -80,6 +80,9 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     # Match the final driver fields. On a clipped record, stop at the line boundary.
     (re.compile(r"(4-WAY COMPLETE! Link UP \()(?:[\s\S]{0,32}(?=, \d+ MHz, bw=\d+ he=\d+ pmf=\d+ igtk=\d+ AID=)|[^\r\n]*)"), r"\1<SSID>"),
     (re.compile(r"(\boffCh=\d+\) ssid=)'(?:[\s\S]{0,32}'(?= freq=\d+ bw=\d+ he=\d+ akm=\d+ pmf=\d+ igtk=)|[^\r\n]*)"), r"\1<REDACTED>"),
+    (re.compile(r"(\bconnId=\d+ ssid=)(?:'|<REDACTED>(?! freq=\d+\)(?:[\r\n]|$)))(?:[\s\S]{0,32}'(?= freq=\d+\)(?:[\r\n]|$))|[^\r\n]*)"), r"\1<REDACTED>"),
+    # Scan rows end in a raw SSID and CRLF. Older bundles already mask the BSSID.
+    (re.compile(r"(\[wifi\][ \t]+\d+[ \t]+-?\d+[ \t]+\d+[ \t]+\d+[ \t]+[A-Z0-9/-]+[ \t]+)(?:(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|<MAC>)[ \t]+(?:[\s\S]{0,32}?(?=\r\n)|[^\r\n]*)"), r"\1<MAC>  <SSID>"),
     # Redact wifi_diag history before a key like token= in an SSID can consume its closing quote.
     (re.compile(r"(#\d+:[A-Z_]+/\d+@\d+\([^)\r\n]*\)')[^'\r\n]*"), r"\1<SSID>"),
     (re.compile(r'(?i)\b(psk|passphrase|password|passwd|secret|token|apikey|api_key)\s*([=:])\s*("[^"]*"|\'[^\']*\'|\S+)'), r"\1\2<REDACTED>"),
