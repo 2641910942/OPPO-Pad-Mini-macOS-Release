@@ -641,7 +641,7 @@ inline uint32_t buildAwdlActionFrame80211(uint8_t *out, uint32_t cap, const Awdl
             uint32_t rl = 3u + static_cast<uint32_t>(tl);
             if (epos + rl > p.extraTlvsLen) break;
             if (tt != kTlvServiceParams) {
-                if (pos + rl > cap) return 0u;
+                if (pos + rl > cap) break;
                 memcpy(out + pos, p.extraTlvs + epos, rl);
                 pos += rl;
             }
@@ -955,6 +955,212 @@ struct AwdlPeerEntry {
     uint8_t  peerVer = 0u;
     uint8_t  devClass = 0u;
     bool     hwPeerCreated = false;
+    bool     hasSyncPhase = false;
+    uint8_t  presenceMode = 4u;
+    uint16_t awAnchorSeq = 0u;
+    uint16_t awPeriodTu = 16u;
+    uint64_t awAnchorLocalUs = 0u;
+    uint64_t lastUnicastRxMs = 0u;
+    uint64_t lastRcResetMs = 0u;
+};
+
+// Finding 5A: Slot-end guard before a peer hops off curChan (8 TU = 8.192 ms, preventing in-flight
+// TCL HW-queued MPDUs from spilling into peer's away slot and driving FW ratectrl to 0x300).
+static constexpr uint16_t kAwdlSlotEndGuardTu     = 8u;
+static constexpr uint32_t kAwdlRcResetMinConsecR2 = 8u;
+static constexpr uint32_t kAwdlRcResetLatchAtR2   = 3u;
+static constexpr uint64_t kAwdlRcResetMinSpanMs   = 250u;
+static constexpr uint64_t kAwdlRcResetMaxGapMs    = 5000u;
+static constexpr uint64_t kAwdlRcResetPeerAliveMs = 3000u;
+static constexpr uint64_t kAwdlRcResetCooldownMs  = 2000u;
+
+// Pure policy for Finding 5A-Guard: returns true iff a dense, actively-seen AWDL peer has hit a
+// sustained per-peer consecutive r2 streak (>= 8 frames whose actual failure span
+// lastR2Ms - firstR2Ms >= 250 ms, still fresh within kAwdlRcResetMaxGapMs) consistent with the
+// WCN7750 ratectrl 0x300 (VHT20 1SS MCS0) + pdev_leg_allow=0 absorbing state, outside cooldown.
+inline bool awdlShouldResetPeerRateCtrl(uint32_t consecR2, uint64_t firstR2Ms, uint64_t lastR2Ms,
+                                        uint64_t nowMs, bool peerAlive, uint64_t peerLastSeenMs,
+                                        bool peerIsSparse, uint64_t lastResetMs) {
+    if (consecR2 < kAwdlRcResetMinConsecR2) return false;
+    if (firstR2Ms == 0u || lastR2Ms < firstR2Ms || (lastR2Ms - firstR2Ms) < kAwdlRcResetMinSpanMs) return false;
+    if (nowMs < lastR2Ms || (nowMs - lastR2Ms) > kAwdlRcResetMaxGapMs) return false;
+    if (!peerAlive || peerLastSeenMs == 0u || nowMs < peerLastSeenMs ||
+        (nowMs - peerLastSeenMs) > kAwdlRcResetPeerAliveMs) {
+        return false;
+    }
+    if (peerIsSparse) return false;
+    if (lastResetMs != 0u && (nowMs < lastResetMs || (nowMs - lastResetMs) < kAwdlRcResetCooldownMs)) {
+        return false;
+    }
+    return true;
+}
+
+struct AwdlTclPeerFailCand {
+    uint8_t  mac[6] = {};
+    uint32_t consecR2 = 0u;
+    uint64_t firstR2Ms = 0u;
+    uint64_t lastR2Ms = 0u;
+};
+
+// Fixed-size, lock-free-internals per-peer TCL Bank 1 RAW r0/r2 streak tracker (caller serializes
+// exclusively under gWifi.txLock — zero nesting with gWifi.lock).
+struct AwdlTclPeerFailTracker {
+    static constexpr uint32_t kMaxTracked = 8u;
+    struct Entry {
+        bool     inUse = false;
+        uint8_t  mac[6] = {};
+        uint32_t consecR2 = 0u;
+        uint64_t firstR2Ms = 0u;
+        uint64_t lastR2Ms = 0u;
+    };
+    Entry entries[kMaxTracked] = {};
+
+    void resetAll() {
+        memset(entries, 0, sizeof(entries));
+    }
+
+    void clearPeer(const uint8_t mac[6]) {
+        if (!mac) return;
+        for (uint32_t i = 0u; i < kMaxTracked; ++i) {
+            if (entries[i].inUse && memcmp(entries[i].mac, mac, 6u) == 0) {
+                entries[i] = {};
+                return;
+            }
+        }
+    }
+
+    void recordResult(const uint8_t mac[6], bool isR0, uint64_t nowMs) {
+        if (!mac || (mac[0] & 1u) != 0u) return;
+        if ((mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u) return;
+        int idx = -1;
+        int freeIdx = -1;
+        uint32_t oldestIdx = 0u;
+        for (uint32_t i = 0u; i < kMaxTracked; ++i) {
+            if (entries[i].inUse) {
+                if (memcmp(entries[i].mac, mac, 6u) == 0) { idx = static_cast<int>(i); break; }
+                if (entries[i].lastR2Ms < entries[oldestIdx].lastR2Ms) oldestIdx = i;
+            } else if (freeIdx < 0) {
+                freeIdx = static_cast<int>(i);
+            }
+        }
+        if (isR0) {
+            if (idx >= 0) entries[idx] = {};
+            return;
+        }
+        if (idx < 0) {
+            idx = (freeIdx >= 0) ? freeIdx : static_cast<int>(oldestIdx);
+            entries[idx] = {};
+            entries[idx].inUse = true;
+            memcpy(entries[idx].mac, mac, 6u);
+        }
+        Entry &e = entries[idx];
+        // Restart streak after an idle gap (> 5000 ms, allowing 1s/2s/4s TCP RTO backoff) or clock
+        // underflow; latch firstR2Ms only at kAwdlRcResetLatchAtR2 (3rd r2) so 1-2 isolated historic
+        // r2 frames followed by a single 65 ms ch6 burst can never bypass the 250 ms span guard.
+        if (e.consecR2 == 0u || nowMs < e.lastR2Ms || (nowMs - e.lastR2Ms) > kAwdlRcResetMaxGapMs) {
+            e.consecR2 = 1u;
+            e.firstR2Ms = 0u;
+        } else {
+            e.consecR2++;
+        }
+        if (e.consecR2 == kAwdlRcResetLatchAtR2 && e.firstR2Ms == 0u) {
+            e.firstR2Ms = nowMs;
+        }
+        e.lastR2Ms = nowMs;
+    }
+
+    uint32_t copyCandidates(uint64_t nowMs, AwdlTclPeerFailCand *out, uint32_t outCap) const {
+        if (!out || outCap == 0u) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kMaxTracked && n < outCap; ++i) {
+            const Entry &e = entries[i];
+            if (!e.inUse || e.consecR2 < kAwdlRcResetMinConsecR2) continue;
+            if (e.firstR2Ms == 0u || e.lastR2Ms < e.firstR2Ms ||
+                (e.lastR2Ms - e.firstR2Ms) < kAwdlRcResetMinSpanMs) {
+                continue;
+            }
+            if (nowMs < e.lastR2Ms || (nowMs - e.lastR2Ms) > kAwdlRcResetMaxGapMs) {
+                continue;
+            }
+            memcpy(out[n].mac, e.mac, 6u);
+            out[n].consecR2 = e.consecR2;
+            out[n].firstR2Ms = e.firstR2Ms;
+            out[n].lastR2Ms = e.lastR2Ms;
+            n++;
+        }
+        return n;
+    }
+};
+
+// Strict-FIFO (monotonic sequence ordered), HoL-free-across-peers metadata table for awdlWakeQ.
+// Caller serializes under gWifi.lock. Slot reuse (A(0),B(1) -> pop A(0) -> enq C(0)) still
+// dequeues B(seq=2) before C(seq=3), preventing intra-peer TCP/TLS handshake reordering.
+struct AwdlWakeQueueMeta {
+    static constexpr uint32_t kCapacity = 32u;
+    struct Slot {
+        bool     used = false;
+        uint8_t  dst[6] = {};
+        uint64_t enqMs = 0u;
+        uint64_t seq = 0u;
+    };
+    Slot     slots[kCapacity] = {};
+    uint64_t nextSeq = 1u;
+
+    void resetAll() {
+        for (uint32_t i = 0u; i < kCapacity; ++i) slots[i].used = false;
+        nextSeq = 1u;
+    }
+
+    int pushSlot(const uint8_t dst[6], uint64_t enqMs) {
+        if (!dst) return -1;
+        for (uint32_t i = 0u; i < kCapacity; ++i) {
+            if (!slots[i].used) {
+                slots[i].used = true;
+                memcpy(slots[i].dst, dst, 6u);
+                slots[i].enqMs = enqMs;
+                slots[i].seq = nextSeq++;
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    bool hasPendingForPeer(const uint8_t dst[6]) const {
+        if (!dst) return false;
+        for (uint32_t i = 0u; i < kCapacity; ++i) {
+            if (slots[i].used && memcmp(slots[i].dst, dst, 6u) == 0) return true;
+        }
+        return false;
+    }
+
+    // Expire stale frames (>= ttlMs) and pick the ready slot with the smallest monotonic seq.
+    template <typename ReadyFn>
+    int pickOldestReady(uint64_t nowMs, uint64_t ttlMs, ReadyFn &&isReady, uint32_t *expiredOut = nullptr) {
+        int best = -1;
+        uint64_t bestSeq = 0u;
+        uint32_t expired = 0u;
+        for (uint32_t i = 0u; i < kCapacity; ++i) {
+            Slot &s = slots[i];
+            if (!s.used) continue;
+            if (nowMs >= s.enqMs && (nowMs - s.enqMs) >= ttlMs) {
+                s.used = false;
+                expired++;
+                continue;
+            }
+            if (isReady(s.dst)) {
+                if (best < 0 || s.seq < bestSeq) {
+                    best = static_cast<int>(i);
+                    bestSeq = s.seq;
+                }
+            }
+        }
+        if (expiredOut) *expiredOut += expired;
+        return best;
+    }
+
+    void release(uint32_t idx) {
+        if (idx < kCapacity) slots[idx].used = false;
+    }
 };
 
 struct AwdlEngineState {
@@ -1059,6 +1265,56 @@ struct AwdlEngineState {
         if (outPhyTxUs)  *outPhyTxUs  = static_cast<uint32_t>(nowLocalTsfUs);
     }
 
+    // Normalize an incoming AWDL SyncParams observation to an EAW boundary anchor without unsigned underflow.
+    static void computeAwAnchor(uint64_t rxTsfUs, uint16_t nextAwSeqIn, uint16_t txDownCounter,
+                                uint16_t awPeriodIn, uint8_t presenceModeIn,
+                                uint64_t *outAnchorUs, uint16_t *outAnchorSeq,
+                                uint16_t *outAwPeriodTu, uint8_t *outPresenceMode) {
+        const uint32_t awP = awPeriodIn ? awPeriodIn : kAwdlAwPeriodTu;
+        const uint32_t pm  = presenceModeIn ? presenceModeIn : 4u;
+        const uint32_t eawTu = awP * pm;
+        const uint32_t intoCycleTu = (txDownCounter <= eawTu) ? (eawTu - txDownCounter) : 0u;
+        const uint32_t intoCycleAws = awP ? (intoCycleTu / awP) : 0u;
+        const uint64_t offsetUs = static_cast<uint64_t>(intoCycleTu) * kAwdlTuUs;
+        const uint64_t eawUs = static_cast<uint64_t>(eawTu) * kAwdlTuUs;
+        uint64_t anchorUs = 0u;
+        uint16_t anchorSeq = 0u;
+        if (rxTsfUs >= offsetUs) {
+            anchorUs = rxTsfUs - offsetUs;
+            anchorSeq = static_cast<uint16_t>(nextAwSeqIn - static_cast<uint16_t>(intoCycleAws + 1u));
+        } else {
+            // Advance anchor by one EAW (+eawUs, +pm AWs) so anchorUs never underflows while keeping exact phase.
+            anchorUs = rxTsfUs + (eawUs - offsetUs);
+            anchorSeq = static_cast<uint16_t>(nextAwSeqIn + static_cast<uint16_t>(pm) - static_cast<uint16_t>(intoCycleAws + 1u));
+        }
+        if (outAnchorUs)     *outAnchorUs     = anchorUs;
+        if (outAnchorSeq)    *outAnchorSeq    = anchorSeq;
+        if (outAwPeriodTu)   *outAwPeriodTu   = static_cast<uint16_t>(awP);
+        if (outPresenceMode) *outPresenceMode = static_cast<uint8_t>(pm);
+    }
+
+    static uint8_t computeChanSeqSlotFromAnchor(uint64_t nowLocalTsfUs,
+                                                uint64_t anchorLocalUs, uint16_t anchorSeq,
+                                                uint16_t awPeriodIn, uint8_t presenceModeIn,
+                                                uint16_t *outTxDownTu = nullptr) {
+        const uint32_t awPeriodTu = awPeriodIn ? awPeriodIn : kAwdlAwPeriodTu;
+        const uint32_t presMode   = presenceModeIn ? presenceModeIn : 4u;
+        const uint32_t eawTu      = awPeriodTu * presMode;
+        const uint64_t awUs       = static_cast<uint64_t>(awPeriodTu) * kAwdlTuUs;
+        const uint64_t eawUs      = static_cast<uint64_t>(eawTu) * kAwdlTuUs;
+        int64_t elapsedUs  = static_cast<int64_t>(nowLocalTsfUs - anchorLocalUs);
+        int64_t awSteps    = elapsedUs / static_cast<int64_t>(awUs);
+        int64_t remAwUs    = elapsedUs % static_cast<int64_t>(awUs);
+        if (remAwUs < 0) { awSteps -= 1; }
+        int64_t remEawUs   = elapsedUs % static_cast<int64_t>(eawUs);
+        if (remEawUs < 0) { remEawUs += static_cast<int64_t>(eawUs); }
+        uint32_t elapsedTu = static_cast<uint32_t>(remEawUs / kAwdlTuUs);
+        uint16_t txDown    = (elapsedTu < eawTu) ? static_cast<uint16_t>(eawTu - elapsedTu) : 0u;
+        uint16_t awSeq     = static_cast<uint16_t>(anchorSeq + static_cast<int32_t>(awSteps) + 1);
+        if (outTxDownTu) *outTxDownTu = txDown;
+        return static_cast<uint8_t>((awSeq >> 2) & 0x0fu);
+    }
+
     // Current 16-slot ChanSeq index (0..15) aligned with Master's AW sequence:
     // Verified against 4 live macOS 27 Boot #135/#136 MIF/PSF captures:
     //   slot = (nextAwSeq >> 2) & 0x0f (step_count=3 -> 4 AWs per slot).
@@ -1069,11 +1325,65 @@ struct AwdlEngineState {
         return static_cast<uint8_t>((awSeq >> 2) & 0x0fu);
     }
 
+    static constexpr uint32_t kAwdlSparseMaxSlots     = 3u;     // <= 3/16 slots on curChan (e.g. idle iPhone/Mac 2/16)
+    static constexpr uint64_t kAwdlRecentRxReplyMs    = 20u;    // immediate same-AW reply fast-path after unicast RX
+    static constexpr uint16_t kAwdlColdWakeAwWindowTu = 24u;    // opening 24 TU of 64 TU slot (covers 16 TU AW + margin)
+
+    uint32_t countPeerChanSlots(const uint8_t peerMac[6], uint8_t curChan) const {
+        if (!peerMac || (peerMac[0] & 1u) != 0u || curChan == 0u) return 0u;
+        for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
+            if (peers[i].inUse && memcmp(peers[i].mac, peerMac, 6u) == 0) {
+                if (!peers[i].hasChanSeq) return 0u;
+                uint32_t slots = 0u;
+                for (uint32_t s = 0u; s < 16u; ++s) {
+                    if (peers[i].chanSeq[s] == curChan) slots++;
+                }
+                return slots;
+            }
+        }
+        return 0u;
+    }
+
+    void notePeerUnicastRx(const uint8_t srcMac[6], uint64_t nowMs) {
+        if (!srcMac || (srcMac[0] & 1u) != 0u) return;
+        AwdlPeerEntry *peer = findPeer(srcMac);
+        if (!peer) return;
+        peer->lastUnicastRxMs = nowMs;
+    }
+
+    // Returns true iff peerMac sent us a unicast data frame within windowMs (default 20 ms),
+    // proving it is awake on curChan RIGHT NOW so a handshake reply (SYN-ACK / ACK / PIN / Echo)
+    // can transmit immediately in the same 16 TU AW instead of waiting 512 ms for the next AW.
+    bool isPeerRecentlyRx(const uint8_t peerMac[6], uint64_t nowMs,
+                          uint64_t windowMs = kAwdlRecentRxReplyMs) const {
+        if (!peerMac || (peerMac[0] & 1u) != 0u || windowMs == 0u) return false;
+        for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
+            if (peers[i].inUse && memcmp(peers[i].mac, peerMac, 6u) == 0) {
+                const uint64_t rxMs = peers[i].lastUnicastRxMs;
+                return (rxMs != 0u && nowMs >= rxMs && (nowMs - rxMs) < windowMs);
+            }
+        }
+        return false;
+    }
+
+    // Returns true iff peerMac advertises a sparse schedule on curChan (1..3 of 16 slots, e.g.
+    // idle iPhone/Mac seq=56,149,6,149). Under cross-channel MCC, sparse peers stay on the
+    // dedicated AW-aligned 0x7009 wake queue across multi-packet handshakes (TCP SYN/SYN-ACK/ACK,
+    // TLS, AirDrop PIN) until their MIF upgrades ChanSeq to dense (>= 4/16 slots, e.g. 149,149,6,149),
+    // at which point traffic automatically promotes to full-speed TCL Bank 1 RAW.
+    bool isPeerSparseOnChan(const uint8_t peerMac[6], uint8_t curChan) const {
+        const uint32_t slots = countPeerChanSlots(peerMac, curChan);
+        return (slots >= 1u && slots <= kAwdlSparseMaxSlots);
+    }
+
     // Returns true if peerMac is expected to be tuned to `curChan` right now (or unknown/multicast).
-    // When false (peer is away on infra Ch 56 / Ch 6), caller defers unicast TX until peer enters `curChan`!
-    bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan) const {
+    // Prefers the target peer's own AW sync anchor (handles cross-cluster peers where Pad's elected
+    // topMaster belongs to a different AWDL cluster than peerMac), falling back to global master sync phase.
+    // When coldAwOnly == true, narrows a multi-AW slot (eawTu >= 32 TU) to its opening 24 TU window
+    // (covering the 16 TU AW + margin) where idle sparse peers actually listen.
+    bool isPeerOnChanNow(const uint8_t peerMac[6], uint64_t nowLocalTsfUs, uint8_t curChan,
+                         bool coldAwOnly = false) const {
         if (!peerMac || (peerMac[0] & 1u) != 0u || curChan == 0u) return true;
-        if (!hasMasterSyncPhase) return true;
         const AwdlPeerEntry *peer = nullptr;
         for (uint32_t i = 0; i < kAwdlMaxPeers; ++i) {
             if (peers[i].inUse && memcmp(peers[i].mac, peerMac, 6u) == 0) {
@@ -1088,11 +1398,28 @@ struct AwdlEngineState {
         }
         if (!hasCurChanAnywhere) return true; // never stall forever if peer doesn't advertise curChan
         uint16_t txDownTu = 0u;
-        uint8_t slot = currentChanSeqSlot(nowLocalTsfUs, &txDownTu);
+        uint8_t slot = 0u;
+        uint32_t eawTu = kAwdlAwPeriodTu * 4u;
+        if (peer->hasSyncPhase) {
+            const uint32_t awP = peer->awPeriodTu ? peer->awPeriodTu : kAwdlAwPeriodTu;
+            const uint32_t pm  = peer->presenceMode ? peer->presenceMode : 4u;
+            eawTu = awP * pm;
+            slot = computeChanSeqSlotFromAnchor(nowLocalTsfUs, peer->awAnchorLocalUs, peer->awAnchorSeq,
+                                                peer->awPeriodTu, peer->presenceMode, &txDownTu);
+        } else if (hasMasterSyncPhase) {
+            const uint32_t awP = masterAwPeriodTu ? masterAwPeriodTu : kAwdlAwPeriodTu;
+            const uint32_t pm  = masterPresenceMode ? masterPresenceMode : 4u;
+            eawTu = awP * pm;
+            slot = currentChanSeqSlot(nowLocalTsfUs, &txDownTu);
+        } else {
+            return true;
+        }
         if (peer->chanSeq[slot] != curChan) return false;
-        // Avoid transmitting in the final 3 TU of a single-slot curChan window if the next slot hops away
+        if (coldAwOnly && eawTu >= 32u && txDownTu < (eawTu - kAwdlColdWakeAwWindowTu)) return false;
+        // Avoid transmitting in the final kAwdlSlotEndGuardTu (8 TU = 8.19 ms) of a curChan window
+        // when the next slot hops away, preventing in-flight TCL MPDUs from spilling into peer's away slot.
         uint8_t nextSlot = static_cast<uint8_t>((slot + 1u) & 0x0fu);
-        if (txDownTu <= 3u && peer->chanSeq[nextSlot] != curChan) return false;
+        if (txDownTu <= kAwdlSlotEndGuardTu && peer->chanSeq[nextSlot] != curChan) return false;
         return true;
     }
 
@@ -1230,6 +1557,13 @@ struct AwdlEngineState {
         else if (pa.subtype == kAwdlSubtypeMif) slot->rxMifCount++;
         if (pa.hasSyncParams) {
             slot->masterChan = pa.masterChan;
+            if (rxTsfUs != 0u) {
+                computeAwAnchor(rxTsfUs, pa.nextAwSeq, pa.txDownCounter,
+                                pa.awPeriod, pa.presenceMode,
+                                &slot->awAnchorLocalUs, &slot->awAnchorSeq,
+                                &slot->awPeriodTu, &slot->presenceMode);
+                slot->hasSyncPhase = true;
+            }
         }
         if (pa.hasChanSeq) {
             slot->hasChanSeq = true;
@@ -1257,19 +1591,11 @@ struct AwdlEngineState {
                 int32_t d = static_cast<int32_t>(pa.phyTxTime - static_cast<uint32_t>(rxTsfUs));
                 masterTsfOffsetUs = static_cast<int64_t>(d);
                 if (pa.hasSyncParams) {
-                    const uint32_t awP = pa.awPeriod ? pa.awPeriod : kAwdlAwPeriodTu;
-                    const uint32_t pm  = pa.presenceMode ? pa.presenceMode : 4u;
-                    const uint32_t eawTu = awP * pm;
-                    masterAwPeriodTu   = static_cast<uint16_t>(awP);
-                    masterPresenceMode = static_cast<uint8_t>(pm);
-                    // Anchor = local TSF when the current EAW cycle started (rxTsf - (eawTu - txDownCounter) * 1024)
-                    uint32_t intoCycleTu = (pa.txDownCounter <= eawTu) ? (eawTu - pa.txDownCounter) : 0u;
-                    uint32_t intoCycleAws = awP ? (intoCycleTu / awP) : 0u;
-                    masterAwAnchorLocalUs = rxTsfUs - static_cast<uint64_t>(intoCycleTu) * kAwdlTuUs;
-                    // pa.nextAwSeq is the sequence of the NEXT AW (intoCycleAws + 1 after EAW start),
-                    // so normalize anchorSeq back to the EAW start boundary.
-                    masterAwAnchorSeq     = static_cast<uint16_t>(pa.nextAwSeq - static_cast<uint16_t>(intoCycleAws + 1u));
-                    hasMasterSyncPhase    = true;
+                    computeAwAnchor(rxTsfUs, pa.nextAwSeq, pa.txDownCounter,
+                                    pa.awPeriod, pa.presenceMode,
+                                    &masterAwAnchorLocalUs, &masterAwAnchorSeq,
+                                    &masterAwPeriodTu, &masterPresenceMode);
+                    hasMasterSyncPhase = true;
                 }
             }
             if (pa.hasElection && pa.masterCounter != 0u) {

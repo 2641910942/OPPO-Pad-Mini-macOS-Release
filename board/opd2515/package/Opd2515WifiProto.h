@@ -231,7 +231,24 @@ constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
 constexpr uint32_t kVdevParamTxEncapType      = 0x30u; // 2 = ETHERNET
 constexpr uint32_t kVdevParamRxDecapType      = 0x5bu; // 2 = ETHERNET
+constexpr uint32_t kVdevParamDisableCabq      = 0x86u; // WMI_VDEV_PARAM_DISABLE_CABQ (1 = disable AP CABQ buffering on beaconless vdev 1)
 constexpr uint32_t kVdevParamRsnCap           = 0xa0u; // WMI_VDEV_PARAM_RSN_CAP (cm_csr_connect_done_ind @ 0x34cdb4, trace seq 910)
+
+struct VdevParamPair {
+    uint32_t paramId;
+    uint32_t value;
+};
+
+// Mandatory init parameters for beaconless AWDL vdev 1 (WMI_VDEV_TYPE_AP):
+//   - TX/RX RAW 802.11 + allow cleartext frames
+//   - DISABLE_CABQ=1 (E3-verified on WCN7750 .310: prevents AP_PS pausing tid 17 broadcast/mgmt queue)
+//   - Strictly omits unsupported .310 FW no-op 0x60 (STA_KICKOUT) and unverified 0x31.
+constexpr VdevParamPair kAwdlVdevInitParams[] = {
+    { kVdevParamTxEncapType, 0u },
+    { kVdevParamRxDecapType, 0u },
+    { kVdevParamDropUnencry, 0u },
+    { kVdevParamDisableCabq, 1u },
+};
 constexpr uint32_t kWmiPdevParamPmfQos        = 0x22u; // WMI_PDEV_PARAM_PMF_QOS (wma_send_peer_assoc_req @ 0x370174, trace seq 862)
 // QCA WCN7750 WMI authentication enum, verified against a public
 // qca_cld3_wcn7750.ko cm_crypto_authmode_to_wmi_authmode disassembly and the
@@ -1338,15 +1355,50 @@ inline WmiOffchanDataTxComp parseWmiOffchanDataTxComp(const uint8_t *tlvs, uint3
 }
 
 // AWDL data TX path selector:
-//   txMode == 0 (auto): use WMI_OFFCHAN_DATA_TX (0x7009) on cross-channel MCC or AWDL multicast/broadcast
-//                       (WCN7750 vdev 1 TCL Bank 1 RAW drops same-channel multicast without an AST peer),
-//                       keeping same-channel unicast on TCL Bank 1 RAW.
+//   txMode == 0 (auto): route unicast frames with an active HW AST peer onto TCL Bank 1 RAW
+//                       (on both same-channel and cross-channel MCC when the peer is dense >= 4/16),
+//                       while routing multicast/broadcast (no AST peer on vdev 1 TCL Bank 1 RAW),
+//                       unicast before HW peer creation, and cross-channel MCC sparse peers
+//                       (Finding 4B: 1..3/16 slots on curChan, AW-aligned 0x7009 wake without
+//                       ADDBA_REQ storm / AP_PS pause / premature handshake r2) onto
+//                       WMI_OFFCHAN_DATA_TX (0x7009). Same-channel (.310 baseline) stays on TCL.
 //   txMode == 1: force WMI_OFFCHAN_DATA_TX (0x7009).
 //   txMode == 2: force TCL Bank 1 RAW.
-inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMulticast = false) {
+inline bool awdlSelectDataTxOffchan(uint32_t txMode, bool crossChan, bool isMulticast = false,
+                                    bool hasHwPeer = true, bool peerSparse = false) {
     if (txMode == 1u) return true;
     if (txMode == 2u) return false;
-    return crossChan || isMulticast;
+    return isMulticast || !hasHwPeer || (crossChan && peerSparse);
+}
+
+// AWDL vdev 1 auto-recover policy:
+//   - Enforces a 5000 ms cooldown (and suppresses boot-up noise when lastRecoverMs == 0 && nowMs < 5000).
+//   - Keeps the original .310 threshold of 6 consecutive mgmt TX errors when idle OR when TCL data plane
+//     is also consecutively failing without recent unicast RX (tclConsecErr >= 8 && !hasRecentPeerRx).
+//   - Raises the threshold to 24 during active healthy AirDrop data transfer (dataActive &&
+//     (tclConsecErr < 8 || hasRecentPeerRx)) so transient broadcast MIF contention or a single offline
+//     sparse peer does not delete active HW peers & bounce vdev 1 mid-stream.
+inline bool awdlShouldAutoRecover(uint32_t mgmtConsecErr, uint64_t nowMs, uint64_t lastRecoverMs,
+                                  bool dataActive, uint32_t tclConsecErr, bool hasRecentPeerRx = false) {
+    if (nowMs < lastRecoverMs || (nowMs - lastRecoverMs) < 5000u) return false;
+    const uint32_t thresh = (dataActive && (tclConsecErr < 8u || hasRecentPeerRx)) ? 24u : 6u;
+    return mgmtConsecErr >= thresh;
+}
+
+// AWDL MIF transmit cadence policy (Finding 4C):
+//   - Preserves .310 same-channel cadence (slot >= 80ms, imm >= 120ms, fallback >= 220ms).
+//   - During idle cross-channel MCC, unlocks rate-limited immediate MIF replies (250ms when en0 idle,
+//     500ms when en0 active) and AW-aligned master-slot MIFs (450ms / 750ms) so peers probing on ch149
+//     receive our MIF while still awake in their 16 TU AW without starving en0 throughput.
+inline bool awdlShouldSendMif(bool crossChan, bool awdlDataActive, bool en0DataActive,
+                              bool enteredMasterSlot, bool needImmediateMif, uint64_t elapsedMs) {
+    const bool throttleIdleMcc = crossChan && !awdlDataActive;
+    const uint32_t minImmMifMs   = !crossChan ? 120u : (throttleIdleMcc ? (en0DataActive ? 500u : 250u) : 250u);
+    const uint32_t minSlotMifMs  = !crossChan ? 80u  : (throttleIdleMcc ? (en0DataActive ? 750u : 450u) : 250u);
+    const uint32_t mifIntervalMs = throttleIdleMcc ? (en0DataActive ? 1000u : 500u) : (crossChan ? 300u : 220u);
+    if (needImmediateMif && elapsedMs >= minImmMifMs) return true;
+    if (enteredMasterSlot && elapsedMs >= minSlotMifMs) return true;
+    return elapsedMs >= mifIntervalMs;
 }
 
 } // namespace opd2515_wmi
