@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // opd-unlockd — Root LaunchDaemon for OPPO Pad Mini (OPD2515) PIN & Pattern Unlock.
 // Owns 0600 root:wheel vault.json + lockout.json, root HID kDevControl (0x27c6:0x9969)
-// trackpad<->touch lockscreen guard, and Unix domain socket IPC (/var/run/org.unixnu.opdunlock.sock)
-// with strict LOCAL_PEERPID / proc_pidpath / LOCAL_PEERCRED peer verification.
+// trackpad<->touch lockscreen guard, and Unix domain socket IPC (/var/run/org.unixnu.opdunlock.sock).
+// Who may do what goes by the user and the program of the other side (LOCAL_PEERCRED, LOCAL_PEERTOKEN);
+// what that gives and what it does not: peerRights() in OPDUnlockCore.h.
 
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -333,10 +334,9 @@ struct PeerInfo {
     pid_t pid = -1;
     uid_t uid = 65534;
     uint32_t audit = 0;
-    std::string path;
-    bool isRoot = false;
-    bool isSecurityAgentHelper = false;
-    bool isTrustedUi = false;
+    std::string path;      // by the process number, for the idle display monitor's own checks
+    std::string program;   // by the audit token; empty = not known
+    PeerRights may;
 };
 
 PeerInfo inspectPeer(int fd) {
@@ -362,17 +362,13 @@ PeerInfo inspectPeer(int fd) {
         tokenLen == sizeof(token) && audit_token_to_pid(token) == pid &&
         audit_token_to_euid(token) == p.uid) {
         p.audit = static_cast<uint32_t>(audit_token_to_asid(token));
+        // The token names the program for sure; a process number may belong to another one by now.
+        char program[PROC_PIDPATHINFO_MAXSIZE] = {};
+        if (proc_pidpath_audittoken(&token, program, sizeof(program)) > 0) {
+            p.program = program;
+        }
     }
-    p.isRoot = (p.uid == 0);
-    if (p.path.find("/SecurityAgent.bundle/") != std::string::npos &&
-        p.path.find("SecurityAgentHelper") != std::string::npos) {
-        p.isSecurityAgentHelper = true;
-    }
-    if (p.isRoot || p.isSecurityAgentHelper ||
-        p.path.find("/OPDTouchControl.app/") != std::string::npos ||
-        p.path.find("/opd-unlock-ctl") != std::string::npos) {
-        p.isTrustedUi = true;
-    }
+    p.may = peerRights(p.uid, p.program);
     return p;
 }
 
@@ -478,7 +474,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
     if (cmd == "set_idle_display_enable") {
         @autoreleasepool {
-            if (!peer.isRoot && !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path))
+            if (!peer.may.root && !idleDisplayPeerAllowed(peer.uid, peer.pid, peer.audit, peer.path))
                 return errJson("unauthorized");
             const int mode = requestedIdleMode(req);
             if (mode < 0) return errJson("bad_request", "expected enabled: bool or mode: 0, 1, 2");
@@ -498,7 +494,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "sync_display_state") {
-        if (!peer.isTrustedUi) {
+        if (!peer.may.root && !peer.may.controlCentre) {
             return errJson("unauthorized");
         }
         DisplayAlignState prev;
@@ -550,7 +546,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "apply_kernel_rot") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
+        if (!peer.may.screenControls) {
             return errJson("unauthorized");
         }
         DisplayAlignState dst;
@@ -571,13 +567,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "try_boot_autologin") {
-        if (!peer.isSecurityAgentHelper) {
+        if (!peer.may.lockScreen) {
             return errJson("unauthorized");
         }
         const bool bootArgOn = isDevAutoLoginBootArgEnabled();
         const bool autoLoginOn = isAutoLoginEnabled();
         const bool markerDone = hasBootAutoLoginMarker();
-        if (!shouldAllowColdBootAutoLogin(bootArgOn, autoLoginOn, markerDone, peer.isSecurityAgentHelper)) {
+        if (!shouldAllowColdBootAutoLogin(bootArgOn, autoLoginOn, markerDone, peer.may.lockScreen)) {
             const char *why = !bootArgOn ? "boot_arg_disabled"
                             : !autoLoginOn ? "autologin_disabled"
                             : "already_used_this_boot";
@@ -613,17 +609,18 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "touch_acquire") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
+        if (!peer.may.screenControls) {
             return errJson("unauthorized");
         }
         uint32_t prev = gHidGuard.acquireDirectTouch();
         gAudioSpinGuard.notifyTouchAcquire();
-        os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire prevMode=%u (pid=%d)", prev, peer.pid);
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire prevMode=%u (pid=%d uid=%u lockScreen=%d program=%{public}s)",
+               prev, peer.pid, peer.uid, (int)peer.may.lockScreen, peer.program.c_str());
         return "{\"ok\":true,\"prevMode\":" + std::to_string(prev) + "}";
     }
 
     if (cmd == "touch_release") {
-        if (!peer.isSecurityAgentHelper && !peer.isRoot) {
+        if (!peer.may.screenControls) {
             return errJson("unauthorized");
         }
         gAudioSpinGuard.notifyTouchRelease();
@@ -636,6 +633,13 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         std::string rawSecret;
         if (!json_detail::findJsonString(req, "secret", rawSecret)) {
             return errJson("bad_request", "missing secret");
+        }
+        if (!mayTrySecret(peer.may)) {
+            // Not an attempt. If this is the lock screen after all, at a place we do not know, it goes to the macOS password (verify_native).
+            secureZeroString(rawSecret);
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s refused: uid=%u program=%{public}s",
+                   cmd.c_str(), peer.uid, peer.program.c_str());
+            return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
         }
         LockoutState lst = loadLockout();
         LockoutDecision pre = evaluateLockout(lst, now);
@@ -709,11 +713,11 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s OK for user=%{public}s (peer=%{public}s)",
-               cmd.c_str(), env.username.c_str(), peer.isSecurityAgentHelper ? "SecurityAgentHelper" : (peer.isRoot ? "root" : "user"));
+               cmd.c_str(), env.username.c_str(), peer.may.lockScreen ? "SecurityAgentHelper" : "root");
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
         // ONLY release decrypted password to verified SecurityAgentHelper-arm64 (never to normal userland apps!)
-        if (peer.isSecurityAgentHelper) {
+        if (peer.may.lockScreen) {
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
         }
         resp += "}";
@@ -839,7 +843,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "enable_authdb") {
-        if (!peer.isRoot) {
+        if (!peer.may.root) {
             std::string user, pass;
             if (!json_detail::findJsonString(req, "username", user) ||
                 !json_detail::findJsonString(req, "password", pass) ||
@@ -858,8 +862,19 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     if (cmd == "disable_authdb") {
         bool reAuto = false;
         (void)json_detail::findJsonBool(req, "reenableAutoLogin", reAuto);
-        if (!peer.isRoot && !peer.isTrustedUi) {
+        if (!peer.may.root && !peer.may.controlCentre) {
             return errJson("unauthorized");
+        }
+        bool passwordOk = false;
+        if (!peer.may.root) {
+            std::string user, pass;
+            passwordOk = json_detail::findJsonString(req, "username", user) &&
+                         json_detail::findJsonString(req, "password", pass) &&
+                         verifyMacOSPassword(user, pass);
+            secureZeroString(pass);
+        }
+        if (!mayDisableAuthDb(peer.may, passwordOk)) {
+            return errJson("invalid_macos_password");
         }
         std::string err;
         if (!disableAuthDb(reAuto, err)) return errJson("disable_authdb_failed", err);
@@ -868,7 +883,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     }
 
     if (cmd == "reset_lockout") {
-        if (!peer.isRoot) {
+        if (!peer.may.root) {
             std::string user, pass;
             if (!json_detail::findJsonString(req, "username", user) ||
                 !json_detail::findJsonString(req, "password", pass) ||

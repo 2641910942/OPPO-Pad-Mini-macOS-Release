@@ -84,6 +84,7 @@ ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
+CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
@@ -768,6 +769,7 @@ def gate_c_host_unit_test(
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
+        ("camera_use_host_test", CAMERA_USE_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
         ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
@@ -782,6 +784,8 @@ def gate_c_host_unit_test(
         if not src_path.is_file():
             return label, "FAIL", f"Gate C: missing real-source host test {src_path}", False
         deps = _collect_local_includes([src_path], [PKG_DIR, UNLOCK_DIR, ROOT / "tools/tablet/OPDCamera"])
+        if src_path == CAMERA_USE_HOST_TEST_CPP:
+            deps.append(ROOT / "tools/tablet/OPDCamera/build_and_install.sh")  # it reads the rights in there
         cxx = _host_cc(cxx=True)
         flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined", *extra_flags]
         key = _compute_cache_key(label, deps, [cxx, *flags])

@@ -342,6 +342,7 @@ struct WifiCtrlState {
     uint32_t dpRxKeysNonEapolLogged = 0u;
     uint32_t dpWbmRelLogged = 0u;
     uint32_t eapolRxCount = 0u;
+    opd2515_wpa2::EapolSource eapolFrom = {};
     uint32_t eapolTxCount = 0u;
     uint16_t dpReoCmdSeq = 1u;
     uint32_t dpReoAddbaCount = 0u;
@@ -3326,6 +3327,8 @@ void dpProcessRxCookie(uint32_t cookie, uint32_t &delivered, bool fromExc = fals
         uint32_t ethLen = tlv.msduLen;
         if (memcmp(eth + 6u, gWifi.macAddr, 6u) == 0) {
             // Drop AP-echoed self-broadcast/multicast frames (standard IEEE 802.11 STA filter)
+        } else if (eth[12] == 0x88u && eth[13] == 0x8eu && !gWifi.eapolFrom.takes(eth + 6u, gWifi.connBssid)) {
+            // Counted there: not from the access point
         } else if (opd2515_wpa2::isEapSupplicantFrame(eth, ethLen) && gWifi.connEnterprise) {
             // EAP-Packet/Start/Logoff belong to macOS eapolclient over NDRV.
             // EAPOL-Key is handled below by the driver's host-tested RSN engine.
@@ -5238,6 +5241,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
             const Opd2515WifiBss &ap = gWifi.aps[found];
             ageMs = nowMs - ap.lastSeenMs;
             memcpy(gWifi.connBssid, ap.bssid, 6u);
+            gWifi.eapolFrom.joins();
             // The SSID matches or the pinned AP is hidden. Use the request for association and PMK derivation.
             memcpy(gWifi.connSsid, req.ssid, req.ssidLen);
             gWifi.connSsidLen = req.ssidLen;
@@ -6830,7 +6834,7 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {
-        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u entEarlyDrop=%u entTxRej=%u\r\n",
+        sm8845_usbcon_printf("[wifi] state=%u ce=%u htc=%u wmi=%u dp=%u htt=%u aps=%u mgmt=%u(drop=%u/%u/%u/%u,offCh=%u) ssid='%.*s' freq=%u bw=%u he=%u akm=%u pmf=%u igtk=%u rssi=%d aid=%u tx=%llu/%llu(r0=%u,re=%u) rx=%llu eapol=%u/%u saq=%u entEarlyDrop=%u entTxRej=%u eapolForeign=%u\r\n",
                              gWifi.staState, gWifi.ceReady ? 1u : 0u, gWifi.htcReady ? 1u : 0u,
                              gWifi.wmiReady ? 1u : 0u, gWifi.dpReady ? 1u : 0u, gWifi.httVerOk ? 1u : 0u,
                              gWifi.numAps, gWifi.mgmtRxCount,
@@ -6844,7 +6848,8 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
                              gWifi.txRelHist[0],
                              static_cast<uint32_t>(gWifi.dpTxComp) - gWifi.txRelHist[0],
                              (unsigned long long)gWifi.dpRxOk, gWifi.eapolRxCount, gWifi.eapolTxCount,
-                             gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject);
+                             gWifi.rxSaQueryCount, gWifi.enterpriseEarlyKeyDrops, gWifi.enterpriseEapolTxReject,
+                             gWifi.eapolFrom.foreign);
         wifiDumpEventStats();
         static char sDiagBuf[512];
         opd2515_wifi_format_diag(sDiagBuf, sizeof(sDiagBuf));

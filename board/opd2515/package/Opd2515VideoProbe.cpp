@@ -39,6 +39,7 @@ IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 int opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void opd2515_vfs_fw_close(void *handle);
+extern volatile uint32_t vt_paravirt_late;
 int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
@@ -997,6 +998,7 @@ static void doVideoStatus() {
         gV.ready ? 1u : 0u, native_video_stats[0], gV.bank, fsr,
         static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u, gV.core.suspended ? 1u : 0u,
         native_video_stats[3], native_video_stats[17], native_video_alloc[0], native_video_text);
+    if (vt_paravirt_late) sm8845_usbcon_printf("[video] vt: %u calls on a connection that was closed already\r\n", vt_paravirt_late);
     sm8845_usbcon_printf(
         "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u lastAlone=%u "
         "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\r\n",

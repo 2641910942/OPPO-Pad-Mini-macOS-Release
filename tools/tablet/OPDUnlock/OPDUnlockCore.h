@@ -1134,6 +1134,52 @@ inline bool shouldAllowColdBootAutoLogin(bool bootArgEnabled,
 }
 
 // -----------------------------------------------------------------------------
+// Who Is Asking on the Socket
+// -----------------------------------------------------------------------------
+// The socket is open to every program; opd-unlockd asks the kernel for the user and, by the audit token, for the path of the one that is connected.
+//
+// Lock screen: SecurityAgentHelper, the system's program that loads OPDUnlockPlugin. Its folder below /System/Library is not written down anywhere we
+// could check, so only that part is demanded, besides the two names that the check has always looked for. Nobody can put a file there while SIP is on.
+// The user belongs to it as well: the system runs the helper as _securityagent, and a program of a person could connect, keep a copy of the
+// connection and then become the real helper by exec(). It keeps its own user when it does that.
+//
+// Control centre: exactly its place in /Applications. This keeps out other programs, no more. Administrators may write to /Applications, the app is
+// signed ad hoc, which anybody can do, and it runs without the hardened runtime, so a program of an administrator can replace it or load a library into it.
+// Whatever must not be done by such a program needs the macOS password in addition (enable_authdb, disable_authdb, setup_pin, setup_pattern).
+constexpr char kControlCentreProgram[] = "/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl";
+constexpr uint32_t kFirstPersonUid = 500u;   // below: root and the system's own accounts
+
+struct PeerRights {
+    bool root = false;
+    bool lockScreen = false;      // gets the macOS password after a right PIN or pattern
+    bool controlCentre = false;
+    // The touch screen and the orientation of the lock screen: for every account of the system, so that they work even if a later macOS keeps the
+    // helper somewhere else and `lockScreen` is false.
+    bool screenControls = false;
+};
+
+inline PeerRights peerRights(uint32_t uid, const std::string &program) {
+    PeerRights r;
+    const std::string system = "/System/Library/";
+    const bool ofSystem = uid < kFirstPersonUid;
+    r.root = uid == 0u;
+    r.lockScreen = ofSystem && program.compare(0, system.size(), system) == 0 &&
+                   program.find("/SecurityAgent.bundle/") != std::string::npos &&
+                   program.find("SecurityAgentHelper") != std::string::npos;
+    r.controlCentre = program == kControlCentreProgram;
+    r.screenControls = ofSystem;
+    return r;
+}
+
+// PIN and pattern attempts count towards the lockout, so only the lock screen may make them.
+inline bool mayTrySecret(const PeerRights &r) { return r.root || r.lockScreen; }
+
+// Taking the PIN screen away: root, or the control centre together with the password of the user.
+inline bool mayDisableAuthDb(const PeerRights &r, bool passwordOk) {
+    return r.root || (r.controlCentre && passwordOk);
+}
+
+// -----------------------------------------------------------------------------
 // Cross-Session / Cross-Reboot Display Orientation Alignment State
 // -----------------------------------------------------------------------------
 // Single source of truth persisted by root opd-unlockd and shared between:

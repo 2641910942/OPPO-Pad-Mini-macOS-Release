@@ -447,6 +447,12 @@ struct OPDUnlockRootView: View {
             triggerErrorShake("保险库异常，已自动切换至系统密码")
             return
         }
+        if errCode == "helper_unrecognised" {
+            forceNative = true
+            mode = .nativePassword
+            triggerErrorShake("解锁服务未能识别锁屏程序，请用系统密码登录")
+            return
+        }
         if forceNat {
             forceNative = true
             mode = .nativePassword
