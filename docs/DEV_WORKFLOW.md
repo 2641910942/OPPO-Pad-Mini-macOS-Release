@@ -13,6 +13,7 @@
 | SMMU 禁区、核心外设物理地址、串口/重启原语 | [docs/HARDWARE_REFERENCE.md](HARDWARE_REFERENCE.md) |
 | 从零搭建构建环境（3 源架构 & 7 个 Fork） | [docs/BUILD_FROM_SOURCE.md](BUILD_FROM_SOURCE.md) |
 | 性能/发热/功耗/掉线/卡顿 RCA 证据门禁（E0–E3 + Skeptic） | [.agents/skills/opd2515-rca/SKILL.md](../.agents/skills/opd2515-rca/SKILL.md) |
+| 提交 PR 前零上下文冷视角软件 Diff Review（先开放式自由挑错 + 7 大通用工程域兜底，覆盖驱动/App/脚本） | [.agents/skills/opd2515-pr-review/SKILL.md](../.agents/skills/opd2515-pr-review/SKILL.md) |
 | 宿主机自动化操作平板 macOS GUI 与 E2E 测试（`pad_ui.py`） | [.agents/skills/opd2515-pad-gui/SKILL.md](../.agents/skills/opd2515-pad-gui/SKILL.md) |
 | 驱动 Bring-Up、OPPO 官方内核参考源码、离线逆向与 0 按键真机迭代 | 本页 §5 · [.agents/skills/opd2515-fast-bringup/SKILL.md](../.agents/skills/opd2515-fast-bringup/SKILL.md) |
 | **L0–L4 全场景分层验证架构与 HIL 队列手册（A–J 路由）** | [docs/VERIFICATION_ARCHITECTURE.md](VERIFICATION_ARCHITECTURE.md) |
