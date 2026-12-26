@@ -1509,6 +1509,9 @@ def gate_c_host_unit_test(
         ]),
         ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_check_prereqs", "tests/test_check_prereqs.py", [
+            "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py",
+        ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
