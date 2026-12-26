@@ -881,6 +881,16 @@ inline void processHbpFrame(
     // 3. Global minimum-cost velocity-predicted tracking
     hbpMatchGlobal(st);
 
+    // Reserve the previous frame's IDs before releasing unmatched contacts.
+    // A lift and a new contact cannot share an ID in the same HID report.
+    memset(st.hidSlotUsed, 0, sizeof(st.hidSlotUsed));
+    for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+        if (st.slots[s].active && st.slots[s].hidSlot >= 0 &&
+            st.slots[s].hidSlot < static_cast<int8_t>(kMaxContacts)) {
+            st.hidSlotUsed[static_cast<uint32_t>(st.slots[s].hidSlot)] = 1u;
+        }
+    }
+
     // 4. Release unmatched old slots cleanly (normal lift, NOT cancel!)
     //    If a compact mid-edge EdgeGuard contact lifted quickly with tiny travel (<= edgeTapMaxMs),
     //    queue a deferred 1-frame Tap pulse (Apple Edge Hold / Tentative semantics) so intentional
@@ -929,14 +939,6 @@ inline void processHbpFrame(
     }
 
     // 7. Update each matched internal slot: role state machine, smoothing, and per-slot cancel
-    memset(st.hidSlotUsed, 0, sizeof(st.hidSlotUsed));
-    for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
-        if (st.slots[s].active && st.slots[s].hidSlot >= 0 &&
-            st.slots[s].hidSlot < static_cast<int8_t>(kMaxContacts)) {
-            st.hidSlotUsed[static_cast<uint32_t>(st.slots[s].hidSlot)] = 1u;
-        }
-    }
-
     const int32_t highSnrThresh = (st.cfg.thresh * 3) / 2;
     for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
         int8_t bIdx = st.slotToBlob[s];
