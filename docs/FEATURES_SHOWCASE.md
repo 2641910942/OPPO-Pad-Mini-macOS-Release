@@ -14,13 +14,21 @@
 
 ![原生触控板设置](../assets/screenshots/06-native-trackpad-11-gestures.png)
 
-### 2. 类 iPadOS 26/27 自动弹出 Liquid Glass 虚拟键盘
-- **零 TCC 内核态 6KRO 硬件键盘注入**：通过私有 HID Report ID `7` 直通 XNU，实现 **0 毫秒延迟 6 键无冲** + 3000 ms 卡键看门狗，即使在密码框（`IsSecureEventInputEnabled`）也能零权限自动弹出与安全输入！
-- **停靠全宽 & 悬浮迷你双形态**：大屏编辑用全宽停靠键盘，多窗口查资料/敲终端切悬浮迷你键盘任意拖放；触控板模式下对键盘 2D 物理矩形做内核级直触分流，键盘外继续触控板、键盘内依然零延迟直触敲字！
-- **生产力神技**：顶部三页快捷键栏（日常编辑 / 终端 `^C ^D ^L ^R Home End` / `F1–F12`）、Key Flicks 上划输入数字符号、Key Callout 放大气泡预览、Carbon TIS 地球键无缝切中英文输入法，以及**任意键长按变身 2D 触控板精准移动文本光标**！
+### 2. iPadOS 风格虚拟键盘
 
-![停靠态虚拟键盘](../assets/screenshots/04-ipados-keyboard-docked.png)
-![悬浮迷你虚拟键盘](../assets/screenshots/05-ipados-keyboard-floating.png)
+双指捏合可以把全宽键盘收成悬浮键盘。拖动底部手柄调整位置，双指张开恢复停靠。长按收起键或悬浮手柄可以切换到分离布局。
+
+![停靠与悬浮之间的双指过渡，实机分帧演示](../assets/screenshots/keyboard-pinch.webp)
+
+横屏 Pro 布局提供 Tab、Caps Lock、修饰键和方向键。向下轻扫字母键输入键帽上方的数字或符号，长按空格滑动可以移动光标。顶部快捷栏提供编辑、终端和功能键操作。
+
+按地球键切换输入法。授予辅助功能权限后，简体拼音、日语罗马字和平假名可以在键盘内选词。分离布局把输入串放在左侧，候选词放在右侧。密码框使用 HID 按键输入并隐藏候选。
+
+![横屏 Pro 与分离布局中的简体拼音候选栏](../assets/screenshots/keyboard-layouts.webp)
+
+切换到日语假名键盘，输入「かな」可以选取「カナ」或「仮名」。切换到俄语后，键帽显示西里尔字母，输入「прив」可以从候选栏补全「Приветствую」。
+
+![日语假名转换和俄语单词补全](../assets/screenshots/keyboard-languages.webp)
 
 ### 3. 四向全自动硬件旋屏（ADSP 6 轴 IMU + 零拷贝直出 + 动态音量键）
 - 通过 ADSP SSC FastRPC + QMI `SNS_CLIENT_SVC` 订阅 6 轴 IMU（`icm456xx`），驱动 `0° / 90° / 180° / 270°` 四向防抖自动旋屏。

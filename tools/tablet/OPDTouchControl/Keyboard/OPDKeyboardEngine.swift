@@ -28,6 +28,7 @@ import Foundation
 public struct OPDEngineKeyRect: Equatable, Sendable {
     public let id: String
     public let primaryChar: String     // lowercase ASCII or label (e.g. "a", " ", "backspace")
+    public let shiftedChar: String?
     public let flickChar: String?      // secondary downward-flick char (e.g. "1", "@")
     public let isLetter: Bool
     public let isSpace: Bool
@@ -41,6 +42,7 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
     public init(
         id: String,
         primaryChar: String,
+        shiftedChar: String? = nil,
         flickChar: String? = nil,
         isLetter: Bool = false,
         isSpace: Bool = false,
@@ -53,6 +55,7 @@ public struct OPDEngineKeyRect: Equatable, Sendable {
     ) {
         self.id = id
         self.primaryChar = primaryChar
+        self.shiftedChar = shiftedChar
         self.flickChar = flickChar
         self.isLetter = isLetter
         self.isSpace = isSpace
@@ -225,11 +228,21 @@ public final class OPDKeyStrokeStateMachine {
     public private(set) var typedBuffer: String = ""
     public private(set) var isOnSymbolsOrNumbersLayer: Bool = false
     public var shiftEngaged: Bool = false
+    var capsLockEngaged = false
+
+    // Shift also selects symbols and alternate scripts. Caps Lock only selects case pairs.
+    static func supportsCapsLock(_ plain: String, shifted: String?) -> Bool {
+        plain.first?.isLowercase == true && (shifted?.first?.isUppercase ?? true)
+    }
     public var contextAllowsAutoCap: Bool = true
     /// Chinese / Terminal / Password guards (prevent double-space period & auto-cap corruption!)
     public var isChineseActive: Bool = false
     public var isTerminalOrCode: Bool = false
-    public var isPasswordField: Bool = false
+    public var isPasswordField: Bool = false {
+        didSet {
+            if oldValue != isPasswordField { clearContext() }
+        }
+    }
 
     private var lastSpaceCommitTime: Double = -10.0
     private var lastCommittedWasWordChar: Bool = false
@@ -254,6 +267,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func setExternalContext(_ text: String) {
+        guard !isPasswordField else { return }
         typedBuffer = String(text.suffix(64))
         if let last = typedBuffer.last {
             lastCommittedWasWordChar = last.isLetter || last.isNumber
@@ -263,6 +277,7 @@ public final class OPDKeyStrokeStateMachine {
     }
 
     public func replaceTrailingContext(deleteCount: Int, replacement: String) {
+        guard !isPasswordField else { return }
         let n = min(max(0, deleteCount), typedBuffer.count)
         if n > 0 {
             typedBuffer.removeLast(n)
@@ -495,7 +510,7 @@ public final class OPDKeyStrokeStateMachine {
                     actions.append(.requestAutoCapitalize(true))
                 }
             } else {
-                typedBuffer.append(" ")
+                if !isPasswordField { typedBuffer.append(" ") }
                 lastSpaceCommitTime = timestamp
                 actions.append(.emitSpace)
                 if config.enableAutoReturnToLetters && isOnSymbolsOrNumbersLayer {
@@ -508,7 +523,7 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if key.isReturn {
-            typedBuffer.append("\n")
+            if !isPasswordField { typedBuffer.append("\n") }
             lastCommittedWasWordChar = false
             lastSpaceCommitTime = -10.0
             actions.append(.emitReturn)
@@ -521,7 +536,7 @@ public final class OPDKeyStrokeStateMachine {
         }
 
         if isFlick, let fc = key.flickChar {
-            typedBuffer.append(fc)
+            if !isPasswordField { typedBuffer.append(fc) }
             lastCommittedWasWordChar = fc.first?.isLetter == true || fc.first?.isNumber == true
             lastSpaceCommitTime = -10.0
             actions.append(.emitChar(keyID: key.id, char: fc, isFlick: true, uppercase: false))
@@ -529,9 +544,11 @@ public final class OPDKeyStrokeStateMachine {
             return actions
         }
 
-        let upper = key.isLetter && shiftEngaged && !isChineseActive
-        let emitted = upper ? key.primaryChar.uppercased() : key.primaryChar
-        typedBuffer.append(emitted)
+        let locked = capsLockEngaged && Self.supportsCapsLock(key.primaryChar, shifted: key.shiftedChar)
+        let upper = shiftEngaged && (key.shiftedChar != nil || (key.isLetter && !isChineseActive))
+        // macOS already applies Caps Lock to the HID report. Only explicit Shift needs a modifier.
+        let emitted = locked || upper ? (key.shiftedChar ?? key.primaryChar.uppercased()) : key.primaryChar
+        if !isPasswordField { typedBuffer.append(emitted) }
         lastCommittedWasWordChar = key.isLetter || (key.primaryChar.first?.isNumber == true)
         lastSpaceCommitTime = -10.0
         actions.append(.emitChar(keyID: key.id, char: emitted, isFlick: false, uppercase: upper))
@@ -777,14 +794,14 @@ public struct OPDKeyboardPalette: Equatable, Sendable {
     /// Guaranteed >= 4.5:1 WCAG contrast on ALL key tiers even over extreme #FFFFFF / #000000 / saturated backdrops!
     public static func resolve(isDark: Bool, isFloating: Bool) -> OPDKeyboardPalette {
         if isDark {
-            // Floating dark mode uses a stronger luminance-stabilizing tint so white Safari pages never bleed through!
-            let tintAlpha = isFloating ? 0.88 : 0.78
+            // 24B8117 neutral black/white samples: plate 32...55, key 68...87.
+            let tintAlpha = isFloating ? 0.92 : 0.91
             return OPDKeyboardPalette(
-                backdropTint: OPDRGBA(0.09, 0.095, 0.11, tintAlpha),
+                backdropTint: OPDRGBA(0.138, 0.138, 0.14, tintAlpha),
                 backdropStroke: OPDRGBA(1.0, 1.0, 1.0, 0.22),
-                standardKeyBg: OPDRGBA(0.32, 0.33, 0.36, 0.94),
-                standardKeyPressedBg: OPDRGBA(0.56, 0.58, 0.63, 0.98),
-                functionKeyBg: OPDRGBA(0.19, 0.20, 0.23, 0.94),
+                standardKeyBg: OPDRGBA(1, 1, 1, 0.16),
+                standardKeyPressedBg: OPDRGBA(1, 1, 1, 0.32),
+                functionKeyBg: OPDRGBA(0.12, 0.12, 0.13, 1),
                 functionKeyPressedBg: OPDRGBA(0.42, 0.44, 0.49, 0.98),
                 accentKeyBg: OPDRGBA(0.03, 0.42, 0.88, 0.99),
                 accentKeyPressedBg: OPDRGBA(0.02, 0.32, 0.74, 1.0),
@@ -792,21 +809,21 @@ public struct OPDKeyboardPalette: Equatable, Sendable {
                 primaryFg: OPDRGBA(0.99, 0.99, 1.0, 1.0),
                 secondaryFg: OPDRGBA(0.76, 0.78, 0.82, 1.0),
                 accentFg: OPDRGBA(1.0, 1.0, 1.0, 1.0),
-                grabberFill: OPDRGBA(1.0, 1.0, 1.0, 0.56)
+                grabberFill: OPDRGBA(1, 1, 1, 0.33)
             )
         } else {
-            let tintAlpha = isFloating ? 0.88 : 0.78
+            let tintAlpha = isFloating ? 0.88 : 0.87
             return OPDKeyboardPalette(
-                backdropTint: OPDRGBA(0.84, 0.85, 0.88, tintAlpha),
+                backdropTint: OPDRGBA(0.87, 0.879, 0.897, tintAlpha),
                 backdropStroke: OPDRGBA(1.0, 1.0, 1.0, 0.78),
-                standardKeyBg: OPDRGBA(0.99, 0.99, 1.0, 0.97),
-                standardKeyPressedBg: OPDRGBA(0.76, 0.80, 0.87, 0.99),
+                standardKeyBg: OPDRGBA(1, 1, 1, 0.86),
+                standardKeyPressedBg: OPDRGBA(0, 0, 0, 0.12),
                 functionKeyBg: OPDRGBA(0.70, 0.73, 0.78, 0.94),
                 functionKeyPressedBg: OPDRGBA(0.98, 0.98, 0.99, 0.99),
                 accentKeyBg: OPDRGBA(0.03, 0.42, 0.88, 0.98),
                 accentKeyPressedBg: OPDRGBA(0.02, 0.32, 0.74, 1.0),
                 shortcutKeyBg: OPDRGBA(0.94, 0.95, 0.97, 0.92),
-                primaryFg: OPDRGBA(0.07, 0.08, 0.10, 1.0),
+                primaryFg: OPDRGBA(0, 0, 0, 1),
                 secondaryFg: OPDRGBA(0.28, 0.30, 0.34, 1.0),
                 accentFg: OPDRGBA(1.0, 1.0, 1.0, 1.0),
                 grabberFill: OPDRGBA(0.18, 0.20, 0.24, 0.48)

@@ -524,6 +524,12 @@ final class OPDFocusMonitor {
         let prev = wasSecureInputActive
         wasSecureInputActive = nowSecure
 
+        // A manually opened keyboard stays visible across field changes. Restore
+        // the input context even when automatic pop-up and AX observation are off.
+        if prev && !nowSecure && keyboard?.isVisible == true {
+            onFocusedElementChanged?(lastInputContextKind == .password ? .normal : lastInputContextKind)
+        }
+
         if !prev && nowSecure {
             // Even if the keyboard is already visible (or autoPopup is off), immediately enforce
             // password context so candidates/predictions are hidden and Shift one-shot is cleared.

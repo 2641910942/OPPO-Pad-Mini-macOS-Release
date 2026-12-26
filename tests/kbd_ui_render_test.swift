@@ -64,6 +64,10 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     func keyboardViewDidRequestEmoji() {}
     func keyboardViewDidRequestDictation() {}
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {}
+    var pinchEnds: [Bool] = []
+    func keyboardViewDidPinch(scale: CGFloat, center: CGPoint, ended: Bool, cancelled: Bool) {
+        if ended { pinchEnds.append(cancelled) }
+    }
     func keyboardViewDidUpdateTypedContext(_ text: String) {}
     func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
     func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
@@ -73,7 +77,7 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
         callouts.append((text, isFlick))
     }
     func keyboardViewDidHideCallout() {}
-    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool) {}
+    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool) {}
 }
 
 func check(_ cond: Bool, _ msg: String) {
@@ -108,12 +112,12 @@ func renderSnapshot(
     container.layer?.backgroundColor = backdropColor.cgColor
 
     let pal = OPDKeyboardPalette.resolve(isDark: isDark, isFloating: isFloating)
-    let card = NSView(frame: NSRect(origin: .zero, size: size).insetBy(dx: 4, dy: 4))
+    let card = NSView(frame: NSRect(origin: .zero, size: size))
     card.wantsLayer = true
-    card.layer?.cornerRadius = isFloating ? 22 : 20
+    card.layer?.cornerRadius = isFloating ? 27 : 28
     card.layer?.backgroundColor = NSColor(srgbRed: pal.backdropTint.r, green: pal.backdropTint.g, blue: pal.backdropTint.b, alpha: pal.backdropTint.a).cgColor
 
-    let tbH: CGFloat = isFloating ? 38 : 44
+    let tbH: CGFloat = isFloating ? OPDKeyboardGeometry.floatingBar : OPDKeyboardGeometry.dockedBar
     let kvH = card.bounds.height - tbH
     topBar.frame = NSRect(x: 0, y: kvH, width: card.bounds.width, height: tbH)
     keyView.frame = NSRect(x: 0, y: 0, width: card.bounds.width, height: kvH)
@@ -193,6 +197,14 @@ func runAll() {
     )
     let rebuildsAfterCand = keyView.keyplaneRebuildCount
     check(rebuildsAfterCand == rebuildsBefore, "Candidate update rebuilt keyplane! \(rebuildsBefore) -> \(rebuildsAfterCand)")
+
+    // IMK supplies the actual candidate list, without a duplicate preedit field.
+    let systemWords = ["你", "尼", "に", "に", "नी", "呢"]
+    topBar.candidateState = OPDCandidateSnapshot(isComposing: true, candidates: systemWords, generation: 2)
+    let systemItems = topBar.debugCandidateSnapshots()
+    check(systemItems.map { $0.text } == systemWords, "Preserve IMK order and duplicate conversion choices")
+    check(abs(systemItems.first!.frame.minX - topBar.bounds.width * 0.2) < 8, "Docked IMK strip should start at the left divider")
+    check(keyView.keyplaneRebuildCount == rebuildsBefore, "Native candidates invalidated keycaps")
 
     // K5.1: 50-iteration Chinese candidate snapshot + redraw stress benchmark (RC3 anti-regression)
     let stressWords: [(String, [String])] = [
@@ -289,6 +301,26 @@ func runAll() {
     let proIDs = Set(keyView.cells.map { $0.spec.id })
     check(proIDs.contains("arr_l") && proIDs.contains("tab") && proIDs.contains("cmd_l"), "Landscape pro must retain arrows/tab/cmd")
 
+    // iPad Pro: align the outer columns independently of the different key widths.
+    keyView.inputContextKind = .password
+    keyView.frame.size = NSSize(width: 1260, height: 366)
+    for id in ["tab", "caps", "lshift", "bs", "ret", "rshift", "dismiss"] {
+        guard let cell = keyView.cells.first(where: { $0.spec.id == id }) else { fatalError("Missing \(id)") }
+        let glyph = keyView.controlGlyphFrame(for: cell)
+        let inset = glyph.midX < 630 ? glyph.midX - cell.frame.minX : cell.frame.maxX - glyph.midX
+        check(abs(inset - 24) < 0.1 && glyph.midY > cell.frame.midY, "Side control alignment: \(id)")
+        if id == "ret" {
+            check(cell.spec.sfSymbol == "checkmark" && cell.spec.secondaryHint == nil, "Done should show a checkmark")
+        }
+    }
+    for id in ["globe", "emoji", "ctrl_l", "opt_l", "cmd_l", "arr_l", "arr_u", "arr_d", "arr_r"] {
+        guard let cell = keyView.cells.first(where: { $0.spec.id == id }) else { fatalError("Missing \(id)") }
+        let glyph = keyView.controlGlyphFrame(for: cell)
+        let dx = glyph.midX - cell.frame.midX
+        check((id.hasPrefix("arr_") ? dx > 0 : dx < 0) && glyph.midY > cell.frame.midY,
+              "Bottom control must align away from the space bar: \(id)")
+    }
+
     // D8: Floating Dark over pure white backdrop + prominent Grabber
     keyView.isCompactFloating = true
     topBar.isFloating = true
@@ -296,8 +328,17 @@ func runAll() {
     topBar.contextKind = .url
     keyView.isDarkAppearance = true
     topBar.isDarkAppearance = true
-    renderSnapshot(topBar: topBar, keyView: keyView, size: NSSize(width: 352, height: 258), isDark: true, isFloating: true, backdropColor: .white, outPath: "\(outDir)/floating-dark-over-white-url.png")
+    renderSnapshot(topBar: topBar, keyView: keyView, size: NSSize(width: 334, height: 334), isDark: true, isFloating: true, backdropColor: .white, outPath: "\(outDir)/floating-dark-over-white-url.png")
     check(keyView.grabberRect.height >= 20.0, "Floating grabber rect height \(keyView.grabberRect.height) < 20 pt")
+
+    // iPad mini, 24B8117: the compact plane moves delete and return into lower rows.
+    for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {
+        let rows = OPDKeyboardLayoutBuilder.mainRows(layer: layer, isChinese: false, compact: true)
+        check(rows.map { $0.filter { $0.role != .spacer }.count } ==
+              (layer == .letters ? [10, 9, 9, 3] : [10, 10, 7, 3]), "Unexpected compact rows on \(layer)")
+        check(rows[2].last?.role == .backspace, "Compact delete belongs on the third row")
+        check(rows[3].last?.role == .enter, "Compact return belongs beside space")
+    }
 
     // K5.4 Touch Gesture Trajectory & Overlay Anti-Regression Suite (G1-G6)
     // Switch to English Landscape Pro so all gesture keys (q, w, e, r, t, space, backspace, cmd_l, c, n, i) are present.
@@ -483,6 +524,251 @@ func runAll() {
     check(idxN != nil && idxI != nil && idxN! < idxI!, "G6: 2-finger rollover order broken: \(g6Usages)")
     check(keyView.keyplaneRebuildCount == rebuildsBeforeG6, "G6: 2-finger rollover rebuilt keyplane!")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G6: 2-finger rollover invoked full-view draw(_:)!")
+
+    // Floating transition vectors from 24B8117, in AppKit's bottom-left coordinate system.
+    let screen = CGRect(x: -756, y: 40, width: 756, height: 1158)
+    check(OPDKeyboardGeometry.floatingSize(in: screen) == CGSize(width: 334, height: 334), "Popover outer size")
+    check(OPDKeyboardGeometry.dockedHeight(in: screen) == 340, "Docked portrait height")
+    var frame = CGRect(x: -545, y: 70, width: 334, height: 334)
+    check(OPDKeyboardGeometry.inDockingRegion(frame, screen: screen), "Docking boundary should be inclusive")
+    check(!OPDKeyboardGeometry.inDockingRegion(frame.offsetBy(dx: 127, dy: 0), screen: screen), "Off-center dock")
+    check(!OPDKeyboardGeometry.inDockingRegion(frame.offsetBy(dx: 0, dy: 1), screen: screen), "Premature dock")
+    frame.origin.x = -741
+    check(OPDKeyboardGeometry.floatingFrame(frame, in: screen, snap: true).minX == -756, "Left magnet")
+    check(OPDKeyboardGeometry.floatingFrame(frame, in: screen, snap: false).minX == -741, "Premature magnet")
+    frame.origin.x = -349
+    check(OPDKeyboardGeometry.floatingFrame(frame, in: screen, snap: true).maxX == 0, "Right magnet")
+    let halfway = (1 + 334.0 / 756) / 2
+    check(abs(OPDKeyboardGeometry.gestureProgress(scale: halfway, fromFloating: false, dockedWidth: 756) - 0.5) < 0.001,
+          "Pinch should normalize by the endpoint scale")
+    // TextInputUI 24B8117, sampled from TUIKeyplaneView with the floating end at zero.
+    let samples: [(CGFloat, CGFloat)] = [(0, 0), (0.3, 0), (0.35, 0.125), (0.45, 0.375), (0.5, 0.5), (0.8, 0.8), (1, 1)]
+    for (input, expected) in samples {
+        let scale = 1 + input * (1260 / 334.0 - 1)
+        let gesture = OPDKeyboardGeometry.gestureProgress(scale: scale, fromFloating: true, dockedWidth: 1260)
+        let progress = OPDKeyboardGeometry.keyplaneProgress(gesture)
+        check(abs(progress - expected) < 0.001, "Interactive keyplane width mismatch at \(input)")
+    }
+    check(OPDKeyboardGeometry.rowProgress(0.4) == 0 && OPDKeyboardGeometry.rowProgress(0.75) == 1,
+          "Transition-only controls must fade across the middle of the pinch")
+    let mini = keyView.transitionEndpoint(size: CGSize(width: 334, height: 278), floating: true)
+    let full = keyView.transitionEndpoint(size: CGSize(width: 1260, height: 366), floating: false)
+    let transition = OPDKeyplaneTransition(small: mini.transitionPlane()!, full: full.transitionPlane()!)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    for tick in 0...100 {
+        let progress = CGFloat(tick) / 100
+        let p = OPDKeyboardGeometry.keyplaneProgress(progress)
+        let size = CGSize(width: 334 + 926 * p, height: 278 + 88 * p)
+        transition.update(size: size, progress: progress)
+        let visible = (transition.layer.sublayers ?? []).filter { $0.opacity > 0.05 && $0.backgroundColor != nil }
+        for (index, cap) in visible.enumerated() {
+            let label = cap.sublayers!.first!
+            check(label.transform.m11 == label.transform.m22, "Pinch stretched a glyph")
+            check(visible.dropFirst(index + 1).allSatisfy { !$0.frame.intersects(cap.frame.insetBy(dx: 0.1, dy: 0.1)) },
+                  "Overlapping transition key \(cap.name ?? "") at \(tick)%")
+        }
+    }
+    CATransaction.commit()
+    check(mini.keyplaneRebuildCount == 1 && full.keyplaneRebuildCount == 1, "Pinch rebuilt the glyph atlas mid-gesture")
+    let prepared = full.transitionEndpoint(size: mini.bounds.size, floating: true)
+    let compactAtlas = prepared.transitionPlane()?.atlas
+    full.isCompactFloating = true
+    full.frame.size = mini.bounds.size
+    check(full.transitionPlane()?.atlas === compactAtlas, "Release redrew an already prepared keyplane")
+    full.isCompactFloating = false
+    full.frame.size = CGSize(width: 1260, height: 366)
+    full.syncAllLayersNow()
+    check(full.keyplaneRebuildCount == 1, "Reverse pinch discarded the docked keyplane")
+    check(abs(OPDKeyboardGeometry.projected(10, velocity: 1000) - 209) < 0.001, "Release projection")
+    bridge.sentReports.removeAll()
+    let context = keyView.currentTypedContext
+    for cancelled in [true, false] {
+        keyView.injectSyntheticTouchDown(id: 701, point: qPt)
+        keyView.injectSyntheticTouchDown(id: 702, point: tPt)
+        keyView.injectSyntheticTouchMove(id: 702, point: NSPoint(x: qPt.x + 30, y: qPt.y))
+        keyView.injectSyntheticTouchUp(id: 702, cancelled: cancelled)
+        keyView.injectSyntheticTouchUp(id: 701, cancelled: cancelled)
+    }
+    check(mockDelegate.pinchEnds == [true, false], "Pinch must complete or cancel exactly once")
+    check(bridge.emittedUsages().isEmpty && keyView.currentTypedContext == context, "Pinch typed into the host")
+    check(!keyView.hasActiveDirectContacts, "Pinch retained a lifted finger")
+
+    keyView.injectSyntheticTouchDown(id: 711, point: qPt)
+    keyView.injectSyntheticTouchDown(id: 712, point: tPt)
+    keyView.resetAllInputState(sendClear: false)
+    check(!keyView.hasActiveDirectContacts, "Closing the keyboard retained a pending pinch")
+    keyView.isCompactFloating = true
+    keyView.isCompactFloating = false
+    let restored = Set(keyView.cells.map { $0.spec.id })
+    check(restored.isSuperset(of: ["arr_l", "arr_u", "arr_d", "arr_r", "tab", "caps", "cmd_l"]),
+          "Returning from floating must restore Landscape Pro")
+
+    // Kotoeri Kana Typing: the physical T/U keys produce か/な, unlike Roman mode.
+    keyView.usesSystemIME = true
+    keyView.systemKeymap = OPDSystemKeymap.source(withID: "com.apple.keylayout.KANA").flatMap(OPDSystemKeymap.init(source:))
+    keyView.currentSourceName = "平假名"
+    keyView.japaneseMode = OPDJapaneseMode(sourceID: "com.apple.inputmethod.Kotoeri.KanaTyping.Japanese")
+    check(keyView.cells.contains { $0.spec.id == "kana_か" }, "Missing gojuon plane for Japanese Kana")
+    check(keyView.cells.contains { $0.spec.id == "arr_l" }, "Japanese layout dropped Pro arrows")
+
+    func typeKey(_ id: String) {
+        keyView.injectSyntheticTouchDown(id: 811, point: centerOf(id))
+        keyView.injectSyntheticTouchUp(id: 811)
+        drainRunLoop(timeout: 0.1) { bridge.sentReports.last?.keys.isEmpty == true }
+    }
+    bridge.sentReports.removeAll()
+    typeKey("kana_か")
+    typeKey("kana_な")
+    check(bridge.emittedUsages() == [0x17, 0x18], "Kotoeri strokes must come from the ANSI KANA layout")
+    keyView.isCompactFloating = true
+    keyView.frame.size = NSSize(width: 334, height: 278)
+    bridge.sentReports.removeAll()
+    let kana = centerOf("kana_か")
+    keyView.injectSyntheticTouchDown(id: 812, point: kana)
+    keyView.injectSyntheticTouchMove(id: 812, point: NSPoint(x: kana.x - 24, y: kana.y))
+    keyView.injectSyntheticTouchUp(id: 812)
+    drainRunLoop(timeout: 0.1) { bridge.sentReports.last?.keys.isEmpty == true }
+    check(bridge.emittedUsages() == [0x0a], "Left flick on か must send き")
+    check(OPDJapaneseMode(sourceID: "com.apple.inputmethod.Kotoeri.KanaTyping.Roman") == .latin,
+          "Kotoeri Roman must use the software romaji composer")
+    check(OPDJapaneseMode(sourceID: "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese") == .romaji,
+          "Romaji conversion must use native IMK candidates")
+
+    keyView.usesSystemIME = false
+    keyView.japaneseMode = .none
+    keyView.isCompactFloating = false
+    keyView.frame.size = NSSize(width: 980, height: 300)
+    func layout(_ id: String) {
+        guard let source = OPDSystemKeymap.source(withID: "com.apple.keylayout." + id),
+              let map = OPDSystemKeymap(source: source) else { fatalError("Missing macOS layout \(id)") }
+        keyView.systemKeymap = map
+    }
+    func labels() -> [String] {
+        keyView.cells.compactMap {
+            if case .character(_, _, let label, _, _, _, _, _) = $0.spec.role { return label }
+            return nil
+        }
+    }
+    layout("Russian")
+    check(Set(labels()).isSuperset(of: Set("абвгдеёжзийклмнопрстуфхцчшщъыьэюя".map(String.init))),
+          "Cyrillic keys outside the 26 Latin positions must remain reachable")
+    bridge.sentReports.removeAll()
+    typeKey("lshift")
+    typeKey("q")
+    check(keyView.currentTypedContext == "Й", "Russian Shift must update the same text used by QuickType")
+    check(bridge.sentReports.contains { $0.keys.contains(0x14) && $0.mods & 2 != 0 }, "Russian Shift HID mismatch")
+    layout("French")
+    check(labels().joined().contains("azerty"), "Physical French layout did not replace QWERTY")
+    layout("2SetHangul")
+    check(labels().prefix(4).joined() == "ㅂㅈㄷㄱ", "Hangul labels missing")
+    layout("ZhuyinBopomofo")
+    check(labels().contains("ㄅ") && labels().contains("ㄆ"), "Bopomofo must include symbols on the number row")
+    layout("ABC")
+    check(labels().prefix(6).joined() == "qwerty", "Switching back to ABC retained a previous layout")
+
+    // macOS distinguishes a source-switch tap from a lock by the duration of the HID press.
+    for cancelled in [false, true] {
+        bridge.sentReports.removeAll()
+        keyView.injectSyntheticTouchDown(id: 813, point: centerOf("caps"))
+        drainRunLoop(timeout: 0.05) { bridge.sentReports.count > 1 }
+        check(bridge.sentReports.map(\.keys) == [[OPDHidKey.capsLock]], "Caps Lock released before touch-up")
+        keyView.injectSyntheticTouchUp(id: 813, cancelled: cancelled)
+        check(bridge.sentReports.map(\.keys) == [[OPDHidKey.capsLock], []], "Caps Lock must release exactly once")
+    }
+    bridge.sentReports.removeAll()
+    typeKey("caps")
+    check(bridge.sentReports.map(\.keys) == [[OPDHidKey.capsLock], []], "Short input-source tap lost")
+    keyView.isCapsLockOn = true
+    bridge.sentReports.removeAll()
+    for key in ["a", "b", "comma", "arr_l"] { typeKey(key) }
+    keyView.isCapsLockOn = false
+    typeKey("c")
+    check(bridge.sentReports.allSatisfy { $0.mods == 0 }, "Caps Lock added a synthetic Shift")
+    check(keyView.currentTypedContext.hasSuffix("AB,c"), "Caps Lock context mismatch")
+    keyView.inputContextKind = .password
+    bridge.sentReports.removeAll()
+    typeKey("a")
+    check(bridge.emittedUsages() == [0x04], "Secure fields must still receive hardware key events")
+    check(keyView.currentTypedContext.isEmpty, "Secure typing must not enter the prediction buffer")
+    keyView.inputContextKind = .normal
+    typeKey("b")
+    check(keyView.currentTypedContext == "b", "Secure input leaked into the next field")
+    keyView.syncAllLayersNow()
+    guard let ctrl = keyView.layer?.sublayers?.first(where: { $0.frame.contains(centerOf("ctrl_l")) && $0.frame.width < 140 }) else {
+        fatalError("Missing Control key layer")
+    }
+    let idleColor = ctrl.backgroundColor
+    typeKey("ctrl_l")
+    drainRunLoop(timeout: 0.09) { false }
+    keyView.syncAllLayersNow()
+    check(ctrl.backgroundColor != idleColor, "Sticky Control must refresh its indicator")
+    bridge.sentReports.removeAll()
+    typeKey("c")
+    typeKey("d")
+    check(bridge.sentReports.filter { !$0.keys.isEmpty }.map(\.mods) == [OPDHidMod.ctrl, 0],
+          "One-shot Control must apply to exactly one shortcut")
+    keyView.syncAllLayersNow()
+    check(ctrl.backgroundColor == idleColor, "Control indicator stayed active after the shortcut")
+
+    // iPad mini split position, 756 pt panel: 317.5 / 75 / 363.5.
+    keyView.frame.size = NSSize(width: 756, height: 274)
+    keyView.isSplitLayout = true
+    check(centerOf("y").x >= 392 && centerOf("b").x >= 392, "Split typing must put Y and B on the right")
+    for cell in keyView.cells where cell.spec.role != .spacer {
+        check(cell.frame.maxX <= 318 || cell.frame.minX >= 392, "Split key crosses the gap: \(cell.spec.id)")
+    }
+    topBar.isSplitLayout = true
+    topBar.candidateState = snap
+    for width: CGFloat in [672, 756, 980, 1260] {
+        keyView.frame.size.width = width
+        topBar.frame.size = CGSize(width: width, height: 54)
+        let wings = OPDKeyboardGeometry.wings(in: keyView.bounds)
+        let first = topBar.debugCandidateSnapshots().first!
+        check(first.frame.minX >= wings.right.minX && first.frame.maxX <= width, "Candidates must begin in the right wing")
+        for layer in [OPDKeyboardLayer.letters, .numbers, .symbols] {
+            keyView.currentLayer = layer
+            for cell in keyView.cells {
+                let fits = wings.left.insetBy(dx: 4, dy: 0).contains(cell.frame) || wings.right.insetBy(dx: 4, dy: 0).contains(cell.frame)
+                check(fits && cell.frame.width > 0, "Split key outside its wing: \(cell.spec.id) at \(width)")
+            }
+        }
+    }
+    keyView.currentLayer = .letters
+    topBar.candidateState = .empty
+    topBar.quickTypeCandidates = ["word", "words", "wording"]
+    for item in topBar.debugItemSnapshots() {
+        let wings = OPDKeyboardGeometry.wings(in: topBar.bounds)
+        check(wings.left.contains(item.frame) || wings.right.contains(item.frame), "Split toolbar item in gap: \(item.id)")
+    }
+    topBar.isSplitLayout = false
+    keyView.isSplitLayout = false
+
+    // Pinyin partial picks must consume the matching prefix, not the whole composition.
+    var conversionFinished = false
+    Task { @MainActor in
+        let converter = OPDInlineConverter()
+        let choices = await converter.candidates("nihao", mode: .pinyin)
+        let ni = choices.first { $0.text == "你" }
+        check(choices.contains(.init(text: "你好", consumed: 5)), "Missing complete pinyin conversion")
+        check(ni?.consumed == 2, "Partial conversion must leave hao")
+        let accept = OPDInlineConverter.Acceptance(suffix: "")
+        let punctuate = OPDInlineConverter.Acceptance(suffix: "，")
+        let hello = choices.first { $0.text == "你好" }
+        check(accept.resolve(ni, reading: "nihao") == ni, "Accepting a prefix dropped the next syllable")
+        check(punctuate.resolve(hello, reading: "nihao").text == "你好，", "Punctuation overtook conversion")
+        check(punctuate.resolve(nil, reading: "abc").text == "abc，", "Missing literal fallback")
+        let remaining = String("nihao".dropFirst(ni?.consumed ?? 0))
+        let hao = await converter.candidates(remaining, mode: .pinyin)
+        check(hao.contains(.init(text: "好", consumed: 3)), "Missing second pinyin segment")
+        let japan = await converter.candidates("nihon", mode: .romaji)
+        check(japan.contains(.init(text: "日本", consumed: 5)), "Missing Japanese conversion of trailing n")
+        let kana = await converter.candidates("かな", mode: .kana)
+        check(kana.contains { $0.text == "仮名" }, "Missing exact kana conversion")
+        conversionFinished = true
+    }
+    drainRunLoop(timeout: 5) { conversionFinished }
+    check(conversionFinished, "Inline conversion timed out")
 
     // D9: IPC round-trip test
     let kbdSock = "/tmp/opd-test-kbd-\(getpid()).sock"

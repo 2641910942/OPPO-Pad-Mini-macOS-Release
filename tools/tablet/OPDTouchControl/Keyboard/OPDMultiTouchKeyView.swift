@@ -25,6 +25,150 @@ struct OPDKeyCell {
     let frame: NSRect
 }
 
+// The transition owns only layers and two immutable glyph atlases. Its coordinates
+// are flipped like the key view, independent of the panel tracking the fingers.
+@MainActor
+final class OPDKeyplaneTransition {
+    typealias Plane = OPDMultiTouchKeyView.TransitionPlane
+    typealias Key = OPDMultiTouchKeyView.TransitionKey
+    let layer = CALayer()
+    private struct Item {
+        let small: CGRect
+        let full: CGRect
+        let cap: CALayer
+        let primary: CALayer
+        let guide: CALayer?
+        let smallRadius: CGFloat
+        let fullRadius: CGFloat
+        let smallOnly: Bool
+        let fullOnly: Bool
+        let primarySize: CGSize
+        let destinationOffset: CGPoint
+        let destinationScale: CGFloat
+    }
+    private var items: [Item] = []
+    private var previousRow: CGFloat = -1
+
+    init(small: Plane, full: Plane) {
+        func glyph(_ crop: CGRect, from plane: Plane) -> CALayer {
+            let result = CALayer()
+            result.contents = plane.atlas
+            result.contentsRect = CGRect(x: crop.minX / plane.size.width, y: crop.minY / plane.size.height,
+                                         width: crop.width / plane.size.width, height: crop.height / plane.size.height)
+            result.bounds.size = crop.size
+            return result
+        }
+        func normalized(_ rect: CGRect, in size: CGSize) -> CGRect {
+            CGRect(x: rect.minX / size.width, y: rect.minY / size.height,
+                   width: rect.width / size.width, height: rect.height / size.height)
+        }
+        func add(_ a: Key?, _ b: Key?, collapsed: CGRect = .zero) {
+            guard let key = a ?? b else { return }
+            let smallRect = a.map { normalized($0.frame, in: small.size) }
+            let fullRect = b.map { normalized($0.frame, in: full.size) }
+            let cap = CALayer()
+            cap.name = key.id
+            cap.cornerCurve = .continuous
+            cap.backgroundColor = key.color
+            layer.addSublayer(cap)
+            let primary = glyph(a == nil ? key.frame : key.glyph, from: a == nil ? full : small)
+            cap.addSublayer(primary)
+            let guide = a == nil ? nil : b?.guide.map { glyph($0, from: full) }
+            if let guide { cap.addSublayer(guide) }
+            let offset = CGPoint(x: (b?.offset.x ?? 0) - (a?.offset.x ?? 0),
+                                 y: (b?.offset.y ?? 0) - (a?.offset.y ?? 0))
+            let scale = a != nil ? (b?.pointSize ?? key.pointSize) / key.pointSize : 1
+            items.append(Item(small: smallRect ?? collapsed, full: fullRect ?? collapsed,
+                              cap: cap, primary: primary, guide: guide,
+                              smallRadius: a?.radius ?? key.radius, fullRadius: b?.radius ?? key.radius,
+                              smallOnly: b == nil, fullOnly: a == nil, primarySize: primary.bounds.size,
+                              destinationOffset: a == nil || b == nil ? .zero : offset, destinationScale: scale))
+        }
+        // Match keys in the same row and in the same order. Extra controls
+        // collapse into the gap between their neighbours, never on top of them.
+        func rows(_ plane: Plane) -> [[Key]] {
+            Dictionary(grouping: plane.keys.filter { $0.color != nil }, by: { $0.frame.minY })
+                .sorted { $0.key < $1.key }.map { $0.value.sorted { $0.frame.minX < $1.frame.minX } }
+        }
+        let smallRows = rows(small)
+        let fullRows = rows(full)
+        func gap(_ row: [Key], at index: Int, size: CGSize) -> CGRect {
+            let left = index > 0 ? row[index - 1].frame.maxX : 0
+            let right = index < row.count ? row[index].frame.minX : size.width
+            let frame = CGRect(x: (left + right) / 2, y: row[0].frame.minY, width: 0, height: row[0].frame.height)
+            return normalized(frame, in: size)
+        }
+        let count = max(smallRows.count, fullRows.count)
+        for index in 0..<count {
+            let smallIndex = index + smallRows.count - count
+            let fullIndex = index + fullRows.count - count
+            if smallIndex < 0 {
+                for key in fullRows[fullIndex] { add(nil, key) }
+                continue
+            }
+            if fullIndex < 0 {
+                for key in smallRows[smallIndex] { add(key, nil) }
+                continue
+            }
+            let a = smallRows[smallIndex]
+            let b = fullRows[fullIndex]
+            var i = 0
+            for (j, key) in b.enumerated() {
+                guard let match = a[i...].firstIndex(where: { $0.id == key.id }) else {
+                    add(nil, key, collapsed: gap(a, at: i, size: small.size))
+                    continue
+                }
+                for extra in a[i..<match] {
+                    add(extra, nil, collapsed: gap(b, at: j, size: full.size))
+                }
+                add(a[match], key)
+                i = match + 1
+            }
+            for extra in a[i...] { add(extra, nil, collapsed: gap(b, at: b.count, size: full.size)) }
+        }
+        for key in small.keys where key.color == nil {
+            add(key, nil, collapsed: normalized(key.frame, in: small.size))
+        }
+    }
+
+    func update(size: CGSize, progress: CGFloat) {
+        let row = OPDKeyboardGeometry.rowProgress(progress)
+        let guideAlpha = Float(max(0, 1.5 * row - 0.5))
+        let rowChanged = previousRow != row
+        previousRow = row
+        layer.bounds.size = size
+        for item in items {
+            let a = item.small
+            let b = item.full
+            let opacity = item.smallOnly ? 1 - row : (item.fullOnly ? row : 1)
+            if rowChanged && (item.smallOnly || item.fullOnly) { item.cap.opacity = Float(opacity) }
+            guard opacity > 0 else { continue }
+            let width = (a.width + (b.width - a.width) * row) * size.width
+            let height = (a.height + (b.height - a.height) * row) * size.height
+            let x = (a.midX + (b.midX - a.midX) * row) * size.width
+            let y = (a.midY + (b.midY - a.midY) * row) * size.height
+            item.cap.bounds.size = CGSize(width: width, height: height)
+            item.cap.position = CGPoint(x: x, y: y)
+            if rowChanged {
+                item.cap.cornerRadius = min(width / 2, item.smallRadius + (item.fullRadius - item.smallRadius) * row)
+            }
+            let glyph = item.primary
+            glyph.position = CGPoint(x: width / 2 + item.destinationOffset.x * row,
+                                     y: height / 2 + item.destinationOffset.y * row)
+            if item.smallOnly || item.fullOnly || rowChanged {
+                let scale = item.smallOnly || item.fullOnly
+                    ? min(1, width / item.primarySize.width, height / item.primarySize.height)
+                    : 1 + row * (item.destinationScale - 1)
+                glyph.transform = CATransform3DMakeScale(scale, scale, 1)
+            }
+            if let guide = item.guide {
+                if guideAlpha > 0 { guide.position = CGPoint(x: width / 2, y: height * 0.205) }
+                if rowChanged { guide.opacity = guideAlpha }
+            }
+        }
+    }
+}
+
 @MainActor
 protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestDismiss()
@@ -34,6 +178,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestEmoji()
     func keyboardViewDidRequestDictation()
     func keyboardViewDidRequestPinchMorph(shrink: Bool)
+    func keyboardViewDidPinch(scale: CGFloat, center: CGPoint, ended: Bool, cancelled: Bool)
     func keyboardViewDidUpdateTypedContext(_ text: String)
     func keyboardViewDidBulkDelete()
     func keyboardViewDidTypeUnicodeText(_ text: String)
@@ -41,7 +186,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidHideVariants()
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect)
     func keyboardViewDidHideCallout()
-    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool)
+    func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool)
 }
 
 @MainActor
@@ -100,6 +245,9 @@ final class OPDMultiTouchKeyView: NSView {
         "bounds": NSNull(),
         "contents": NSNull(),
         "contentsScale": NSNull(),
+        "contentsRect": NSNull(),
+        "backgroundColor": NSNull(),
+        "cornerRadius": NSNull(),
         "hidden": NSNull(),
         "opacity": NSNull(),
         "path": NSNull(),
@@ -107,19 +255,12 @@ final class OPDMultiTouchKeyView: NSView {
     private static let nativeBgraBitmapInfo: UInt32 =
         CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    private let keyplaneLayer: CALayer = {
-        let l = CALayer()
-        l.actions = noImplicitActions
-        l.contentsGravity = .resize
-        return l
-    }()
-    private let highlightLayers: [CALayer] = (0..<6).map { _ in
-        let l = CALayer()
-        l.actions = noImplicitActions
-        l.isHidden = true
-        l.contentsGravity = .resize
-        return l
-    }
+    // Each face crops the same glyph atlas. A pressed glyph replaces that crop,
+    // leaving exactly one translucent keycap between the label and the live material.
+    private var highlightLayers: [String: CALayer] = [:]
+    private var activeHighlights = Set<String>()
+    private var displayedAtlas: CGImage?
+    private let grabberLayer = CALayer()
     private let cursorHudLayer: CALayer = {
         let l = CALayer()
         l.actions = noImplicitActions
@@ -138,19 +279,22 @@ final class OPDMultiTouchKeyView: NSView {
         l.lineJoin = .round
         return l
     }()
-    private var activeHighlightCount: Int = 0
     private var pressedKeyImageCache: [String: CGImage] = [:]
     private var cursorHudImageCache: [String: CGImage] = [:]
     private(set) var cursorHudCacheMissCount: Int = 0
     private(set) var quickPathLayerUpdateCount: Int = 0
 
     // Pre-rendered static Retina keyplane bitmap cache (keeps dimmed + normal variants warm)
-    private var keyplaneImageCache: [String: CGImage] = [:]
+    private final class AtlasCache {
+        var images: [String: CGImage] = [:]
+    }
+    private var atlasCache = AtlasCache()
+    private var endpointScale: CGFloat?
     private var cachedKeyplaneImage: CGImage?
     private var cachedKeyplaneSig: String = ""
 
     private func invalidateKeyplaneCache() {
-        keyplaneImageCache.removeAll(keepingCapacity: true)
+        atlasCache.images.removeAll(keepingCapacity: true)
         cachedKeyplaneImage = nil
         cachedKeyplaneSig = ""
         pressedKeyImageCache.removeAll(keepingCapacity: true)
@@ -159,19 +303,16 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func ensureSublayersAttached() {
         guard let root = layer else { return }
-        if keyplaneLayer.superlayer !== root {
-            keyplaneLayer.contentsGravity = .resize
-            root.addSublayer(keyplaneLayer)
-            for hl in highlightLayers {
-                root.addSublayer(hl)
-            }
+        if grabberLayer.superlayer !== root {
+            grabberLayer.actions = Self.noImplicitActions
+            root.addSublayer(grabberLayer)
             root.addSublayer(cursorHudLayer)
             root.addSublayer(quickPathLayer)
         }
     }
 
     private func currentKeyplaneCacheSignature(shiftEngaged: Bool, cmdEngaged: Bool) -> String {
-        let scale = window?.backingScaleFactor ?? 2.0
+        let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
         return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
@@ -183,13 +324,13 @@ final class OPDMultiTouchKeyView: NSView {
         if sig == cachedKeyplaneSig, let img = cachedKeyplaneImage {
             return img
         }
-        if let hit = keyplaneImageCache[sig] {
+        if let hit = atlasCache.images[sig] {
             cachedKeyplaneImage = hit
             cachedKeyplaneSig = sig
             return hit
         }
         keyplaneRebuildCount &+= 1
-        let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
+        let scale = max(1.0, window?.backingScaleFactor ?? endpointScale ?? 2.0)
         let pxW = max(1, Int(round(bounds.width * scale)))
         let pxH = max(1, Int(round(bounds.height * scale)))
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
@@ -214,17 +355,17 @@ final class OPDMultiTouchKeyView: NSView {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
 
         for cell in cells {
-            drawKeyCell(cell, isPressed: false, isFlicking: false, isChordTarget: false, shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged, in: ctx)
+            drawKeyCell(cell, isPressed: false, isFlicking: false, shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged, in: ctx)
         }
         drawGrabberIfNeeded()
         NSGraphicsContext.restoreGraphicsState()
 
         let img = ctx.makeImage()
         if let img {
-            if keyplaneImageCache.count >= 4 {
-                keyplaneImageCache.removeAll(keepingCapacity: true)
+            if atlasCache.images.count >= 4 {
+                atlasCache.images.removeAll(keepingCapacity: true)
             }
-            keyplaneImageCache[sig] = img
+            atlasCache.images[sig] = img
         }
         cachedKeyplaneImage = img
         cachedKeyplaneSig = sig
@@ -234,12 +375,13 @@ final class OPDMultiTouchKeyView: NSView {
     private func drawGrabberIfNeeded() {
         guard isCompactFloating && !grabberRect.isEmpty else { return }
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: true)
-        let gw: CGFloat = 58
-        let gh: CGFloat = 5.0
-        let gr = NSRect(x: round((bounds.width - gw) * 0.5), y: round(grabberRect.midY - gh * 0.5), width: gw, height: gh)
-        let path = NSBezierPath(roundedRect: gr, xRadius: gh * 0.5, yRadius: gh * 0.5)
+        let pill = NSRect(x: grabberRect.midX - 23, y: grabberRect.midY - 11.5, width: 46, height: 23)
+        nsColor(pal.primaryFg).withAlphaComponent(isDarkAppearance ? 0.10 : 0.06).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: 11.5, yRadius: 11.5).fill()
         nsColor(pal.grabberFill).setFill()
-        path.fill()
+        for offset in [-11.5, 0, 11.5] {
+            NSBezierPath(ovalIn: NSRect(x: pill.midX + offset - 3.5, y: pill.midY - 3.5, width: 7, height: 7)).fill()
+        }
     }
 
     // MARK: - Configuration Properties
@@ -255,6 +397,21 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
+    var rightWingCovered = false {
+        didSet { if oldValue != rightWingCovered { updateWingMask() } }
+    }
+
+    private func updateWingMask() {
+        guard isSplitLayout else { layer?.mask = nil; return }
+        let wings = OPDKeyboardGeometry.wings(in: bounds)
+        let path = CGMutablePath()
+        path.addRect(wings.left)
+        if !rightWingCovered { path.addRect(wings.right) }
+        let mask = CAShapeLayer()
+        mask.frame = bounds
+        mask.path = path
+        layer?.mask = mask
+    }
     var isPortrait: Bool = true { didSet { if oldValue != isPortrait { rebuildLayout() } } }
     var landscapeStyle: OPDLandscapeLayoutStyle = .comfort { didSet { if oldValue != landscapeStyle { rebuildLayout() } } }
     var inputContextKind: OPDInputContextKind = .normal {
@@ -309,18 +466,58 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
     }
-    var isCapsLockOn: Bool = false {
+    var isCapsLockOn: Bool {
+        get { stateMachine.capsLockEngaged }
+        set {
+            guard newValue != stateMachine.capsLockEngaged else { return }
+            stateMachine.capsLockEngaged = newValue
+            invalidateKeyplaneCache()
+            needsDisplay = true
+        }
+    }
+    var onKeySent: (() -> Void)?
+    var onCapsLockRelease: (() -> Void)?
+    var composeInline: ((OPDEngineAction) -> Bool)?
+    var onJapaneseMode: ((Bool) -> Void)?
+    var systemKeymap: OPDSystemKeymap? {
         didSet {
-            if oldValue != isCapsLockOn {
-                invalidateKeyplaneCache()
-                needsDisplay = true
-            }
+            guard oldValue != systemKeymap else { return }
+            invalidateKeyplaneCache()
+            clearTypedContext()
+            smallKana = false
+            if currentLayer != .letters { currentLayer = .letters } else { rebuildLayout() }
+        }
+    }
+    var japaneseMode: OPDJapaneseMode = .none {
+        didSet {
+            guard oldValue != japaneseMode else { return }
+            invalidateKeyplaneCache()
+            smallKana = false
+            lastKana = nil
+            if currentLayer != .letters { currentLayer = .letters } else { rebuildLayout() }
+        }
+    }
+    private var smallKana = false {
+        didSet { if oldValue != smallKana { invalidateKeyplaneCache() } }
+    }
+    private var lastKana: String?
+    private var kanaPlane: Bool {
+        japaneseMode.isKana && currentLayer == .letters && inputContextKind != .password &&
+            systemKeymap?.strokes["あ"] != nil
+    }
+
+    var usesSystemIME = false {
+        didSet {
+            guard oldValue != usesSystemIME else { return }
+            syncEngineFlags()
+            clearOneShotModifiers()
+            stateMachine.clearContext()
         }
     }
     var debugTouchLogging: Bool = false
 
     private func syncEngineFlags() {
-        stateMachine.isChineseActive = isChineseActive
+        stateMachine.isChineseActive = isChineseActive || usesSystemIME
         stateMachine.isTerminalOrCode = (inputContextKind == .terminal)
         stateMachine.isPasswordField = (inputContextKind == .password)
         stateMachine.contextAllowsAutoCap = (inputContextKind == .normal || inputContextKind == .messaging)
@@ -400,6 +597,7 @@ final class OPDMultiTouchKeyView: NSView {
         var cursorAccumY: CGFloat
         var isShowingVariants: Bool
         var variantIndex: Int
+        var kanaChoice: String?
         var didBulkSwipeDelete: Bool
         var longPressWork: DispatchWorkItem?
         var repeatTimer: Timer?
@@ -426,7 +624,30 @@ final class OPDMultiTouchKeyView: NSView {
     private var quickPathContactID: TouchContactID?
     private var quickPathVisitedKeys: Set<String> = []
     private var quickPathActive: Bool = false
-    private var lastPinchActionTime: CFTimeInterval = 0
+    private struct PinchPair {
+        let first: TouchContactID
+        let second: TouchContactID
+        let distance: CGFloat
+        let secondDown: CGPoint
+        var firstPoint: CGPoint
+        var secondPoint: CGPoint
+        var tracking = false
+
+        var scale: CGFloat {
+            hypot(firstPoint.x - secondPoint.x, firstPoint.y - secondPoint.y) / distance
+        }
+
+        var center: CGPoint {
+            CGPoint(x: (firstPoint.x + secondPoint.x) / 2, y: (firstPoint.y + secondPoint.y) / 2)
+        }
+    }
+
+    private var pinchPair: PinchPair?
+    private var suppressedContacts = Set<TouchContactID>()
+    private var grabberTouch: TouchContactID?
+    private var grabberDownPoint = CGPoint.zero
+    private var grabberMenuWork: DispatchWorkItem?
+    private var didDragGrabber = false
     private var recentlyEndedDirectIDs: [TouchContactID: CFTimeInterval] = [:]
 
     /// True shortly after the user committed a key on this virtual keyboard (guards against
@@ -473,24 +694,105 @@ final class OPDMultiTouchKeyView: NSView {
         addGestureRecognizer(OPDDirectTouchGestureRecognizer(keyView: self))
         let pinch = NSMagnificationGestureRecognizer(target: self, action: #selector(handlePinchGesture(_:)))
         addGestureRecognizer(pinch)
+        stateMachine.config.flickCommitDyPt = 30
+        stateMachine.config.flickPreviewDyPt = 12
         syncEngineFlags()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not used") }
 
     @objc private func handlePinchGesture(_ gr: NSMagnificationGestureRecognizer) {
-        let now = CACurrentMediaTime()
-        guard now - lastPinchActionTime > 0.55 else { return }
-        // Never hijack active rapid 2-thumb typing!
-        guard contacts.count >= 2, (now - lastCharCommitTime) > 0.14, !cursorTrackpadActive else { return }
-        if gr.magnification <= -0.24 {
-            lastPinchActionTime = now
-            resetAllInputState(sendClear: false)
-            delegate?.keyboardViewDidRequestPinchMorph(shrink: true)
-        } else if gr.magnification >= 0.24 {
-            lastPinchActionTime = now
-            resetAllInputState(sendClear: false)
-            delegate?.keyboardViewDidRequestPinchMorph(shrink: false)
+        guard contacts.isEmpty, pinchPair == nil, !isDraggingGrabber, !cursorTrackpadActive,
+              inputContextKind != .password else { return }
+        let cancelled = gr.state == .cancelled || gr.state == .failed
+        delegate?.keyboardViewDidPinch(scale: 1 + gr.magnification, center: screenPoint(forLocal: gr.location(in: self)),
+                                      ended: cancelled || gr.state == .ended, cancelled: cancelled)
+    }
+
+    // Hold the second key until the pair either spreads/contracts or resolves as a rollover.
+    // A pinch must never send a key that would have to be erased in the host.
+    private func beginPinchIfPossible(_ id: TouchContactID, at point: CGPoint, cell: OPDKeyCell) -> Bool {
+        guard inputContextKind != .password, !quickPathActive, !isDraggingGrabber,
+              contacts.count == 1, let (first, contact) = contacts.first, first != id,
+              !contact.isShowingVariants, !contact.isPreviewingFlick,
+              stateMachine.activeTouches[contact.numericID]?.committed == false,
+              case .character = contact.spec.role, case .character = cell.spec.role else { return false }
+        let start = contact.currentPoint
+        let distance = hypot(point.x - start.x, point.y - start.y)
+        guard distance >= 44 else { return false }
+        contact.longPressWork?.cancel()
+        pinchPair = PinchPair(first: first, second: id, distance: distance, secondDown: point,
+                              firstPoint: start, secondPoint: point)
+        return true
+    }
+
+    private func updatePinch(_ id: TouchContactID, at point: CGPoint) -> Bool {
+        guard var pair = pinchPair, pair.first == id || pair.second == id else { return false }
+        if id == pair.first { pair.firstPoint = point } else { pair.secondPoint = point }
+        let travel = (pair.scale - 1) * pair.distance * (isCompactFloating ? 1 : -1)
+        if !pair.tracking && travel >= 12 {
+            pair.tracking = true
+            pinchPair = nil
+            handleContactUp(id: pair.first, cancelled: true)
+            hideCalloutImmediately()
+        }
+        pinchPair = pair
+        if pair.tracking {
+            delegate?.keyboardViewDidPinch(scale: pair.scale, center: screenPoint(forLocal: pair.center),
+                                          ended: false, cancelled: false)
+        }
+        return true
+    }
+
+    private func endPinch(_ id: TouchContactID, cancelled: Bool) -> Bool {
+        guard let pair = pinchPair, pair.first == id || pair.second == id else { return false }
+        pinchPair = nil
+        if pair.tracking {
+            suppressedContacts.insert(id == pair.first ? pair.second : pair.first)
+            delegate?.keyboardViewDidPinch(scale: pair.scale, center: screenPoint(forLocal: pair.center),
+                                          ended: true, cancelled: cancelled)
+            return true
+        }
+        if cancelled {
+            handleContactUp(id: pair.first, cancelled: true)
+            suppressedContacts.insert(id == pair.first ? pair.second : pair.first)
+            return true
+        }
+        handleContactDown(id: pair.second, at: pair.secondDown, source: "rollover", allowPinch: false)
+        return false
+    }
+
+    private func beginGrabber(_ id: TouchContactID, point: CGPoint) {
+        grabberTouch = id
+        grabberDownPoint = point
+        grabberLastScreenPt = point
+        didDragGrabber = false
+        isDraggingGrabber = true
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.grabberTouch == id, !self.didDragGrabber else { return }
+            self.delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: self.screenRect(forLocal: self.grabberRect))
+        }
+        grabberMenuWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+    }
+
+    private func moveGrabber(_ id: TouchContactID, point: CGPoint) {
+        guard grabberTouch == id else { return }
+        guard didDragGrabber || hypot(point.x - grabberDownPoint.x, point.y - grabberDownPoint.y) >= 4 else { return }
+        grabberMenuWork?.cancel()
+        didDragGrabber = true
+        let delta = CGPoint(x: point.x - grabberLastScreenPt.x, y: point.y - grabberLastScreenPt.y)
+        grabberLastScreenPt = point
+        delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false, cancelled: false)
+    }
+
+    private func endGrabber(_ id: TouchContactID, cancelled: Bool) {
+        guard grabberTouch == id else { return }
+        grabberMenuWork?.cancel()
+        grabberTouch = nil
+        isDraggingGrabber = false
+        if didDragGrabber {
+            delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: cancelled)
         }
     }
 
@@ -508,7 +810,7 @@ final class OPDMultiTouchKeyView: NSView {
             "keyboard.chevron.compact.down", "hand.draw", "arrow.right.to.line",
         ]
         for s in commonSymbols {
-            _ = cachedTintedSymbol(name: s, pointSize: 15, weight: .medium, color: fg)
+            _ = cachedTintedSymbol(name: s, pointSize: isCompactFloating ? 18 : 21, weight: .regular, color: fg)
         }
     }
 
@@ -544,6 +846,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     func clearTypedContext() {
         stateMachine.clearContext()
+        lastKana = nil
     }
 
     func setExternalTypedContext(_ ctx: String) {
@@ -554,7 +857,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     var hasActiveDirectContacts: Bool {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
-        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber
+        return contacts.keys.contains { $0 != mouseID } || isDraggingGrabber || pinchPair != nil || !suppressedContacts.isEmpty
     }
 
     func resetAllInputState(sendClear: Bool) {
@@ -563,6 +866,8 @@ final class OPDMultiTouchKeyView: NSView {
             c.repeatTimer?.invalidate()
         }
         contacts.removeAll()
+        lastKana = nil
+        smallKana = false
         stateMachine.reset()
         visualHoldUntil.removeAll()
         visualHoldFrames.removeAll()
@@ -584,6 +889,11 @@ final class OPDMultiTouchKeyView: NSView {
         quickPathVisitedKeys.removeAll(keepingCapacity: true)
         quickPathContactID = nil
         isDraggingGrabber = false
+        grabberMenuWork?.cancel()
+        grabberMenuWork = nil
+        grabberTouch = nil
+        pinchPair = nil
+        suppressedContacts.removeAll()
         recentlyEndedDirectIDs.removeAll(keepingCapacity: true)
         delegate?.keyboardViewDidHideCallout()
         delegate?.keyboardViewDidHideVariants()
@@ -610,16 +920,17 @@ final class OPDMultiTouchKeyView: NSView {
     func rebuildLayout() {
         cells.removeAll(keepingCapacity: true)
         cellByID.removeAll(keepingCapacity: true)
+        updateWingMask()
         let b = bounds
         guard b.width > 40, b.height > 40 else { return }
 
-        let padX: CGFloat = isCompactFloating ? 7 : 8
-        let padTop: CGFloat = isCompactFloating ? 5 : 7
-        let grabberH: CGFloat = isCompactFloating ? 22 : 0
-        // Docked safe bottom margin avoids home-bar swipe gesture conflicts!
-        let padBottom: CGFloat = isCompactFloating ? 3 : 12
-        let rowGap: CGFloat = isCompactFloating ? 5 : 7
-        let keyGap: CGFloat = isCompactFloating ? 4 : 6
+        let scale = min(1, b.width / (isCompactFloating ? 334 : 756))
+        let padX: CGFloat = (isCompactFloating ? 11 : 6) * scale
+        let padTop: CGFloat = isCompactFloating ? 0 : 9
+        let grabberH: CGFloat = isCompactFloating ? min(78, b.height * 0.28) : 0
+        let padBottom: CGFloat = isCompactFloating ? 0 : min(28, b.height * 0.10)
+        let rowGap: CGFloat = isCompactFloating ? min(16, b.height * 0.058) : min(9, b.height * 0.034)
+        let keyGap: CGFloat = isCompactFloating ? 6 * scale : min(12, max(6, (b.width - 610) / 12 + 4))
 
         let rows = OPDKeyboardLayoutBuilder.mainRows(
             layer: currentLayer,
@@ -628,21 +939,64 @@ final class OPDMultiTouchKeyView: NSView {
             isSplit: isSplitLayout,
             isPortrait: isPortrait,
             landscapeStyle: landscapeStyle,
-            contextKind: inputContextKind
+            contextKind: inputContextKind,
+            keymap: kanaPlane ? nil : systemKeymap
         )
 
         let usableH = max(b.height - padTop - padBottom - grabberH, 80)
-        let rowCount = CGFloat(rows.count)
-        let rowH = floor((usableH - rowGap * (rowCount - 1)) / rowCount)
-
-        var y = padTop
-        for row in rows {
-            layoutRow(row, y: y, height: rowH, padX: padX, gap: keyGap, width: b.width)
-            y += rowH + rowGap
+        if kanaPlane {
+            let pro = !isPortrait && !isCompactFloating && landscapeStyle == .pro && !isSplitLayout
+            let tools = pro ? rows.flatMap { $0 }.filter {
+                switch $0.role {
+                case .tab, .capsLock, .arrow, .emoji: return true
+                case .modifier(let bit, _, _): return bit != OPDHidMod.shift
+                default: return false
+                }
+            } : []
+            layoutKana(in: NSRect(x: padX, y: padTop, width: b.width - padX * 2, height: usableH), tools: tools)
+        } else {
+            let roman = japaneseMode == .romaji && currentLayer == .letters && inputContextKind != .password
+            let plane = roman ? OPDKeyboardLayoutBuilder.romajiRows(rows, compact: isCompactFloating) : rows
+            let rowCount = CGFloat(plane.count)
+            let rowH = (usableH - rowGap * (rowCount - 1)) / rowCount
+            for (index, row) in plane.enumerated() {
+                let y = padTop + CGFloat(index) * (rowH + rowGap)
+                if isSplitLayout, let split = row.firstIndex(where: { $0.role == .spacer }) {
+                    let wings = OPDKeyboardGeometry.wings(in: CGRect(x: 0, y: y, width: b.width, height: rowH))
+                    let home = row.last?.role == .enter
+                    let space = row.contains { $0.role == .space }
+                    let gap = min(8, wings.left.width / 40)
+                    let stagger = space ? 0 : wings.left.width * 0.07
+                    let inset = min(14, wings.left.width * 0.045)
+                    let leftStart = wings.left.minX + 6 + (home ? stagger : 0)
+                    let leftEnd = wings.left.maxX - inset - (home ? 0 : stagger)
+                    let rightStart = wings.right.minX + inset + (home ? stagger : 0)
+                    layoutRow(Array(row[..<split]), y: y, height: rowH, from: leftStart, to: leftEnd, gap: gap)
+                    layoutRow(Array(row.dropFirst(split + 1)), y: y, height: rowH, from: rightStart, to: wings.right.maxX - 6, gap: gap)
+                } else {
+                    let inset = homeRowInset(index: index, width: b.width, scale: scale)
+                    let trailing = row.last?.role == .enter ? padX : padX + inset
+                    layoutRow(row, y: y, height: rowH, from: padX + inset, to: b.width - trailing, gap: keyGap)
+                }
+            }
         }
 
         if isCompactFloating {
-            grabberRect = NSRect(x: 0, y: b.height - grabberH - padBottom, width: b.width, height: grabberH + padBottom)
+            let footer = NSRect(x: 0, y: b.height - grabberH, width: b.width, height: grabberH)
+            grabberRect = footer.insetBy(dx: 72 * scale, dy: 0)
+            let buttonSize = min(54 * scale, grabberH)
+            let centerY = footer.midY + min(5, grabberH * 0.07)
+            grabberRect.origin.y += centerY - grabberRect.midY
+            let globe = OPDKeySpec(id: "globe", role: .globe, sfSymbol: "globe")
+            let action = inputContextKind == .password
+                ? OPDKeySpec(id: "dismiss", role: .dismiss, sfSymbol: "keyboard.chevron.compact.down")
+                : OPDKeySpec(id: "dictation", role: .dictation, sfSymbol: "mic")
+            for (spec, x) in [(globe, 45 * scale), (action, b.width - 45 * scale)] {
+                let frame = NSRect(x: x - buttonSize / 2, y: centerY - buttonSize / 2, width: buttonSize, height: buttonSize)
+                let cell = OPDKeyCell(spec: spec, frame: frame)
+                cells.append(cell)
+                cellByID[spec.id] = cell
+            }
         } else {
             grabberRect = .zero
         }
@@ -650,9 +1004,12 @@ final class OPDMultiTouchKeyView: NSView {
         engineKeyRects = cells.compactMap { cell -> OPDEngineKeyRect? in
             if case .spacer = cell.spec.role { return nil }
             switch cell.spec.role {
-            case .character(_, _, let lbl, _, let flickLbl, _, _, _):
+            case .character(_, _, let lbl, let shifted, let flickLbl, _, _, _):
+                let localized = currentLayer == .letters && !kanaPlane && systemKeymap?.isQWERTY == false
                 let isL = lbl.count == 1 && lbl.first?.isLetter == true
-                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: lbl.lowercased(), flickChar: flickLbl, isLetter: isL, isCharacter: true, hitFrame: cell.frame)
+                return OPDEngineKeyRect(id: cell.spec.id, primaryChar: localized ? lbl : lbl.lowercased(),
+                                        shiftedChar: localized ? shifted : nil, flickChar: isCompactFloating ? nil : flickLbl,
+                                        isLetter: isL, isCharacter: true, hitFrame: cell.frame)
             case .space:
                 return OPDEngineKeyRect(id: cell.spec.id, primaryChar: " ", isSpace: true, isCharacter: false, hitFrame: cell.frame)
             case .backspace:
@@ -665,30 +1022,138 @@ final class OPDMultiTouchKeyView: NSView {
                 return OPDEngineKeyRect(id: cell.spec.id, primaryChar: cell.spec.id, isCharacter: false, hitFrame: cell.frame)
             }
         }
-        invalidateKeyplaneCache()
+        // Size and presentation mode are part of the atlas key. Keep both
+        // endpoints warm when committing or reversing an interactive transition.
+        pressedKeyImageCache.removeAll(keepingCapacity: true)
+        cursorHudImageCache.removeAll(keepingCapacity: true)
         needsDisplay = true
     }
 
-    private func layoutRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, padX: CGFloat, gap: CGFloat, width: CGFloat) {
-        guard !specs.isEmpty else { return }
-        let totalWeight = specs.reduce(CGFloat(0)) { $0 + $1.weight }
-        let availW = width - padX * 2 - gap * CGFloat(specs.count - 1)
-        var x = padX
-        for (idx, sp) in specs.enumerated() {
-            let w: CGFloat
-            if idx == specs.count - 1 {
-                w = max(width - padX - x, 14)
-            } else {
-                w = round(availW * (sp.weight / totalWeight))
-            }
-            let cell = OPDKeyCell(spec: sp, frame: NSRect(x: x, y: y, width: w, height: height))
+    private func layoutKana(in area: CGRect, tools: [OPDKeySpec]) {
+        let compact = isCompactFloating
+        let rows = compact ? OPDKana.floating : OPDKana.docked
+        let gap: CGFloat = compact ? 6 : 8
+        let rowCount = CGFloat(rows.count + (tools.isEmpty ? 0 : 1))
+        let pitch = (area.height + gap) / rowCount
+        let side = compact ? (area.width - 4 * gap) / 5 : area.width * 0.088
+        let height = pitch * CGFloat(rows.count) - gap
+        let inner = area.width - 2 * (side + gap)
+        let wings = OPDKeyboardGeometry.wings(in: bounds)
+        let column = (inner + (compact ? gap : 0)) / CGFloat(rows[0].count)
+        func place(_ spec: OPDKeySpec, _ frame: CGRect) {
+            let cell = OPDKeyCell(spec: spec, frame: frame)
             cells.append(cell)
-            cellByID[sp.id] = cell
-            x += w + gap
+            cellByID[spec.id] = cell
+        }
+        func sideKey(_ spec: OPDKeySpec, row: Int, span: Int = 1, right: Bool = false) {
+            place(spec, CGRect(x: right ? area.maxX - side : area.minX, y: area.minY + pitch * CGFloat(row),
+                               width: side, height: pitch * CGFloat(span) - gap))
+        }
+        for (y, row) in rows.enumerated() {
+            for (x, glyph) in row.enumerated() where glyph != "　" {
+                let base = String(glyph)
+                let spec = OPDKana.key(base, compact: compact, smallMode: smallKana, katakana: japaneseMode == .katakana,
+                                       strokes: systemKeymap?.strokes ?? [:])
+                let start = area.minX + side + gap
+                let left: CGFloat
+                let width: CGFloat
+                if isSplitLayout && x < 5 {
+                    width = (wings.left.maxX - 10 - start) / 5
+                    left = start + CGFloat(x) * width
+                } else if isSplitLayout {
+                    width = (area.maxX - side - gap - wings.right.minX - 10) / 6
+                    left = wings.right.minX + 10 + CGFloat(x - 5) * width
+                } else {
+                    width = column
+                    left = start + CGFloat(x) * width
+                }
+                let dy = compact ? pitch : height / 5
+                let rect = CGRect(x: left, y: area.minY + CGFloat(y) * dy,
+                                  width: width - (compact ? gap : 0), height: dy - (compact ? gap : 0))
+                place(spec, compact ? rect : rect.insetBy(dx: 0.35, dy: 0.35))
+            }
+        }
+        let symbols = OPDKeySpec(id: "layer_l", role: .layerSwitch(target: .numbers, label: "☆123"))
+        let abc = OPDKeySpec(id: "jp_abc", role: .japaneseMode("ABC"))
+        if compact {
+            sideKey(OPDKeySpec(id: "arr_r", role: .arrow(usage: OPDHidKey.rightArrow, symbol: "arrow.right"),
+                               sfSymbol: "arrow.right"), row: 0)
+            sideKey(symbols, row: 1)
+            sideKey(abc, row: 2, span: 2)
+        } else {
+            sideKey(symbols, row: 0)
+            sideKey(abc, row: 1)
+            sideKey(OPDKeySpec(id: "jp_kana", role: .japaneseMode("あいう")), row: 2)
+            sideKey(OPDKeySpec(id: "dictation", role: .dictation, sfSymbol: "mic"), row: 3)
+            sideKey(OPDKeySpec(id: "globe", role: .globe, sfSymbol: "globe"), row: 4)
+            sideKey(OPDKeySpec(id: "dismiss", role: .dismiss, sfSymbol: "keyboard.chevron.compact.down"),
+                    row: 4, right: true)
+        }
+        sideKey(OPDKeySpec(id: "bs", role: .backspace, sfSymbol: "delete.left"), row: 0, right: true)
+        sideKey(OPDKeySpec(id: "space", role: .space, style: .spacebar), row: 1, right: true)
+        sideKey(OPDKeyboardLayoutBuilder.returnKey(contextKind: inputContextKind, compact: compact, weight: 1),
+                row: 2, span: 2, right: true)
+        if !tools.isEmpty {
+            layoutRow(tools, y: area.minY + height + gap, height: pitch - gap,
+                      from: area.minX, to: area.maxX, gap: gap)
         }
     }
 
+    private func homeRowInset(index: Int, width: CGFloat, scale: CGFloat) -> CGFloat {
+        guard index == 1, !isSplitLayout else { return 0 }
+        if isCompactFloating { return currentLayer == .letters && japaneseMode != .romaji ? 16 * scale : 0 }
+        return isPortrait || landscapeStyle == .comfort ? width / 28 : 0
+    }
+
+    private func layoutRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, from start: CGFloat, to end: CGFloat, gap: CGFloat) {
+        guard !specs.isEmpty else { return }
+        let floatingThird = isCompactFloating && specs.last?.role == .backspace && specs.count > 2
+        let side = bounds.width / 334 * 35.5
+        let extra = floatingThird ? gap : 0
+        let totalWeight = specs.reduce(CGFloat(0)) { $0 + $1.weight }
+        let available = end - start - gap * CGFloat(specs.count - 1)
+        let unit = floatingThird ? (available - 2 * (side + extra)) / CGFloat(specs.count - 2) : available / totalWeight
+        var x = start
+        for (index, spec) in specs.enumerated() {
+            if floatingThird && (index == 1 || index == specs.count - 1) { x += extra }
+            let edge = index == 0 || index == specs.count - 1
+            let next = x + (floatingThird && edge ? side : unit * spec.weight)
+            let left = (x * 2).rounded() / 2
+            let right = (next * 2).rounded() / 2
+            let frame = NSRect(x: left, y: y, width: right - left, height: height)
+            let resolved = localizedSpec(spec)
+            let cell = OPDKeyCell(spec: resolved, frame: frame)
+            cells.append(cell)
+            cellByID[resolved.id] = cell
+            x = next + gap
+        }
+    }
+
+    private func localizedSpec(_ spec: OPDKeySpec) -> OPDKeySpec {
+        if let map = systemKeymap, !map.isQWERTY, currentLayer != .letters,
+           case .character(_, _, let label, _, let alt, _, _, let variants) = spec.role {
+            let plain = map.strokes[label]
+            let secondary = alt.flatMap { map.strokes[$0] }
+            return OPDKeySpec(id: spec.id, role: .character(
+                usage: plain?.usage ?? 0, primaryShift: plain?.mods == OPDHidMod.shift,
+                label: label, shiftedLabel: label, flickLabel: alt, flickUsage: secondary?.usage ?? 0,
+                flickShift: secondary?.mods == OPDHidMod.shift, variants: variants), weight: spec.weight)
+        }
+        guard inputContextKind != .password else { return spec }
+        if japaneseMode == .latin && currentLayer == .letters && (spec.id == "layer_r" || spec.id == "emoji") {
+            return OPDKeySpec(id: "jp_kana", role: .japaneseMode("あいう"), weight: spec.weight)
+        }
+        if japaneseMode.isKana && currentLayer != .letters, case .layerSwitch(.letters, _) = spec.role {
+            return OPDKeySpec(id: spec.id, role: .layerSwitch(target: .letters, label: "あいう"), weight: spec.weight)
+        }
+        return spec
+    }
+
     private func cellAt(_ pt: NSPoint) -> OPDKeyCell? {
+        if isSplitLayout {
+            let wings = OPDKeyboardGeometry.wings(in: bounds)
+            guard wings.left.contains(pt) || (!rightWingCovered && wings.right.contains(pt)) else { return nil }
+        }
         if let hit = OPDDynamicHitTester.hitTest(
             point: pt,
             keys: engineKeyRects,
@@ -710,6 +1175,11 @@ final class OPDMultiTouchKeyView: NSView {
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if phase == .began {
             let liveTouching = Set(event.touches(matching: .touching, in: self).map { TouchContactID(touch: $0) })
+            suppressedContacts.formIntersection(liveTouching)
+            if let pair = pinchPair, !liveTouching.contains(pair.first) || !liveTouching.contains(pair.second) {
+                _ = endPinch(pair.first, cancelled: true)
+                suppressedContacts.formIntersection(liveTouching)
+            }
             let staleIDs = contacts.keys.filter { $0 != mouseID && !liveTouching.contains($0) }
             for sid in staleIDs {
                 handleContactUp(id: sid, cancelled: false)
@@ -722,7 +1192,7 @@ final class OPDMultiTouchKeyView: NSView {
 
         // Catch any live touching finger whose .began AppKit omitted while dispatching another
         // finger's event (e.g. rapid 25 ms 2-thumb rollover from space -> next letter).
-        if !isDraggingGrabber {
+        if !isDraggingGrabber && pinchPair == nil {
             for lt in event.touches(matching: .touching, in: self) {
                 guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
                 let ltid = TouchContactID(touch: lt)
@@ -735,15 +1205,26 @@ final class OPDMultiTouchKeyView: NSView {
             }
         }
 
+        // Resolve both fingers from one event before reporting scale or velocity.
+        // The panel may change its window coordinates in response to the callback.
+        if phase == .moved, var pair = pinchPair {
+            for touch in event.touches(matching: .touching, in: self) {
+                let id = TouchContactID(touch: touch)
+                if id == pair.first { pair.firstPoint = touch.location(in: self) }
+                if id == pair.second { pair.secondPoint = touch.location(in: self) }
+            }
+            pinchPair = pair
+            _ = updatePinch(pair.first, at: pair.firstPoint)
+            return
+        }
         for t in event.touches(matching: phase, in: self) {
             let pt = t.location(in: self)
             let tid = TouchContactID(touch: t)
             switch phase {
             case .began:
                 recentlyEndedDirectIDs.removeValue(forKey: tid)
-                if isCompactFloating && grabberRect.contains(pt) {
-                    isDraggingGrabber = true
-                    grabberLastScreenPt = screenPoint(forLocal: pt)
+                if isCompactFloating && grabberRect.contains(pt) && contacts.isEmpty && !isDraggingGrabber {
+                    beginGrabber(tid, point: screenPoint(forLocal: pt))
                     continue
                 }
                 if contacts[tid] != nil {
@@ -751,22 +1232,17 @@ final class OPDMultiTouchKeyView: NSView {
                 }
                 handleContactDown(id: tid, at: pt, source: "directGR")
             case .moved:
-                if isDraggingGrabber {
-                    let sp = screenPoint(forLocal: pt)
-                    let delta = NSPoint(x: sp.x - grabberLastScreenPt.x, y: sp.y - grabberLastScreenPt.y)
-                    grabberLastScreenPt = sp
-                    delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false)
+                if grabberTouch == tid {
+                    moveGrabber(tid, point: screenPoint(forLocal: pt))
                     continue
                 }
-                // AppKit can coalesce .began into .moved during rapid 25 ms 2-thumb rollover
                 if contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
                     handleContactDown(id: tid, at: pt, source: "directGR-move-began")
                 }
                 handleContactMove(id: tid, to: pt)
             case .ended, .cancelled:
-                if isDraggingGrabber {
-                    isDraggingGrabber = false
-                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+                if grabberTouch == tid {
+                    endGrabber(tid, cancelled: phase == .cancelled)
                     continue
                 }
                 // Recover a very fast tap whose .began + .ended were coalesced into one NSEvent
@@ -787,8 +1263,7 @@ final class OPDMultiTouchKeyView: NSView {
         if (CACurrentMediaTime() - lastDirectTouchTime) < 0.08 { return }
         let pt = convert(event.locationInWindow, from: nil)
         if isCompactFloating && grabberRect.contains(pt) {
-            isDraggingGrabber = true
-            grabberLastScreenPt = NSEvent.mouseLocation
+            beginGrabber(mouseID, point: NSEvent.mouseLocation)
             return
         }
         handleContactDown(id: mouseID, at: pt, source: "mouse")
@@ -796,10 +1271,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         if isDraggingGrabber {
-            let sp = NSEvent.mouseLocation
-            let delta = NSPoint(x: sp.x - grabberLastScreenPt.x, y: sp.y - grabberLastScreenPt.y)
-            grabberLastScreenPt = sp
-            delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false)
+            moveGrabber(TouchContactID(mouseToken: mouseContactToken), point: NSEvent.mouseLocation)
             return
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
@@ -809,8 +1281,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         if isDraggingGrabber {
-            isDraggingGrabber = false
-            delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true)
+            endGrabber(TouchContactID(mouseToken: mouseContactToken), cancelled: false)
             return
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
@@ -820,7 +1291,17 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Core Contact Lifecycle (Unified Rollover + Zero-Hack Flicks/Variants)
 
-    private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
+    private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String, allowPinch: Bool = true) {
+        if suppressedContacts.contains(id) || isDraggingGrabber { return }
+        if let pair = pinchPair {
+            if pair.first == id || pair.second == id { return }
+            if pair.tracking {
+                suppressedContacts.insert(id)
+                return
+            }
+            pinchPair = nil
+            handleContactDown(id: pair.second, at: pair.secondDown, source: "rollover", allowPinch: false)
+        }
         if cursorTrackpadActive {
             cursorSelectingText = true
             cursorSelectFingerID = id
@@ -831,7 +1312,10 @@ final class OPDMultiTouchKeyView: NSView {
 
         guard let cell = cellAt(pt) else { return }
         if case .spacer = cell.spec.role { return }
+        if cell.spec.role != .kanaModifier { lastKana = nil }
         let now = CACurrentMediaTime()
+
+        if allowPinch && beginPinchIfPossible(id, at: pt, cell: cell) { return }
 
         // 0 ms tactile key-click sound
         switch cell.spec.role {
@@ -915,12 +1399,11 @@ final class OPDMultiTouchKeyView: NSView {
                 contacts[id] = contact
                 dispatchEngineActions(actions, now: now)
 
-                let shiftNow = isShiftVisuallyEngaged()
-                let displayGlyph = shiftNow ? (shiftedLabel ?? label.uppercased()) : label
+                let displayGlyph = displayCharacter(label, shifted: shiftedLabel, shift: isShiftVisuallyEngaged())
                 showCallout(keyID: cell.spec.id, text: displayGlyph, isFlick: false, cellFrame: cell.frame)
 
                 // Opt-in QuickPath (default OFF, strictly disabled in Chinese!)
-                if quickPathEnabled && !isChineseActive && currentLayer == .letters && contacts.count == 1 && label.count == 1 && label.first?.isLetter == true {
+                if quickPathEnabled && inputContextKind != .password && !isChineseActive && currentLayer == .letters && contacts.count == 1 && label.count == 1 && label.first?.isLetter == true {
                     quickPathContactID = id
                     quickPathPoints = [pt]
                     quickPathVisitedKeys = [cell.spec.id]
@@ -984,8 +1467,10 @@ final class OPDMultiTouchKeyView: NSView {
             consumeOneShotModifiersAfterKey()
 
         case .capsLock:
+            // Let macOS distinguish an input-source tap from a lock by the actual hold duration.
+            contact.heldHidUsage = OPDHidKey.capsLock
             contacts[id] = contact
-            enqueueQuickTap(mods: 0, usage: OPDHidKey.capsLock)
+            syncHeldHidState()
 
         case .arrow(let usage, _):
             contacts[id] = contact
@@ -1023,6 +1508,9 @@ final class OPDMultiTouchKeyView: NSView {
             contacts[id]?.longPressWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
 
+        case .japaneseMode, .kanaModifier:
+            contacts[id] = contact
+
         case .layerSwitch(let target, _):
             contacts[id] = contact
             currentLayer = target
@@ -1033,7 +1521,6 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .dictation:
             contacts[id] = contact
-            delegate?.keyboardViewDidRequestDictation()
 
         case .literalText(let str):
             contacts[id] = contact
@@ -1054,9 +1541,22 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactMove(id: TouchContactID, to pt: NSPoint) {
+        if updatePinch(id, at: pt) { return }
         guard var c = contacts[id] else { return }
         let now = CACurrentMediaTime()
         c.currentPoint = pt
+        if kanaPlane && isCompactFloating && c.keyID.hasPrefix("kana_"),
+           case .character = c.spec.role, !c.isShowingVariants {
+            let base = String(c.keyID.dropFirst(5))
+            let next = OPDKana.choice(base: base, dx: pt.x - c.startPoint.x, dy: pt.y - c.startPoint.y)
+            if c.kanaChoice != next {
+                c.kanaChoice = next
+                showCallout(keyID: c.keyID, text: OPDKana.display(next, katakana: japaneseMode == .katakana),
+                            isFlick: true, cellFrame: c.cellFrame)
+            }
+            contacts[id] = c
+            return
+        }
 
         // 1. 2D Cursor Trackpad
         if c.isCursorDrag {
@@ -1138,7 +1638,7 @@ final class OPDMultiTouchKeyView: NSView {
         let rawDy = pt.y - c.startPoint.y
 
         // 4. Opt-in QuickPath (default OFF, disabled in Chinese)
-        if quickPathEnabled && !isChineseActive && quickPathContactID == id && contacts.count == 1 && !c.didFlick && !c.isShowingVariants {
+        if quickPathEnabled && !isChineseActive && !usesSystemIME && quickPathContactID == id && contacts.count == 1 && !c.didFlick && !c.isShowingVariants {
             if let lastPt = quickPathPoints.last, hypot(pt.x - lastPt.x, pt.y - lastPt.y) >= 4.0 {
                 quickPathPoints.append(pt)
                 if let hovered = cellAt(pt), case .character(_, _, let hl, _, _, _, _, _) = hovered.spec.role,
@@ -1191,16 +1691,21 @@ final class OPDMultiTouchKeyView: NSView {
                 return
             }
         } else if case .character = c.spec.role {
+            if abs(rawDy) > (isPortrait ? 110 : 80) && !c.didFlick {
+                handleContactUp(id: id, cancelled: true)
+                suppressedContacts.insert(id)
+                return
+            }
             let wasPreviewing = c.isPreviewingFlick
             let prevKeyID = c.keyID
             let actions = stateMachine.handleTouchMove(touchID: c.numericID, point: pt, timestamp: now, keys: engineKeyRects)
             if let smTouch = stateMachine.activeTouches[c.numericID] {
                 c.isPreviewingFlick = smTouch.previewingFlick
-                if smTouch.committedFlick {
-                    c.didFlick = true
+                if c.isPreviewingFlick {
                     c.longPressWork?.cancel()
                     c.longPressWork = nil
                 }
+                if smTouch.committedFlick { c.didFlick = true }
                 if smTouch.key.id != prevKeyID, let newCell = cellByID[smTouch.key.id] {
                     let oldFrame = c.cellFrame
                     c.keyID = newCell.spec.id
@@ -1209,7 +1714,7 @@ final class OPDMultiTouchKeyView: NSView {
                     invalidateKeyRect(oldFrame)
                     invalidateKeyRect(newCell.frame)
                     if case .character(_, _, let lbl, let shLbl, _, _, _, _) = newCell.spec.role {
-                        let g = isShiftVisuallyEngaged() ? (shLbl ?? lbl.uppercased()) : lbl
+                        let g = displayCharacter(lbl, shifted: shLbl, shift: isShiftVisuallyEngaged())
                         showCallout(keyID: newCell.spec.id, text: g, isFlick: false, cellFrame: newCell.frame)
                     }
                 }
@@ -1218,7 +1723,7 @@ final class OPDMultiTouchKeyView: NSView {
                         if c.isPreviewingFlick, let fl, !fl.isEmpty {
                             showCallout(keyID: c.keyID, text: fl, isFlick: true, cellFrame: c.cellFrame)
                         } else {
-                            let g = isShiftVisuallyEngaged() ? (shLbl ?? lbl.uppercased()) : lbl
+                            let g = displayCharacter(lbl, shifted: shLbl, shift: isShiftVisuallyEngaged())
                             showCallout(keyID: c.keyID, text: g, isFlick: false, cellFrame: c.cellFrame)
                         }
                     }
@@ -1240,6 +1745,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func handleContactUp(id: TouchContactID, cancelled: Bool) {
+        if suppressedContacts.remove(id) != nil || endPinch(id, cancelled: cancelled) { return }
         if cursorSelectFingerID == id {
             cursorSelectFingerID = nil
             cursorSelectingText = false
@@ -1262,7 +1768,8 @@ final class OPDMultiTouchKeyView: NSView {
                 let letterKeys = engineKeyRects.filter { $0.isLetter }
                 let cands = OPDQuickPathDecoder.decode(path: pathCopy, letterKeys: letterKeys, maxResults: 3)
                 if let best = cands.first {
-                    let finalWord = isShiftVisuallyEngaged() ? best.prefix(1).uppercased() + best.dropFirst() : best
+                    let word = isShiftVisuallyEngaged() ? best.prefix(1).uppercased() + best.dropFirst() : best
+                    let finalWord = isCapsLockOn ? best.uppercased() : word
                     consumeOneShotModifiersAfterKey()
                     replaceTrailingPartialWord(charsToDelete: 0, with: finalWord)
                 }
@@ -1273,6 +1780,10 @@ final class OPDMultiTouchKeyView: NSView {
         }
 
         guard let c = contacts.removeValue(forKey: id) else { return }
+        if c.heldHidUsage != 0 {
+            syncHeldHidState()
+            if c.heldHidUsage == OPDHidKey.capsLock { onCapsLockRelease?() }
+        }
         let now = CACurrentMediaTime()
         c.longPressWork?.cancel()
         c.repeatTimer?.invalidate()
@@ -1351,15 +1862,26 @@ final class OPDMultiTouchKeyView: NSView {
                     modifierTracker.toggleTap(bit: bit, timestamp: now)
                 }
                 syncHeldHidState()
-                if bit == OPDHidMod.shift || bit == OPDHidMod.cmd {
-                    invalidateKeyplaneCache()
-                    needFullRedraw = true
-                }
+                invalidateKeyplaneCache()
+                needFullRedraw = true
 
             case .character, .space, .enter, .backspace:
+                if let choice = c.kanaChoice, stateMachine.activeTouches[c.numericID]?.committed == false {
+                    stateMachine.handleTouchCancel(touchID: c.numericID)
+                    sendKana(choice)
+                    break
+                }
                 let actions = stateMachine.handleTouchUp(touchID: c.numericID, point: c.currentPoint, timestamp: now, keys: engineKeyRects)
                 dispatchEngineActions(actions, now: now)
 
+            case .japaneseMode:
+                onJapaneseMode?(c.keyID == "jp_abc")
+            case .kanaModifier:
+                applyKanaModifier(dx: c.currentPoint.x - c.startPoint.x)
+            case .dictation:
+                if inputContextKind != .password && c.cellFrame.contains(c.currentPoint) {
+                    delegate?.keyboardViewDidRequestDictation()
+                }
             case .globe:
                 if !c.didFlick { delegate?.keyboardViewDidRequestGlobeTap() }
 
@@ -1379,18 +1901,68 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval) {
+    private func sendKana(_ choice: String) {
+        let text = smallKana ? OPDKana.small[choice] ?? choice : choice
+        let action = OPDEngineAction.emitChar(keyID: "kana_" + choice, char: text, isFlick: false, uppercase: false)
+        if composeInline?(action) != true {
+            if let key = systemKeymap?.strokes[text] {
+                enqueueQuickTap(mods: key.mods, usage: key.usage)
+            } else {
+                delegate?.keyboardViewDidTypeUnicodeText(text)
+            }
+        }
+        lastCharCommitTime = CACurrentMediaTime()
+        lastKana = text
+        if smallKana {
+            smallKana = false
+            rebuildLayout()
+        }
+    }
+
+    private func applyKanaModifier(dx: CGFloat) {
+        if let lastKana, "かきくけこさしすせそたちつてとはひふへほう".contains(lastKana) {
+            let semiVoiced = dx > 12 && "はひふへほ".contains(lastKana)
+            let glyph = semiVoiced ? "゜" : "゛"
+            let action = OPDEngineAction.emitChar(keyID: "kana_mark", char: glyph, isFlick: false, uppercase: false)
+            if composeInline?(action) != true, let mark = systemKeymap?.strokes[glyph] {
+                enqueueQuickTap(mods: mark.mods, usage: mark.usage)
+            }
+            self.lastKana = nil
+        } else {
+            smallKana.toggle()
+            rebuildLayout()
+        }
+    }
+
+    func resumeInlineInput(_ actions: [OPDEngineAction]) {
+        dispatchEngineActions(actions, now: CACurrentMediaTime(), resolvedKana: true)
+    }
+
+    private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval, resolvedKana: Bool = false) {
         guard !actions.isEmpty else { return }
         var contextDirty = false
         for act in actions {
+            if !resolvedKana, kanaPlane, case .emitChar(let id, _, _, _) = act, id.hasPrefix("kana_") {
+                sendKana(String(id.dropFirst(5)))
+                continue
+            }
+            if composeInline?(act) == true {
+                consumeOneShotModifiersAfterKey()
+                lastCharCommitTime = now
+                continue
+            }
             switch act {
-            case .emitChar(let keyID, _, let isFlick, let uppercase):
+            case .emitChar(let keyID, let text, let isFlick, let uppercase):
                 guard let cell = cellByID[keyID],
                       case .character(let usage, let primaryShift, _, _, _, let flickUsage, let flickShift, _) = cell.spec.role else { continue }
                 let outUsage = (isFlick ? flickUsage : nil) ?? usage
                 let needShift = isFlick ? flickShift : (primaryShift || uppercase || isShiftPhysuallyHeld())
                 let mods = (modifierTracker.stickyMask() & ~OPDHidMod.shift) | (needShift ? OPDHidMod.shift : 0)
-                enqueueQuickTap(mods: mods, usage: outUsage)
+                if outUsage == 0 {
+                    delegate?.keyboardViewDidTypeUnicodeText(text)
+                } else {
+                    enqueueQuickTap(mods: mods, usage: outUsage)
+                }
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
                 contextDirty = true
@@ -1535,7 +2107,12 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func isShiftVisuallyEngaged() -> Bool {
-        modifierTracker.state(for: OPDHidMod.shift) != .off || isCapsLockOn || isShiftPhysuallyHeld()
+        modifierTracker.state(for: OPDHidMod.shift) != .off || isShiftPhysuallyHeld()
+    }
+
+    private func displayCharacter(_ label: String, shifted: String?, shift: Bool) -> String {
+        let locked = isCapsLockOn && OPDKeyStrokeStateMachine.supportsCapsLock(label, shifted: shifted)
+        return shift || locked ? (shifted ?? label.uppercased()) : label
     }
 
     private func isCmdVisuallyEngaged() -> Bool {
@@ -1599,6 +2176,7 @@ final class OPDMultiTouchKeyView: NSView {
         let next = quickTapQueue.removeFirst()
         hidComposer.beginPulse(mods: next.mods, usage: next.usage)
         emitComposedReport()
+        onKeySent?()
 
         let holdDelay = next.isCursorStep ? 0.005 : 0.006
         let gapDelay  = next.isCursorStep ? 0.004 : 0.004
@@ -1668,6 +2246,7 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func showCallout(keyID: String, text: String, isFlick: Bool, cellFrame: NSRect) {
+        guard inputContextKind != .password, isCompactFloating || isFlick else { return }
         calloutHideWork?.cancel()
         calloutHideWork = nil
         activeCalloutKeyID = keyID
@@ -1713,11 +2292,142 @@ final class OPDMultiTouchKeyView: NSView {
         let cmdEngaged = isCmdVisuallyEngaged()
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
         guard let baseImg = ensureStaticKeyplaneCache(shiftEngaged: shiftEngaged, cmdEngaged: cmdEngaged) else { return }
-        keyplaneLayer.frame = bounds
-        keyplaneLayer.contentsScale = scale
-        if (keyplaneLayer.contents as AnyObject?) !== (baseImg as AnyObject) {
-            keyplaneLayer.contents = baseImg
+        guard displayedAtlas !== baseImg, let root = layer else { return }
+        displayedAtlas = baseImg
+        let palette = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
+        for id in highlightLayers.keys where cellByID[id] == nil {
+            highlightLayers.removeValue(forKey: id)?.removeFromSuperlayer()
         }
+        for cell in cells where cell.spec.role != .spacer {
+            let id = cell.spec.id
+            let face = highlightLayers[id] ?? CALayer()
+            if face.superlayer == nil {
+                face.actions = Self.noImplicitActions
+                face.cornerCurve = .continuous
+                root.insertSublayer(face, below: cursorHudLayer)
+                highlightLayers[id] = face
+            }
+            face.frame = cell.frame
+            face.contentsScale = scale
+            face.cornerRadius = kanaPlane && !isCompactFloating && id.hasPrefix("kana_") ? 1 : (isCompactFloating ? 8 : (isPortrait ? 10 : 12))
+            restoreFace(face, cell: cell, palette: palette)
+        }
+        grabberLayer.isHidden = !isCompactFloating
+        if isCompactFloating {
+            grabberLayer.frame = grabberRect
+            grabberLayer.contentsScale = scale
+            grabberLayer.contentsRect = atlasRect(grabberRect)
+            grabberLayer.contents = baseImg
+        }
+    }
+
+    private func atlasRect(_ rect: CGRect) -> CGRect {
+        CGRect(x: rect.minX / bounds.width, y: rect.minY / bounds.height,
+               width: rect.width / bounds.width, height: rect.height / bounds.height)
+    }
+
+    // Build the opposite endpoint offscreen. Never resize the view tracking the
+    // fingers: doing so changes their local coordinates on the very next event.
+    func transitionEndpoint(size: CGSize, floating: Bool) -> OPDMultiTouchKeyView {
+        let other = OPDMultiTouchKeyView(frame: .zero)
+        other.isDarkAppearance = isDarkAppearance
+        other.isPortrait = isPortrait
+        other.landscapeStyle = landscapeStyle
+        other.inputContextKind = inputContextKind
+        other.isChineseActive = isChineseActive
+        other.currentSourceName = currentSourceName
+        other.systemKeymap = systemKeymap
+        other.japaneseMode = japaneseMode
+        other.smallKana = smallKana
+        other.currentLayer = currentLayer
+        other.modifierTracker = modifierTracker
+        other.isCapsLockOn = isCapsLockOn
+        other.isCompactFloating = floating
+        other.frame.size = size
+        other.endpointScale = window?.backingScaleFactor
+        other.atlasCache = atlasCache
+        return other
+    }
+
+    struct TransitionKey {
+        let id: String
+        let frame: CGRect
+        let glyph: CGRect
+        let guide: CGRect?
+        let radius: CGFloat
+        let color: CGColor?
+        let pointSize: CGFloat
+        let offset: CGPoint
+    }
+
+    struct TransitionPlane {
+        let size: CGSize
+        let atlas: CGImage
+        let keys: [TransitionKey]
+    }
+
+    func transitionPlane() -> TransitionPlane? {
+        syncStaticKeyplaneLayer()
+        guard let atlas = displayedAtlas else { return nil }
+        let palette = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
+        var keys: [TransitionKey] = []
+        for cell in cells {
+            guard let face = highlightLayers[cell.spec.id] else { continue }
+            let frame = cell.frame
+            var glyph = frame
+            var guide: CGRect?
+            var offset = CGPoint.zero
+            var pointSize: CGFloat = 1
+            switch cell.spec.role {
+            case .character:
+                pointSize = min(isCompactFloating ? 23 : 21, frame.height * (isCompactFloating ? 0.65 : 0.48))
+            case .modifier, .layerSwitch:
+                let target = controlGlyphFrame(for: cell)
+                offset = CGPoint(x: target.midX - frame.midX, y: target.midY - frame.midY)
+            default: break
+            }
+            if !isCompactFloating, !kanaPlane,
+               case .character(_, _, _, _, .some, _, _, _) = cell.spec.role {
+                offset.y = frame.height * 0.18
+                let cut = (frame.height * 0.41).rounded()
+                guide = CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: cut)
+                glyph.origin.y += cut
+                glyph.size.height -= cut
+            }
+            if case .space = cell.spec.role, !kanaPlane {
+                offset = CGPoint(x: frame.width / 2, y: frame.height / 2)
+            }
+            keys.append(TransitionKey(id: cell.spec.id, frame: frame, glyph: glyph, guide: guide,
+                                      radius: face.cornerRadius, color: capColor(cell, palette: palette, pressed: false),
+                                      pointSize: max(1, pointSize), offset: offset))
+        }
+        if isCompactFloating {
+            keys.append(TransitionKey(id: "grabber", frame: grabberRect, glyph: grabberRect,
+                                      guide: nil, radius: 0, color: nil, pointSize: 1, offset: .zero))
+        }
+        return TransitionPlane(size: bounds.size, atlas: atlas, keys: keys)
+    }
+
+    private func restoreFace(_ face: CALayer, cell: OPDKeyCell, palette: OPDKeyboardPalette) {
+        face.contentsRect = atlasRect(cell.frame)
+        face.contents = displayedAtlas
+        face.backgroundColor = capColor(cell, palette: palette, pressed: false)
+    }
+
+    private func usesAccent(_ cell: OPDKeyCell) -> Bool {
+        if case .modifier(let bit, _, _) = cell.spec.role, bit != OPDHidMod.shift {
+            return modifierTracker.state(for: bit) != .off
+        }
+        return cell.spec.style == .accent
+    }
+
+    private func capColor(_ cell: OPDKeyCell, palette: OPDKeyboardPalette, pressed: Bool) -> CGColor? {
+        if isCompactFloating && [.globe, .dictation, .dismiss].contains(cell.spec.role) { return nil }
+        if cursorTrackpadActive { return CGColor(gray: 1, alpha: isDarkAppearance ? 0.08 : 0.32) }
+        if usesAccent(cell) {
+            return nsColor(pressed ? palette.accentKeyPressedBg : palette.accentKeyBg).cgColor
+        }
+        return nsColor(pressed ? palette.standardKeyPressedBg : palette.standardKeyBg).cgColor
     }
 
     private func syncHighlightLayers() {
@@ -1736,27 +2446,21 @@ final class OPDMultiTouchKeyView: NSView {
                 pressedIDs.insert(kid)
             }
         }
-        if pressedIDs.isEmpty && flickedIDs.isEmpty && chordTargets.isEmpty {
-            if activeHighlightCount == 0 { return }
-            for i in 0..<activeHighlightCount {
-                highlightLayers[i].isHidden = true
+        let unionIDs = pressedIDs.union(flickedIDs).union(chordTargets)
+        guard !unionIDs.isEmpty || !activeHighlights.isEmpty else { return }
+        let palette = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
+        for id in activeHighlights.subtracting(unionIDs) {
+            if let face = highlightLayers[id], let cell = cellByID[id] {
+                face.removeAnimation(forKey: "flick")
+                restoreFace(face, cell: cell, palette: palette)
             }
-            activeHighlightCount = 0
-            highlightLayerUpdateCount &+= 1
-            return
         }
-
+        activeHighlights = unionIDs
         let shiftEngaged = isShiftVisuallyEngaged()
         let cmdEngaged = isCmdVisuallyEngaged()
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
-
-        var unionIDs = pressedIDs
-        unionIDs.formUnion(flickedIDs)
-        unionIDs.formUnion(chordTargets)
-
-        var slot = 0
         for kid in unionIDs {
-            guard slot < highlightLayers.count, let cell = cellByID[kid] else { continue }
+            guard let hl = highlightLayers[kid], let cell = cellByID[kid] else { continue }
             let isP = pressedIDs.contains(kid)
             let isF = flickedIDs.contains(kid)
             let isCT = chordTargets.contains(kid)
@@ -1764,26 +2468,22 @@ final class OPDMultiTouchKeyView: NSView {
                 for: cell,
                 isPressed: isP,
                 isFlicking: isF,
-                isChordTarget: isCT,
                 shiftEngaged: shiftEngaged,
                 cmdEngaged: cmdEngaged,
                 scale: scale
             ) else { continue }
-            let hl = highlightLayers[slot]
-            hl.frame = cell.frame
-            hl.contentsScale = scale
+            hl.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            hl.backgroundColor = capColor(cell, palette: palette, pressed: isP || isCT)
             if (hl.contents as AnyObject?) !== (img as AnyObject) {
+                if isF && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    let transition = CATransition()
+                    transition.duration = 0.25
+                    transition.type = .fade
+                    hl.add(transition, forKey: "flick")
+                }
                 hl.contents = img
             }
-            if hl.isHidden { hl.isHidden = false }
-            slot += 1
         }
-        if slot < activeHighlightCount {
-            for i in slot..<activeHighlightCount {
-                highlightLayers[i].isHidden = true
-            }
-        }
-        activeHighlightCount = slot
         highlightLayerUpdateCount &+= 1
     }
 
@@ -1792,9 +2492,12 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
 
         if cursorTrackpadActive, bounds.width > 40, bounds.height > 40 {
-            let pillW: CGFloat = isCompactFloating ? 210 : 254
+            let wings = OPDKeyboardGeometry.wings(in: bounds)
+            let right = contacts.values.contains { $0.isCursorDrag && wings.right.contains($0.startPoint) }
+            let region = isSplitLayout ? (right ? wings.right : wings.left) : bounds
+            let pillW = min(region.width - 8, isCompactFloating ? 210 : 254)
             let pillH: CGFloat = isCompactFloating ? 40 : 46
-            let pr = NSRect(x: round((bounds.width - pillW) * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
+            let pr = NSRect(x: round(region.midX - pillW * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
             cursorHudLayer.frame = pr
             cursorHudLayer.contentsScale = scale
             let hudImg = cachedCursorHudImage(size: pr.size, scale: scale)
@@ -1826,12 +2529,11 @@ final class OPDMultiTouchKeyView: NSView {
         for cell: OPDKeyCell,
         isPressed: Bool,
         isFlicking: Bool,
-        isChordTarget: Bool,
         shiftEngaged: Bool,
         cmdEngaged: Bool,
         scale: CGFloat
     ) -> CGImage? {
-        let key = "\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(isChordTarget ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
+        let key = "\(cell.frame.size)|\(currentLayer.rawValue)|\(inputContextKind.rawValue)|\(isChineseActive)|\(cell.spec.id)|\(isPressed ? 1 : 0)|\(isFlicking ? 1 : 0)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isDarkAppearance ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(Int((scale * 10).rounded()))"
         if let hit = pressedKeyImageCache[key] { return hit }
         let w = cell.frame.width
         let h = cell.frame.height
@@ -1862,10 +2564,8 @@ final class OPDMultiTouchKeyView: NSView {
             cell,
             isPressed: isPressed,
             isFlicking: isFlicking,
-            isChordTarget: isChordTarget,
             shiftEngaged: shiftEngaged,
             cmdEngaged: cmdEngaged,
-            forOverlay: true,
             in: ctx
         )
         NSGraphicsContext.restoreGraphicsState()
@@ -1944,163 +2644,135 @@ final class OPDMultiTouchKeyView: NSView {
         drawCenteredText(hudText, in: NSRect(x: pr.minX + 36, y: pr.minY, width: pr.width - 44, height: pr.height), font: .systemFont(ofSize: 12.5, weight: .semibold), color: .white)
     }
 
+    // On the 13-inch iPad the side controls share an axis 24 pt from the
+    // outer edge and sit about 20 pt above the bottom of a 61 pt key.
+    func controlGlyphFrame(for cell: OPDKeyCell, labelWidth: CGFloat = 0) -> CGRect {
+        let frame = cell.frame
+        guard !isCompactFloating, !isSplitLayout, !kanaPlane else { return frame }
+        let leading: Bool
+        if let space = cellByID["space"]?.frame, space.minY == frame.minY {
+            leading = frame.midX < space.midX
+        } else {
+            leading = frame.midX < bounds.midX
+        }
+        let inset = min(24, max(16, frame.width * 0.36))
+        let axis = min(frame.width / 2, inset + max(0, labelWidth / 2 - 10))
+        let x = leading ? frame.minX + axis : frame.maxX - axis
+        let y = frame.maxY - max(20, frame.height * 0.32)
+        return frame.offsetBy(dx: x - frame.midX, dy: max(0, y - frame.midY))
+    }
+
     private func drawKeyCell(
         _ cell: OPDKeyCell,
         isPressed: Bool,
         isFlicking: Bool,
-        isChordTarget: Bool,
         shiftEngaged: Bool,
         cmdEngaged: Bool,
-        forOverlay: Bool = false,
         in ctx: CGContext
     ) {
         if case .spacer = cell.spec.role { return }
         let pal = OPDKeyboardPalette.resolve(isDark: isDarkAppearance, isFloating: isCompactFloating)
-        // Overlay highlight layer stays flush with cell.frame (cleanly covering the unpressed keycap)
-        // and shifts glyph/content down +0.75 pt for tactile press depth without exposing top seams.
-        let r = (isPressed && !forOverlay) ? cell.frame.offsetBy(dx: 0, dy: 0.75) : cell.frame
-        let contentOffsetY: CGFloat = (isPressed && forOverlay) ? 0.75 : 0.0
-        let corner: CGFloat = isCompactFloating ? 7.0 : 9.0
-        let dimAll = cursorTrackpadActive
-
+        if cursorTrackpadActive { return }
+        let gr = cell.frame
         var modState: OPDModifierState = .off
-        var isActiveAccent = isChordTarget
-        if !dimAll {
-            switch cell.spec.role {
-            case .modifier(let bit, _, _):
-                modState = modifierTracker.state(for: bit)
-                isActiveAccent = (modState != .off) || contacts.values.contains { $0.heldModBit == bit }
-            case .capsLock:
-                isActiveAccent = isCapsLockOn
-            default:
-                break
-            }
+        if case .modifier(let bit, _, _) = cell.spec.role {
+            modState = modifierTracker.state(for: bit)
+        }
+        let fgColor = nsColor(usesAccent(cell) ? pal.accentFg : pal.primaryFg)
+        let secColor = nsColor(pal.secondaryFg)
+        let symbolSize = min(isCompactFloating ? 18 : 21, min(gr.width * 0.50, gr.height * 0.50))
+
+        func drawControl(_ symbol: String) {
+            drawSFSymbol(symbol, pointSize: symbolSize, weight: .regular,
+                         in: controlGlyphFrame(for: cell), color: fgColor, ctx: ctx)
         }
 
-        let bgColor: NSColor
-        let fgColor: NSColor
-        let secColor: NSColor
-
-        if dimAll {
-            bgColor = isDarkAppearance ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.32)
-            fgColor = isDarkAppearance ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.10)
-            secColor = fgColor
-        } else if isActiveAccent || cell.spec.style == .accent {
-            bgColor = nsColor(isPressed ? pal.accentKeyPressedBg : pal.accentKeyBg)
-            fgColor = nsColor(pal.accentFg)
-            secColor = nsColor(pal.accentFg).withAlphaComponent(0.85)
-        } else {
-            let rawBg: OPDRGBA
-            switch cell.spec.style {
-            case .standard, .spacebar:
-                rawBg = isPressed ? pal.standardKeyPressedBg : pal.standardKeyBg
-            case .function, .shortcut:
-                rawBg = isPressed ? pal.functionKeyPressedBg : pal.functionKeyBg
-            case .accent:
-                rawBg = pal.accentKeyBg
-            }
-            // Overlay highlight fills opaquely so the unpressed keycap underneath never double-blends
-            bgColor = forOverlay
-                ? NSColor(srgbRed: rawBg.r, green: rawBg.g, blue: rawBg.b, alpha: 1.0)
-                : nsColor(rawBg)
-            fgColor = nsColor(pal.primaryFg)
-            secColor = nsColor(pal.secondaryFg)
+        func drawLabel(_ text: String, size: CGFloat) {
+            let font = NSFont.systemFont(ofSize: size)
+            let width = (text as NSString).size(withAttributes: [.font: font]).width
+            drawCenteredText(text, in: controlGlyphFrame(for: cell, labelWidth: width), font: font, color: fgColor)
         }
-
-        if !dimAll && !isPressed && !forOverlay {
-            let shadowRect = NSRect(x: r.minX, y: r.minY + 1.15, width: r.width, height: r.height)
-            (isDarkAppearance ? NSColor.black.withAlphaComponent(0.42) : NSColor.black.withAlphaComponent(0.20)).setFill()
-            NSBezierPath(roundedRect: shadowRect, xRadius: corner, yRadius: corner).fill()
-        }
-
-        let path = NSBezierPath(roundedRect: r, xRadius: corner, yRadius: corner)
-        bgColor.setFill()
-        path.fill()
-
-        let rimColor: NSColor = isPressed
-            ? (isDarkAppearance ? NSColor.white.withAlphaComponent(0.65) : nsColor(pal.accentKeyBg).withAlphaComponent(0.6))
-            : (isDarkAppearance ? NSColor.white.withAlphaComponent(0.16) : NSColor.white.withAlphaComponent(0.70))
-        rimColor.setStroke()
-        path.lineWidth = isPressed ? 1.0 : 0.6
-        path.stroke()
-
-        let gr = contentOffsetY == 0 ? r : r.offsetBy(dx: 0, dy: contentOffsetY)
-
-        if dimAll { return }
 
         if modState == .locked {
-            let ul = NSRect(x: gr.midX - 8, y: gr.maxY - 5, width: 16, height: 2.0)
-            NSColor.white.setFill()
+            let ul = NSRect(x: controlGlyphFrame(for: cell).midX - 8, y: gr.maxY - 5, width: 16, height: 2.0)
+            fgColor.setFill()
             NSBezierPath(roundedRect: ul, xRadius: 1, yRadius: 1).fill()
-        }
-
-        if case .capsLock = cell.spec.role {
-            let dot = NSRect(x: gr.minX + 6, y: gr.minY + 6, width: 5, height: 5)
-            (isCapsLockOn ? NSColor.white : secColor.withAlphaComponent(0.45)).setFill()
-            NSBezierPath(ovalIn: dot).fill()
         }
 
         switch cell.spec.role {
         case .character(_, _, let label, let shiftedLabel, let flickLabel, _, _, _):
-            let mainText = shiftEngaged ? (shiftedLabel ?? label.uppercased()) : label
-            if isFlicking, let fl = flickLabel, !fl.isEmpty {
-                // HI spec: when flick reaches threshold, primary shifts up & fades, secondary centers & enlarges!
-                let upFont = NSFont.systemFont(ofSize: isCompactFloating ? 11 : 12.5, weight: .regular)
-                drawCenteredText(mainText, in: NSRect(x: gr.minX, y: gr.minY + 2, width: gr.width, height: 14), font: upFont, color: secColor.withAlphaComponent(0.45))
-                let bigFont = NSFont.systemFont(ofSize: isCompactFloating ? 19 : 22, weight: .semibold)
-                drawCenteredText(fl, in: gr.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
+            let mainText = displayCharacter(label, shifted: shiftedLabel, shift: shiftEngaged)
+            if kanaPlane {
+                let size = min(mainText.count > 1 ? 15 : 21, gr.height * 0.54, gr.width / CGFloat(mainText.count))
+                drawCenteredText(mainText, in: gr, font: .systemFont(ofSize: size), color: fgColor)
+                return
+            }
+            let guide = isCompactFloating ? nil : flickLabel
+            let punctuation = (cell.spec.id == "comma" || cell.spec.id == "dot") && label.first?.isPunctuation == true && guide != nil
+            let mainSize = min(isCompactFloating ? 23 : 21, gr.height * (isCompactFloating ? 0.65 : 0.48))
+            let mainFont = NSFont.systemFont(ofSize: mainSize)
+            let guideFont = NSFont.systemFont(ofSize: min(12, gr.height * 0.26))
+            let guideColor = fgColor.withAlphaComponent(isDarkAppearance ? 0.40 : 0.29)
+            let lower = gr.offsetBy(dx: 0, dy: gr.height * 0.18)
+            let upper = gr.offsetBy(dx: 0, dy: -gr.height * 0.25)
+            if let guide, isFlicking {
+                drawCenteredText(guide, in: gr, font: mainFont, color: fgColor)
+            } else if let guide, punctuation {
+                drawCenteredText(guide, in: upper.offsetBy(dx: 0, dy: 5), font: mainFont, color: fgColor)
+                drawCenteredText(label, in: lower, font: mainFont, color: fgColor)
             } else {
-                let mainSize: CGFloat = isCompactFloating ? 16.5 : 20
-                let mainFont = NSFont.systemFont(ofSize: mainSize, weight: isPressed ? .medium : .regular)
-                let mainOffsetY: CGFloat = (flickLabel != nil && !isCompactFloating) ? 3.5 : 0
-                drawCenteredText(mainText, in: gr.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
-
-                if cmdEngaged, let hint = OPDModifierTracker.cmdShortcutHints[label.lowercased()], !isCompactFloating {
-                    // Subtle corner shortcut hint when Cmd is engaged (C/V/X/Z/A/S)
-                    let hFont = NSFont.systemFont(ofSize: 9.0, weight: .semibold)
-                    let hColor = nsColor(pal.accentKeyBg)
-                    let attr: [NSAttributedString.Key: Any] = [.font: hFont, .foregroundColor: hColor]
-                    let sz = (hint as NSString).size(withAttributes: attr)
-                    (hint as NSString).draw(at: NSPoint(x: gr.maxX - sz.width - 4.5, y: gr.minY + 2.5), withAttributes: attr)
-                } else if let fl = flickLabel, !fl.isEmpty {
-                    let flFont = NSFont.systemFont(ofSize: isCompactFloating ? 9.5 : 10.5, weight: .medium)
-                    let attr: [NSAttributedString.Key: Any] = [.font: flFont, .foregroundColor: secColor]
-                    let sz = (fl as NSString).size(withAttributes: attr)
-                    (fl as NSString).draw(at: NSPoint(x: gr.maxX - sz.width - (isCompactFloating ? 3.5 : 5.5), y: gr.minY + (isCompactFloating ? 1.5 : 2.5)), withAttributes: attr)
+                drawCenteredText(mainText, in: guide == nil ? gr : lower, font: mainFont, color: fgColor)
+                if let guide {
+                    let hint = cmdEngaged ? OPDModifierTracker.cmdShortcutHints[label.lowercased()] : nil
+                    drawCenteredText(hint ?? guide, in: upper, font: guideFont, color: hint == nil ? guideColor : secColor)
                 }
             }
 
+        case .kanaModifier:
+            drawCenteredText(smallKana ? "小" : "゛゜小", in: gr, font: .systemFont(ofSize: min(17, gr.width / 3)),
+                             color: smallKana ? nsColor(pal.accentKeyBg) : fgColor)
+        case .japaneseMode(let label):
+            drawLabel(label, size: min(17, gr.width / 3.4))
         case .space:
-            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium)
-            drawCenteredText(currentSourceName, in: gr, font: font, color: secColor)
+            if kanaPlane {
+                drawCenteredText("空白", in: gr, font: .systemFont(ofSize: 16), color: fgColor)
+                return
+            }
+            let source = japaneseMode == .romaji || japaneseMode == .latin ? "あ" : currentSourceName.contains("拼音") ? "拼" : (currentSourceName == "ABC" ? "A" : currentSourceName)
+            let font = NSFont.systemFont(ofSize: isCompactFloating ? 12 : 14)
+            let attr: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fgColor.withAlphaComponent(0.26)]
+            let size = (source as NSString).size(withAttributes: attr)
+            if size.width < gr.width - 12 {
+                (source as NSString).draw(at: NSPoint(x: gr.maxX - size.width - 6, y: gr.maxY - size.height - 3), withAttributes: attr)
+            }
 
         case .enter:
             if let lbl = cell.spec.secondaryHint, !lbl.isEmpty, gr.width >= 58 {
-                let font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-                drawCenteredText(lbl, in: gr, font: font, color: fgColor)
+                let size = min(isPortrait ? 15 : 20, gr.height * 0.46, (gr.width - 12) / CGFloat(lbl.count))
+                drawLabel(lbl, size: size)
             } else if let sym = cell.spec.sfSymbol {
-                drawSFSymbol(sym, pointSize: 15.5, weight: .semibold, in: gr, color: fgColor, ctx: ctx)
+                drawControl(sym)
             }
 
         case .layerSwitch(_, let label):
-            drawCenteredText(label, in: gr, font: .systemFont(ofSize: isCompactFloating ? 12 : 13.5, weight: .medium), color: fgColor)
+            drawLabel(label, size: min(18, gr.width * 0.34))
 
         case .literalText(let text):
-            drawCenteredText(text, in: gr, font: .systemFont(ofSize: 13.5, weight: .medium), color: fgColor)
+            drawLabel(text, size: min(21, gr.height * 0.48, gr.width * 0.72))
 
         case .modifier(let bit, let sym, _):
             let filled = (bit == OPDHidMod.shift && (modState != .off || contacts.values.contains { $0.heldModBit == bit })) ? "shift.fill" : sym
-            drawSFSymbol(filled, pointSize: isCompactFloating ? 13.5 : 15.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
+            drawControl(filled)
 
         case .capsLock:
-            drawSFSymbol(isCapsLockOn ? "capslock.fill" : "capslock", pointSize: 15, weight: .medium, in: gr, color: fgColor, ctx: ctx)
+            drawControl(isCapsLockOn ? "capslock.fill" : "capslock")
 
         case .backspace:
-            drawSFSymbol(isPressed ? "delete.left.fill" : "delete.left", pointSize: isCompactFloating ? 14.5 : 16.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
+            drawControl(isPressed ? "delete.left.fill" : "delete.left")
 
         default:
             if let sym = cell.spec.sfSymbol {
-                drawSFSymbol(sym, pointSize: isCompactFloating ? 14 : 15.5, weight: .medium, in: gr, color: fgColor, ctx: ctx)
+                drawControl(sym)
             }
         }
     }

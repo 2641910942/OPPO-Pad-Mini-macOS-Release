@@ -5,6 +5,139 @@
 import AppKit
 import AVFoundation
 import Foundation
+import Darwin
+
+// Compose software key strokes before sending any text to the front application.
+// This keeps IMK from ordering a second candidate window at the insertion point.
+actor OPDInlineConverter {
+    enum Mode: Sendable {
+        case pinyin, romaji, kana
+    }
+
+    struct Choice: Equatable, Sendable {
+        let text: String
+        let consumed: Int
+    }
+
+    // Keep the separator and subsequent strokes with the reading they follow.
+    // A manual pick may consume just a prefix. Punctuation must follow the entire reading.
+    struct Acceptance {
+        let suffix: String
+        var following: [OPDEngineAction] = []
+
+        func resolve(_ first: Choice?, reading: String) -> Choice {
+            guard let first else { return Choice(text: reading + suffix, consumed: reading.count) }
+            guard !suffix.isEmpty else { return first }
+            return Choice(text: first.text + reading.dropFirst(first.consumed) + suffix, consumed: reading.count)
+        }
+    }
+
+    private final class Engine {
+        typealias Handle = OpaquePointer
+        typealias Create = @convention(c) (Int, CFDictionary?, Int) -> Handle?
+        typealias Release = @convention(c) (Handle) -> Void
+        typealias Convert = @convention(c) (CFString, Bool) -> Handle?
+        typealias Read = @convention(c) (Handle) -> Unmanaged<CFString>?
+        typealias Analyze = @convention(c) (Handle, CFString, UInt64) -> Bool
+        typealias Next = @convention(c) (Handle) -> Handle?
+
+        private let library: UnsafeMutableRawPointer
+        private let engine: Handle
+        private let release: Release
+        private let convert: Convert
+        private let reading: Read
+        private let freeReading: Release
+        private let analyze: Analyze
+        private let next: Next
+        private let surface: Read
+        private let analysis: Read
+
+        init?(japanese: Bool) {
+            guard let lib = dlopen("/usr/lib/libmecabra.dylib", RTLD_LAZY | RTLD_LOCAL) else { return nil }
+            func symbol<T>(_ name: String, _ type: T.Type) -> T? {
+                guard let pointer = dlsym(lib, "Mecabra" + name) else { return nil }
+                return unsafeBitCast(pointer, to: type)
+            }
+            guard let create = symbol("CreateWithOptions", Create.self),
+                  let release = symbol("Release", Release.self),
+                  let convert = symbol("ConvertedKanaCreateFromRomajiString", Convert.self),
+                  let reading = symbol("ConvertedKanaGetKana", Read.self),
+                  let freeReading = symbol("ConvertedKanaRelease", Release.self),
+                  let analyze = symbol("AnalyzeString", Analyze.self),
+                  let next = symbol("GetNextCandidate", Next.self),
+                  let surface = symbol("CandidateGetSurface", Read.self),
+                  let analysis = symbol("CandidateGetAnalysisString", Read.self),
+                  let engine = create(japanese ? 1 : 2, nil, 2) else {
+                dlclose(lib)
+                return nil
+            }
+            self.library = lib
+            self.engine = engine
+            self.release = release
+            self.convert = convert
+            self.reading = reading
+            self.freeReading = freeReading
+            self.analyze = analyze
+            self.next = next
+            self.surface = surface
+            self.analysis = analysis
+        }
+
+        deinit {
+            release(engine)
+            dlclose(library)
+        }
+
+        private func hiragana(_ roman: String) -> String? {
+            guard let converted = convert(roman as CFString, false) else { return nil }
+            defer { freeReading(converted) }
+            guard var kana = reading(converted)?.takeUnretainedValue() as String? else { return nil }
+            if kana.hasSuffix("n") { kana = String(kana.dropLast()) + "ん" }
+            return kana
+        }
+
+        func candidates(_ input: String, mode: Mode) -> [Choice] {
+            let raw = input.lowercased()
+            let query = mode == .romaji ? hiragana(raw) ?? raw : raw
+            var choices: [Choice] = []
+            var seen = Set<String>()
+            func append(_ text: String, consumed: Int) {
+                if !text.isEmpty && seen.insert(text).inserted {
+                    choices.append(Choice(text: text, consumed: consumed))
+                }
+            }
+            let limit = mode == .pinyin ? 96 : 16
+            // Prefer exact Japanese conversions to predictive completions for a kana tap.
+            let options: [UInt64] = mode == .pinyin ? [1] : [2, 1]
+            for option in options where analyze(engine, query as CFString, option) {
+                for _ in 0..<limit {
+                    guard !Task.isCancelled, let candidate = next(engine),
+                          let text = surface(candidate)?.takeUnretainedValue() as String? else { break }
+                    var consumed = raw.count
+                    if mode == .pinyin, let prefix = analysis(candidate)?.takeUnretainedValue() as String?,
+                       !prefix.isEmpty, raw.hasPrefix(prefix) {
+                        consumed = prefix.count
+                    }
+                    if mode == .kana || text != raw { append(text, consumed: consumed) }
+                }
+            }
+            if mode != .pinyin { append(query, consumed: raw.count) }
+            return choices
+        }
+    }
+
+    private lazy var japanese = Engine(japanese: true)
+    private lazy var chinese = Engine(japanese: false)
+
+    func candidates(_ input: String, mode: Mode) -> [Choice] {
+        guard !input.isEmpty, !Task.isCancelled else { return [] }
+        if let engine = mode == .pinyin ? chinese : japanese {
+            return engine.candidates(input, mode: mode)
+        }
+        guard mode == .romaji, let kana = input.applyingTransform(.latinToHiragana, reverse: false) else { return [] }
+        return [Choice(text: kana, consumed: input.count)]
+    }
+}
 
 // -----------------------------------------------------------------------------
 // 1. Native macOS 27 QuickType Prediction & Autocorrect Engine
@@ -14,6 +147,7 @@ final class OPDQuickTypeEngine {
     private(set) var candidates: [String] = []
     private(set) var currentPartialWord: String = ""
     var onCandidatesUpdated: (([String]) -> Void)?
+    var language: String?
 
     private var spellDocTag: Int = 0
     private var requestSeq: Int = 0
@@ -31,6 +165,7 @@ final class OPDQuickTypeEngine {
     }
 
     func clear() {
+        requestSeq &+= 1
         debounceWork?.cancel()
         currentPartialWord = ""
         if !candidates.isEmpty {
@@ -60,7 +195,7 @@ final class OPDQuickTypeEngine {
             return
         }
 
-        // Extract trailing partial word (ASCII letters / apostrophe)
+        // Extract the trailing word in the active script.
         var wordStart = trimmed.endIndex
         while wordStart > trimmed.startIndex {
             let prev = trimmed.index(before: wordStart)
@@ -86,6 +221,7 @@ final class OPDQuickTypeEngine {
     private func queryNativeSpellChecker(fullText: String, partial: String) {
         requestSeq &+= 1
         let seq = requestSeq
+        let language = self.language ?? NSSpellChecker.shared.language()
         let nsStr = fullText as NSString
         let totalLen = nsStr.length
         guard totalLen > 0 else {
@@ -134,16 +270,16 @@ final class OPDQuickTypeEngine {
 
             // Supplement with native NSSpellChecker completions & guesses when mid-word
             if !partial.isEmpty && out.count < 3 && wordRange.location + wordRange.length <= totalLen {
-                if let corr = NSSpellChecker.shared.correction(forWordRange: wordRange, in: fullText, language: "en", inSpellDocumentWithTag: tag) {
+                if let corr = NSSpellChecker.shared.correction(forWordRange: wordRange, in: fullText, language: language, inSpellDocumentWithTag: tag) {
                     push(corr)
                 }
-                if let comps = NSSpellChecker.shared.completions(forPartialWordRange: wordRange, in: fullText, language: "en", inSpellDocumentWithTag: tag) {
+                if let comps = NSSpellChecker.shared.completions(forPartialWordRange: wordRange, in: fullText, language: language, inSpellDocumentWithTag: tag) {
                     for c in comps.prefix(4) {
                         push(c)
                         if out.count >= 3 { break }
                     }
                 }
-                if out.count < 3, let guesses = NSSpellChecker.shared.guesses(forWordRange: wordRange, in: fullText, language: "en", inSpellDocumentWithTag: tag) {
+                if out.count < 3, let guesses = NSSpellChecker.shared.guesses(forWordRange: wordRange, in: fullText, language: language, inSpellDocumentWithTag: tag) {
                     for g in guesses.prefix(3) {
                         push(g)
                         if out.count >= 3 { break }
