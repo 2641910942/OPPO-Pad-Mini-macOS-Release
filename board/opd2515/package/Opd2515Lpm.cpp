@@ -5,12 +5,15 @@
 //   - `lpm stats`: strictly read-only ISV=1 dump of rpmh-stats-v4 (0x0c3f0000).
 //   - `lpm idle`:  prints PSCI OSI extended counters (cl5/ss3 denied, c4 fallback, cluster masks).
 //   - `lpm sleep`: shows current sleep-hint flag & DDR sleep floor status.
+//   - `lpm quiet [0|1]`: idle pollers on a shared 16 ms grid (boot argument opd-quiet, 1 in KeyStoreProbe.cpp).
 #include "Opd2515Lpm.h"
 #include "Opd2515LpmProto.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread_call.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -21,6 +24,7 @@ uint32_t opd2515_psci_idle_get_mode(void);
 void opd2515_psci_idle_get_stats(uint64_t *wfi_cnt, uint64_t *c4_cnt, uint64_t *cl5_cnt, uint64_t *ss3_cnt,
                                  uint64_t *wfi_ns, uint64_t *c4_ns, uint64_t *cl5_ns, uint64_t *ss3_ns,
                                  uint64_t *fails, uint64_t *ui_skips, int32_t *last_err, uint32_t *osi);
+void opd2515_gpu_quiet_over(void);
 }
 
 using namespace opd2515_lpm;
@@ -38,6 +42,11 @@ struct LpmState {
     thread_call_t     workCall;
     volatile uint32_t pending;
     volatile uint32_t sleeping;
+    QuietState        quietState; // governor thread only
+    volatile uint32_t quietOn;
+    volatile uint32_t quiet;
+    volatile uint64_t quietMs;    // when that was decided
+    volatile uint32_t quietEnters;
 };
 
 static LpmState gLpm = {};
@@ -147,14 +156,25 @@ int cmdLpm(const char *line) {
     const char *arg = line + 3;
     if (*arg != '\0' && *arg != ' ') return 0;
     while (*arg == ' ') ++arg;
+    if (strcmp(arg, "quiet") == 0 || strcmp(arg, "quiet 0") == 0 || strcmp(arg, "quiet 1") == 0) {
+        if (arg[5] == ' ') __atomic_store_n(&gLpm.quietOn, arg[6] == '1' ? 1u : 0u, __ATOMIC_RELEASE);
+        sm8845_usbcon_printf("\r\n[lpm] quiet on=%u now=%u enters=%u load=%u/1000\r\n", gLpm.quietOn, gLpm.quiet, gLpm.quietEnters, gLpm.quietState.avgPm);
+        return 1;
+    }
     if (*arg == '\0' || strcmp(arg, "idle") == 0) queueCmd(kCmdIdle);
     else if (strcmp(arg, "stats") == 0)           queueCmd(kCmdStats);
     else if (strcmp(arg, "raw") == 0)             queueCmd(kCmdRaw);
     else if (strcmp(arg, "all") == 0)             queueCmd(kCmdIdle | kCmdStats);
     else {
-        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|all>\r\n");
+        sm8845_usbcon_printf("\r\n[lpm] usage: lpm <idle|stats|raw|all|quiet [0|1]>\r\n");
     }
     return 1;
+}
+
+uint64_t upMs() {
+    uint64_t ns = 0ULL;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
 }
 
 } // namespace
@@ -162,6 +182,9 @@ int cmdLpm(const char *line) {
 extern "C" void opd2515_lpm_init(void) {
     if (gLpm.inited) return;
     gLpm.inited   = true;
+    uint32_t quiet = 0u;
+    (void)PE_parse_boot_argn("opd-quiet", &quiet, sizeof(quiet));
+    gLpm.quietOn = quiet == 1u ? 1u : 0u;
     gLpm.workCall = thread_call_allocate(onWork, nullptr);
     if (!gLpm.workCall) return;
     sm8845_usbcon_register_cmd(cmdLpm);
@@ -173,4 +196,22 @@ extern "C" void opd2515_lpm_set_sleeping(int sleeping) {
 
 extern "C" int opd2515_lpm_is_sleeping(void) {
     return __atomic_load_n(&gLpm.sleeping, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+// How long an idle poller sleeps while nothing happens; 0 = its own period. mult = steps of 16 ms.
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult) {
+    if (__atomic_load_n(&gLpm.quiet, __ATOMIC_ACQUIRE) == 0u) return 0u;
+    const uint64_t decided = __atomic_load_n(&gLpm.quietMs, __ATOMIC_ACQUIRE);   // read before the clock: never in the future
+    return quietDelayMs(true, upMs(), decided, mult);
+}
+
+// Governor thread, every tick. It keeps its own 12 ms period: the overtemperature shutdown counts its ticks.
+extern "C" void opd2515_quiet_tick(uint32_t busiestPm, int uiBusy, int off) {
+    const uint64_t now = upMs();
+    const bool idle = quietStep(gLpm.quietState, now, busiestPm, uiBusy != 0, off != 0);
+    const uint32_t q = idle && __atomic_load_n(&gLpm.quietOn, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+    __atomic_store_n(&gLpm.quietMs, now, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gLpm.quiet, q, __ATOMIC_ACQ_REL) == q) return;
+    if (q != 0u) gLpm.quietEnters = gLpm.quietEnters + 1u;
+    else opd2515_gpu_quiet_over();   // the clock governor may sleep for 64 ms by now
 }

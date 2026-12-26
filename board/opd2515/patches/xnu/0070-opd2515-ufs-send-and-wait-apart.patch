@@ -1,0 +1,78 @@
+# The storage driver sends a request in one function and waits for it in another. No change in behaviour.
+#
+# run_cmd_slot_inner() did both, so nobody could send a second request before the first was answered, and a retry had to be
+# written into the middle of it. The next patches build on the two halves.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 1bd4a2c..514b0fd 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -511,17 +511,16 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+ }
+ 
+ /*
+- * Execute a UFS command on any free slot (or slot 0 if c->nop).
++ * Send a UFS command on any free slot (or slot 0 if c->nop); ufs_finish waits for it.
+  * If c->read && dst != NULL, copies read data out of the slot's bounce buffer before releasing.
+  * If c->write && src != NULL, copies write data into the slot's bounce buffer before submitting.
+  */
+ static const char *
+-run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_t *t0_out)
+ {
+ 	uint32_t slot = 0u;
+-	uint32_t prdt = 0u, dw0, ocs;
++	uint32_t prdt = 0u, dw0;
+ 	uint8_t check[32];
+-	uint64_t t0;
+ 	OpdUfsPolicy pol;
+ 
+ 	if (g_dead) {
+@@ -597,8 +596,21 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+ 		(void)ml_set_interrupts_enabled(intr);
+ 	}
+ 
+-	/* Wait for completion: IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+-	t0 = now_us();
++	*slot_out = slot;
++	*t0_out = now_us();
++	return NULL;
++}
++
++/* Wait for a command sent by ufs_submit, copy read data to dst and give the slot back. *timed_out: the device never answered. */
++static const char *
++ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8_t *resp, uint64_t timeout_us, bool *timed_out)
++{
++	uint32_t ocs;
++	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
++	vm_offset_t ucd  = g_slots[slot].ucd_va;
++	vm_offset_t buf  = g_slots[slot].buf_va;
++
++	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+@@ -651,6 +663,7 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+ 		    slot, rd32(g_hc + REG_IS), rd32(g_hc + REG_IE), rd32(g_hc + REG_HCS),
+ 		    rd32(g_hc + REG_UTRLDBR), rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
+ 		ufs_release_slot(slot, true);
++		*timed_out = true;
+ 		return "slot completion timeout";
+ 	}
+ 
+@@ -696,6 +709,16 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+ 	return NULL;
+ }
+ 
++static const char *
++run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
++{
++	uint32_t slot = 0u;
++	uint64_t t0 = 0ULL;
++	bool timed_out = false;
++	const char *err = ufs_submit(c, src, &slot, &t0);
++	return err != NULL ? err : ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
++}
++
+ static const char *
+ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {

@@ -1,0 +1,173 @@
+# Transfers go straight to and from the memory of the caller instead of through the buffer of the slot.
+#
+# For whole pages of wired kernel memory only. The controller now writes into memory that is given back afterwards, so
+# - a request without an answer is taken from the controller (reset, or UTRLCLR) before the caller gets its memory back, also
+#   after the disk has been given up;
+# - a controller that cannot be stopped while it has requests, or does not let one go, ends in a panic, not in a write into
+#   memory that somebody else has by then. What it has is noted before the reset begins, since stopping the list clears the doorbell.
+# kern.opd_ufs_direct (1; 0 = through the buffer).
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index b41adac..7e9b2bc 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -109,6 +109,7 @@ struct ufs_cmd {
+ 	bool write;
+ 	bool nop;
+ 	bool query;
++	vm_offset_t direct;     /* the transfer goes straight to or from this memory, not through the slot's buffer */
+ };
+ 
+ struct sm8845_ufs_run {             /* the same in the driver package, Opd2515RootWindows.cpp */
+@@ -175,6 +176,9 @@ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++int opd_ufs_direct = 1;
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_direct, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_direct, 0,
++    "1: transfers go straight to and from the caller's memory; 0: through the slot's own buffer");
+ int opd_ufs_write_pipe = 4;
+ SYSCTL_INT(_kern, OID_AUTO, opd_ufs_write_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_write_pipe, 0,
+     "commands one write may have in flight, 8 at most; 1: one after the other");
+@@ -547,6 +551,38 @@ ufs_try_slot(uint32_t *out_slot)
+ 	return ok;
+ }
+ 
++/* Whole pages of wired kernel memory can be handed to the controller as they are. */
++static vm_offset_t
++ufs_direct_memory(const void *p, uint32_t len)
++{
++	const vm_offset_t va = (vm_offset_t)p;
++	if (opd_ufs_direct == 0 || va == 0 || (va & PAGE_MASK) != 0 || (len & PAGE_MASK) != 0) {
++		return 0;
++	}
++	for (uint32_t at = 0u; at < len; at += PAGE_SIZE) {
++		if (kvtophys(va + at) == 0ULL) {
++			return 0;
++		}
++	}
++	return va;
++}
++
++static bool reg_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t ms);
++
++/*
++ * The controller forgets a request that was not answered: its memory belongs to somebody else from now on. If it does not let go, there is no safe
++ * way on.
++ */
++static void
++ufs_forget(uint32_t slot)
++{
++	wr32(g_hc + REG_UTRLCLR, ~(1u << slot));
++	dsb_sy();
++	if (!reg_wait(REG_UTRLDBR, 1u << slot, 0u, 1000u)) {
++		panic("UFS request in slot %u was not answered and cannot be taken back (DBR=%#x)", slot, rd32(g_hc + REG_UTRLDBR));
++	}
++}
++
+ static void
+ ufs_release_slot(uint32_t slot, bool timed_out)
+ {
+@@ -607,7 +643,7 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 
+ 	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
+ 	vm_offset_t ucd  = g_slots[slot].ucd_va;
+-	vm_offset_t buf  = g_slots[slot].buf_va;
++	vm_offset_t buf  = c->direct ? c->direct : g_slots[slot].buf_va;
+ 
+ 	if (c->read || c->write) {
+ 		prdt = (c->length + PAGE_SIZE - 1u) / PAGE_SIZE;
+@@ -615,7 +651,7 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 			ufs_release_slot(slot, false);
+ 			return "transfer length exceeds buffer";
+ 		}
+-		if (c->write && src != NULL) {
++		if (c->write && src != NULL && !c->direct) {
+ 			memcpy((void *)buf, src, c->length);
+ 		}
+ 		cache_sync(buf, c->length);
+@@ -698,7 +734,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 	uint32_t ocs;
+ 	vm_offset_t utrd = g_utrd_io + (vm_offset_t)slot * 32u;
+ 	vm_offset_t ucd  = g_slots[slot].ucd_va;
+-	vm_offset_t buf  = g_slots[slot].buf_va;
++	vm_offset_t buf  = c->direct ? c->direct : g_slots[slot].buf_va;
+ 
+ 	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
+@@ -771,6 +807,9 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 			ufs_release_slot(slot, false);
+ 			return how == 1 ? "controller was reset" : g_taken_away;
+ 		}
++		if (c->direct && g_slot_gen[slot] == __atomic_load_n(&g_reset_gen, __ATOMIC_ACQUIRE)) {
++			ufs_forget(slot);       /* not stopped since the request went out, so the controller still has it */
++		}
+ 		ufs_release_slot(slot, true);
+ 		*timed_out = true;
+ 		return "slot completion timeout";
+@@ -790,7 +829,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 	}
+ 	if (c->read) {
+ 		cache_sync(buf, c->length);
+-		if (dst != NULL && ocs == 0u) {
++		if (dst != NULL && ocs == 0u && !c->direct) {
+ 			memcpy(dst, (const void *)buf, c->length);
+ 		}
+ 	}
+@@ -1057,6 +1096,8 @@ attrs_set(uint32_t phase)
+ 	return true;
+ }
+ 
++static bool g_was_stopped;               /* the controller has been off since the reset began: it has forgotten every request */
++
+ /* NULL = the link and the device are back. */
+ static const char *
+ host_reset_once(void)
+@@ -1071,6 +1112,7 @@ host_reset_once(void)
+ 	if (!reg_wait(REG_HCE, 1u, 0u, 20u)) {
+ 		return "controller does not stop";
+ 	}
++	g_was_stopped = true;
+ 	wr32(g_hc + REG_HCE, 1u);
+ 	delay_for_interval(100, NSEC_PER_USEC);
+ 	if (!reg_wait(REG_HCE, 1u, 1u, 1000u) || !reg_wait(REG_HCS, HCS_UCRDY, HCS_UCRDY, 1000u)) {
+@@ -1185,11 +1227,13 @@ ufs_recover(uint32_t gen, const char *reason)
+ 	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	lck_spin_lock(&g_q_lock);
+ 	g_resetting = true;
++	const uint32_t held = g_q.in_flight_mask;       /* what the controller has; stopping the list clears its doorbell, not its memory of them */
+ 	const uint32_t ahit = rd32(g_hc + REG_AHIT);
+ 	lck_spin_unlock(&g_q_lock);
+ 	(void)ml_set_interrupts_enabled(intr);
+ 	ufs_log("RESET (%s): IS=%#x HCS=%#x DBR=%#x UECPA=%#x UECDL=%#x\n", reason, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_UTRLDBR),
+ 	    rd32(g_hc + REG_UECPA), rd32(g_hc + REG_UECDL));
++	g_was_stopped = false;
+ 	for (turn = 1u; turn <= 5u; ++turn) {
+ 		err = host_reset_once();
+ 		if (err == NULL) {
+@@ -1197,6 +1241,10 @@ ufs_recover(uint32_t gen, const char *reason)
+ 		}
+ 		ufs_log("reset %u of 5 failed: %s (IS=%#x HCS=%#x HCE=%#x)\n", turn, err, rd32(g_hc + REG_IS), rd32(g_hc + REG_HCS), rd32(g_hc + REG_HCE));
+ 	}
++	if (err != NULL && !g_was_stopped && held != 0u) {
++		/* It may still write into the pages of its requests, which their owners get back now. The disk is lost either way. */
++		panic("UFS controller cannot be stopped with requests %#x on their way", held);
++	}
+ 	intr = ml_set_interrupts_enabled(FALSE);
+ 	lck_spin_lock(&g_q_lock);
+ 	const uint32_t lost = opd_ufs_q_reap_hw_dbr(&g_q, 0u, false);   /* whatever was on its way is over; its status still says "not done" */
+@@ -1418,6 +1466,7 @@ read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
+ 			put_be32(cdb + 6, (uint32_t)q->lba);
+ 			put_be32(cdb + 10, q->blocks);
+ 			make_cmd(&q->c, 0, cdb, 16, q->blocks * BLOCK_SIZE);
++			q->c.direct = ufs_direct_memory(q->dst, q->blocks * BLOCK_SIZE);
+ 			if (ufs_submit(&q->c, NULL, &q->slot, &q->t0, sent == head ? NULL : &busy) != NULL) {
+ 				rc = -1;
+ 			} else if (busy) {
+@@ -1887,6 +1936,7 @@ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
+ 			put_be32(cdb + 6, (uint32_t)q->lba);
+ 			put_be32(cdb + 10, q->blocks);
+ 			make_write_cmd(&q->c, cdb, q->blocks * BLOCK_SIZE);
++			q->c.direct = ufs_direct_memory(q->src, q->blocks * BLOCK_SIZE);
+ 			const char *err = ufs_submit(&q->c, q->src, &q->slot, &q->t0, sent == head ? NULL : &busy);
+ 			if (err != NULL) {
+ 				ufs_log("WRITE(16) not sent lba=%llu cnt=%u: %s\n", q->lba, q->blocks, err);

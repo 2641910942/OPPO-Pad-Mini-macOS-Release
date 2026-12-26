@@ -126,6 +126,43 @@ static inline uint64_t qtimerTicksToMs(uint64_t ticks) {
     return ticks / 19200ULL;
 }
 
+// ---------------------------------------------------------------------------
+// 5. Pollers on a shared grid while nothing happens with the display on (`lpm quiet`)
+// ---------------------------------------------------------------------------
+// Pollers with periods of their own wake the processors one after the other. Those that sleep up to the next multiple of a common step wake them
+// together. "Nothing happens" = no input, no animation and idle processors.
+constexpr uint32_t kQuietGridMs  = 16u;
+constexpr uint32_t kQuietAfterMs = 1000u; // after the last input or animation
+constexpr uint32_t kQuietLoadMs  = 300u;  // after the last load
+constexpr uint32_t kQuietAvgPm   = 250u;  // busiest core, per mille, averaged over about 16 ticks: a single short job does not count
+constexpr uint32_t kQuietFullPm  = 900u;  // a core busy for a whole tick is load at once
+constexpr uint32_t kQuietStaleMs = 100u;  // no decision for this long (governor stopped): not quiet
+
+static inline uint32_t gridDelayMs(uint64_t nowMs, uint32_t grid) {
+    return grid - static_cast<uint32_t>(nowMs % grid);
+}
+
+struct QuietState {
+    uint64_t uiMs;   // last moment with input or animation
+    uint64_t loadMs; // last moment with load
+    uint32_t avgPm;
+    bool     init;
+};
+
+static inline bool quietStep(QuietState &st, uint64_t nowMs, uint32_t busiestPm, bool uiBusy, bool off) {
+    st.avgPm = (st.avgPm * 15u + (busiestPm > 1000u ? 1000u : busiestPm) + 8u) / 16u;
+    if (!st.init || uiBusy || off) st.uiMs = nowMs;
+    if (!st.init || st.avgPm >= kQuietAvgPm || busiestPm >= kQuietFullPm) st.loadMs = nowMs;
+    st.init = true;
+    return nowMs - st.uiMs >= kQuietAfterMs && nowMs - st.loadMs >= kQuietLoadMs;
+}
+
+// 0 = not quiet, the poller keeps its own period. mult = steps of the grid.
+static inline uint32_t quietDelayMs(bool quiet, uint64_t nowMs, uint64_t decidedMs, uint32_t mult) {
+    if (!quiet || nowMs - decidedMs >= kQuietStaleMs) return 0u;
+    return gridDelayMs(nowMs, kQuietGridMs * (mult != 0u ? mult : 1u));
+}
+
 } // namespace opd2515_lpm
 
 #endif // OPD2515_LPM_PROTO_H

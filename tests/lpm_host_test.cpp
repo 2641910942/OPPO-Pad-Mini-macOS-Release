@@ -71,9 +71,60 @@ static void testDdrFloorsAnd4cc() {
     CHECK(qtimerTicksToMs(19200000ULL) == 1000ULL);
 }
 
+static void testQuiet() {
+    QuietState st = {};
+    CHECK(!quietStep(st, 5000u, 0u, false, false));            // starts as "something is going on"
+    CHECK(!quietStep(st, 5990u, 50u, false, false));
+    CHECK(quietStep(st, 6000u, 50u, false, false));
+    CHECK(quietStep(st, 6016u, 800u, false, false));           // one short job does not end it
+    CHECK(!quietStep(st, 6032u, 950u, false, false));          // a core busy for a whole tick does
+    uint64_t t = 6032u;
+    unsigned n = 0u;
+    do { t += 12u; ++n; } while (!quietStep(st, t, 50u, false, false) && n < 1000u);
+    CHECK(t - 6032u >= kQuietLoadMs && t - 6032u < kQuietLoadMs + 200u);
+    CHECK(!quietStep(st, t + 12u, 50u, true, false));          // input: at once, back after a second
+    CHECK(!quietStep(st, t + 900u, 50u, false, false) && quietStep(st, t + 1012u, 50u, false, false));
+    CHECK(!quietStep(st, t + 1024u, 50u, false, true));        // display off: the drivers have their own pace there
+    n = 0u;
+    t += 5000u;
+    (void)quietStep(st, t, 0u, false, false);
+    while (quietStep(st, t += 12u, 600u, false, false) && n < 1000u) ++n;
+    CHECK(n < 16u);                                            // lasting load below a full core ends it too
+
+    CHECK(quietDelayMs(true, 1015u, 1010u, 1u) == 9u && quietDelayMs(true, 1024u, 1020u, 1u) == 16u);
+    CHECK(quietDelayMs(false, 1015u, 1010u, 1u) == 0u);
+    CHECK(quietDelayMs(true, 1109u, 1010u, 1u) != 0u && quietDelayMs(true, 1110u, 1010u, 1u) == 0u);   // the governor has stopped
+}
+
+// Counts the moments at which any poller wakes the processors in ten seconds.
+static unsigned wakes(bool quiet) {
+    static const struct { unsigned ownMs, steps; } p[] = {{16u, 4u}, {8u, 1u}, {4u, 2u}, {80u, 16u}, {100u, 16u}};   // GPU, Wi-Fi, USB network, DP audio, DP
+    uint64_t due[5] = {1u, 2u, 3u, 7u, 11u};
+    unsigned n = 0u;
+    for (uint64_t ms = 0u; ms < 10000u; ++ms) {
+        bool any = false;
+        for (unsigned i = 0u; i < 5u; ++i) {
+            if (due[i] != ms) continue;
+            any = true;
+            const uint32_t q = quietDelayMs(quiet, ms, ms, p[i].steps);
+            due[i] = ms + (q != 0u ? q : p[i].ownMs);
+        }
+        n += any ? 1u : 0u;
+    }
+    return n;
+}
+
+static void testSharedGrid() {
+    const unsigned own = wakes(false), grid = wakes(true);
+    std::printf("  wakes in 10 s: %u with periods of their own, %u on the grid\n", own, grid);
+    CHECK(own >= 2500u && grid <= 10000u / kQuietGridMs + 6u);   // on the grid: at most one per step, plus the first of each
+}
+
 int main() {
     testPsciOsiSelection();
     testDdrFloorsAnd4cc();
-    std::printf("lpm_host_test: ALL PASS (2/2 suites)\n");
+    testQuiet();
+    testSharedGrid();
+    std::printf("lpm_host_test: ALL PASS (4/4 suites)\n");
     return 0;
 }

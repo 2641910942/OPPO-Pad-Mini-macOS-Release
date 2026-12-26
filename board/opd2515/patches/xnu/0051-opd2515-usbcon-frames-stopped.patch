@@ -1,0 +1,35 @@
+The USB console comes back by itself after a deep sleep: a configured link without frames for 2 s is connected again, at most once in 10 s.
+Only with the boot argument platform-sleep=1.
+
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+index 3bd590c..5009f72 100644
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -2115,6 +2115,9 @@ SYSCTL_PROC(_kern, OID_AUTO, opd2515_usbcon_reconnect,
+ static void
+ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ {
++	uint64_t still_since = 0;
++	uint32_t platform_sleep = 0;
++	const bool may_sleep = PE_parse_boot_argn("platform-sleep", &platform_sleep, sizeof(platform_sleep)) && platform_sleep == 1;
+ 	uint64_t uncfg_since = 0;
+ 	uint64_t susp_since = 0;
+ 	uint64_t last_reconn_us = 0;
+@@ -2222,6 +2225,17 @@ usbcon_thread(__unused void *arg, __unused wait_result_t wr_)
+ 					}
+ 				} else {
+ 					susp_since = 0;
++					/* Link up but no more frames from the host: a deep sleep took the PHY's clock. */
++					if (!may_sleep || lnkst != 0u || soffn != last_soffn) {
++						still_since = 0;
++					} else if (still_since == 0) {
++						still_since = now;
++					} else if (now - still_since >= 2000000ULL &&
++					    (last_reconn_us == 0 || now - last_reconn_us >= 10000000ULL)) {
++						still_since = 0;
++						last_reconn_us = now;
++						usbcon_soft_reconnect("frames stopped");
++					}
+ 					last_soffn = soffn;
+ 				}
+ 			}

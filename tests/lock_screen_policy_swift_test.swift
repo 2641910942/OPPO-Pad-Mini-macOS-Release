@@ -5,6 +5,7 @@
 //   3. Lock-screen routing matrix (default Path 2B vs opt-in Native Aqua, active & passive)
 //   4. Per-cycle freeze, rollback, 1.5 s confirmation timeout & stale cycle reconciliation
 //   5. OPDUnlockControlCard UI presentation closure (daemonReachable / authdbEnabled / toggle visibility)
+//   6. A sleep chosen with the screen on holds the switch to the login window back until the display is back
 
 import Foundation
 
@@ -25,12 +26,32 @@ struct LockScreenPolicySwiftTest {
         testDecisionMatrixAndLockRouting()
         testCycleFreezeRollbackAndReconciliation()
         testUnlockCardPresentation()
+        testSleepHoldsTheSwitch()
 
         if failures > 0 {
             fputs("FAILED: lock_screen_policy_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: lock_screen_policy_swift_test (5/5 suites: preference + session-snapshot + lock-routing + cycle-reconcile + card-ui-state 100% GREEN)")
+        print("PASS: lock_screen_policy_swift_test (6/6 suites: preference + session-snapshot + lock-routing + cycle-reconcile + card-ui-state + sleep-hold 100% GREEN)")
+    }
+
+    private static func testSleepHoldsTheSwitch() {
+        var h = OPDSleepSwitchHold()
+        check(!h.holds(now: 100), "a lock without a sleep switches at once")
+        check(!h.displayIsBack(), "and leaves nothing to do")
+        h.willSleep(now: 200)
+        check(h.holds(now: 200.1), "macOS locks some 0.1 s after the announcement: no switch then")
+        check(h.displayIsBack(), "the switch comes with the display")
+        check(!h.displayIsBack(), "once")
+        check(!h.holds(now: 201), "the next lock is an ordinary one")
+        h.willSleep(now: 300)
+        _ = h.holds(now: 300.1)
+        h.unlocked()
+        check(!h.displayIsBack(), "unlocked meanwhile: nobody is thrown out again")
+        h.willSleep(now: 400)
+        check(!h.displayIsBack(), "a sleep of an unlocked session")
+        h.willSleep(now: 500)
+        check(!h.holds(now: 560), "a sleep that was called off does not hold a later lock")
     }
 
     private static func testPreferenceDefaultAndToggle() {

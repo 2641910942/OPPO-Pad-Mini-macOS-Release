@@ -371,6 +371,7 @@ struct AGXGpu {
 extern "C" {
 bool opd2515_gpu_agx_up(void);
 int opd2515_gpu_space_create(uint32_t * space);
+void opd2515_gpu_space_owner(uint32_t space, const char * name, int pid, bool compositor);
 void opd2515_gpu_space_destroy(uint32_t space);
 int opd2515_gpu_agx_map(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only);
 int opd2515_gpu_agx_map_cc(uint32_t id, uint64_t va, const uint64_t * pa, uint32_t pages, bool read_only, bool cached);
@@ -1833,6 +1834,9 @@ AGXDeviceUserClient::mount(void)
 			}
 		}
 		if (r == kIOReturnSuccess) {
+			if (gpu_ == &agx_a840) {
+				opd2515_gpu_space_owner(space_, name_, pid_, agx_is_render_server(name_, sizeof(name_)));
+			}
 			next_ = 1;
 			queues_ = 1;
 			live_ = true;
@@ -3199,7 +3203,8 @@ AGXDeviceUserClient::live(uint32_t method, const void * in, void * out, const AG
 		k = gpu_->submit(space_, ib_, dw_, s->buffer_count, &fence);
 		if (k != 0) {
 			/* -2: the ring stays full, Turnip waits for its oldest fence and tries again (kmd patch :1578-1608) */
-			r = k == -2 ? kIOReturnBusy : gpu_->up() ? kIOReturnIOError : kIOReturnNotReady;
+			/* -3: it hung the GPU three times in a row (Opd2515GpuJobs.h) */
+			r = k == -2 ? kIOReturnBusy : k == -3 ? kIOReturnNotPermitted : gpu_->up() ? kIOReturnIOError : kIOReturnNotReady;
 			break;
 		}
 		last_ = fence;

@@ -267,6 +267,53 @@ SimMetrics runClosedLoopSim(uint8_t profile, const SimWorkload &wl, RcThermalPla
     };
 }
 
+// One core at work: its hot spot follows the clock within tens of milliseconds, and the reading jumps. Fitted to a trace from the tablet (power mode
+// "free", one thread of Cinebench, 2026-12-24): 68 C at 2.1 GHz, 80 C at 3.25 GHz, jumps of up to 7 C both ways, highest reading 87 C.
+struct HotSpotResult { double topMhz, avgMhz, maxC, overShare; };
+HotSpotResult runHotSpot(bool averaged, double gainC, const ThermalPolicyParams &pol) {
+    ThermalDomainCap cap = {};
+    const uint32_t top = kNumPrimeOpps - 2u;   // the highest lasting level, as in the closed loop above
+    const double topKhz = kPrimeOpps[top].khz;
+    cap.init(top, scmiLevelAtLeastKhz(kPrimeOpps, kNumPrimeOpps, kThermalCeilFloorKhz));
+    double t = 61.0, sum = 0.0, maxC = 0.0, jump = 0.0, over = 0.0;
+    uint32_t idx = top, seed = 2463534242u;
+    constexpr uint32_t kTicks = 5000u;   // one minute
+    for (uint32_t tick = 0u; tick < kTicks; ++tick) {
+        const double r = tick < 50u ? 0.0 : kPrimeOpps[idx].khz / topKhz;   // idle first, then the load from one tick to the next
+        t += (61.0 + gainC * std::pow(r, 2.35) - t) * (12.0 / 40.0);
+        if (tick % 3u == 0u) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; jump = (seed % 1401u) / 100.0 - 7.0; }
+        const double read = t + jump;
+        cap.step20ms(static_cast<int32_t>(read * 10.0), (tick % 8u) == 0u, tick * 12ull, pol.dieSoftDeciC, pol.dieCoolDeciC, pol.dieHotDeciC, averaged);
+        idx = cap.effectiveCeiling();
+        sum += kPrimeOpps[idx].khz / 1000.0;
+        if (read > maxC) maxC = read;
+        if (read > pol.dieHotDeciC / 10.0) over += 1.0;
+    }
+    return { kPrimeOpps[top].khz / 1000.0, sum / kTicks, maxC, over / kTicks };
+}
+
+void testJumpingReadingIsNoTrend() {
+    const ThermalPolicyParams &pol = thermalPolicyParams(kThermalProfileFree);
+    // Five heat levels, by where the reading would settle with the highest clock: 88 C is what one thread of Cinebench does (trace of 2026-12-24,
+    // 2658 MHz with the old rule), the others lie around it. What to expect comes from the heat law above and not from the rule: the clock at which
+    // the core stands still at the soft limit (90 C). The rule has to reach 98 % of the highest clock where even the jumps stay below, else 80 %
+    // of the possible one: it stays 2 C below the limit and the jumps cost some. Against the old rule: 5 % faster, only at 116 C not slower
+    // by more than 3 %. Those percentages and the 3 % of the time above the hot limit are what we want, not measurements. 105 C is the first trip
+    // of the stock device tree (105 / 112 / 114 C).
+    static constexpr double kGainC[] = { 15.0, 21.7, 27.0, 40.0, 55.0 };
+    for (const double gainC : kGainC) {
+        const HotSpotResult was = runHotSpot(false, gainC, pol), is = runHotSpot(true, gainC, pol);
+        const double settles = 61.0 + gainC, soft = pol.dieSoftDeciC / 10.0;
+        const double possible = settles <= soft ? is.topMhz : is.topMhz * std::pow((soft - 61.0) / gainC, 1.0 / 2.35);
+        std::printf("  one core, %3.0f C with the highest clock: %.0f -> %.0f of %.0f MHz, highest reading %.1f -> %.1f C, over the limit %.2f -> %.2f %%\n",
+                    settles, was.avgMhz, is.avgMhz, possible, was.maxC, is.maxC, was.overShare * 100.0, is.overShare * 100.0);
+        std::fflush(stdout);
+        assert(is.avgMhz >= possible * (settles + 7.0 <= soft ? 0.98 : 0.80));   // 7 C: the jumps
+        assert(is.avgMhz >= was.avgMhz * (settles > 110.0 ? 0.97 : 1.05));
+        assert(is.maxC < 105.0 && is.overShare < 0.03);
+    }
+}
+
 void testAllStandardWorkloadsAndShutdownFault() {
     const SimWorkload kCpu180  = { "cpu_multi_180s", 180u, 1.0,  1.0,  0.0,  false };
     const SimWorkload kGpu180  = { "gpu_alu_180s",   180u, 0.10, 0.05, 1.0,  false };
@@ -336,5 +383,6 @@ void testAllStandardWorkloadsAndShutdownFault() {
 
 int main() {
     testAllStandardWorkloadsAndShutdownFault();
+    testJumpingReadingIsNoTrend();
     return 0;
 }

@@ -339,4 +339,25 @@ static inline bool decodeQmiRespResult(const uint8_t *data,
     return false;
 }
 
+// The sound chain around a system sleep. The microphone graph goes first and comes back last: it writes into the buffer and uses the bit clock
+// of the playback chain. One step per call, from the thread that owns the graphs; only what ran before is started again.
+enum class SoundStep : uint8_t { None, StopMic, StopPlay, StartPlay, StartMic };
+struct SoundRest {
+    bool play, mic;   // stopped for the sleep, to be started after it
+    // mic: 0 off, 1 starting or stopping, 2 records. running: the playback chain is up.
+    SoundStep step(bool sleeping, uint32_t micState, bool running) {
+        if (sleeping) {
+            if (micState == 2u) { mic = true; return SoundStep::StopMic; }
+            if (micState != 0u || !running) return SoundStep::None;
+            play = true;
+            return SoundStep::StopPlay;
+        }
+        if (play && !running) return SoundStep::StartPlay;   // both again until they run; the caller spaces the attempts
+        play = false;
+        if (micState == 2u) mic = false;
+        return mic && micState == 0u ? SoundStep::StartMic : SoundStep::None;
+    }
+    static bool quiet(uint32_t micState, bool running) { return micState == 0u && !running; }
+};
+
 } // namespace opd2515_rproc

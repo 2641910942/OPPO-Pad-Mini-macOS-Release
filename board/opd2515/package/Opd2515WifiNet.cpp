@@ -48,6 +48,7 @@ struct WifiNetState {
     bool power = true;
     OpdWifiRecovery recovery;
     bool linkSuppressed = false;
+    bool sleeping = false;   // platform sleep: link closed, joins refused until the wake
     bool keyed = false;
     bool assocModern = true;
     volatile bool announceDriver = false;
@@ -662,7 +663,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
         }
         case kScanReq:
         case kScanReqMultiple: {
-            if (!gNet.recovery.acceptsRequests(gNet.power)) {
+            if (gNet.sleeping || !gNet.recovery.acceptsRequests(gNet.power)) {
                 rc = ENETDOWN;
                 break;
             }
@@ -773,7 +774,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             break;
         }
         case kAssociate: {
-            rc = gNet.recovery.associateError(gNet.power);
+            rc = gNet.sleeping ? ENETDOWN : gNet.recovery.associateError(gNet.power);
             if (rc) break;
             if (rq.req_len != sizeof(AssocReqLegacy) && rq.req_len != sizeof(AssocReq27)) {
                 rc = EINVAL;
@@ -1199,6 +1200,43 @@ extern "C" void opd2515_wifi_net_on_manual_leave(void) {
     __atomic_store_n(&gNet.enterpriseAssocAccepted, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
     postLinkDown(false, 3);
+    IOLockUnlock(gNet.ioctlLock);
+}
+
+// Platform sleep (Opd2515Sleep.cpp). Before it the link is closed the way a user turns Wi-Fi off, but the power switch keeps its
+// position: an access point that was not told keeps the old session and ignores new joins for a while. After it airportd hears that the
+// radio is back and joins by itself.
+extern "C" void opd2515_wifi_net_sleep(int sleeping) {
+    if (!gNet.attached) return;
+    ensureLocks();
+    if (!sleeping) (void)opd2515_wifi_soc_sleep(0);   // the registers answer again before anybody asks for a scan
+    IOLockLock(gNet.ioctlLock);
+    if (sleeping) {
+        const bool act = gNet.power && !gNet.sleeping;
+        if (act) {
+            gNet.sleeping = true;
+            disconnectUser();
+        }
+        IOLockUnlock(gNet.ioctlLock);
+        uint32_t ms = 0u;
+        for (; act && ms < 2000u && opd2515_wifi_teardown_pending(); ms += 10u) IOSleep(10);
+        const int rc = opd2515_wifi_soc_sleep(1);
+        sm8845_usbcon_printf("[wifi-net] link closed for sleep (%u ms%s, processor rc=%d)\r\n", ms,
+                             opd2515_wifi_teardown_pending() ? ", still pending" : "", rc);
+        return;
+    }
+    if (gNet.sleeping) {
+        gNet.sleeping = false;
+        if (gNet.power) {
+            gNet.recovery.setPower(true);
+            if (gNet.recovery.acceptsRequests(true)) {
+                gNet.linkSuppressed = false;
+                postDriverAvailable(true);
+                postEvent(kEvPowerChanged, nullptr, 0u);
+            }
+            sm8845_usbcon_printf("[wifi-net] radio back after sleep\r\n");
+        }
+    }
     IOLockUnlock(gNet.ioctlLock);
 }
 

@@ -9,7 +9,7 @@
 //   - apps-SMMU:    1 shared 4 KiB live CB (ArmSmmu4KLive) in [8..77], ACTLR=0x103,
 //                   4 NS SIDs {0x1940, 0x1943, 0x1944, 0x1a20} in SMRs >= 10
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
-//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status
+//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1]
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -24,6 +24,7 @@
 #include "Opd2515Rproc.h"
 #include "Opd2515VideoProto.h"
 #include "QcomIrisDevice.h"
+#include "VtKeep.h"
 #include "qcom_iris/kernel/VtWire.h"
 extern "C" {
 #include "ArmSmmu4KLive.h"
@@ -41,9 +42,12 @@ void opd2515_vfs_fw_close(void *handle);
 int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
-extern volatile uint32_t iris_media_stats[14];
+extern volatile uint32_t iris_media_stats[15];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
+extern volatile uint32_t vt_host_keep;
+extern vtwire::KeepCounts *vt_host_kept;
+extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
@@ -994,14 +998,16 @@ static void doVideoStatus() {
         static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u, gV.core.suspended ? 1u : 0u,
         native_video_stats[3], native_video_stats[17], native_video_alloc[0], native_video_text);
     sm8845_usbcon_printf(
-        "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u "
+        "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u lastAlone=%u "
         "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\r\n",
         vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped,
-        iris_media_stats[0], iris_media_stats[1], iris_media_stats[2],
+        iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[14],
         iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
         iris_media_stats[4], iris_media_stats[5],
         vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
         vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+    sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u | to decode, refused as too large=%u\r\n",
+                         vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large);
     const uint32_t tc = vt_host_trace_count;
     if (tc > 0 && (vt_host_errors > 0 || native_video_fw_errors > 0)) {
         const uint32_t start = tc > 4 ? tc - 4 : 0;
@@ -1060,6 +1066,22 @@ static int parseVideoCmd(const char *line) {
         dispatchVideo(kCmdStatus); return 1;
     }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
+    if (strncmp(line, "video keep", 10) == 0) {   // video keep [0|1]: the pool's surfaces stay ready between pictures; from the next session on
+        const char *a = line + 10;
+        while (*a == ' ') ++a;
+        if (*a == '0' || *a == '1') vt_host_keep = static_cast<uint32_t>(*a - '0');
+        const vtwire::KeepCounts kNone = {};
+        const vtwire::KeepCounts &k = vt_host_kept ? *vt_host_kept : kNone;
+        sm8845_usbcon_printf("\r\n[video] keep surfaces %u: hits=%u misses=%u (changed=%u refused=%u, %u scattered) evicted=%u expired=%u idle=%llu KB\r\n",
+                             vt_host_keep, k.hits, k.misses, k.changed, k.refused, k.scattered, k.evicted, k.expired,
+                             static_cast<unsigned long long>(k.idleBytes >> 10));
+        using Why = vtwire::KeepDiffers;
+        auto why = [&k](Why reason) { return k.differs[static_cast<unsigned>(reason)]; };
+        sm8845_usbcon_printf("[video] changed: address=%u gone=%u split=%u unwired=%u object=%u offset=%u page=%u; last kept at %#llx of its VM object\r\n",
+                             why(Why::Address), why(Why::Gone), why(Why::Split), why(Why::Unwired), why(Why::Object), why(Why::Offset),
+                             why(Why::Page), static_cast<unsigned long long>(k.objectOffset));
+        return 1;
+    }
     return 0;
 }
 

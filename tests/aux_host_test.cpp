@@ -53,6 +53,14 @@ void testChargeLimit() {
     assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionNone);
     // Drop to 75 -> resume
     assert(chargeLimitEval(st, true, true, 75u, false) == kChgActionResume);
+    {   // the owner's own distance below the limit
+        ChargeLimitState own = {};
+        chargeLimitInit(own, true, 80u);
+        own.gapPct = 20u;
+        assert(chargeLimitEval(own, true, true, 80u, false) == kChgActionPause);
+        assert(chargeLimitEval(own, true, true, 61u, false) == kChgActionNone);
+        assert(chargeLimitEval(own, true, true, 60u, false) == kChgActionResume);
+    }
     assert(!st.paused);
     // Pause again at 82, then unplug -> auto-resume
     assert(chargeLimitEval(st, true, true, 82u, false) == kChgActionPause);
@@ -63,6 +71,19 @@ void testChargeLimit() {
     st.enabled = false;
     assert(chargeLimitEval(st, true, true, 85u, false) == kChgActionResume);
     assert(st.pauseCount == 3u && st.resumeCount == 3u);
+
+    // "Run from the charger": paused at any charge from 25 % on, charged below 20 %, never without the charger
+    chargeLimitInit(st, false, 80u);
+    st.bypass = true;
+    assert(chargeLimitEval(st, true, true, 24u, false) == kChgActionNone);
+    assert(chargeLimitEval(st, true, true, 40u, false) == kChgActionPause);
+    assert(chargeLimitEval(st, true, true, 22u, false) == kChgActionNone && st.paused);
+    assert(chargeLimitEval(st, true, true, 19u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionPause);
+    assert(chargeLimitEval(st, true, false, 60u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionPause);
+    st.bypass = false;
+    assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionResume);
 }
 
 void testAutoBrightness() {

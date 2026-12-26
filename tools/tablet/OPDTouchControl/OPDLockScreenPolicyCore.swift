@@ -165,6 +165,35 @@ public enum OPDNativeCycleReconcileOutcome: Equatable, Sendable {
     case confirmedTimedOutPending(cycleID: UInt64)
 }
 
+/// A system sleep chosen with the screen on. macOS switches the display off and locks the session itself. The switch to the login window that
+/// follows here is reported as "session change at console", macOS takes that for a person, and the sleep ends some 5 s after it began. So the
+/// switch waits until the display is back. The session stays locked all the while. Times are `systemUptime`.
+public struct OPDSleepSwitchHold: Sendable {
+    /// macOS waits up to 30 s for its programs; an announced sleep that was called off before the display went dark holds nothing after this.
+    public static let limit: Double = 60
+    private var announced: Double?
+    private var waiting = false
+
+    public init() {}
+
+    public mutating func willSleep(now: Double) { announced = now }
+
+    /// The session was locked. True: no switch now, `displayIsBack()` will tell.
+    public mutating func holds(now: Double) -> Bool {
+        guard let since = announced, now - since < Self.limit else { return false }
+        waiting = true
+        return true
+    }
+
+    public mutating func unlocked() { waiting = false }
+
+    /// True: a switch was held back and is due now.
+    public mutating func displayIsBack() -> Bool {
+        defer { announced = nil; waiting = false }
+        return waiting
+    }
+}
+
 /// Pure lock-screen cycle state machine. Caller must synchronize access (e.g. `NSLock`).
 public struct OPDLockScreenCycleState: Sendable {
     /// Frozen decision for the currently active lock cycle, or `nil` when unlocked/idle.

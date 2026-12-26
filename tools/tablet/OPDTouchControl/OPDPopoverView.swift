@@ -600,6 +600,8 @@ struct OPDPopoverView: View {
                 powerCard
                 // 2. SoC Clocks & Thermal
                 socCard
+                // 2.5. Performance mode (OPDTuneView.swift)
+                OPDTuneQuickCard(tint: kCCGlassTint)
                 // 3. Frame Pacing & Wi-Fi
                 frameAndWifiCard
                 // 3.5. USB-C OTG Quick Toggle (ColorOS-style on-demand peripheral switch)

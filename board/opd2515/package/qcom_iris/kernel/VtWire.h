@@ -5,10 +5,10 @@
 // and reads them (VTParavirtualizationCreateMessageAndByteStream, VTParavirtualizationMessageAppend*/Get*), recorded both ways
 // by a loopback of its own guest and host halves. Big endian throughout.
 //   A message: top-level FigAtoms (32-bit size, FourCC type, body). The first is 'vtpv', 48 bytes: the message type, flags
-//   (1 a guest's request, 4 the host's reply, 2 the host's request, 8 the guest's reply, 0 one way), the guest UUID (16 bytes,
-//   the session), the request ID (8 bytes) and 8 reserved. Each parameter is a 'para' atom: a key FourCC (",cod", ",err"...),
-//   a type FourCC and the value: "=s32" "=u32" "=s64" "=uui" (16 bytes) "=dat" (bytes) "=pls" (a binary property list)
-//   "=fds" (a video format description as a big-endian QuickTime ImageDescription) "=sbf" (a sample buffer, atoms).
+//   (1 a guest's request, 4 the host's reply, 2 the host's request, 8 the guest's reply, 0 one way, 0x10 a piece with more to
+//   come: VtPieces.h), the guest UUID (16 bytes, the session), the request ID (8 bytes) and 8 reserved. Each parameter is a
+//   'para' atom: a key FourCC (",cod", ",err"...), a type FourCC and the value: "=s32" "=u32" "=s64" "=uui" (16 bytes) "=dat"
+//   (bytes) "=pls" (a binary property list) "=fds" (a video format description as a big-endian QuickTime ImageDescription) "=sbf" (a sample buffer, atoms).
 //   A property list is bplist00 (CFPropertyListCreateData, kCFPropertyListBinaryFormat_v1_0).
 #pragma once
 #include <stdint.h>
@@ -25,7 +25,7 @@ inline uint64_t be64(const uint8_t *p) { return uint64_t(be32(p)) << 32 | be32(p
 inline void put32(uint8_t *p, uint32_t v) { p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16); p[2] = uint8_t(v >> 8); p[3] = uint8_t(v); }
 inline void put64(uint8_t *p, uint64_t v) { put32(p, uint32_t(v >> 32)); put32(p + 4, uint32_t(v)); }
 
-enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8 };
+enum : uint32_t { FlagRequest = 1, FlagHostRequest = 2, FlagReply = 4, FlagGuestReply = 8, FlagMore = 0x10 };
 constexpr uint32_t HeaderBytes = 48;
 
 struct Atom {
@@ -194,6 +194,15 @@ struct BplistView {
         if (len > bodyEnd - at || len >= outSize) return false;
         memcpy(out, p + at, len);
         out[len] = 0;
+        return true;
+    }
+
+    // A data object of exactly `size` bytes.
+    bool readData(uint64_t idx, uint8_t *out, uint32_t size) const {
+        uint64_t off = 0, len = 0, at = 0;
+        if (!out || !objectOffset(idx, off) || (p[off] & 0xf0u) != 0x40u || !readCount(off, len, at)) return false;
+        if (len != size || len > bodyEnd - at) return false;
+        memcpy(out, p + at, size);
         return true;
     }
 
@@ -472,6 +481,17 @@ private:
     }
 };
 
+// The size of a decoder's pictures, which the guest's pixel buffers get. At its start a stream has the size its format description
+// gives, whatever the coded one is rounded up to: the stream's own (`visible`) is taken only where it differs by a whole block of 16.
+// After a change inside the stream (`change`) nobody but the stream knows. True where the size is a new one.
+inline bool takeStreamSize(uint32_t visibleWidth, uint32_t visibleHeight, bool change, uint32_t &width, uint32_t &height) {
+    if (!visibleWidth || !visibleHeight || (visibleWidth == width && visibleHeight == height)) return false;
+    if (!change && (visibleWidth + 15) / 16 == (width + 15) / 16 && (visibleHeight + 15) / 16 == (height + 15) / 16) return false;
+    width = visibleWidth;
+    height = visibleHeight;
+    return true;
+}
+
 // A QuickTime video ImageDescription ("=fds"): its codec, size and extension atoms (avcC, hvcC...).
 struct ImageDescription {
     uint32_t codec = 0, width = 0, height = 0;
@@ -488,6 +508,38 @@ inline bool imageDescription(const uint8_t *p, uint32_t n, ImageDescription &d) 
     d.extensions = p + 86;
     d.extensionsSize = size - 86;
     return true;
+}
+
+// Whether an AV1 sample already contains an OBU_SEQUENCE_HEADER (type 1): per AV1-ISOBMFF, av1C configOBUs must only be
+// prepended when the first sample omits the sequence header (some muxers write a stale/mismatched seq header in av1C).
+inline bool av1HasSequenceHeader(const uint8_t *p, const uint8_t *end) {
+    while (p < end) {
+        const uint8_t hdr = *p++;
+        const uint8_t obuType = (hdr >> 3) & 0x0fu;
+        const bool hasExt = (hdr & 0x04u) != 0u;
+        const bool hasSize = (hdr & 0x02u) != 0u;
+        if (hasExt) { if (p >= end) break; ++p; }
+        if (obuType == 1u) return true;
+        if (!hasSize) break;
+        uint64_t sz = 0;
+        unsigned shift = 0;
+        while (p < end && shift < 56) {
+            const uint8_t byte = *p++;
+            sz |= uint64_t(byte & 0x7fu) << shift;
+            if (!(byte & 0x80u)) break;
+            shift += 7;
+        }
+        if (sz > uint64_t(end - p)) break;
+        p += sz;
+    }
+    return false;
+}
+
+// How much of the configuration (`size` bytes: the parameter sets of an avcC or hvcC, the OBUs of an av1C) goes before a sample
+// given to the decoder, one given again to a new device session too: all of it before the first, unless an AV1 sample brings its
+// own sequence header. The two may differ (ffmpeg with SVT-AV1 writes an av1C with fewer tools on), and the frame needs its own.
+inline uint32_t configurationBefore(bool sent, uint32_t codec, const uint8_t *sample, uint32_t bytes, uint32_t size) {
+    return sent || (codec == cc("av01") && av1HasSequenceHeader(sample, sample + bytes)) ? 0 : size;
 }
 
 // Apple kVTProfileLevel_* -> V4L2/HFI Gen2 profile & level enums (level == -1 means AutoLevel).
@@ -535,6 +587,7 @@ inline constexpr ProfileLevelSpec kH264ProfileLevels[] = {
 
 inline constexpr ProfileLevelSpec kHevcProfileLevels[] = {
     {"HEVC_Main_AutoLevel", 0, -1},
+    {"HEVC_Main10_AutoLevel", 2, -1},   // V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10, the firmware's number too
 };
 
 inline bool parseProfileLevel(const char *name, bool hevc, ProfileLevelSpec &out) {
@@ -549,6 +602,32 @@ inline bool parseProfileLevel(const char *name, bool hevc, ProfileLevelSpec &out
         }
     }
     return false;
+}
+
+// Whether an encoder's device session has to be started again for the depth of its stream. VideoToolbox starts the encoder while it
+// makes the session (VTCompressionSessionCreateWithOptions calls the encoder's StartSession: esta), so the app's ProfileLevel, an
+// eset, always comes after it; Main 10 takes other frames and other buffers. Nothing may have been given to encode yet.
+inline bool encoderDepthMoved(bool running, unsigned framesGiven, bool tenBit, bool wanted) {
+    return running && !framesGiven && tenBit != wanted;
+}
+
+// The depth wanted: ten bits for HEVC Main 10 (2), unless a start with them failed in this session (openAtDepth).
+inline bool encoderWantsTenBit(bool hevc, uint32_t profile, bool refused) { return hevc && profile == 2 && !refused; }
+
+// The profile the device is told: with eight bits after all, a Main 10 stream is a Main one.
+inline uint32_t encoderProfile(bool hevc, uint32_t profile, bool tenBit) { return hevc && profile == 2 && !tenBit ? 0 : profile; }
+
+// Starts the device session at the depth wanted; open(tenBit) answers 0 or an error. Where ten bits fail and eight work, the app gets
+// a Main stream, as it did before Main 10 was offered, and ten are not tried again (refused). Where both fail, depth was not the trouble.
+// An error here is the driver's own: no memory for the larger buffers, a format or a command not taken. The firmware answers a start
+// later; what it refuses then fails the session as any error of its does (encoderWorkerMain), and no second start is made.
+template <class Open> int openAtDepth(bool hevc, uint32_t profile, bool &refused, Open open) {
+    const bool ten = encoderWantsTenBit(hevc, profile, refused);
+    int error = open(ten);
+    if (!error || !ten) return error;
+    error = open(false);
+    refused = !error;
+    return error;
 }
 
 // Minimum H.264 V4L2 level (floor 5.0 = 14 to match IrisSession enc_caps default) for width x height @ fps.
@@ -571,6 +650,54 @@ inline uint32_t autoHevcLevel(uint32_t width, uint32_t height, uint32_t fps) {
     if (samples <= 35651584ull && sps <= 1069547520ull) return 10u;  // Level 6.0
     if (samples <= 35651584ull && sps <= 2139095040ull) return 11u;  // Level 6.1
     return 12u;                                                      // Level 6.2
+}
+
+// A CMTime of a 'para' (value, timescale, flags, epoch; big endian) in microseconds: false for one that is not a number.
+inline bool cmTimeUs(const uint8_t *big, int64_t &us) {
+    const int64_t value = int64_t(be64(big)), scale = int32_t(be32(big + 8));
+    const uint32_t flags = be32(big + 12);
+    if (!(flags & 1) || (flags & 0x1c) || scale <= 0) return false;   // kCMTimeFlags_Valid; the infinities and indefinite
+    const int64_t seconds = value / scale;
+    if (seconds > 4000000000000ll || seconds < -4000000000000ll) return false;
+    us = seconds * 1000000 + value % scale * 1000000 / scale;
+    return true;
+}
+
+// The rate of the pictures given to an encoder (16.16 a second), from their presentation times: the mean of the last steps, eight at
+// most. OPPO's driver measures it too (msm_vidc_set_auto_framerate). A step backwards or of more than a second is a break in the
+// stream, not its rate: the count starts anew there.
+class FrameRateMeter {
+public:
+    uint32_t q16 = 0;   // 0: not known yet
+    void add(int64_t us) {
+        const int64_t step = count ? us - times[(count - 1) % Kept] : 0;
+        if (count && (step <= 0 || step > 1000000)) count = 0;
+        times[count++ % Kept] = us;
+        const unsigned steps = count - 1 < Kept - 1 ? count - 1 : Kept - 1;
+        if (steps < 2) return;
+        const uint64_t span = uint64_t(us - times[(count - 1 - steps) % Kept]);
+        const uint64_t rate = ((uint64_t(steps) * 1000000 << 16) + span / 2) / span;
+        q16 = rate < Most ? uint32_t(rate) : Most;
+    }
+private:
+    static constexpr unsigned Kept = 9;
+    static constexpr uint32_t Most = 480u << 16;
+    int64_t times[Kept] = {};
+    unsigned count = 0;
+};
+
+// The rate the firmware's rate control is told (16.16): `expected` the app's ExpectedFrameRate, 0 without one, `measured` the
+// meter's. The measured one is the clip's own. A live encoder is never told less than the app expects (30 without a word): a screen
+// that stood still would leave one picture a second's bits, and the next ones as much, just when it moves again.
+inline uint32_t encoderFrameRate(uint32_t expected, uint32_t measured, bool realTime) {
+    const uint32_t start = expected ? expected : 30u << 16;
+    if (!measured) return start;
+    return realTime && measured < start ? start : measured;
+}
+// Whether `rate` is far enough (a 32nd) from the one told last to tell the firmware: times in milliseconds make a steady rate waver.
+inline bool frameRateMoved(uint32_t told, uint32_t rate) {
+    const uint32_t apart = told > rate ? told - rate : rate - told;
+    return !told || apart > told / 32;
 }
 
 __attribute__((noinline)) inline int buildProfileLevelArray(Plist &p, bool hevc) {
@@ -943,7 +1070,178 @@ __attribute__((noinline)) inline int buildEncoderSupportedProperties(Plist &p, b
     add("PixelAspectRatio", rwOnly);
     add("DPBRequirements", rwOnly);
     if (!hevc) add("H264EntropyMode", rwEnum);
+    else { add("MasteringDisplayColorVolume", rwOnly); add("ContentLightLevelInfo", rwOnly); }
     return p.dict(names, values, n);
+}
+
+// Reads the bits of an H.264 NAL unit without its emulation prevention bytes (00 00 03; H.264 7.3.1, 7.2).
+class NalBits {
+public:
+    NalBits(const uint8_t *bytes, uint32_t count) : p(bytes), n(count) {}
+    uint32_t bit() {
+        if (!left) {
+            if (at < n && zeros >= 2 && p[at] == 3) { ++at; zeros = 0; }
+            if (at >= n) { good = false; return 0; }
+            byte = p[at++];
+            zeros = byte ? 0 : zeros + 1;
+            left = 8;
+        }
+        return byte >> --left & 1u;
+    }
+    uint32_t bits(unsigned count) { uint32_t v = 0; while (count--) v = v << 1 | bit(); return v; }
+    uint32_t ue() {   // Exp-Golomb, 9.1
+        unsigned zeroBits = 0;
+        while (good && !bit()) if (++zeroBits > 31) good = false;
+        return good ? (1u << zeroBits) - 1 + bits(zeroBits) : 0;
+    }
+    bool ok() const { return good; }
+private:
+    const uint8_t *p;
+    uint32_t n, at = 0;
+    unsigned left = 0, zeros = 0;
+    uint8_t byte = 0;
+    bool good = true;
+};
+
+// Whether an H.264 sequence parameter set (the NAL unit, its header byte included) says that every picture is a whole frame
+// (frame_mbs_only_flag, 7.3.2.1.1): false for one that allows fields or MBAFF, `known` false for one that cannot be read.
+inline bool avcFrameMbsOnly(const uint8_t *sps, uint32_t size, bool &known) {
+    known = false;
+    if (size < 5 || (sps[0] & 0x1f) != 7) return false;
+    const uint8_t profile = sps[1];
+    NalBits b(sps + 4, size - 4);
+    b.ue();   // seq_parameter_set_id
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 ||
+        profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 || profile == 135) {
+        const uint32_t chroma = b.ue();
+        if (chroma == 3) b.bit();   // separate_colour_plane_flag
+        b.ue(); b.ue(); b.bit();    // bit depths, qpprime_y_zero_transform_bypass_flag
+        if (b.bit())                // seq_scaling_matrix_present_flag
+            for (unsigned i = 0; i < (chroma != 3 ? 8u : 12u) && b.ok(); ++i) {
+                if (!b.bit()) continue;
+                int32_t last = 8, next = 8;
+                for (unsigned j = 0; j < (i < 6 ? 16u : 64u) && b.ok(); ++j) {
+                    if (next) {
+                        const uint32_t k = b.ue();   // delta_scale, se(v)
+                        next = int32_t((uint32_t(last) + ((k & 1) ? k / 2 + 1 : 0u - k / 2)) & 0xff);
+                    }
+                    if (next) last = next;
+                }
+            }
+    }
+    b.ue();   // log2_max_frame_num_minus4
+    const uint32_t order = b.ue();
+    if (order == 0) b.ue();
+    else if (order == 1) {
+        b.bit(); b.ue(); b.ue();   // delta_pic_order_always_zero_flag, offsets (their signs do not matter here)
+        const uint32_t cycle = b.ue();
+        if (cycle > 255) return false;
+        for (uint32_t i = 0; i < cycle; ++i) b.ue();
+    }
+    b.ue(); b.bit(); b.ue(); b.ue();   // max_num_ref_frames, gaps, width and height in macroblocks
+    const bool only = b.bit();
+    known = b.ok();
+    return only;
+}
+
+// Whether an avcC's parameter sets allow interlaced pictures. No for a record that cannot be read: it is treated as before.
+inline bool avcInterlaced(const uint8_t *record, uint32_t size) {
+    if (size < 7) return false;
+    const uint8_t *p = record + 6, *end = record + size;
+    for (unsigned i = 0, count = record[5] & 0x1f; i < count && end - p >= 2; ++i) {
+        const uint32_t n = be16(p);
+        if (uint32_t(end - p) - 2 < n) break;
+        bool known = false;
+        if (!avcFrameMbsOnly(p + 2, n, known) && known) return true;
+        p += 2 + n;
+    }
+    return false;
+}
+
+// What an hvcC says of an HEVC sequence parameter set (the NAL unit, its two header bytes included): 7.3.2.2.1 up to the bit depths.
+struct HevcFormat {
+    uint8_t general[12] = {};   // profile space, tier and profile; compatibility flags; constraint flags; level
+    uint8_t layers = 1, nested = 0, chroma = 1, lumaDepth = 8, chromaDepth = 8;
+};
+inline bool hevcFormat(const uint8_t *sps, uint32_t size, HevcFormat &f) {
+    if (size < 15 || (sps[0] >> 1 & 0x3f) != 33) return false;
+    NalBits b(sps + 2, size - 2);
+    b.bits(4);   // sps_video_parameter_set_id
+    const uint32_t below = b.bits(3);   // sps_max_sub_layers_minus1
+    f.layers = uint8_t(below + 1);
+    f.nested = uint8_t(b.bit());
+    for (uint8_t &v : f.general) v = uint8_t(b.bits(8));
+    uint32_t present = 0;   // profile_tier_level's sub_layer_profile_present_flag and _level_present_flag, two bits a layer
+    if (below) present = b.bits(16);
+    for (uint32_t i = 0; i < below; ++i) {
+        if (present >> (15 - 2 * i) & 1) { b.bits(32); b.bits(32); b.bits(24); }
+        if (present >> (14 - 2 * i) & 1) b.bits(8);
+    }
+    b.ue();   // sps_seq_parameter_set_id
+    f.chroma = uint8_t(b.ue());
+    if (f.chroma == 3) b.bit();   // separate_colour_plane_flag
+    b.ue(); b.ue();   // the size
+    if (b.bit()) { b.ue(); b.ue(); b.ue(); b.ue(); }   // conformance_window_flag
+    const uint32_t luma = b.ue(), chroma = b.ue();
+    if (!b.ok() || f.chroma > 3 || luma > 8 || chroma > 8) return false;
+    f.lumaDepth = uint8_t(8 + luma);
+    f.chromaDepth = uint8_t(8 + chroma);
+    return true;
+}
+
+// The hvcC (ISO/IEC 14496-15, 8.3.3.1) of one VPS, SPS and PPS (NAL units without start codes), 4-byte NAL lengths; 0 when it does not
+// fit or the SPS cannot be read. The general fields are the SPS's without its emulation prevention bytes: copied with them,
+// every byte after the first two zeros was shifted and the level read 0.
+inline uint32_t hevcConfigurationRecord(const uint8_t *vps, uint32_t vpsSize, const uint8_t *sps, uint32_t spsSize, const uint8_t *pps, uint32_t ppsSize,
+                                        uint8_t *out, uint32_t capacity) {
+    HevcFormat f;
+    if (!vpsSize || !ppsSize || uint64_t(23) + 15 + vpsSize + spsSize + ppsSize > capacity || !hevcFormat(sps, spsSize, f)) return 0;
+    uint32_t at = 0;
+    out[at++] = 1;
+    memcpy(out + at, f.general, 12); at += 12;
+    out[at++] = 0xf0; out[at++] = 0x00;   // min_spatial_segmentation_idc 0
+    out[at++] = 0xfc;                     // parallelismType 0
+    out[at++] = uint8_t(0xfc | f.chroma);
+    out[at++] = uint8_t(0xf8 | (f.lumaDepth - 8));
+    out[at++] = uint8_t(0xf8 | (f.chromaDepth - 8));
+    out[at++] = 0; out[at++] = 0;         // avgFrameRate 0
+    out[at++] = uint8_t(f.layers << 3 | f.nested << 2 | 3);   // constantFrameRate 0
+    out[at++] = 3;
+    const struct { uint8_t type; const uint8_t *nal; uint32_t size; } arrays[3] = {{32, vps, vpsSize}, {33, sps, spsSize}, {34, pps, ppsSize}};
+    for (const auto &a : arrays) {
+        out[at++] = uint8_t(0x80 | a.type);
+        out[at++] = 0; out[at++] = 1;
+        out[at++] = uint8_t(a.size >> 8); out[at++] = uint8_t(a.size);
+        memcpy(out + at, a.nal, a.size); at += a.size;
+    }
+    return at;
+}
+
+// A prefix SEI NAL unit of one message (H.265 7.3.5, types and sizes below 255), without a start code; 0 when it does not fit.
+constexpr uint32_t SeiMasteringDisplay = 137, SeiContentLight = 144;   // mastering_display_colour_volume, content_light_level_info
+constexpr uint32_t MasteringDisplayBytes = 24, ContentLightBytes = 4;  // their payloads, and VideoToolbox's properties as they are
+inline uint32_t hevcSei(uint32_t type, const uint8_t *payload, uint32_t size, uint8_t *out, uint32_t capacity) {
+    if (type >= 255 || size >= 255) return 0;
+    uint32_t at = 0;
+    unsigned zeros = 0;
+    auto put = [&](uint8_t v) {
+        if (zeros >= 2 && v <= 3) { if (at < capacity) out[at] = 3; ++at; zeros = 0; }   // emulation_prevention_three_byte
+        if (at < capacity) out[at] = v;
+        ++at;
+        zeros = v ? 0 : zeros + 1;
+    };
+    put(39 << 1); put(1);   // PREFIX_SEI_NUT, layer 0, temporal ID 0
+    put(uint8_t(type)); put(uint8_t(size));
+    for (uint32_t i = 0; i < size; ++i) put(payload[i]);
+    put(0x80);   // rbsp_trailing_bits
+    return at <= capacity ? at : 0;
+}
+
+// The two properties read back as the app gave them (null: not set); -1 without a value, and for any other name.
+inline int hdrProperty(Plist &p, const char *name, const uint8_t *display, const uint8_t *light) {
+    if (!strcmp(name, "MasteringDisplayColorVolume")) return display ? p.data(display, MasteringDisplayBytes) : -1;
+    if (!strcmp(name, "ContentLightLevelInfo")) return light ? p.data(light, ContentLightBytes) : -1;
+    return -1;
 }
 
 }  // namespace vtwire

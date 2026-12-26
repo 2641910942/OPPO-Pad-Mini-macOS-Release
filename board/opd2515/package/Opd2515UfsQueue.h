@@ -79,6 +79,26 @@ static inline uint32_t opd_ufs_utrd_dw7(uint32_t prdt_entries) {
     return ((OPD_UFS_UCD_PRDT_OFF / 4u) << 16) | (prdt_entries & 0xffffu);
 }
 
+/*
+ * The scatter list for memory given as one physical address per 4 KB block. Neighbours become one entry, at most 256 KB each (the count field
+ * has 18 bits). Four words an entry: address low, address high, 0, bytes - 1. Returns the entries, 0 when they do not fit or a page is not aligned.
+ */
+static inline uint32_t opd_ufs_prdt_from_pages(const uint64_t *pages, uint32_t blocks, uint32_t *words, uint32_t max_entries) {
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < blocks;) {
+        uint32_t run = 1u;
+        while (i + run < blocks && run < 64u && pages[i + run] == pages[i] + (uint64_t)run * OPD_UFS_BLOCK_SIZE) ++run;
+        if (n == max_entries || pages[i] == 0u || (pages[i] & (OPD_UFS_BLOCK_SIZE - 1u)) != 0u) return 0u;
+        words[4u * n + 0u] = (uint32_t)pages[i];
+        words[4u * n + 1u] = (uint32_t)(pages[i] >> 32);
+        words[4u * n + 2u] = 0u;
+        words[4u * n + 3u] = run * OPD_UFS_BLOCK_SIZE - 1u;
+        ++n;
+        i += run;
+    }
+    return n;
+}
+
 static inline uint16_t opd_ufs_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -236,9 +256,15 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
         return true;
     }
 
-    if (u[0] == 0x16u) { /* QUERY READ ATTRIBUTE bCurrentPowerMode (0x02) only */
-        return dir == 0u && u[1] == 0u && u[2] == 0u && u[3] == (uint8_t)slot &&
-               u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u;
+    if (u[0] == 0x16u) { /* QUERY: read bCurrentPowerMode (0x02) and the write booster's state; its three flags may be set and cleared */
+        const bool wbFlag = u[13] >= 0x0eu && u[13] <= 0x10u;
+        const bool wbAttr = u[13] >= 0x1cu && u[13] <= 0x1fu;
+        if (dir != 0u || u[1] != 0u || u[2] != 0u || u[3] != (uint8_t)slot || u[14] != 0u || u[15] != 0u) {
+            return false;
+        }
+        return (u[5] == 0x01u && u[12] == 0x03u && (u[13] == 0x02u || wbAttr)) ||
+               (u[5] == 0x01u && u[12] == 0x05u && wbFlag) ||
+               (u[5] == 0x81u && (u[12] == 0x06u || u[12] == 0x07u) && wbFlag);
     }
 
     if (u[0] != 0x01u || u[3] != (uint8_t)slot) {
@@ -389,6 +415,13 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
     st->in_flight_mask &= ~bit;
     st->done_mask &= ~bit;
     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
+}
+
+/* Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. answered: the controller came back
+   with a result, or was reset; otherwise nobody knows what became of it. SYNCHRONIZE CACHE changes nothing when it is done twice. */
+static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bool answered, uint32_t turn) {
+    if (!read && !write && scsi_op != 0x35u) return false;
+    return answered || (read && turn == 0u);
 }
 
 #ifdef __cplusplus

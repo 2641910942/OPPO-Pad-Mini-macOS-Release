@@ -94,6 +94,7 @@ struct DpState {
     volatile uint32_t s2Active;
     volatile uint32_t dpuStreamOn;
     volatile uint32_t audioActive;
+    uint32_t          rests;        // how often opd2515_dp_rest() ended everything (under lock)
     uint32_t          prevAudioCfg;
     uint32_t          prevAudioSdp;
     uint32_t          prevAudioSdp2;
@@ -420,10 +421,12 @@ bool dpEdidRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
 bool dpEdidDelayMs(void *ctx, uint32_t ms) {
     // s1RunProbeLocked() runs with gDp.lock held; release it during retry backoff so
     // altmode/HPD/status work is not blocked, then reacquire and verify HPD is still high.
+    const uint32_t rests = gDp.rests;
     IOLockUnlock(gDp.lock);
     IOSleep(ms);
     IOLockLock(gDp.lock);
-    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
+    // A system sleep may have ended everything meanwhile, before the display loses its power.
+    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) && gDp.rests == rests;
     if (!hpdOk) {
         DpEdidReadCtx *c = static_cast<DpEdidReadCtx *>(ctx);
         if (c) c->hpdAborts++;
@@ -1411,7 +1414,9 @@ void reconcileLocked(const char *why) {
 
     // Step 1: Ensure S1 (AUX + DPCD + EDID)
     if (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u || !gDp.edid.valid) {
+        const uint32_t rests = gDp.rests;
         if (!s1RunProbeLocked(rev, combo, why)) return;
+        if (gDp.rests != rests) return;   // it let go of the lock meanwhile, and a system sleep ended everything; "screen on" is queued
     }
     if (mode == 1) {
         stopDpuAndWaitLocked("mode=1");
@@ -1691,6 +1696,30 @@ extern "C" void opd2515_dp_set_screen_off(int off) {
                gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) {
         queueDpCmd(kDpCmdReconcile);
     }
+}
+
+// Nothing of it uses the display's clocks any more. Without a lock: also asked by the last core before a sleep.
+extern "C" bool opd2515_dp_is_idle(void) {
+    if (!gDp.inited) return true;
+    return __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) == 0u && !gDp.linkClkOn && !gDp.pixelClkOn;
+}
+
+// Before the display loses its power: with the screen off the stream is gone or on its way, but the side channel (AUX) of a connected screen
+// stays up. It is ended here as if the screen had been unplugged; "screen on" finds it again. Returns whether everything rests.
+extern "C" bool opd2515_dp_rest(void) {
+    if (!gDp.inited || !gDp.lock) return true;
+    IOLockLock(gDp.lock);   // always: the worker may be in the middle of finding a screen, before anything counts as active
+    if (!opd2515_dp_is_idle() && __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u) {
+        stopDpuAndWaitLocked("sleep");
+        s2TeardownLocked("sleep");
+        s1TeardownLocked("sleep");
+        setStage("sleep");
+        gDp.rests++;
+    }
+    const bool idle = opd2515_dp_is_idle();
+    IOLockUnlock(gDp.lock);
+    return idle;
 }
 
 extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {

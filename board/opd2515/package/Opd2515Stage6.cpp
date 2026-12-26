@@ -2175,6 +2175,7 @@ struct MicCapState {
     uint32_t lastWcdDev = 1u;
 };
 MicCapState gMicCap;
+volatile bool gMicRests = false;   // stopped by a system sleep, not by `s6 mic stop`
 
 void micCapReadDoneCb(uint64_t addr, uint32_t bytes, uint32_t status) {
     if (!__atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE)) return;
@@ -2666,6 +2667,7 @@ void runMicCapture(bool liveContinuous) {
                          (unsigned long long)gMicCap.sampleCount, gMicCap.peak,
                          gMicCap.peakCh0, gMicCap.peakCh1,
                          (unsigned long long)mean, (unsigned long long)gMicCap.nonZero);
+    if (gMicRests) mmioWr32(rstW.va, 0x04u, 0u);   // the codec waits in reset; every start pulses it anyway
     rstW.close(); va.close(); txm.close(); swr.close(); lpi.close();
 }
 
@@ -3000,9 +3002,11 @@ char gWifiDpArg[160] = {};
 volatile uint32_t gS6Cmd = kS6None;
 volatile uint32_t gS6Busy = 0;
 volatile uint32_t gMicLiveBusy = 0;
+volatile uint32_t gMicByHand = 0;   // recordings from the console (s6 mic)
 
 void micLiveWorker(void *, wait_result_t) {
     runMicCapture(true);
+    if (gMicRests && gMicPrmVoted) (void)micPrmVoteAll(false);   // the LPASS macro and codec clocks too, or the DSP cannot sleep
     __atomic_store_n(&gMicLiveBusy, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -3037,8 +3041,12 @@ void s6Worker(void *, wait_result_t) {
     case kS6BtProbe:     runBtStageAProbe(); break;
     case kS6MicSurvey:   runMicSurveyReadOnly(); break;
     case kS6MicSwr:      runMicSwrEnumProbe(); break;
-    case kS6MicCapture:  runMicCapture(false); break;
-    case kS6MicLive:     runMicCapture(true); break;
+    case kS6MicCapture:
+    case kS6MicLive:
+        __atomic_fetch_add(&gMicByHand, 1u, __ATOMIC_ACQ_REL);   // a system sleep waits for this one too
+        runMicCapture(c == kS6MicLive);
+        __atomic_fetch_sub(&gMicByHand, 1u, __ATOMIC_ACQ_REL);
+        break;
     case kS6WifiM3:      runWifiM3Only(); break;
     case kS6WifiMode:    runWifiModeOnly(); break;
     case kS6WifiStep:    runWifiStepCmd(); break;
@@ -3174,6 +3182,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi wmi") == 0 || strncmp(arg, "wifi wmi ", 9) == 0 ||
                strcmp(arg, "wifi dp") == 0 || strncmp(arg, "wifi dp ", 8) == 0 ||
                strcmp(arg, "wifi trace") == 0 || strncmp(arg, "wifi trace ", 11) == 0 ||
+               strcmp(arg, "wifi sleep") == 0 || strcmp(arg, "wifi wake") == 0 ||
                strcmp(arg, "wifi diag") == 0 || strncmp(arg, "wifi diag ", 10) == 0 ||
                strcmp(arg, "wifi ps") == 0 || strncmp(arg, "wifi ps ", 8) == 0 ||
                strncmp(arg, "wifi keepalive ", 15) == 0 ||
@@ -3345,6 +3354,23 @@ extern "C" void opd2515_wifi_dump_smmu_status(const char *tag) {
     uint32_t gfsyn = mmioRd32(gWifiSmmu.smmu.va, 0x50u);
     sm8845_usbcon_printf("[s6] wifi smmu [%s]: CB%u FSR=0x%x FAR=0x%llx GFSR=0x%x GFSYNR0=0x%x\r\n",
                          tag ? tag : "-", gWifiSmmu.bank, fsr, (unsigned long long)far, gfsr, gfsyn);
+}
+
+// 0 off, 1 starting or stopping, 2 records.
+extern "C" int opd2515_mic_state(void) {
+    if (__atomic_load_n(&gMicLiveBusy, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gMicByHand, __ATOMIC_ACQUIRE) == 0u) return 0;
+    return __atomic_load_n(&gMicCap.active, __ATOMIC_ACQUIRE) ? 2 : 1;
+}
+
+// Before a system sleep: a recording that was stopped by hand leaves the LPASS macro and codec clocks on, and with them the DSP awake.
+extern "C" void opd2515_mic_clocks_off(void) {
+    if (gMicPrmVoted && opd2515_mic_state() == 0) (void)micPrmVoteAll(false);
+}
+
+extern "C" void opd2515_mic_want(int on) {
+    gMicRests = on == 0;
+    if (on) (void)launchMicLive();
+    else __atomic_store_n(&gMicCap.stopReq, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_stage6_autostart_mic(void) {

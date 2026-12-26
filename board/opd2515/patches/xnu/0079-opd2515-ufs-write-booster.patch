@@ -1,0 +1,168 @@
+# The flash's fast write buffer (WriteBooster, UFS 3.1) is switched on, as Android does at every start.
+#
+# Three flags of the device: enable, empty the buffer, empty it while the link rests. The whitelist of requests lets exactly these
+# three be set and cleared, and the four attributes that describe the buffer be read. The buffer is flash, so what a write or
+# SYNCHRONIZE CACHE promises does not change. A reset of the controller clears the flags; the next write sets them again.
+# opd-ufs-wb=0 leaves them alone; kern.opd_ufs_wb=0 clears them.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+index cdb23b6..2a67aa0 100644
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -236,9 +236,15 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
+         return true;
+     }
+ 
+-    if (u[0] == 0x16u) { /* QUERY READ ATTRIBUTE bCurrentPowerMode (0x02) only */
+-        return dir == 0u && u[1] == 0u && u[2] == 0u && u[3] == (uint8_t)slot &&
+-               u[5] == 0x01u && u[12] == 0x03u && u[13] == 0x02u;
++    if (u[0] == 0x16u) { /* QUERY: read bCurrentPowerMode (0x02) and the write booster's state; its three flags may be set and cleared */
++        const bool wbFlag = u[13] >= 0x0eu && u[13] <= 0x10u;
++        const bool wbAttr = u[13] >= 0x1cu && u[13] <= 0x1fu;
++        if (dir != 0u || u[1] != 0u || u[2] != 0u || u[3] != (uint8_t)slot || u[14] != 0u || u[15] != 0u) {
++            return false;
++        }
++        return (u[5] == 0x01u && u[12] == 0x03u && (u[13] == 0x02u || wbAttr)) ||
++               (u[5] == 0x01u && u[12] == 0x05u && wbFlag) ||
++               (u[5] == 0x81u && (u[12] == 0x06u || u[12] == 0x07u) && wbFlag);
+     }
+ 
+     if (u[0] != 0x01u || u[3] != (uint8_t)slot) {
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 7bceafd..32177b9 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -13,7 +13,8 @@
+  *   - UTRD table (4 KiB) is mapped uncached (VM_WIMG_IO) after initial clean-once
+  *     to guarantee zero 64-byte cache-line false sharing across adjacent 32B UTRDs.
+  *   - Each slot (0..g_qd-1) owns a dedicated 4 KiB UCD page and 256 KiB data buffer.
+- *   - Boot-arg guardrails: ufs-qd=1..32 (default 16), ufs-irq=0|1 (default 1), opd-ufs-coh=0|1 (default 1).
++ *   - Boot-arg guardrails: ufs-qd=1..32 (default 16), ufs-irq=0|1 (default 1), opd-ufs-coh=0|1 (default 1),
++ *     opd-ufs-wb=0|1 (default 1).
+  */
+ #include <kern/clock.h>
+ #include <kern/locks.h>
+@@ -179,6 +180,7 @@ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++int opd_ufs_wb;                     /* kern.opd_ufs_wb: 1 on, 0 off, < 0 refused; 2: lost in a reset, the next write sets it again */
+ int opd_ufs_coherent;               /* kern.opd_ufs_coherent: 1 = through the processors' caches, < 0 = where switching it on failed */
+ static int opd_ufs_coherent_writes; /* kern.opd_ufs_coherent_writes: 1 = the data of writes too, 0 = not seen yet, -1 = no */
+ static uint32_t g_coh_writes_seen;  /* how many writes have shown it */
+@@ -353,6 +355,25 @@ make_query_read_attr(struct ufs_cmd *c, uint8_t idn)
+ 	c->query = true;
+ }
+ 
++static const char *run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us);
++
++/* op: 3 read attribute, 5 read flag, 6 set flag, 7 clear flag; *value gets the answer */
++static const char *
++ufs_query(uint8_t op, uint8_t idn, uint32_t *value)
++{
++	struct ufs_cmd c;
++	uint8_t resp[64];
++	bzero(resp, sizeof(resp));
++	make_query_read_attr(&c, idn);
++	c.upiu[5] = op >= 6u ? 0x81 : 0x01;
++	c.upiu[12] = op;
++	const char *err = run_cmd_slot(&c, NULL, NULL, resp, 1000000ULL);
++	if (value != NULL) {
++		*value = err == NULL ? be32(resp + 20) : 0xffffffffu;
++	}
++	return err;
++}
++
+ static void
+ make_cmd(struct ufs_cmd *c, uint8_t lun, const uint8_t *cdb, unsigned cdb_len, uint32_t length)
+ {
+@@ -1313,6 +1334,9 @@ ufs_recover(uint32_t gen, const char *reason)
+ 	sm8845_usbcon_printf("[ufs] controller reset (%s): %s, %u turn(s), %llu ms, requests lost %#x\r\n", reason, err == NULL ? "ok" : err, turn,
+ 	    (now_us() - t0) / 1000ULL, lost);
+ 	lck_mtx_unlock(&g_reset_mtx);
++	if (err == NULL && opd_ufs_wb == 1) {
++		opd_ufs_wb = 2;         /* the device forgot its write buffer setting; asked for again once, by the next writer */
++	}
+ 	return err == NULL ? 1 : 0;
+ }
+ 
+@@ -1549,6 +1573,53 @@ read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
+ 	return rc;
+ }
+ 
++/*
++ * WriteBooster (UFS 3.1 and later): writes land in a buffer of single-level cells and move on while the link rests. The flags hold until the
++ * chip loses power; Android sets the same three at every start.
++ */
++static int
++ufs_write_booster(int on)
++{
++	static const uint8_t flags[3] = {0x0e, 0x0f, 0x10};     /* enable, flush the buffer, flush while hibernating */
++	uint32_t v[3] = {0u, 0u, 0u}, avail = 0u, size = 0u, worn = 0u;
++	if (g_dead) {
++		return -1;
++	}
++	int rc = 0;
++	for (uint32_t i = 0u; i < 3u; ++i) {
++		const char *err = ufs_query(on ? 6u : 7u, flags[i], NULL);
++		if (err != NULL) {
++			ufs_log("write booster: flag %#x: %s\n", flags[i], err);
++			rc = i == 0u ? -1 : rc;
++		}
++	}
++	for (uint32_t i = 0u; i < 3u; ++i) {
++		(void)ufs_query(5u, flags[i], &v[i]);
++	}
++	(void)ufs_query(3u, 0x1d, &avail);
++	(void)ufs_query(3u, 0x1f, &size);
++	(void)ufs_query(3u, 0x1e, &worn);
++	opd_ufs_wb = rc != 0 ? rc : (int)(v[0] & 1u);
++	ufs_log("write booster: on=%u flush=%u flush asleep=%u free=%u0%% size=%u units worn=%u\n", v[0], v[1], v[2], avail, size, worn);
++	return rc;
++}
++
++static int
++sysctl_opd_ufs_wb SYSCTL_HANDLER_ARGS
++{
++	int value = opd_ufs_wb, changed = 0;
++	int err = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++	if (err != 0 || !changed) {
++		return err;
++	}
++	if (value != 0 && value != 1) {
++		return EINVAL;
++	}
++	return __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) != 0u && ufs_write_booster(value) == 0 ? 0 : EIO;
++}
++SYSCTL_PROC(_kern, OID_AUTO, opd_ufs_wb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, 0, 0, sysctl_opd_ufs_wb, "I",
++    "the flash's fast write buffer: 1 on, 0 off");
++
+ /*
+  * The controller in the coherence domain ("dma-coherent" in the device tree). The boot firmware leaves its stream on a context bank with the
+  * translation off but with the attributes write back, inner shareable, so that the interconnect looks into the caches and the maintenance
+@@ -2061,11 +2132,15 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		    ms, g_qd, (lun0_blocks * BLOCK_SIZE) >> 20);
+ 	}
+ 	lck_mtx_unlock(&ufs_mtx);
+-	uint32_t coherent = 1u;
++	uint32_t coherent = 1u, booster = 1u;
+ 	(void)PE_parse_boot_argn("opd-ufs-coh", &coherent, sizeof(coherent));
++	(void)PE_parse_boot_argn("opd-ufs-wb", &booster, sizeof(booster));
+ 	if (coherent != 0u) {
+ 		(void)ufs_set_coherent(1);
+ 	}
++	if (booster != 0u) {
++		(void)ufs_write_booster(1);
++	}
+ 	thread_terminate(current_thread());
+ }
+ 
+@@ -2192,6 +2267,9 @@ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
+ {
+ 	const uint8_t *in = (const uint8_t *)src;
+ 	uint32_t done = 0u;
++	if (__atomic_load_n(&opd_ufs_wb, __ATOMIC_RELAXED) == 2 && __atomic_exchange_n(&opd_ufs_wb, 1, __ATOMIC_ACQ_REL) == 2) {
++		(void)ufs_write_booster(1);
++	}
+ 	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_data_win_set || !g_data_win_rw ||
+ 	    !src || count == 0u) {
+ 		return -1;

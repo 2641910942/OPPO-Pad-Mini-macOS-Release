@@ -53,6 +53,7 @@ extern "C" {
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
 #include "Opd2515Lpm.h"
+#include "Opd2515Sleep.h"
 #include "Opd2515WifiDiagProto.h"
 
 int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
@@ -75,6 +76,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 }
 
 #include "Opd2515RprocProto.h"
+#include "Opd2515SleepVotes.h"
 
 static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
 
@@ -359,6 +361,7 @@ int      gWpssSocWakeEntry      = -1;
 int      gWpssEpPsEntry         = -1;
 uint16_t gWpssSocWakeSeq        = 0u;
 uint16_t gWpssEpPsSeq           = 0u;
+uint16_t gWpssWlanSeq           = 0u;
 uint32_t gWpssInWlanLast        = 0u;
 uint32_t gWpssInSocWakeLast     = 0u;
 volatile uint32_t gWpssSocWakeAckSeq = 0u;
@@ -446,6 +449,22 @@ void rscIrqHandler(void *) {
     wakeWorker(kEvRsc);
 }
 
+// ---- What this processor asked the power controller for last (Opd2515SleepVotes.h) ----
+// A finished request leaves its address and value in the command registers, so the votes of the boot firmware that are still in force can be
+// read once, before the first request of ours. The wake set of a sleep puts back exactly these values (idea:
+// yzddmr6/onepluspad-2pro-macos, "withdraw boot-chain and unused HLOS BCMs in the sleep set"). Written under gRpmhLock.
+opd2515_votes::Memory gVotes;
+void noteBootVotes() {
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t t = 0u; t < opd2515_votes::kActiveSets; ++t) {
+        for (uint32_t c = 0u; c < opd2515_votes::kPerSet; ++c) {
+            const uint32_t at = kRscTcsOff + l.tcs_stride * t + l.cmd_stride * c;
+            gVotes.note(mmioRd32(gRscW.va, at + l.cmd_addr), mmioRd32(gRscW.va, at + l.cmd_data));
+        }
+    }
+    gVotes.boot = gVotes.count;
+}
+
 bool ensureMapped() {
     if (gMapped) return true;
     if (!gSmemW.open(kSmemPhys, kSmemSize) ||
@@ -458,6 +477,7 @@ bool ensureMapped() {
     }
     gSmem = { gSmemW.va, static_cast<uint32_t>(kSmemSize) };
     gRscLayout = qcom_rsc_layout(mmioRd32(gRscW.va, 0));
+    noteBootVotes();
     gMapped = true;
     return true;
 }
@@ -745,10 +765,10 @@ int voteWpssRails(uint32_t cxIdx, uint32_t mxIdx) {
 
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
-ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
     ScmResult res = { -1, 0 };
     for (unsigned busy = 0; busy < 20; ++busy) {
-        uint64_t fn = qcom_scm_fn(QCOM_SCM_SVC_PIL, command);
+        uint64_t fn = qcom_scm_fn(service, command);
         uint64_t session = 0;
         unsigned resumes = 0;
         for (;;) {
@@ -773,6 +793,9 @@ ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, ui
         IOSleep(30);
     }
     return res;
+}
+ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
+    return callScmSvc(QCOM_SCM_SVC_PIL, command, arginfo, a, b, c);
 }
 
 ScmResult callScmExt(uint32_t svc, uint32_t command, uint32_t arginfo,
@@ -2515,8 +2538,8 @@ void audioPumpTick() {
     pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
 }
 
-void runAudioStop() {
-    sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
+// keepBuffer: only the graphs and the bit clock go. The microphone and DisplayPort graphs use the same DMA buffer.
+void audioGraphsDown(bool keepBuffer) {
     __atomic_store_n(&gAud.running, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gAud.beepFramesLeft, 0u, __ATOMIC_RELEASE);
     opd2515_audio_set_sink(nullptr);
@@ -2555,7 +2578,7 @@ void runAudioStop() {
             (void)sendArSync(pkt, n, "GRAPH_CLOSE(spk)");
             gAud.spkOpen = false;
         }
-        if (gAud.mapHandle) {
+        if (gAud.mapHandle && !keepBuffer) {
             uint32_t n = ar_unmap(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
             (void)sendArSync(pkt, n, "MEM_UNMAP");
             gAud.mapHandle = 0;
@@ -2567,10 +2590,15 @@ void runAudioStop() {
         }
     }
     audioPinsSet(false);
-    audioSmmuDown();
+    if (!keepBuffer) audioSmmuDown();
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.inFlight = 0;
     gAud.smartPaActive = false;
+}
+
+void runAudioStop() {
+    sm8845_usbcon_printf("\r\n[rproc] === AudioReach MI2S1 Playback Stop ===\r\n");
+    audioGraphsDown(false);
     sm8845_usbcon_printf("[rproc] AudioReach playback STOPPED (sent=%llu done=%llu errs=%llu)\r\n",
                          (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
                          (unsigned long long)gAud.writeErrs);
@@ -2606,8 +2634,8 @@ bool runAudioStart() {
     if (!sendArSync(pkt, n, "PRM_CLK_SEC_MI2S_IBIT(1.536MHz)")) goto fail;
     gAud.prmClkOn = true;
 
-    // 2. Map 64 KiB DMA buffer at DSP IOVA (0x1_20000000)
-    {
+    // 2. Map 64 KiB DMA buffer at DSP IOVA (0x1_20000000); still there after a rest
+    if (!gAud.mapHandle) {
         ArAnswer mapAns = {};
         n = ar_map(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
         if (!sendArSync(pkt, n, "MEM_MAP(64KiB@0x1_20000000)", &mapAns) || !mapAns.handle) goto fail;
@@ -3165,6 +3193,7 @@ void runWpssStop() {
     gWpssEpPsEntry = -1;
     gWpssSocWakeSeq = 0u;
     gWpssEpPsSeq = 0u;
+    gWpssWlanSeq = 0u;
     gWpssInWlanLast = 0u;
     gWpssInSocWakeLast = 0u;
     bzero(&e.glink, sizeof(e.glink));
@@ -3238,7 +3267,14 @@ void runWpssSocWakeCmd() {
     int32_t rc = -19;
     EdgeState &e = gEdges[OPD_EDGE_WPSS];
     const uint32_t wake = __atomic_load_n(&gWpssSocWakeArg, __ATOMIC_ACQUIRE);
-    if (e.p2p.out && gWpssSocWakeEntry >= 0) {
+    if (wake >= 2u) {   // icnss_pm_suspend / icnss_exit_power_save: the 'wlan' entry, 1 = power save enter, 2 = exit; nothing is acknowledged
+        if (e.p2p.out && gWpssWlanEntry >= 0) {
+            const uint32_t word = (static_cast<uint32_t>(gWpssWlanSeq++) << 16) | (wake == 2u ? 1u : 2u);
+            if (qcom_smp2p_update(&e.p2p, gWpssWlanEntry, 0xffffffffu, word)) kickEdgeSmp2p(e);
+            sm8845_usbcon_printf("[rproc] WPSS SMP2P 'wlan' -> 0x%08x (POWER_SAVE_%s)\r\n", word, wake == 2u ? "ENTER" : "EXIT");
+            rc = 0;
+        }
+    } else if (e.p2p.out && gWpssSocWakeEntry >= 0) {
         // Exact stock icnss2.ko icnss_send_smp2p (0x5d84..0x5e40):
         //   val = 4 (SOC WAKE REQUEST), val = 5 (SOC WAKE RELEASE)
         //   word = ((seq++) << 16) | val, mask = 0xffffffff, wait up to 500ms for inbound 'wlan_soc_wake' change!
@@ -3662,7 +3698,10 @@ void runTfaSingleOp(bool isWrite) {
     bus.end();
 }
 
+bool gAmpsFromCnt = false;   // the amplifiers hold the closed loop's registers (another format): runTfaInit() before the open loop
+
 void runTfaInit() {
+    gAmpsFromCnt = false;
     sm8845_usbcon_printf("\r\n[rproc] === TFA98xx@34/35 Safe Auto-Detect Init (left PWDN + MUTED) ===\r\n");
     BbI2c bus;
     if (!bus.begin()) { sm8845_usbcon_printf("[rproc] tfa init: bus not idle\r\n"); bus.end(); return; }
@@ -3678,9 +3717,9 @@ void runTfaInit() {
         if (rev == opd2515_tfa9866::kChipRev9866) {
             // Pure TFA9866 (0xf3==0x0000, verified on OPD2515 Boot #60 & Issue #105):
             // Soft-reset preserves factory TFA9866 OTP (AUD 0x02=0x0008 48kHz, 0x5f=0x00c0, 0x76=0xf000).
-            // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S with per-amp L/R RX slot:
-            //   0x34 (Left)  -> 0x22 = 0x0210 (Slot 0)
-            //   0x35 (Right) -> 0x22 = 0x0211 (Slot 1)
+            // Configure 32fs (1.536 MHz) 2-slot 16-bit I2S with per-amp L/R play slot:
+            //   0x34 (Left)  -> 0x21 = 0x0007 (Slot 0)
+            //   0x35 (Right) -> 0x21 = 0x0107 (Slot 1)
             opd2515_tfa9866::Tfa9866TdmConfig tdm{};
             if (!opd2515_tfa9866::tdmConfigForAddr(a, &tdm)) {
                 sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 unmapped I2C addr (skipped)\r\n", a);
@@ -3689,12 +3728,12 @@ void runTfaInit() {
             bus.write16(a, opd2515_tfa9866::kRegControl0, 0x0002u); // soft reset (restores 0xf261 PWDN=1 + factory OTP)
             IODelay(2000);
             bus.write16(a, opd2515_tfa9866::kRegTdm0, tdm.reg20); // 32fs (1.536 MHz), 16-bit slots, 2 slots, TDMEN=1
-            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // TX slots, 2-slot mode (clears TDMERR)
-            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // RX audio slot mapping (0x34->Slot0, 0x35->Slot1)
+            bus.write16(a, opd2515_tfa9866::kRegTdm1, tdm.reg21); // slot this amplifier plays
+            bus.write16(a, opd2515_tfa9866::kRegTdm2, tdm.reg22); // slot it would send on (sending is off)
             bus.write16(a, opd2515_tfa9866::kRegStatus0, 0xffffu); // clear latched status flags
             bus.write16(a, opd2515_tfa9866::kRegIntClear, 0xffffu); // clear latched interrupts
-            sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 (REV=0x%04x) initialized (32fs 16b I2S, tdm22=0x%04x slot=%u, PWDN)\r\n",
-                                 a, rev & 0xffff, tdm.reg22, tdm.rxSlot);
+            sm8845_usbcon_printf("[rproc]   0x%02x: TFA9866 (REV=0x%04x) initialized (32fs 16b I2S, tdm21=0x%04x slot=%u, PWDN)\r\n",
+                                 a, rev & 0xffff, tdm.reg21, tdm.rxSlot);
         } else if ((rev & 0xff) == 0x74 || (rev & 0xff) == 0x78 || (rev & 0xff) == 0x72 || (rev & 0xff) == 0x94) {
             // TFA9874 / TFA9878 / TFA9872 / TFA9894 TFA2-v6 family: safe minimal I2S 48kHz 16-bit stereo init
             bus.write16(a, 0x00u, 0x0002u); // soft reset (I2CR)
@@ -4378,6 +4417,7 @@ void runTfaS2Start() {
         audioSampleI2sClocks();
 
         // 9. Program both TFA9866 amps (0x34/0x35) with full tfa98xx.cnt bitfields (64fs, 32-bit, VI TX ON) & power up
+        gAmpsFromCnt = true;
         if (!tfaProgramAmpsFromCnt(cntBuf, cntLen, true)) goto rollback;
 
         // 10. Open + Config + Prepare + Start Playback FE (WR_SHMEM 16b -> PCM_DEC -> PCM_CNV 24b Q27 -> TFA_RX)
@@ -4742,6 +4782,44 @@ void serviceStartupDelay(uint32_t ms) {
     waitUntil(ms, [] { return false; });
 }
 
+// ---- The sound chain rests while the system sleeps (Opd2515RprocProto.h, SoundRest) ----
+// The audio DSP can only sleep without a running graph, and it hung for good when the bus votes went away while it still worked.
+opd2515_rproc::SoundRest gSoundRest;
+volatile uint32_t gSoundSleep = 0, gSoundReady = 0;   // the system sleeps; the chain was up once
+uint64_t gSoundRetryMs = 0, gMicRetryMs = 0;
+
+void soundRestTick() {   // worker thread only, like every other change of the graphs
+    using opd2515_rproc::SoundStep;
+    if (!gSoundReady || !gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) return;
+    const bool sleeping = __atomic_load_n(&gSoundSleep, __ATOMIC_ACQUIRE) != 0u;
+    const bool running = __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u;
+    switch (gSoundRest.step(sleeping, static_cast<uint32_t>(opd2515_mic_state()), running)) {
+    case SoundStep::StopMic:
+        gMicRetryMs = 0;
+        opd2515_mic_want(0);
+        break;
+    case SoundStep::StartMic:
+        if (rprocNowMs() < gMicRetryMs) break;
+        gMicRetryMs = rprocNowMs() + 10000u;
+        opd2515_mic_want(1);
+        break;
+    case SoundStep::StopPlay:
+        runTfaPower(false);
+        audioGraphsDown(true);
+        break;
+    case SoundStep::StartPlay:
+        if (rprocNowMs() < gSoundRetryMs) break;
+        if (runAudioStart()) {
+            if (gAmpsFromCnt) runTfaInit();   // a sleep ends the closed loop
+            runTfaPower(true);
+        } else {
+            gSoundRetryMs = rprocNowMs() + 5000u;
+        }
+        break;
+    case SoundStep::None: break;
+    }
+}
+
 void rprocThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "opd2515-rproc");
     unsigned bootMode = 0;
@@ -4771,6 +4849,7 @@ void rprocThread(void *, wait_result_t) {
                     runTfaInit();
                     runTfaPower(true);
                     opd2515_stage6_autostart_mic();
+                    gSoundReady = 1u;
                 }
             }
             opd2515_wifi_autostart();
@@ -4863,6 +4942,7 @@ void rprocThread(void *, wait_result_t) {
             audioPumpTick();
         }
         dpAudioTick();
+        soundRestTick();
 
         bool hasQueuedCmd = false;
         if (gCmdLock) {
@@ -4876,7 +4956,7 @@ void rprocThread(void *, wait_result_t) {
                             (__atomic_load_n(&gDpAud.allowed, __ATOMIC_ACQUIRE) && opd2515_audio_dp_is_running());
         uint32_t waitMs = hasQueuedCmd ? 0u
                         : ((__atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) || dpFast) ? 5u
-                        : (pending ? 200u : 5000u));
+                        : (pending ? 200u : (gSoundRest.play || gSoundRest.mic ? 1000u : 5000u)));
         uint32_t bits = waitEvents(waitMs);
         if (pending) bits |= kEvSend;
         if (bits) serviceEvents(bits);
@@ -5215,6 +5295,7 @@ static int rpmhDirectTcs1Locked(const uint32_t *addrs, const uint32_t *vals, uns
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, addrs, vals, count, writes, 24);
     if (!n) return -22;
+    for (unsigned i = 0; i < count; ++i) gVotes.note(addrs[i], vals[i]);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -5414,6 +5495,7 @@ extern "C" int opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet) 
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, &addr, &cmd, 1u, writes, 24);
     if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    gVotes.note(addr, cmd);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -5462,6 +5544,7 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gRscLayout, kTcs, &addr, &idx, 1u, writes, 24);
     if (!n) { IOLockUnlock(gRpmhLock); return -22; }
+    gVotes.note(addr, idx);
     for (unsigned i = 0; i < n; ++i) mmioWr32(gRscW.va, kRscTcsOff + writes[i].offset, writes[i].value);
     bool done = false;
     for (unsigned i = 0; i < 100u; ++i) {
@@ -5477,6 +5560,120 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     __atomic_fetch_and(&gRscDone, ~bit, __ATOMIC_ACQ_REL);
     IOLockUnlock(gRpmhLock);
     return done ? 0 : -60;
+}
+
+// ---- Sleep and wake votes (Opd2515Sleep.cpp; tables and register order in Opd2515SleepVotes.h) ----
+// The sets are written with every other core off and interrupts masked, and taken out again right after the wake.
+struct RscIo {
+    uint32_t rd(uint32_t at) { return mmioRd32(gRscW.va, kRscTcsOff + at); }
+    void wr(uint32_t at, uint32_t v) { mmioWr32(gRscW.va, kRscTcsOff + at, v); }
+};
+static opd2515_votes::Table gSleepVotes;
+static uint8_t gSleepVoteSeen[opd2515_votes::Table::kCap];   // after the last sleep: command status of the sleep set (low half) and the wake set
+
+extern "C" int opd2515_rpmh_sleep_vote_add(const char *name, uint32_t off, uint32_t sleep, uint32_t wake) {
+    uint32_t base = 0u;
+    if (!name || !gRpmhLock) return -22;
+    if (opd2515_cmddb_lookup(name, &base) != 0 || !base) return -2;
+    IOLockLock(gRpmhLock);
+    const int rc = gSleepVotes.add(base + off, sleep, wake);
+    IOLockUnlock(gRpmhLock);
+    return rc;
+}
+
+// The i-th remembered vote; returns how many there are, *boot = how many the boot firmware left.
+extern "C" uint32_t opd2515_rpmh_last_vote(uint32_t i, uint32_t *addr, uint32_t *val, uint32_t *boot) {
+    if (i < gVotes.count) { *addr = gVotes.v[i].addr; *val = gVotes.v[i].val; }
+    if (boot) *boot = gVotes.boot;
+    return gVotes.count;
+}
+
+extern "C" uint32_t opd2515_rpmh_sleep_votes_wake_as_before(void) {
+    if (!gRpmhLock) return 0u;
+    IOLockLock(gRpmhLock);
+    const uint32_t known = gSleepVotes.wakeAsBefore(gVotes);
+    IOLockUnlock(gRpmhLock);
+    return known;
+}
+
+extern "C" void opd2515_rpmh_sleep_votes_clear(void) {
+    if (!gRpmhLock) return;
+    IOLockLock(gRpmhLock);
+    gSleepVotes.count = 0u;
+    IOLockUnlock(gRpmhLock);
+}
+
+extern "C" uint32_t opd2515_rpmh_sleep_vote_seen(uint32_t i) { return i < opd2515_votes::Table::kCap ? gSleepVoteSeen[i] : 0u; }
+
+extern "C" uint32_t opd2515_rpmh_sleep_vote_get(uint32_t i, uint32_t *addr, uint32_t *sleep, uint32_t *wake) {
+    if (i < gSleepVotes.count) { *addr = gSleepVotes.v[i].addr; *sleep = gSleepVotes.v[i].sleep; *wake = gSleepVotes.v[i].wake; }
+    return gSleepVotes.count;
+}
+
+// Boot core, interrupts masked, other cores off: no locks, no prints. Returns the number of votes written, negative when refused.
+extern "C" int opd2515_rpmh_sleep_votes_write(void) {
+    RscIo io;
+    return gRscW.va ? opd2515_votes::setsWrite(io, gRscLayout, gSleepVotes) : 0;
+}
+
+extern "C" void opd2515_rpmh_sleep_votes_drop(void) {
+    using namespace opd2515_votes;
+    if (!gRscW.va) return;
+    RscIo io;
+    const QcomRscLayout &l = gRscLayout;
+    for (uint32_t i = 0u; i < gSleepVotes.count && l.cmd_data == 0x3cu; ++i) {   // RSC_DRV_CMD_STATUS, 0x40 in layout 3
+        const uint32_t at = l.cmd_stride * (i % kPerSet) + 0x40u;
+        const uint32_t s = io.rd(at + l.tcs_stride * (kSleepSet + i / kPerSet)), w = io.rd(at + l.tcs_stride * (kWakeSet + i / kPerSet));
+        const auto squeeze = [](uint32_t v) { return (v & 1u) | ((v >> 7) & 2u) | ((v >> 14) & 4u); };   // issued (0), sent (8), completed (16)
+        gSleepVoteSeen[i] = static_cast<uint8_t>(squeeze(s) | (squeeze(w) << 4));
+    }
+    setsOff(io, l);
+}
+
+// Tells the power controller when this processor wakes next (counter ticks, ~0 = not planned), as rpmh_rsc_write_next_wakeup() does:
+// it goes to its deepest states only when it knows that there is time. The boot core calls this right before the last WFI/PSCI call.
+extern "C" void opd2515_rpmh_next_wake(uint64_t ticks) {
+    if (!gRscW.va) return;
+    mmioWr32(gRscW.va, 0x40u, static_cast<uint32_t>(ticks));                                         // RSC_DRV_CTL_TCS_DATA_LO
+    mmioWr32(gRscW.va, 0x38u, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);       // _HI, bit 31 = valid
+}
+extern "C" uint64_t opd2515_rpmh_next_wake_get(void) {
+    return gRscW.va ? (static_cast<uint64_t>(mmioRd32(gRscW.va, 0x38u)) << 32) | mmioRd32(gRscW.va, 0x40u) : 0u;
+}
+
+// The first words of a shared memory item kept by a remote processor (its own sleep counters).
+extern "C" int opd2515_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) {
+    QcomSmemPartition part = {};
+    uint32_t off = 0u, size = 0u;
+    if (!words || !ensureMapped()) return -22;
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part) != QcomSmemOk ||
+        qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) {
+        if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) != QcomSmemOk) return -2;
+        if (qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) return -3;
+    }
+    for (uint32_t i = 0u; i < count; ++i) words[i] = i * 4u + 4u <= size ? qcom_smem_read32(&gSmem, off + i * 4u) : 0u;
+    return static_cast<int>(size);
+}
+
+// The system goes to sleep (1): stop the graphs now, also under a client that did not stop. It is back (0): start them again.
+extern "C" int opd2515_audio_sleep(int sleeping) {
+    __atomic_store_n(&gSoundSleep, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!gSoundReady) return 0;
+    if (sleeping) opd2515_mic_clocks_off();
+    wakeWorker(kEvCmd);
+    if (!sleeping) return 0;
+    for (uint32_t ms = 0; ms < 4000u; ms += 10u) {
+        if (opd2515_rproc::SoundRest::quiet(static_cast<uint32_t>(opd2515_mic_state()), __atomic_load_n(&gAud.running, __ATOMIC_ACQUIRE) != 0u)) return 0;
+        IOSleep(10);
+    }
+    return -60;
+}
+
+// A secure call with up to two plain numbers. Thread context.
+extern "C" int64_t opd2515_scm_plain(uint32_t service, uint32_t command, uint32_t count, uint64_t a, uint64_t b, uint64_t *answer) {
+    const ScmResult r = callScmSvc(service, command, qcom_scm_args(count, QCOM_SCM_VAL, QCOM_SCM_VAL, 0), a, b, 0);
+    *answer = r.x1;
+    return r.x0;
 }
 
 extern "C" uint32_t opd2515_wpss_generation(void) {
@@ -5611,10 +5808,10 @@ extern "C" int opd2515_wpss_is_fatal(void) {
     return (__atomic_load_n(&gEdges[OPD_EDGE_WPSS].slaveBits, __ATOMIC_ACQUIRE) & kSmp2pFatal) ? 1 : 0;
 }
 
-extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) {
+static int wpssSmp2pRequest(uint32_t what) {
     if (gCmdApiLock) IOLockLock(gCmdApiLock);
     uint32_t seq0 = __atomic_load_n(&gWpssSocWakeDoneSeq, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&gWpssSocWakeArg, wake ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWpssSocWakeArg, what, __ATOMIC_RELEASE);
     int rc = -60;
     if (enqueueCmd(kCmdWpssSocWake)) {
         wakeWorker(kEvCmd);
@@ -5631,6 +5828,9 @@ extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) {
     if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
     return rc;
 }
+
+extern "C" int opd2515_wpss_smp2p_soc_wake(int wake) { return wpssSmp2pRequest(wake ? 1u : 0u); }
+extern "C" int opd2515_wpss_smp2p_power_save(int enter) { return wpssSmp2pRequest(enter ? 2u : 3u); }
 
 extern "C" void opd2515_wpss_smp2p_dump(void) {
     const EdgeState &e = gEdges[OPD_EDGE_WPSS];
@@ -5892,6 +6092,7 @@ extern "C" void opd2515_rproc_init(void) {
     opd2515_usb_init();
     opd2515_dp_init();
     opd2515_lpm_init();
+    opd2515_sleep_init();
     opd2515_boot_guard_init();
     thread_t th = nullptr;
     if (kernel_thread_start(rprocThread, nullptr, &th) == KERN_SUCCESS) {

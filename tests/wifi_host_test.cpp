@@ -2184,7 +2184,23 @@ static void testHotspotScanCacheAndQueue() {
     assert(selectBssEvictionSlot(aps, 4, aps[3].bssid, now) == 1u);
 }
 
+// The firmware's own suspend before a system sleep. Expected bytes from the Linux ath12k driver (wmi.h): WMI_GRP_SUSPEND 0x11 gives the command
+// ids 0x11001/0x11002, WMI_TAG_PDEV_SUSPEND_CMD = 115, WMI_TAG_PDEV_RESUME_CMD = 116, TLV header = tag << 16 | length without the header; the
+// HTC answers 6 and 7 from htc.h (ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE, _NACK_SUSPEND).
+void testWifiSuspendCommands() {
+    uint8_t s[0x0c], r[0x08];
+    memset(s, 0xff, sizeof(s));
+    memset(r, 0xff, sizeof(r));
+    static const uint8_t wantS[0x0c] = {0x08, 0x00, 0x73, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t wantR[0x08] = {0x04, 0x00, 0x74, 0x00, 0x01, 0x00, 0x00, 0x00};
+    assert(buildWmiPdevSuspendCmd(s, 1u) == sizeof(wantS) && memcmp(s, wantS, sizeof(wantS)) == 0);
+    assert(buildWmiPdevResumeCmd(r, 1u) == sizeof(wantR) && memcmp(r, wantR, sizeof(wantR)) == 0);
+    assert(kWmiCmdPdevSuspend == 0x11001u && kWmiCmdPdevResume == 0x11002u);
+    assert(kHtcMsgSuspendDone == 6u && kHtcMsgSuspendRefused == 7u);
+}
+
 int main() {
+    testWifiSuspendCommands();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();

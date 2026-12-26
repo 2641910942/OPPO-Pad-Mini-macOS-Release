@@ -38,6 +38,7 @@ extern "C" {
 void opd2515_usbnet_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515UsbNet.cpp");
 volatile int opd2515_usbnet_state = 0;
 int      sm8845_usbnet_active(void);
+uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 int      sm8845_usbnet_tx(const void *buf, uint32_t len);
 uint32_t sm8845_usbnet_rx(void *buf, uint32_t cap);
 void     sm8845_usbnet_get_stats(uint32_t *active, uint32_t *alt, uint32_t *filter,
@@ -80,6 +81,7 @@ class Opd2515UsbNet : public IOEthernetController {
     }
 
     void rxLoop() {
+        uint32_t empty = 0; // rounds in a row without a frame: a running transfer is never slowed down
         while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&fEnabled, __ATOMIC_ACQUIRE) || !fInterface || !fRxBuf || !sm8845_usbnet_active()) {
                 IOSleep(opd2515_lpm_is_sleeping() ? 250u : 20u);
@@ -102,7 +104,9 @@ class Opd2515UsbNet : public IOEthernetController {
                 fRxDelivered++;
                 batch++;
             }
-            IOSleep(batch > 0 ? 1u : (opd2515_lpm_is_sleeping() ? 200u : 4u));
+            empty = batch > 0u ? 0u : empty < 1000u ? empty + 1u : empty;
+            const uint32_t quietMs = (empty >= 250u) ? opd2515_quiet_delay_ms(2u) : 0u;
+            IOSleep(batch > 0 ? 1u : opd2515_lpm_is_sleeping() ? 200u : quietMs != 0u ? quietMs : 4u);
         }
     }
 

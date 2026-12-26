@@ -319,6 +319,71 @@ void testQd1FallbackAndDescriptors() {
     assert(opd_ufs_utrd_dw7(64u) == (((1024u / 4u) << 16) | 64u));
 }
 
+// The entries, walked block by block, must name the same memory as the list of pages, whatever the pages look like. UFSHCI (JESD223): an entry
+// describes at most 256 KB, its count is bytes - 1.
+void testScatterListFromPages() {
+    uint64_t pages[64];
+    uint32_t words[4 * OPD_UFS_PRDT_MAX];
+    uint32_t seed = 7u;
+    for (int round = 0; round < 2000; ++round) {
+        const uint32_t blocks = 1u + (seed >> 8) % 64u;
+        for (uint32_t i = 0; i < blocks; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            const bool next = i != 0u && (seed >> 16) % 4u != 0u;   // mostly neighbours
+            pages[i] = next ? pages[i - 1] + 4096u : (0x880000000ull + (static_cast<uint64_t>(seed >> 4) << 12));
+        }
+        const uint32_t n = opd_ufs_prdt_from_pages(pages, blocks, words, OPD_UFS_PRDT_MAX);
+        assert(n >= 1u && n <= blocks);
+        uint32_t at = 0u;
+        for (uint32_t e = 0; e < n; ++e) {
+            const uint64_t pa = words[4 * e] | (static_cast<uint64_t>(words[4 * e + 1]) << 32);
+            const uint32_t bytes = words[4 * e + 3] + 1u;
+            assert(words[4 * e + 2] == 0u && bytes % 4096u == 0u && bytes <= 262144u);
+            for (uint32_t b = 0; b < bytes; b += 4096u) { assert(at < blocks && pages[at] == pa + b); ++at; }
+        }
+        assert(at == blocks);
+    }
+    for (uint32_t i = 0; i < 64u; ++i) pages[i] = 0x900000000ull + i * 4096ull;
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, OPD_UFS_PRDT_MAX) == 1u && words[3] == 0x3ffffu);
+    pages[5] += 512u;                                                       // not a whole page
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, OPD_UFS_PRDT_MAX) == 0u);
+    for (uint32_t i = 0; i < 64u; ++i) pages[i] = 0x900000000ull + i * 8192ull;
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, 63u) == 0u);          // no room
+    pages[3] = 0u;                                                          // no memory behind it
+    assert(opd_ufs_prdt_from_pages(pages, 64u, words, OPD_UFS_PRDT_MAX) == 0u);
+}
+
+// Write booster, Linux include/ufs/ufs.h: flags 0x0e enable, 0x0f flush, 0x10 flush during hibernate; attributes 0x1c..0x1f describe the buffer.
+// Query opcodes there: 3 read attribute, 4 write attribute, 5 read flag, 6 set, 7 clear, 8 toggle; function 0x01 reads, 0x81 writes.
+void testWriteBoosterQueries() {
+    const OpdUfsPolicy pol = {};
+    const uint32_t dw0 = opd_ufs_utrd_dw0(false, false);
+    for (uint32_t fn = 0; fn < 256u; ++fn) for (uint32_t op = 0; op < 16u; ++op) for (uint32_t idn = 0; idn < 256u; ++idn) {
+        uint8_t u[32] = {};
+        u[0] = 0x16; u[3] = 3; u[5] = static_cast<uint8_t>(fn); u[12] = static_cast<uint8_t>(op); u[13] = static_cast<uint8_t>(idn);
+        const bool flag = idn == 0x0eu || idn == 0x0fu || idn == 0x10u;
+        const bool want = (fn == 0x01u && op == 3u && (idn == 0x02u || (idn >= 0x1cu && idn <= 0x1fu))) || (fn == 0x01u && op == 5u && flag) ||
+                          (fn == 0x81u && (op == 6u || op == 7u) && flag);
+        assert(opd_ufs_permitted(u, dw0, 3u, &pol) == want);
+        u[14] = 1;                                                              // another index of the same flag
+        assert(!opd_ufs_permitted(u, dw0, 3u, &pol));
+    }
+}
+
+// Linux sends READ, WRITE and SYNCHRONIZE CACHE(10) again after a host reset (SBC-4: opcodes 0x28, 0x2a, 0x35); other commands are the caller's matter.
+void testSentAgain() {
+    for (uint32_t turn = 0; turn < 4u; ++turn) {
+        assert(opd_ufs_send_again(true, false, 0x28u, true, turn));
+        assert(opd_ufs_send_again(false, true, 0x2au, true, turn));
+        assert(opd_ufs_send_again(false, false, 0x35u, true, turn));
+        assert(!opd_ufs_send_again(false, false, 0x1bu, true, turn));           // START STOP UNIT
+        assert(!opd_ufs_send_again(false, false, 0u, true, turn));              // NOP, query
+        assert(opd_ufs_send_again(true, false, 0x28u, false, turn) == (turn == 0u));
+        assert(!opd_ufs_send_again(false, true, 0x2au, false, turn));           // a write without an answer may still arrive later
+        assert(!opd_ufs_send_again(false, false, 0x35u, false, turn));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -326,6 +391,9 @@ int main() {
     testEspWriteWindowSecurity();
     testMultiSlotQueueAndOutOfOrderReap();
     testQd1FallbackAndDescriptors();
-    std::printf("PASS: ufs_queue_host_test (4/4 suites: per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    testSentAgain();
+    testWriteBoosterQueries();
+    testScatterListFromPages();
+    std::printf("PASS: ufs_queue_host_test (7/7 suites: scatter list from pages, write booster queries, what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
     return 0;
 }

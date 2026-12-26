@@ -31,9 +31,18 @@
 #include "verified_root.h"
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
+#include "Opd2515DiskWorkers.h"
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
+struct sm8845_ufs_run {   // the same in bsd/dev/sm8845_ufs.c
+    uint64_t lba;
+    uint32_t blocks;
+    void *dst;
+    const uint64_t *pages;   // instead of dst: one physical address per 4 KB
+};
+int sm8845_ufs_write_pages(uint64_t lba, uint32_t count, const uint64_t *pages, int fua);
+int sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count);
 void sm8845_usbcon_printf(const char *fmt, ...);
 int sm8845_ufs_gpt_verify(void);
 int sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw);
@@ -49,6 +58,10 @@ volatile uint32_t opd2515_root_window_integrity_failures = 0;
 volatile uint32_t opd2515_root_window_read_failures = 0;
 volatile uint64_t opd2515_root_window_verified_blocks = 0;
 volatile uint64_t opd2515_root_window_requests = 0;
+
+volatile int opd2515_disk_async_kb = 256;
+volatile int opd2515_disk_zero_copy = 1;
+volatile uint64_t opd2515_disk_zero_count[2] = {};
 }
 
 namespace {
@@ -128,11 +141,20 @@ struct NativeUfsStoreRun {
 };
 
 __attribute__((visibility("hidden"))) int native_ufs_store_readv(const NativeUfsStoreRun *runs, uint32_t count) {
-    if (!runs && count) return 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
-            return 0;
+    if (!count) return 1;
+    if (!runs || !__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE)) return 0;
+    constexpr uint32_t kMost = 8;   // RamBlock asks for at most 1 + kDirectMaxExtra runs
+    sm8845_ufs_run out[kMost];
+    while (count) {
+        const uint32_t n = count < kMost ? count : kMost;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!runs[i].dst || !runs[i].blocks || runs[i].rel >= gDataStore.openBlocks ||
+                runs[i].blocks > gDataStore.openBlocks - runs[i].rel) return 0;
+            out[i] = {gDataStore.openFirst + runs[i].rel, runs[i].blocks, runs[i].dst, nullptr};
         }
+        if (sm8845_ufs_read_runs(out, n) != 0) return 0;   // the commands of one call are in flight together
+        runs += n;
+        count -= n;
     }
     return 1;
 }
@@ -153,6 +175,15 @@ __attribute__((visibility("hidden"))) int native_ufs_store_write_cached(uint64_t
     return sm8845_ufs_write_blocks(gDataStore.openFirst + rel, blocks, src, 0) == 0 ? 1 : 0;
 }
 
+// Straight between the storage and the pages of a request, given as one physical address per 4 KB block. Nothing is copied.
+__attribute__((visibility("hidden"))) int opd2515_store_pages(uint64_t rel, uint32_t blocks, const uint64_t *pages, int write, int fua) {
+    const uint32_t mode = __atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE);
+    if (!mode || (write && mode != 2) || !pages || !blocks || rel >= gDataStore.openBlocks || blocks > gDataStore.openBlocks - rel) return 0;
+    if (write) return sm8845_ufs_write_pages(gDataStore.openFirst + rel, blocks, pages, fua) == 0 ? 1 : 0;
+    const sm8845_ufs_run run = {gDataStore.openFirst + rel, blocks, nullptr, pages};
+    return sm8845_ufs_read_runs(&run, 1u) == 0 ? 1 : 0;
+}
+
 __attribute__((visibility("hidden"))) int native_ufs_store_sync(void) {
     if (__atomic_load_n(&gDataStore.openMode, __ATOMIC_ACQUIRE) != 2) {
         return 0;
@@ -170,7 +201,7 @@ __attribute__((visibility("hidden"))) unsigned native_ufs_store_gpt_check(void) 
 namespace {
 
 constexpr uint64_t kBlock = 4096;
-constexpr uint32_t kChunk = 256 * 1024;  // 64 x 4 KiB blocks per UFS READ(16)
+constexpr uint32_t kChunk = 1024 * 1024;  // one request; read as four UFS commands of 256 KiB in flight together
 constexpr size_t kDigestBytes = 48;
 
 uint32_t crc32Le(const uint8_t *p, size_t n)
@@ -251,7 +282,7 @@ IOReturn ufsReadPartition(const UfsPartitionSource &src, uint64_t offset, uint64
 
     IOReturn status = kIOReturnSuccess;
     while (blocksLeft > 0) {
-        const uint32_t take = blocksLeft > 64 ? 64u : static_cast<uint32_t>(blocksLeft);
+        const uint32_t take = blocksLeft > kChunk / kBlock ? uint32_t(kChunk / kBlock) : static_cast<uint32_t>(blocksLeft);
         if (sm8845_ufs_read_blocks(lba, take, out) != 0) {
             status = kIOReturnIOError;
             break;
@@ -319,6 +350,8 @@ struct VrootWindowOps {
     }
 };
 
+Opd2515DiskWorkers gWindowWorkers;   // for all windows
+
 }  // namespace
 
 class Opd2515RootWindow : public IOBlockStorageDevice {
@@ -349,6 +382,7 @@ class Opd2515RootWindow : public IOBlockStorageDevice {
     unsigned acquireBuf(unsigned char **outBuf);
     void releaseBuf(unsigned slot);
     IOReturn readVerified(uint64_t sector, uint32_t bytes, unsigned char *buf);
+    void serve(const Opd2515DiskJob &job);
     bool cachedEnvelopeDigest(uint8_t out[kDigestBytes]) const;
     bool configureCachedTable(const uint8_t *manifest, uint64_t hashBytes, uint64_t at);
     void cachedTableUndo();
@@ -602,6 +636,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
         if (!snapshotPool[i]) return false;
     }
     poolInUseMask = 0;
+    gWindowWorkers.start([](const Opd2515DiskJob &job) { static_cast<Opd2515RootWindow *>(job.disk)->serve(job); });
     return true;
 }
 
@@ -734,6 +769,17 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
         count > capacity - block || buffer->getLength() < count * 512) return kIOReturnBadArgument;
     if (buffer->getDirection() != kIODirectionIn) return kIOReturnNotWritable;
 
+    // Reading, checking and copying one piece of a file while the next is on its way: Opd2515DiskWorkers.h. The check makes every byte dearer
+    // than on the Data disk, so smaller requests are worth handing over.
+    const Opd2515DiskJob job = {this, buffer, block * 512, count * 512, 0, 0, *completion};
+    if (!gWindowWorkers.give(job, opd2515_disk_async_kb / 4)) serve(job);
+    return kIOReturnSuccess;
+}
+
+void Opd2515RootWindow::serve(const Opd2515DiskJob &job)
+{
+    IOMemoryDescriptor *const buffer = job.buffer;
+    const uint64_t block = job.offset / 512, count = job.bytes / 512;
     uint64_t actual = 0;
     IOReturn result = kIOReturnNotReady;
     const uint32_t seq = __atomic_add_fetch(&traceReads, 1u, __ATOMIC_RELAXED);
@@ -757,8 +803,7 @@ IOReturn Opd2515RootWindow::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 
               seq, label, (unsigned long long)block, (unsigned long long)count,
               result, (unsigned long long)actual);
     }
-    completion->action(completion->target, completion->parameter, result, actual);
-    return kIOReturnSuccess;
+    job.done.action(job.done.target, job.done.parameter, result, actual);
 }
 
 void Opd2515RootWindow::free()

@@ -1,0 +1,99 @@
+# A storage request looks for its answer without the queue's lock.
+#
+# The wait polled the doorbell under the lock for the first 10 us, when no answer can be there yet, and the submit read two
+# controller registers. Each read of a register takes long, and with many threads all of them stood in line for the lock.
+# - Small requests spin outside the lock on what the interrupt has marked (reads up to kern.opd_ufs_spin_us, writes 30 us).
+# - Under the lock the doorbell is read only when the interrupt has not marked the request.
+# - With other requests on their way the controller is known to be alive; after a request that came back unfinished it is looked at.
+# kern.opd_ufs_no_early_poll=0 and kern.opd_ufs_spin_us=0 bring the old wait back.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 07d92c7..fe7494e 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -135,6 +135,7 @@ static uint64_t g_irq_count;
+ static uint32_t g_dline = 64;
+ static bool g_waking;
+ static volatile bool g_dead;
++static volatile bool g_ocs_seen;        /* a request came back unfinished: look at the controller itself before the next one */
+ static uint32_t g_probe_level;
+ static volatile uint32_t g_ready;
+ static uint64_t g_lun0_blocks;
+@@ -167,6 +168,12 @@ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++int opd_ufs_no_early_poll = 1;
++int opd_ufs_spin_us = 80;
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_no_early_poll, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_no_early_poll, 0,
++    "1: a request looks for its answer without the lock, then waits for the interrupt; 0: it polls under the lock for 10 us");
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_spin_us, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_spin_us, 0,
++    "a small read (32 KB at most) is waited for awake this long, it takes 60 to 80 us; 0: not at all");
+ int opd_ufs_recover = 1;
+ uint64_t opd_ufs_retries;
+ static LCK_MTX_DECLARE(g_reset_mtx, &ufs_grp);  /* one reset of the controller at a time */
+@@ -551,9 +558,12 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 		}
+ 		const uint32_t gen = __atomic_load_n(&g_reset_gen, __ATOMIC_ACQUIRE);
+ 		const bool resetting = g_resetting;
+-		const bool ready = (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u &&
+-		    (rd32(g_hc + REG_HCS) & (HCS_UTRLRDY | HCS_DP)) == (HCS_UTRLRDY | HCS_DP);
++		/* with other requests on their way the controller is known to be alive: two slow register reads less */
++		const bool alive = opd_ufs_no_early_poll != 0 && !g_ocs_seen && __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_ACQUIRE) != 0u;
++		const bool ready = alive || ((rd32(g_hc + REG_UTRLRSR) & 1u) != 0u &&
++		    (rd32(g_hc + REG_HCS) & (HCS_UTRLRDY | HCS_DP)) == (HCS_UTRLRDY | HCS_DP));
+ 		if (ready && !resetting) {
++			g_ocs_seen = false;
+ 			break;
+ 		}
+ 		if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !ufs_recover(gen, "the link or the request list is gone")) {
+@@ -661,11 +671,23 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 
+ 	/* IRQ-driven when attached, poll fallback during early boot / ufs-irq=0 */
+ 	bool done = false;
++	uint64_t spin = (c->read && c->length <= 32768u && opd_ufs_spin_us > 10) ? (uint64_t)MIN(opd_ufs_spin_us, 500) : 10ULL;
++	if (opd_ufs_no_early_poll != 0 && !c->read && c->length <= 32768u && opd_ufs_spin_us > 10) {
++		spin = 30ULL;           /* a small write only goes to the memory of the storage chip: about 20 us */
++	}
++	while (spin > 10ULL && now_us() - t0 < spin && (__atomic_load_n(&g_q.done_mask, __ATOMIC_ACQUIRE) & (1u << slot)) == 0u &&
++	    opd_ufs_popcount32(__atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED)) <= 2u && (rd32(g_hc + REG_UTRLDBR) & (1u << slot)) != 0u) {
++		__asm__ volatile ("isb" ::: "memory");          /* without the lock: others send meanwhile */
++	}
+ 	for (;;) {
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+-		uint32_t reaped = g_resetting ? 0u : opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++		uint32_t reaped = 0u;
+ 		done = opd_ufs_q_is_done(&g_q, slot);
++		if (!g_resetting && (!done || opd_ufs_no_early_poll == 0)) {      /* the interrupt has seen it already in most cases: no register read under the lock */
++			reaped = opd_ufs_q_reap_hw_dbr(&g_q, rd32(g_hc + REG_UTRLDBR), false);
++			done = opd_ufs_q_is_done(&g_q, slot);
++		}
+ 		if (done) {
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -683,7 +705,8 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 			(void)ml_set_interrupts_enabled(intr);
+ 			break;
+ 		}
+-		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (now_us() - t0 >= 10ULL)) {
++		/* Looking for the answer in this loop takes the lock each time: parallel requests queued for it. The wait above does without. */
++		if (__atomic_load_n(&g_irq_enabled, __ATOMIC_ACQUIRE) != 0u && (opd_ufs_no_early_poll != 0 || now_us() - t0 >= 10ULL)) {
+ 			assert_wait_timeout(&g_slots[slot].wait_ev, THREAD_UNINT, 250, NSEC_PER_MSEC);
+ 			lck_spin_unlock(&g_q_lock);
+ 			(void)ml_set_interrupts_enabled(intr);
+@@ -726,6 +749,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 		wr32(g_hc + REG_IS, IS_UTRCS);
+ 	}
+ 
++	dsb_sy();
+ 	ocs = rd32(utrd + 8u) & 0xffu;
+ 	cache_sync(ucd, PAGE_SIZE);
+ 	uint8_t local_resp[64];
+@@ -743,6 +767,7 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 	ufs_release_slot(slot, false);
+ 
+ 	if (ocs != 0u) {
++		g_ocs_seen = true;
+ 		ufs_log("slot%u error: OCS=%#x\n", slot, ocs);
+ 		return ocs == 0xfu ? g_taken_away : "controller OCS error";
+ 	}

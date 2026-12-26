@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "../board/opd2515/package/Opd2515PowerProto.h"
+#include "../board/opd2515/package/Opd2515ChargeGuard.h"
 
 using namespace opd2515_power;
 
@@ -199,6 +200,87 @@ static void testThermalProtectionAndShellGears() {
     assert(sdBat.stepBattery(6900, true) == 0u);                // cooled -> reset
     assert(sdBat.stepBattery(7050, true) == 0u);
     assert(sdBat.stepBattery(7050, true) == 2u);                // 2nd consecutive -> latched bat shutdown!
+
+    // Charging: slower from 41 and 45 C at the case or 88, 96 and 106 C in the chip, and at once when the chip's temperature is unknown. No profile
+    // begins later; "legacy" keeps its own earlier steps, 75, 88 and 98 C.
+    const auto charging = [](int32_t caseDeciC, int32_t dieDeciC, uint8_t profile, bool unseen = false) {
+        ChargeHeat h = {};
+        h.init();
+        h.stepCase(caseDeciC);
+        h.stepDie(dieDeciC, unseen, profile);
+        return h.pressure();
+    };
+    for (const uint8_t p : { kThermalProfileBalanced, kThermalProfilePerf, kThermalProfileLegacy }) {
+        assert(charging(400, 700, p) == 0u && charging(410, 700, p) == 1u && charging(450, 700, p) == 2u);
+        assert(charging(450, 890, p) == 2u && charging(300, kTsensInvalidDeciC, p, true) == 3u);
+        if (p == kThermalProfileLegacy) continue;
+        assert(charging(300, 879, p) == 0u && charging(300, 880, p) == 1u && charging(300, 959, p) == 1u && charging(300, 960, p) == 2u);
+        assert(charging(300, 1059, p) == 2u && charging(300, 1060, p) == 3u);
+    }
+    assert(charging(300, 749, kThermalProfileLegacy) == 0u && charging(300, 750, kThermalProfileLegacy) == 1u && charging(300, 879, kThermalProfileLegacy) == 1u);
+    assert(charging(300, 880, kThermalProfileLegacy) == 2u && charging(300, 980, kThermalProfileLegacy) == 3u);
+    // Back 5 C below, each by its own limits, also when the profile changes in between.
+    ChargeHeat back = {};
+    back.init();
+    back.stepDie(890, false, kThermalProfilePerf); back.stepDie(840, false, kThermalProfilePerf);
+    assert(back.pressure() == 1u);
+    back.stepDie(820, false, kThermalProfilePerf);
+    assert(back.pressure() == 0u);
+    back.stepDie(760, false, kThermalProfileLegacy); back.stepDie(710, false, kThermalProfileLegacy);
+    assert(back.pressure() == 1u);
+    back.stepDie(710, false, kThermalProfileBalanced);
+    assert(back.pressure() == 0u);
+
+    // 5. No sensor answers: lowest clocks after a second, off after a minute, and one good reading ends it. Sensors without power or clock do
+    // answer, with all zeros or all ones in every register.
+    int32_t grid[kTsensCtrlCount][kTsensMaxSensors];
+    const auto all = [&grid](int32_t deciC) {
+        for (auto &ctrl : grid) for (int32_t &v : ctrl) v = deciC;
+        TsensSummary s = {};
+        tsensSummarize(grid, &s);
+        return s;
+    };
+    const auto run = [](const TsensSummary &s, uint32_t forMs) {
+        ThermalBlind b = {};
+        uint8_t seen = ThermalBlind::kSees;
+        for (uint32_t ms = 0u; ms < forMs; ms += 12u) seen = b.step(dieUnseen(s), 12u);
+        return seen;
+    };
+    const int32_t kDead[] = { kTsensInvalidDeciC, tsensResolveReads(0u, 0u, 0u), tsensResolveReads(0xffffffffu, 0xffffffffu, 0xffffffffu) };
+    for (const int32_t dead : kDead) {
+        TsensSummary s = all(dead);
+        assert(run(s, 900u) == ThermalBlind::kSees && run(s, 1100u) == ThermalBlind::kSlow);
+        assert(run(s, 59900u) == ThermalBlind::kSlow && run(s, 60100u) == ThermalBlind::kOff);
+        grid[4][2] = 412;            // one of them sees something
+        tsensSummarize(grid, &s);
+        assert(run(s, 70000u) == ThermalBlind::kSees && groupTempDeciC(s.gpuMaxDeciC, s.overallMaxDeciC) == 412);
+    }
+    // Healthy sensors in the frost: -2 C everywhere, or a few tenths apart around zero.
+    assert(run(all(-20), 70000u) == ThermalBlind::kSees);
+    TsensSummary frost = all(0);
+    grid[0][1] = -2; grid[6][3] = -1;
+    tsensSummarize(grid, &frost);
+    assert(run(frost, 70000u) == ThermalBlind::kSees);
+    ThermalBlind b = {};
+    assert(b.step(true, 7200000u) == ThermalBlind::kSees);   // a sleep in between is not counted
+    // The GPU goes to its lowest step then, whatever it has to do.
+    static const uint32_t kGpuMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    GpuDcvsState gpu = {};
+    gpu.init(17u);
+    assert(gpuDcvsStep(kGpuMhz, gpu, 16000000ULL, 16000000ULL, true, true, kTsensInvalidDeciC, true, 3u, 1000ULL, 50u, 860, 810, kBlindGpuMhz) == 1u);
+    assert(groupTempDeciC(kTsensInvalidDeciC, 910) == 910 && groupTempDeciC(700, 910) == 700);
+
+    // 6. The hardware limiter. The message of the stock kernel's qti_dynamic_hw_trip.c: algorithm "dyntj", parameter 1, {cluster, milli-C}.
+    // Without a choice it stands at 95 C: trips cpu-hw-trip-0 and -1 of the stock device tree. The firmware takes 105 C at most.
+    assert(kWallStockC == 95u && kWallMinC == 80u && kWallMaxC == 105u);
+    uint32_t m[6] = {};
+    assert(buildWallMsg(m, 0u, 0u) == 5u && buildWallMsg(m, 1u, 100u) == 6u);
+    assert(m[0] == 0u && memcmp(&m[1], "dyntj\0\0", 8u) == 0 && m[3] == 1u && m[4] == 1u && m[5] == 100000u);
+    assert(buildWallMsg(m, 2u, 90u) == 0u && buildWallMsg(m, 0u, 79u) == 0u && buildWallMsg(m, 0u, 106u) == 0u && buildWallMsg(m, 0u, 105u) == 6u && m[5] == 105000u);
+    // It counts as set when the firmware says the same for both groups of cores.
+    const uint32_t both[2] = { 95000u, 95000u }, one[2] = { 95000u, 105000u }, none[2] = { 0u, 0u };
+    assert(wallNext(both, 95u, 1u) == kWallDone && wallNext(both, 90u, 1u) == kWallAgain);
+    assert(wallNext(one, 95u, 1u) == kWallAgain && wallNext(none, 95u, 59u) == kWallAgain && wallNext(none, 95u, 60u) == kWallGiveUp);
 }
 
 static void testCpuGovernorAndBoost() {
@@ -470,6 +552,12 @@ static void testWave1ThermalProfiles() {
     assert(prf.gpuDecoupleDie && prf.gpuPassiveDeciC == 980 && prf.gpuCoolDeciC == 930 && prf.shellOffsetDeciC == -20);
     assert(prf.dieSoftDeciC == 840 && prf.dieHotDeciC == 950 && prf.mcHotCapKhz[0] == 0u && prf.mcHotCapKhz[1] == 0u);
     assert(!leg.gpuDecoupleDie && leg.dieSoftDeciC == 750 && leg.mcHotCapKhz[0] == 2500000u && leg.mcHotCapKhz[1] == 2400000u);
+
+    // No round of the GPU clock governor comes late while its heat limit can act or has not let go yet, nor without a reading.
+    for (const ThermalPolicyParams *pol : {&bal, &prf, &leg}) {
+        for (int32_t t = pol->gpuCoolDeciC; t <= 1300; ++t) assert(!gpuMayPause(t, pol->gpuCoolDeciC));
+        assert(!gpuMayPause(kTsensInvalidDeciC, pol->gpuCoolDeciC) && gpuMayPause(pol->gpuCoolDeciC - 1, pol->gpuCoolDeciC) && gpuMayPause(350, pol->gpuCoolDeciC));
+    }
 
     // 2. Profile diePressure hysteresis: Balanced stays p=0 at 85 C (no 75 C cliff!)
     uint8_t dp = 0u;
@@ -815,6 +903,18 @@ static void testWave3BGen8BwDcvs() {
     assert((voteW & 0x1ffu) == 0x10au); // bwIdx=10 + AB_VALID=1
     assert((voteW >> 16) == 0xda56u);   // (63700 * 65536000) / (4 * 18671875) = 55894 = 0xda56
 
+    // The owner's memory preference: no vote stays no vote, never more than stock, never none where there was one.
+    for (uint32_t i = 0u; i < 11u; ++i) {
+        const uint32_t less = gpuBwPreferred(i, kGpuMemLess, false);
+        assert(less <= i && (i == 0u) == (less == 0u) && i - less <= 2u);
+        assert(gpuBwPreferred(i, kGpuMemFollow, false) == i && gpuBwPreferred(i, kGpuMemFollow, true) == less);
+        assert(gpuBwPreferred(i, kGpuMemStock, true) == i && gpuBwPreferred(i, kGpuMemLess, true) == less);
+    }
+    assert(gpuBwPreferred(9u, kGpuMemLess, false) == 7u);
+    // The largest clock never rounds up and never means "off" (step 0).
+    static constexpr uint32_t kMhz[5] = { 0u, 160u, 403u, 826u, 1225u };
+    assert(gpuOppAtMost(kMhz, 5u, 1225u) == 4u && gpuOppAtMost(kMhz, 5u, 1224u) == 3u && gpuOppAtMost(kMhz, 5u, 160u) == 1u && gpuOppAtMost(kMhz, 5u, 1u) == 1u);
+
     // 2. Disabled mode is strict pass-through (zero behavioral change)
     GpuBwDcvsState st = {};
     st.init();
@@ -961,7 +1061,219 @@ static void testGov12msTickTimingContracts() {
     assert(sd.stepDie(1200) == 1u); // 8th consecutive 12 ms tick (96 ms) -> latched
 }
 
+static void testDiskFloor() {
+    DiskFloor f = {};
+    uint32_t c = 5000000u;
+    assert(f.step(c, 12u, 0u) == 0u);                               // the first look: what was before says nothing
+    for (unsigned i = 0u; i < 50u; ++i) assert(f.step(c += 2u, 12u, 0u) == 0u);   // now and then a request, 170 a second
+    assert(f.step(c += 3u, 12u, 0u) == 1700000u);
+    uint32_t top = 0u;
+    for (unsigned i = 0u; i < 40u; ++i) { const uint32_t khz = f.step(c += 15u, 12u, 0u); assert(khz >= top); top = khz; }
+    assert(top == 2700000u);                                        // a copy goes on: higher
+    // A gap shorter than 60 ms changes little, then it is over.
+    for (unsigned i = 0u; i < 4u; ++i) assert(f.step(c, 12u, 0u) == 2700000u);
+    assert(f.step(c, 12u, 0u) == 0u);
+    assert(f.step(c += 9u, 12u, kDiskFloorOff) == 0u);              // switched off, it still knows
+    assert(f.step(c += 9u, 12u, 2000u) == 3000000u);
+    // Long looks in the dark: 20 requests in 200 ms are few, 60 are not.
+    DiskFloor dark = {};
+    (void)dark.step(0u, 200u, 0u);
+    assert(dark.step(20u, 200u, 0u) == 0u && dark.step(80u, 200u, 0u) == 1700000u && dark.step(80u, 200u, 0u) == 0u);
+    // The cores rest lightly only while the storage works, the screen is on and nothing is hot. A touch asks for 30 ms, never less here.
+    assert(diskAwakeMs(1700000u, false, 1u, false) >= 30u && diskAwakeMs(0u, false, 0u, false) == 0u);
+    assert(diskAwakeMs(1700000u, true, 0u, false) == 0u && diskAwakeMs(1700000u, false, 2u, false) == 0u && diskAwakeMs(1700000u, false, 0u, true) == 0u);
+    // The counter turns over.
+    DiskFloor over = {};
+    (void)over.step(0xfffffffeu, 12u, 0u);
+    assert(over.step(4u, 12u, 0u) == 1700000u);
+}
+
+static void testPowerModes() {
+    // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
+    assert(kPowerAtStart == kPowerNone && powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
+    // A mode has its own profile; without one, also after one, the profile chosen by hand is in force.
+    for (uint8_t own = kThermalProfileBalanced; own <= kThermalProfileLegacy; ++own) {
+        assert(powerModeProfile(kPowerNone, own) == own && powerModeProfile(kPowerFree, own) == kThermalProfileFree);
+        assert(powerModeProfile(kPowerStock, own) == kThermalProfileBalanced && powerModeProfile(kPowerSaver, own) == kThermalProfileBalanced);
+    }
+    // Stock: 24 levels, limit at 13. Full speed for 50 ms, then a step every 50..60 ms down to the limit, never below; up again after rest.
+    CpuBounce b = {};
+    uint32_t cap = 23u, ms = 0u;
+    while (cap > 13u && ms < 5000u) { cap = cpuBounceStep(b, 23u, 13u, cap, 12u, false); ms += 12u; if (ms < 48u) assert(cap == 23u); }
+    assert(cap == 13u && ms >= 500u && ms <= 700u);   // recorded on Android: 0.6 s
+    for (uint32_t i = 0; i < 100u; ++i) assert(cpuBounceStep(b, 23u, 13u, 13u, 12u, false) == 13u);
+    ms = 0u;
+    while (cap < 23u && ms < 5000u) { cap = cpuBounceStep(b, 23u, 13u, 2u, 12u, false); ms += 12u; }
+    assert(cap == 23u && ms >= 500u && ms <= 1000u);
+    for (uint32_t i = 0; i < 100u; ++i) cap = cpuBounceStep(b, 23u, 13u, cap, 12u, false);
+    assert(cap == 13u && cpuBounceStep(b, 23u, 13u, cap, 12u, true) == 23u && b.accMs == 0u);   // a touch lifts it at once
+    assert(cpuBounceStep(b, 10u, 13u, 10u, 12u, false) == 10u);
+    // Free: later than every other profile, but the case still counts and the trips stay below the emergency shutdown
+    const ThermalPolicyParams &f = thermalPolicyParams(kThermalProfileFree), &n = thermalPolicyParams(kThermalProfileBalanced);
+    assert(f.dieSoftDeciC > n.dieSoftDeciC && f.dieHotDeciC <= 960 && f.dieTripDeciC[2] < kThermalShutdownDie && f.shellOffsetDeciC == -60);
+    // Its numbers, one by one. Die: the last step down 1 C above the limiter in hardware (95 C, stock device tree), the first 5 C below that limiter, no
+    // boost from 94 C on, the pressure levels behind it. Case: 6 C later than balanced (39 C), so 45 C; the stock system tolerates 43 C and takes its
+    // first step at 48 C (sys_high_temp_protect_25928.xml). GPU: 98 and 93 C and the two lower caps as in the "perf" profile.
+    assert(f.dieSoftDeciC == 900 && f.dieCoolDeciC == 930 && f.dieHotDeciC == 960 && f.boostMaxTempDeciC == 940);
+    assert(f.dieTripDeciC[0] == 980 && f.dieTripDeciC[1] == 1040 && f.dieTripDeciC[2] == 1080);
+    assert(f.mcHotCapKhz[0] == 0u && f.mcHotCapKhz[1] == 0u && f.gpuDecoupleDie);
+    const ThermalPolicyParams &perf = thermalPolicyParams(kThermalProfilePerf);
+    assert(f.gpuPassiveDeciC == 980 && f.gpuPassiveDeciC == perf.gpuPassiveDeciC && f.gpuCoolDeciC == 930 && f.gpuCoolDeciC == perf.gpuCoolDeciC);
+    assert(f.gpuShellCapMhz[0] == 0u && f.gpuShellCapMhz[1] == 0u && f.gpuShellCapMhz[2] == 732u && f.gpuShellCapMhz[3] == 403u);
+    // Charging does not get freer with it.
+    ChargeHeat h = {};
+    h.init();
+    h.stepCase(410);
+    assert(h.pressure() == 1u);
+    h.stepCase(300);
+    h.stepDie(880, false, kThermalProfileFree);
+    assert(h.pressure() == 1u);
+
+    // What a lasting full load gets from the governor's own steps, cool and with the case cool: MHz of the middle and the prime cores.
+    // Right above each limit there is a level one step of the clock's reference (19.2 MHz) higher, so that no limit can move unnoticed.
+    static constexpr uint32_t kKhz[2][11] = {
+        { 384000, 1152000, 1536000, 1785600, 1900800, 1920000, 2016000, 2361600, 2380800, 2745600, 3321600 },
+        { 384000, 1152000, 1708800, 1862400, 1881600, 2016000, 2227200, 2246400, 2476800, 3436800, 3801600 },
+    };
+    const auto cpuMhz = [](uint32_t mode, uint32_t d) {
+        ScmiPerfLevel l[11] = {};
+        for (uint32_t i = 0; i < 11u; ++i) { l[i].level = i; l[i].khz = kKhz[d][i]; }
+        CpuGovConfig cfg = {};
+        cfg.headroomPct = 145u;
+        cfg.topSustainedIdx = d == 0u ? 10u : 9u;
+        cfg.maxBoostIdx = 10u;
+        cfg.allowBoost = d == 1u;
+        cfg.boostMaxTempDeciC = 860;
+        CpuGovDomainState st = {};
+        CpuBounce bounce = {};
+        for (uint32_t i = 0; i < 500u; ++i) {
+            const uint32_t top = powerModeTopIdx(mode, l, 11u, d, kStockHoldKhz[d], bounce, st.curIdx, 12u, false);
+            cfg.maxBoostIdx = top > cfg.topSustainedIdx ? top : cfg.topSustainedIdx;
+            cpuGovStep(l, 11u, cfg, st, 1000u, 500, cfg.topSustainedIdx, top, 0u, false, false);
+        }
+        return l[st.curIdx].khz / 1000u;
+    };
+    assert(cpuMhz(kPowerNone, 0u) == 3321u && cpuMhz(kPowerNone, 1u) == 3801u && cpuMhz(kPowerFree, 0u) == 3321u && cpuMhz(kPowerFree, 1u) == 3801u);
+    assert(cpuMhz(kPowerStock, 0u) == 2361u && cpuMhz(kPowerStock, 1u) == 2227u);
+    assert(cpuMhz(kPowerSaver, 0u) == 1900u && cpuMhz(kPowerSaver, 1u) == 1862u);
+    // The same for the GPU, by the pressure of the case: the saver's limit is there without any pressure.
+    static constexpr uint32_t kGpuMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    const auto gpuMhz = [](const uint32_t *caps, uint8_t pressure) {
+        GpuDcvsState st = {};
+        st.init(1u);
+        for (uint32_t i = 0; i < 200u; ++i) gpuDcvsStep(kGpuMhz, st, 16000000ULL, 16000000ULL, true, false, 500, i % 6u == 0u, pressure, i * 16ULL, 50u, 860, 810, caps);
+        return kGpuMhz[st.curOpp];
+    };
+    assert(gpuMhz(kSaverGpuMhz, 0u) == 826u && gpuMhz(kSaverGpuMhz, 1u) == 826u && gpuMhz(kSaverGpuMhz, 2u) == 646u && gpuMhz(kSaverGpuMhz, 3u) == 403u);
+    assert(gpuMhz(n.gpuShellCapMhz, 0u) == 1225u && gpuMhz(n.gpuShellCapMhz, 1u) == 826u && gpuMhz(f.gpuShellCapMhz, 1u) == 1225u);
+}
+
+static void testConsoleWords() {
+    // kern.opd2515.cmd: only the words on the list. The rest of the console, first of all what switches the protections off, is not reachable.
+    const char *w = consoleWordAllowed("s6 wall");
+    assert(w && std::strcmp(w, "wall") == 0);
+    w = consoleWordAllowed("s6 tune cpu.min 900");
+    assert(w && std::strcmp(w, "tune cpu.min 900") == 0);
+    for (const char *no : { "", "s", "s6", "s6 ", "s6 wal", "s6 walls", "s6  wall", " s6 wall", "S6 wall", "wall", "thermal gov off", "s6 thermal gov off",
+                            "s6 freq gov off", "s6 gpu dcvs off", "s6 pm chg_suspend", "s6 pm", "s6 all", "s6 wifi step power", "swr w 0 0 0", "s6 wall\nthermal gov off" })
+        assert(consoleWordAllowed(no) == nullptr);
+}
+
+static void testHeatLimits() {
+    const ThermalPolicyParams &b = thermalPolicyParams(kThermalProfileBalanced), &f = thermalPolicyParams(kThermalProfileFree);
+    ThermalPolicyParams p = thermalPolicyTuned(b, 0u, 0u);
+    assert(p.dieHotDeciC == b.dieHotDeciC && p.gpuPassiveDeciC == b.gpuPassiveDeciC && p.boostMaxTempDeciC == b.boostMaxTempDeciC);
+    p = thermalPolicyTuned(b, 70u, 75u);
+    assert(p.dieSoftDeciC == 660 && p.dieCoolDeciC == 700 && p.dieHotDeciC == 730 && p.gpuPassiveDeciC == 750 && p.gpuCoolDeciC == 700);
+    assert(p.dieTripDeciC[2] == b.dieTripDeciC[2] && p.shellOffsetDeciC == b.shellOffsetDeciC);   // the protections stay
+    p = thermalPolicyTuned(b, 99u, 120u);   // out of range: the profile's
+    assert(p.dieHotDeciC == b.dieHotDeciC && p.gpuPassiveDeciC == b.gpuPassiveDeciC);
+    p = thermalPolicyTuned(b, 93u, 98u);
+    assert(p.dieHotDeciC <= f.dieHotDeciC && p.gpuPassiveDeciC <= f.gpuPassiveDeciC);
+    // A higher limit for the die only together with a higher limiter in hardware, and always below it.
+    assert(thermalPolicyTuned(b, 96u, 0u).dieHotDeciC == b.dieHotDeciC);
+    p = thermalPolicyTuned(b, 96u, 0u, 100u);
+    assert(p.dieCoolDeciC == 960 && p.dieHotDeciC == 990);
+    assert(thermalPolicyTuned(b, 97u, 0u, 100u).dieHotDeciC == b.dieHotDeciC && thermalPolicyTuned(b, 96u, 0u, 106u).dieHotDeciC == b.dieHotDeciC);
+    for (uint32_t w = 97u; w <= kWallMaxC; ++w) assert(thermalPolicyTuned(b, dieLimitMaxC(w), 0u, w).dieHotDeciC < static_cast<int32_t>(w) * 10);
+    p = thermalPolicyTuned(b, 101u, 0u, 105u);
+    assert(p.dieHotDeciC == 1040 && p.dieTripDeciC[0] > p.dieHotDeciC && p.dieTripDeciC[0] < p.dieTripDeciC[1] && p.dieTripDeciC[1] < p.dieTripDeciC[2]);
+    assert(p.dieTripDeciC[2] < dieOffDeciC(kDieOffMinC));   // braking always comes before the shutdown, however it is set
+    // The case: at most 5 C later, for the processor only. Charging still takes its first step down at 41 C.
+    assert(caseOffsetDeciC(b, 0u) == b.shellOffsetDeciC && caseOffsetDeciC(b, 5u) == b.shellOffsetDeciC - 50 && caseOffsetDeciC(b, 6u) == b.shellOffsetDeciC);
+    ChargeHeat charge = {};
+    charge.init();
+    charge.stepCase(450);
+    assert(shellGearPressure(shellGearStep(-1, 450 + caseOffsetDeciC(b, 5u))) == 0u && charge.pressure() == 2u);
+    // Shutdown: 110..125 C, everything else is the stock 120 C, and never as high as the sensors' own power-off at 130 C.
+    assert(dieOffDeciC(0u) == 1200 && dieOffDeciC(109u) == 1200 && dieOffDeciC(110u) == 1100 && dieOffDeciC(125u) == 1250);
+    assert(dieOffDeciC(126u) == 1200 && dieOffDeciC(150u) == 1200);
+    ThermalShutdownTracker sd = {};
+    sd.init();
+    assert(sd.dieThresholdDeciC == kThermalShutdownDie && sd.batThresholdCentiC == kThermalShutdownBatC);
+    sd.dieThresholdDeciC = dieOffDeciC(125u);
+    sd.init();   // the governor starts again: the choice stays, the battery's 70 C too
+    for (int k = 0; k < 100; ++k) assert(sd.stepDie(1240) == 0u);
+    for (int k = 0; k < 7; ++k) assert(sd.stepDie(1250) == 0u);
+    assert(sd.stepDie(1250) == 1u && sd.batThresholdCentiC == kThermalShutdownBatC);
+}
+
+static void testTunes() {
+    // The number of a setting: digits only, 0 for "as the mode says", nothing outside the range. A refused one leaves the value alone.
+    uint32_t v = 7u;
+    assert(tuneNumber("600", 600u, 2400u, v) && v == 600u && tuneNumber("2400", 600u, 2400u, v) && v == 2400u && tuneNumber("0", 600u, 2400u, v) && v == 0u);
+    v = 7u;
+    static const char *const kRefused[] = { "", "599", "2401", "-1", "1e3", "900 ", " 900", "900MHz", "4294967896", "99999999999999999999" };   // the ninth is 600 after 32 bits
+    for (const char *text : kRefused) assert(!tuneNumber(text, 600u, 2400u, v) && v == 7u);
+    uint32_t load = 0u, ms = 0u;
+    assert(!cpuHoldLater(load, 0u, true, 12u));   // no delay: the stock rule at once
+    for (load = 0u; cpuHoldLater(load, 10000u, true, 12u); ms += 12u) {}
+    assert(ms >= 9900u && ms <= 10000u);
+    for (int k = 0; k < 100; ++k) assert(!cpuHoldLater(load, 10000u, true, 200u));   // stays down while the load goes on
+    for (ms = 0u; ms < 30000u; ms += 12u) (void)cpuHoldLater(load, 10000u, false, 12u);
+    assert(load == 0u);
+}
+
+static void testGpuLeastClock() {
+    // gpu.min under every limit, called as gpuDcvsTick() does: the temperature is read in every sixth tick and is "invalid" in the five between.
+    static constexpr uint32_t kMhz[] = { 0, 195, 301, 403, 500, 589, 646, 714, 732, 795, 826, 891, 925, 975, 1025, 1075, 1150, 1225 };
+    static constexpr uint32_t kTop = 17u;
+    const ThermalPolicyParams &pol = thermalPolicyParams(kThermalProfileBalanced);
+    struct Run { GpuDcvsState st; uint32_t highest; };
+    const auto run = [&pol](GpuDcvsState st, uint32_t least, int32_t deciC, uint8_t pressure, const uint32_t *caps, uint32_t capOpp, uint64_t busyNs, uint32_t ticks) {
+        Run r = { st, 0u };
+        for (uint32_t i = 0u; i < ticks; ++i) {
+            const bool read = i % 6u == 5u;
+            const uint32_t o = gpuDcvsStep(kMhz, r.st, busyNs, 16000000ULL, busyNs != 0ULL, false, read ? deciC : kTsensInvalidDeciC, read, pressure,
+                                           i * 16ULL, 80u, pol.gpuPassiveDeciC, pol.gpuCoolDeciC, caps, capOpp, least);
+            if (o > r.highest) r.highest = o;
+        }
+        return r;
+    };
+    GpuDcvsState cool = {};
+    cool.init(1u);
+    constexpr uint64_t kLittle = 1600000ULL, kFull = 16000000ULL;   // 10 % busy: without gpu.min the lowest step
+    assert(run(cool, 0u, 500, 0u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == 1u);
+    assert(run(cool, 646u, 500, 0u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == 6u);
+    assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == kTop);
+    for (uint32_t cap = 1u; cap <= kTop; ++cap) {   // between "cool" and "too hot" the heat limit stays where it is
+        GpuDcvsState warm = cool;
+        warm.thermalCapOpp = cap;
+        for (const uint64_t busy : { kLittle, kFull }) assert(run(warm, 1225u, 830, 0u, pol.gpuShellCapMhz, kTop, busy, 600u).highest == cap);
+        assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, cap, kFull, 600u).highest == cap);   // gpu.max or the memory rule
+    }
+    for (const int32_t hot : { 900, 1000, 1160 }) {   // too hot: down to the lowest step and there it stays
+        const GpuDcvsState down = run(cool, 1225u, hot, 0u, pol.gpuShellCapMhz, kTop, kFull, 600u).st;
+        assert(down.curOpp == 1u && run(down, 1225u, hot, 0u, pol.gpuShellCapMhz, kTop, kFull, 600u).highest == 1u);
+    }
+    assert(run(cool, 1225u, 500, 0u, kSaverGpuMhz, kTop, kFull, 600u).highest == 10u);                // the saver's 826 MHz
+    assert(run(cool, 1225u, 500, 3u, kBlindGpuMhz, kTop, kFull, 600u).highest == 1u);                 // no temperature at all
+    assert(run(cool, 1225u, 500, 2u, pol.gpuShellCapMhz, kTop, kLittle, 60u).st.curOpp == 1u);        // warm case: no smallest clock
+    assert(run(cool, 1225u, 500, 0u, pol.gpuShellCapMhz, kTop, 0ULL, 60u).st.curOpp == 1u);           // nothing to do
+}
+
 #include "../board/opd2515/package/Opd2515Rproc.h"
+#include "../board/opd2515/package/Opd2515FastChg.h"
 
 // Exercise the driver's workloop methods with only transport, timer and
 // publication side effects replaced. No duplicate model of the transitions.
@@ -987,14 +1299,28 @@ struct BatteryPollFixture {
     void finishCycle() { ++finished; }
     void notifyGlinkOwnersState(int) {}
     void sm8845_usbcon_printf(const char *, ...) {}
+    // The USB socket. Two clocks: one of them stands still in sleep.
+    static inline uint64_t awakeMs = 5000u, sleptMs = 0u;
+    static uint64_t mach_absolute_time() { return awakeMs * 1000000ULL; }
+    static uint64_t mach_continuous_time() { return (awakeMs + sleptMs) * 1000000ULL; }
+    static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+    static void IOSleep(uint32_t ms) { awakeMs += ms; }
+    static void IOLog(const char *, ...) {}
+    static int opd2515_usb_is_own_bus() { return 0; }
+    int32_t socketDeciC[4] = { 300, 300, 300, 300 };
+    unsigned socketReads = 0;
+    uint32_t opd2515_spmi_adc5_read_plug(int32_t out[4]) { ++socketReads; memcpy(out, socketDeciC, sizeof(socketDeciC)); return 15u; }
 };
 #define OPD2515_BATTERY_POLL_HOST_TEST
 #include "../board/opd2515/package/Opd2515Battery.cpp"
 #undef OPD2515_BATTERY_POLL_HOST_TEST
 
 static void testPoll() {
+    // Without a charger a cycle leaves out the plug's contact.
+    constexpr unsigned kRead = kPollCount - 1u;
+    constexpr uint32_t kSample = kPollAll & ~(1u << kIdxContact);
     Opd2515Battery b{};
-    b.validMask = 0x3fffu;
+    b.validMask = kSample;
     b.vals[2] = 8100;
     b.setChannelUp(true);
     auto fire = [&] {
@@ -1012,9 +1338,9 @@ static void testPoll() {
     }
     assert(b.sendErr == 8 && b.sendDrop == 1 && b.cursor == 1 && b.req.ms == 200);
     assert(b.lastSendRc == -1 && b.lastSendOp == 0x30 && b.lastSendProp == 0);
-    while (b.retryPending && b.sendErr <= 14 * 8) fire();
-    assert(b.cursor == 14 && !b.inFlight && !b.retryPending && !b.finished);
-    assert(b.sendDrop == 14 && b.validMask == 0x3fff && b.vals[2] == 8100);
+    while (b.retryPending && b.sendErr <= kRead * 8) fire();
+    assert(b.cursor == kPollCount && !b.inFlight && !b.retryPending && !b.finished);
+    assert(b.sendDrop == kRead && b.validMask == kSample && b.vals[2] == 8100);
     b.beginCycle();
     b.rc = 0;
     fire();
@@ -1026,7 +1352,7 @@ static void testPoll() {
     ++b.clockMs;
     b.beginCycle();
     assert(b.recoverStall == 1 && b.timeouts == 1 && b.cursor == 1 && b.inFlight);
-    assert(b.validMask == 0x3ffe);
+    assert(b.validMask == (kSample & ~1u));
     b.inFlight = false;
     b.req.cancelTimeout();
     b.beginCycle();
@@ -1039,13 +1365,13 @@ static void testPoll() {
     assert(b.recoverStall == 3 && b.retryCount == 2 && b.req.ms == 100);
     assert(b.cursor == 2 && (b.validMask & 4u) && b.vals[2] == 8100);
     b.setChannelUp(false);
-    assert(!b.wasUp && !b.req.ms && !b.inFlight && !b.retryPending && !b.retryCount && b.cursor == 14);
+    assert(!b.wasUp && !b.req.ms && !b.inFlight && !b.retryPending && !b.retryCount && b.cursor == kPollCount);
     b.rc = 0;
     b.setChannelUp(true);
     assert(b.chanDownCnt == 1 && b.chanUpCnt == 2 && b.cursor == 0 && b.inFlight);
     b.rc = -1;
     b.startScan();
-    assert(b.scanning && b.retryPending && !b.inFlight && b.cursor == 14);
+    assert(b.scanning && b.retryPending && !b.inFlight && b.cursor == kPollCount);
     b.clockMs += 5000;
     b.recoverOverdueRequest();
     assert(b.recoverStall == 4 && b.retryPending && b.req.ms == 100);
@@ -1067,18 +1393,293 @@ static void testPoll() {
     assert(!b.scanning && b.wasUp && b.inFlight && b.cursor == 0);
     Opd2515Battery::onState(&b, 0);
     b.processPollRequests();
-    assert(!b.scanning && !b.req.ms && b.cursor == 14);
+    assert(!b.scanning && !b.req.ms && b.cursor == kPollCount);
+}
+
+static void testPlug() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    // Stands for the answers of the charger side.
+    int32_t online = 0, vbus = 0, status = 2;
+    auto run = [&](unsigned *reads) {
+        unsigned n = 0;
+        while (b.inFlight) {
+            assert(++n < 100u && b.cursor < kPollCount);
+            const unsigned i = b.cursor;
+            b.vals[i] = i == kIdxOnline ? online : i == kIdxUsbIn ? vbus : i == kIdxStatus ? status : 1;
+            b.validMask |= 1u << i;
+            b.req.cancelTimeout();
+            b.inFlight = false;
+            b.cursor++;
+            b.pumpNext();
+        }
+        if (reads) *reads = n;
+    };
+    unsigned n = 0;
+    run(&n);
+    assert(n == kPollCount - 1u && b.finished == 1u && !(b.validMask & (1u << kIdxContact)));
+    assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll);
+    b.wasStatus = 2;   // finishCycle keeps these two; it is a stand-in here
+    // A notification: only the plug is read, five times a second, and macOS hears of it once something changed.
+    b.onPlugNews(0x55u);
+    run(&n);
+    assert(n == 4u && b.finished == 1u && b.refresh.ms == kKeptRefreshMs && b.refreshMask() == kPollPlug);
+    // One that comes during a cycle has another cycle follow, and does not disturb the request on its way.
+    b.beginCycle(kPollPlug);
+    const unsigned sent = b.sent;
+    b.onPlugNews(0x57u);
+    assert(b.sent == sent && b.cycleAgain && b.inFlight);
+    run(&n);
+    assert(n == 4u + kPollCount - 1u && b.finished == 2u && !b.cycleAgain);
+    vbus = 1;
+    b.beginCycle(kPollPlug);
+    while (b.finished == 2u) {
+        b.vals[b.cursor] = b.cursor == kIdxUsbIn ? 1 : b.cursor == kIdxStatus ? 2 : 0;
+        b.validMask |= 1u << b.cursor++;
+        b.inFlight = false;
+        b.pumpNext();
+    }
+    b.wasOnline = true;
+    assert(b.vbusThere() && b.inFlight && b.cycleMask == (kPollAll & ~(1u << kIdxContact)));   // told at once, the rest follows
+    run(nullptr);
+    b.clockMs += kPlugWatchMs;
+    assert(b.refreshPeriod() == kRefreshMs && b.refreshMask() == kPollAll);
+    b.waitVbus = true;                   // the charger was told to go back to 5 V: VBUS is only in the whole round
+    b.fcWatch = 1u;
+    for (unsigned i = 0; i < 4u; ++i) assert(b.refreshPeriod() == kKeptRefreshMs && b.refreshMask() == kPollAll);
+    b.waitVbus = false;
+    b.fcWatch = 0u;
+    b.fcActive = 1u;
+    assert(b.refreshPeriod() == kFastRefreshMs);
+    unsigned full = 0;
+    for (unsigned i = 0; i < 2u * kFastFullEvery; ++i) full += b.refreshMask() == kPollAll;
+    assert(full == 2u);
+    // A full queue in the middle of a short cycle ends it without a word to macOS.
+    b.fcActive = 0u;
+    b.rc = -1;
+    const unsigned told = b.finished;
+    b.beginCycle(kPollFast);
+    while (b.retryPending) { b.req.cancelTimeout(); b.handleTimeout(); }
+    assert(b.cursor == kPollCount && b.finished == told && b.vbusThere());
+}
+
+// Somebody wants all values as they are now, whatever is under way at that moment.
+static void testReadAnew() {
+    const uint32_t kUnderWay[] = { 0u, kPollFast, kPollPlug, kPollAll };
+    for (const uint32_t first : kUnderWay) {
+        for (unsigned at = 0u; at < 4u; ++at) {                          // so many values of it have been read
+            Opd2515Battery b{};
+            b.rc = 0;
+            b.setChannelUp(true);
+            unsigned reads = 0u;
+            const auto answer = [&] {
+                assert(b.inFlight && b.cursor < kPollCount && ++reads < 100u);
+                b.clockMs += 3u;
+                b.req.cancelTimeout();
+                b.inFlight = false;
+                b.storeSample(b.cursor, 1);
+                b.cursor++;
+                b.pumpNext();
+            };
+            while (b.inFlight) answer();
+            b.wasOnline = b.vbusThere();
+            b.wasStatus = 1;
+            b.fcActive = 1u;                                             // the quick rounds of a session
+            if (first != 0u) {
+                b.beginCycle(first);
+                for (unsigned i = 0u; i < at; ++i) answer();
+                assert(b.inFlight);
+            }
+            const uint64_t when = b.clockMs;
+            const unsigned sent = b.sent;
+            b.readAnew();
+            assert(b.sent == sent + (first == 0u ? 1u : 0u));             // the request that is on its way is not disturbed
+            reads = 0u;
+            while (b.inFlight) answer();
+            assert(!b.cycleAgain);
+            for (unsigned i = 0u; i < kPollCount; ++i) assert((b.goodAt[i] & ~1ull) > when);
+        }
+    }
+}
+
+// VBUS or the charger's type goes away: counted with the answer that says so, not at the end of a cycle, and the agreed current is gone.
+static void testSupply() {
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.setChannelUp(true);
+    const uint32_t n = b.supply.count;
+    b.storeSample(kIdxUsbIn, 1);
+    b.storeSample(kIdxOnline, 1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n && opd2515_guard::supplyAgree(b.supply, 3000000, n));
+    b.storeSample(kIdxVolt, 0);
+    assert(b.supply.count == n);
+    // Pulled and put back within half a second: there is VBUS at every look, but the type is not known any more.
+    b.storeSample(kIdxOnline, 0);
+    b.storeSample(kIdxUsbIn, 1);
+    assert(b.supply.count == n + 1u && b.supply.iclUa == -1);
+    b.storeSample(kIdxOnline, 1);
+    assert(b.supply.count == n + 1u);
+    b.storeSample(kIdxUsbIn, 0);
+    assert(b.supply.count == n + 2u);
+    // The charger's processor starts again.
+    assert(opd2515_guard::supplyAgree(b.supply, 2000000, n + 2u));
+    b.setChannelUp(false);
+    assert(b.supply.count == n + 3u && b.supply.iclUa == -1);
+}
+
+// The USB socket before and after a sleep. The stock driver looks every 50 ms and counts a rise of 3 C within thirty looks of it (RISE_FAST,
+// live.dts "oplus_spec,usbtemp_rise_fast_temp_low"); its four hours of rest are an alarm that goes on in sleep (oplus_mms_wired.c:2549-2605).
+static void testSocketAndSleep() {
+    const auto look = [](Opd2515Battery &b, int32_t deciC, unsigned times) {
+        for (unsigned i = 0u; i < times; ++i) {
+            b.socketDeciC[0] = b.socketDeciC[1] = deciC;
+            b.awakeMs += 500u;
+            b.lookAtPlug();
+        }
+        Opd2515PlugState s = {};
+        b.plugState(&s);
+        return s;
+    };
+    for (const uint32_t slept : { 0u, 3600000u }) {
+        Opd2515Battery b{};
+        b.wasOnline = b.watchTempOk = true;
+        b.clockMs = 5000;
+        b.watchCentiC = 3000;
+        for (unsigned i = 0u; i < kPollCount; ++i) b.vals[i] = 0;
+        b.goodAt[kIdxTemp] = b.goodAt[kIdxCurr] = b.clockMs;
+        b.socketDeciC[2] = 310;              // the USB board's connector, the battery's
+        b.socketDeciC[3] = 320;
+        const Opd2515PlugState cool = look(b, 300, 6u);
+        assert(cool.cap == opd2515_plug::kCapFull && cool.fine == 1u && cool.ok == 3u && cool.innerDeciC == 320 && b.socketReads == 6u);
+        b.sleptMs += slept;                  // an hour of charging, the battery has stayed cool and the socket is warmer
+        Opd2515PlugState s = {};
+        b.plugState(&s);
+        assert(s.cap == (slept != 0u ? opd2515_plug::kCapWarm : opd2515_plug::kCapFull));   // too old after a sleep
+        assert(look(b, 440, 3u).off == (slept != 0u ? 0u : 1u));                            // awake, the same rise is a bad contact
+        assert(look(b, 600, 1u).off == 1u);  // too hot, three times at once
+        assert(look(b, 300, 7200u).off == 1u);   // cool for an hour
+        b.sleptMs += slept * 4u;
+        assert(look(b, 300, 4u).off == (slept != 0u ? 0u : 1u));
+    }
+}
+
+// What fast charging decides by: read often enough, dated, and gone together with the channel.
+static void testFreshness() {
+    using namespace opd2515_watch;
+    Opd2515Battery b{};
+    b.rc = 0;
+    b.clockMs = 1000;
+    const auto pass = [&](uint64_t ms) { b.clockMs += ms; b.awakeMs += ms; };
+    b.setChannelUp(true);
+    b.pumpsOn = 0u;
+    int32_t temp = 3800, oem = 3800;
+    int lose = -1;                       // this property gets no answer
+    unsigned asked[kPollCount] = {};
+    auto run = [&] {
+        while (b.inFlight) {
+            const unsigned i = b.cursor;
+            asked[i]++;
+            b.req.cancelTimeout();
+            if (static_cast<int>(i) == lose) { pass(kReqTimeoutMs); b.handleTimeout(); continue; }
+            pass(3);
+            b.inFlight = false;
+            b.storeSample(i, i == kIdxSoc ? 5000 : i == kIdxVolt ? 4000000 : i == kIdxCurr ? -9000000 : i == kIdxTemp ? temp : i == kIdxOemTemp ? oem : 1);
+            b.cursor++;
+            b.pumpNext();
+        }
+    };
+    auto tick = [&] { pass(b.refreshPeriod()); b.beginCycle(b.refreshMask()); run(); };
+    auto fault = [&] { Opd2515BatteryTelemetry t = {}; b.getTelemetry(&t); return judge(t.watch); };
+    run();
+    assert(fault() == kFine);
+    b.wasOnline = true;
+    b.fcWatch = 1u;                      // a wall charger is there
+    // Every value within a second and a half, in every round for ten minutes: a poll gap never ends a session.
+    for (int i = 0; i < 1200; ++i) {
+        pass(b.refreshPeriod());
+        Opd2515BatteryTelemetry t = {};
+        b.getTelemetry(&t);
+        for (uint32_t a : t.watch.ageMs) assert(a <= 600u);
+        assert(judge(t.watch) == kFine && t.watch.socPct == 50u && t.watch.vbatMv == 4000 && t.watch.ibatMa == 9000 && t.watch.centiC == 3800);
+        b.beginCycle(b.refreshMask());
+        run();
+    }
+    // One lost answer in every round: old, not wrong; the value stays the last good one.
+    lose = static_cast<int>(kIdxSoc);
+    tick(); tick();
+    Opd2515BatteryTelemetry t = {};
+    b.getTelemetry(&t);
+    assert(t.socPct == 50u && judge(t.watch) == kFine);
+    tick(); tick();
+    assert(fault() == kOldSoc);
+    lose = -1;
+    tick();
+    assert(fault() == kFine);
+    // The thermistor comes loose while the pumps run, seen through the driver's own path.
+    b.pumpsOn = 1u;
+    temp = oem = 3000;
+    tick();
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kFine && t.watch.centiC == 3800 && t.batCentiC == 3000);
+    temp = oem = -3000;
+    tick();
+    assert(fault() == kOddTemp);
+    temp = oem = 3800;
+    b.pumpsOn = 0u;
+    tick();
+    assert(fault() == kFine);
+    temp = 6700;                         // 85 and 67 C: no temperature to charge by, enough for the power-off
+    oem = 8500;
+    tick();
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kOddTemp && t.watch.hotOk && t.watch.hotCentiC == 8500);
+    temp = oem = 3800;
+    tick();
+    // Ten minutes asleep are ten minutes, though the other clock stood still: nobody charges by what was read before.
+    assert(fault() == kFine);
+    b.sleptMs += 600000u;
+    b.getTelemetry(&t);
+    assert(judge(t.watch) == kOldSoc && t.watch.ageMs[kTemp] >= 600000u && !opd2515_guard::tempKnown(t.watch));
+    tick();
+    assert(fault() == kFine);
+    // The charger's processor restarts: the values from before are nobody's battery.
+    b.setChannelUp(false);
+    b.getTelemetry(&t);
+    assert(t.up == 0u && t.valid == 0u && t.tempValid == 0u && t.vbatMv == 0 && judge(t.watch) == kNoChannel && !t.watch.hotOk);
+    b.setChannelUp(true);
+    b.req.cancelTimeout();
+    assert(fault() == kOldSoc);          // up again and nothing read yet
+    run();
+    assert(fault() == kFine);
 }
 } // namespace battery_test
 
 int main() {
     battery_test::testPoll();
+    battery_test::testPlug();
+    battery_test::testSupply();
+    battery_test::testReadAnew();
+    battery_test::testSocketAndSleep();
+    battery_test::testFreshness();
     ScmiPerfLevel opp[4] = {};
     opp[0].khz = 384000; opp[1].khz = 900000; opp[2].khz = 1200000; opp[3].khz = 3200000;
     assert(screenOffCeiling(opp,4,3,true)==2 && screenOffCeiling(opp,4,1,true)==1);
     assert(screenOffCeiling(opp,4,3,false)==3 && screenOffCeiling(opp,4,0,true)==0);
+    ScmiPerfLevel dk[7] = {};   // cpu.dark 1: 1.2 GHz at first, Android's screen-off clocks for work that goes on, never above the thermal ceiling
+    const uint32_t kDark[7] = { 384000, 1152000, 2016000, 2035200, 2476800, 2496000, 3800000 };   // and a level right above each limit
+    for (uint32_t i = 0; i < 7u; ++i) dk[i].khz = kDark[i];
+    assert(screenOffCeiling(dk,7,6,true,0u,299u)==1 && screenOffCeiling(dk,7,6,true,0u,300u)==2 && screenOffCeiling(dk,7,6,true,1u,300u)==4);
+    assert(screenOffCeiling(dk,7,1,true,1u,9000u)==1 && screenOffCeiling(dk,7,6,false,1u,0u)==6);
     testTsensV2();
     testScmiPerf();
+    testDiskFloor();
+    testPowerModes();
+    testConsoleWords();
+    testTunes();
+    testGpuLeastClock();
+    testHeatLimits();
     testBatteryAndFbPerf();
     testThermalProtectionAndShellGears();
     testCpuGovernorAndBoost();

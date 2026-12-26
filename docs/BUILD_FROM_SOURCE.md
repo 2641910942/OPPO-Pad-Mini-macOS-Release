@@ -21,7 +21,7 @@
 |---|---|
 | `board/sm8845/` | SM8845P 公共 DTSI、内核配置片段与 SoC 级 XNU 补丁 |
 | `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与 XNU 补丁（`patches/xnu/`） |
-| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace` |
+| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned` |
 | `tests/` | 宿主机同源 C/C++/Swift/Python 单元测试（Gate C，直接 `#include` 生产源码并以 ASan/UBSan 编译） |
 | `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `ec9c337`）并初始化子模块 |
 | `scripts/extract_vendor_fw.sh` | 100% 只读从本机原厂 Android 提取运行期与构建期专有固件并对照 `.pins` 校验 |
@@ -201,6 +201,10 @@ bash tools/tablet/OPDInputMethod/build_and_install.sh
 
 # 6. opd-hw-check（CLI 硬件体检工具）
 clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
+
+# 7. opd-tuned（可选：把系统设置里的能源模式交给驱动，并保存控制中心里的性能设置；不安装时驱动保持默认行为）
+clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework IOKit -o out/opd-tuned
+# 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。

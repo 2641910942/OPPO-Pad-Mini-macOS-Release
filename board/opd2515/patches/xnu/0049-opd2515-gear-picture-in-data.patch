@@ -1,0 +1,16 @@
+# Put the 55 KB progress picture of the kernel (gGearPict3x) into __DATA instead of __TEXT.
+#
+# The prelinker places the kernel's __TEXT into the largest free run of Apple's collection, 0x1db750 bytes, and the kernel
+# has grown to the end of it: "No room for 0x1dc000 bytes in __PRELINK_TEXT". __DATA_CONST is full as well, __DATA has room.
+# Only the place of the picture changes.
+
+--- a/pexpert/pexpert/GearImage.h
++++ b/pexpert/pexpert/GearImage.h
+@@ -5,6 +5,7 @@
+ #define kGearFPS        (24)
+ 
+ #if !PEXPERT_NO_3X_IMAGES
++__attribute__((section("__DATA,__data")))
+ const unsigned char gGearPict3x[9 * kGearFrames * kGearWidth * kGearHeight] = {
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+ 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,

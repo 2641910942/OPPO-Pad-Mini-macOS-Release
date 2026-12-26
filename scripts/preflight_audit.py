@@ -57,23 +57,35 @@ UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
+DISK_RING_HOST_TEST_CPP = ROOT / "tests/disk_ring_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
 AUX_HOST_TEST_CPP = ROOT / "tests/aux_host_test.cpp"
 DISPLAY_HOST_TEST_CPP = ROOT / "tests/display_host_test.cpp"
 FASTCHG_HOST_TEST_CPP = ROOT / "tests/fastchg_host_test.cpp"
+TUNE_SETTINGS_HOST_TEST_CPP = ROOT / "tests/tune_settings_host_test.cpp"
+SMC_HOST_TEST_CPP = ROOT / "tests/smc_host_test.cpp"
+FASTCHG_WORKER_HOST_TEST_CPP = ROOT / "tests/fastchg_worker_host_test.cpp"
+UFCS_HOST_TEST_CPP = ROOT / "tests/ufcs_host_test.cpp"
+BATTERY_WATCH_HOST_TEST_CPP = ROOT / "tests/battery_watch_host_test.cpp"
+CHARGE_GUARD_HOST_TEST_CPP = ROOT / "tests/charge_guard_host_test.cpp"
+PLUG_TEMP_HOST_TEST_CPP = ROOT / "tests/plug_temp_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
+DISP_IDLE_HOST_TEST_CPP = ROOT / "tests/disp_idle_host_test.cpp"
 STYLUS_HOST_TEST_CPP = ROOT / "tests/stylus_host_test.cpp"
 TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
+COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
+DOG_HOST_TEST_CPP = ROOT / "tests/dog_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
 ROOT_POLICIES_HOST_TEST_CPP = ROOT / "tests/root_policies_host_test.cpp"
 FLASH_HOST_TEST_CPP = ROOT / "tests/flash_host_test.cpp"
 CAMERA_HOST_TEST_CPP = ROOT / "tests/camera_host_test.cpp"
 CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
+GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
@@ -83,7 +95,16 @@ AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
+IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
+BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
+SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
+SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
+DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
+SOUND_REST_HOST_TEST_CPP = ROOT / "tests/sound_rest_host_test.cpp"
+UFS_PARK_HOST_TEST_CPP = ROOT / "tests/ufs_park_host_test.cpp"
+SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
+PMIC_IRQ_HOST_TEST_CPP = ROOT / "tests/pmic_irq_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -709,26 +730,46 @@ def gate_c_host_unit_test(
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
+        ("battery_host_test", BATTERY_HOST_TEST_CPP),
+        ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
+        ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
+        ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
+        ("sound_rest_host_test", SOUND_REST_HOST_TEST_CPP),
+        ("ufs_park_host_test", UFS_PARK_HOST_TEST_CPP),
+        ("sleep_votes_host_test", SLEEP_VOTES_HOST_TEST_CPP),
+        ("pmic_irq_host_test", PMIC_IRQ_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
+        ("disk_ring_host_test", DISK_RING_HOST_TEST_CPP),
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
         ("aux_host_test", AUX_HOST_TEST_CPP),
         ("display_host_test", DISPLAY_HOST_TEST_CPP),
         ("fastchg_host_test", FASTCHG_HOST_TEST_CPP),
+        ("tune_settings_host_test", TUNE_SETTINGS_HOST_TEST_CPP),
+        ("smc_host_test", SMC_HOST_TEST_CPP),
+        ("fastchg_worker_host_test", FASTCHG_WORKER_HOST_TEST_CPP),
+        ("ufcs_host_test", UFCS_HOST_TEST_CPP),
+        ("battery_watch_host_test", BATTERY_WATCH_HOST_TEST_CPP),
+        ("charge_guard_host_test", CHARGE_GUARD_HOST_TEST_CPP),
+        ("plug_temp_host_test", PLUG_TEMP_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),
+        ("disp_idle_host_test", DISP_IDLE_HOST_TEST_CPP),
         ("stylus_host_test", STYLUS_HOST_TEST_CPP),
         ("telemetry_host_test", TELEMETRY_HOST_TEST_CPP),
+        ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
+        ("dog_host_test", DOG_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),
         ("root_policies_host_test", ROOT_POLICIES_HOST_TEST_CPP),
         ("flash_host_test", FLASH_HOST_TEST_CPP),
         ("camera_host_test", CAMERA_HOST_TEST_CPP),
         ("camera_isp_host_test", CAMERA_ISP_HOST_TEST_CPP),
         ("agx_bo_hold_host_test", AGX_BO_HOLD_HOST_TEST_CPP),
+        ("gpu_jobs_host_test", GPU_JOBS_HOST_TEST_CPP),
         ("fw_slot_host_test", FW_SLOT_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
         ("audio_host_test", AUDIO_HOST_TEST_CPP),
@@ -793,6 +834,44 @@ def gate_c_host_unit_test(
             c = subprocess.run(cmd, capture_output=True, text=True)
             if c.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
+    def _run_iris_media():
+        label = "iris_media_host_test"
+        iris_dir = PKG_DIR / "qcom_iris"
+        iris_linux = iris_dir / "deps/linux/drivers/media/platform/qcom/iris"
+        c_srcs = [
+            iris_dir / "src/IrisBuffers.c",
+            iris_dir / "src/IrisHfi.c",
+            iris_dir / "src/IrisSession.c",
+            iris_linux / "iris_vpu_buffer.c",
+        ]
+        cxx_srcs = [IRIS_MEDIA_HOST_TEST_CPP, iris_dir / "kernel/IrisMedia.cpp"]
+        inc_dirs = [ROOT / "tests/host_shims", iris_dir / "include", iris_dir / "src", iris_dir / "shim", iris_dir / "kernel", iris_linux]
+        flags = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-O1", "-fsanitize=address,undefined"]
+        cc, cxx = _host_cc(cxx=False), _host_cc(cxx=True)
+        deps = _collect_local_includes([*c_srcs, *cxx_srcs], inc_dirs)
+        key = _compute_cache_key(label, deps, [cc, cxx, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
+            objs = [str(Path(td) / f"{s.stem}.o") for s in c_srcs]
+            cmds = [[cc, "-std=c11", *flags, *incs, "-c", str(s), "-o", o] for s, o in zip(c_srcs, objs)]
+            cmds.append([cxx, "-std=c++17", *flags, *incs, *(str(s) for s in cxx_srcs), *objs, "-lpthread", "-o", str(exe)])
+            for cmd in cmds:
+                c = subprocess.run(cmd, capture_output=True, text=True)
+                if c.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
             r = subprocess.run([str(exe)], capture_output=True, text=True)
             if r.returncode != 0:
                 return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
@@ -1030,6 +1109,8 @@ def gate_c_host_unit_test(
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(_run_iris)
+        if IRIS_MEDIA_HOST_TEST_CPP.is_file():
+            jobs.append(_run_iris_media)
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
         if TFA9866_CNT_HOST_TEST_CPP.is_file():
@@ -1233,6 +1314,28 @@ def gate_c_host_unit_test(
             )
         )
 
+    ufs_sim_test = ROOT / "tests/test_ufs_driver_sim.py"
+    if run_portable and ufs_sim_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ufs_driver_sim",
+                ufs_sim_test,
+                [ROOT / "tests/ufs_driver_sim.c", PKG_DIR / "Opd2515UfsQueue.h", PKG_DIR / "Opd2515RootWindows.cpp",
+                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
+            )
+        )
+
+    ramblock_test = ROOT / "tests/test_ramblock_direct.py"      # skips itself without work/UniXNU
+    if run_portable and ramblock_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_ramblock_direct",
+                ramblock_test,
+                [ROOT / "tests/ramblock_direct_host_test.cpp", PKG_DIR / "Opd2515DiskWorkers.h", ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+                 *sorted(p for p in (ROOT / "work/UniXNU/drivers/RamBlock").glob("*") if p.is_file())],
+            )
+        )
+
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if run_portable and kpatch_test.is_file():
         kpatch_watched = [
@@ -1266,6 +1369,21 @@ def gate_c_host_unit_test(
                     ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
                     ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
                     ROOT / "board/opd2515/patches/xnu/series",
+                ],
+            )
+        )
+
+    dog_patch_test = ROOT / "tests/test_early_watchdog_patch.py"
+    if run_portable and dog_patch_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_early_watchdog_patch",
+                dog_patch_test,
+                [
+                    ROOT / "board/opd2515/patches/xnu/0048-opd2515-early-watchdog.patch",
+                    ROOT / "board/opd2515/package/Opd2515DogProto.h",
+                    ROOT / "board/opd2515/package/Opd2515Dog.cpp",
+                    ROOT / "board/opd2515/package/LegacyDisplayProbe.cpp",
                 ],
             )
         )

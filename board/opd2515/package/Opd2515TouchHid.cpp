@@ -45,6 +45,7 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 
+extern "C" int opd2515_sleep_on_its_way(void);   // Opd2515Sleep.cpp
 extern "C" {
 extern void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVol);
 extern int  opd2515_buttons_is_screen_off(void);
@@ -1115,7 +1116,7 @@ void kbdWorkerThread(void *, wait_result_t) {
         if (!haveEv) {
             checkKbdStuckKeyWatchdog(__atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE));
             const uint32_t kaSec = __atomic_load_n(&gKeepaliveSec, __ATOMIC_ACQUIRE);
-            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
+            if (kaSec > 0 && __atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE) && !opd2515_sleep_on_its_way()) {
                 uint64_t now = mach_absolute_time(), dtNs = 0;
                 if (now > lastKeepaliveAbs) {
                     absolutetime_to_nanoseconds(now - lastKeepaliveAbs, &dtNs);

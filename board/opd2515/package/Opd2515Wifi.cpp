@@ -27,9 +27,11 @@
 #include <string.h>
 #include <stdint.h>
 
+extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
+extern "C" int  opd2515_wpss_smp2p_power_save(int enter);
 extern "C" int  opd2515_wpss_is_fatal(void);
 extern "C" void opd2515_wpss_dump_crash_reason(void);
 extern "C" uint32_t opd2515_rpmh_get_done0_count(void);
@@ -50,9 +52,17 @@ using opd2515_wpa2::buildAssocReqFrame;
 using opd2515_wpa2::parseAssocRespFrame;
 using opd2515_wpa2::parseRsnGroupCipher;
 
+// The Wi-Fi processor has our leave to power down (system sleep). Its registers do not answer then, so nobody touches them.
+bool gSocAsleep = false;
+volatile uint32_t gSocDone = 0u;         // changes of gSocAsleep that are finished
+volatile uint32_t gHtcEp0Last = 0u, gHtcEp0Seq = 0u, gFwResumeSeq = 0u;
+volatile uint32_t gSocWantAsleep = 0u, gSocSleeps = 0u, gSocWakeFails = 0u, gSocBlocked = 0u;
+bool socAsleep() { return __atomic_load_n(&gSocAsleep, __ATOMIC_ACQUIRE); }
+
 // ---- Gunyah EL2 ISV=1 single-instruction MMIO primitives ----
 __attribute__((noinline))
 uint32_t barRd32(volatile uint8_t *base, uint32_t off) {
+    if (socAsleep()) { gSocBlocked = gSocBlocked + 1u; return 0u; }
     uint32_t v = 0;
     uintptr_t a = reinterpret_cast<uintptr_t>(base) + static_cast<uintptr_t>(off);
     __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(a) : "memory");
@@ -61,6 +71,7 @@ uint32_t barRd32(volatile uint8_t *base, uint32_t off) {
 
 __attribute__((noinline))
 void barWr32(volatile uint8_t *base, uint32_t off, uint32_t val) {
+    if (socAsleep()) { gSocBlocked = gSocBlocked + 1u; return; }
     uintptr_t a = reinterpret_cast<uintptr_t>(base) + static_cast<uintptr_t>(off);
     __asm__ volatile("dsb st\n\tstr %w0, [%1]\n\tdsb sy" : : "r"(val), "r"(a) : "memory");
 }
@@ -1533,7 +1544,11 @@ uint32_t htcPollOne(uint8_t *outEp, uint8_t *outBuf, uint32_t outMax) {
     if (tlen > 0u) htcParseTrailers(raw + 8u + plen - tlen, tlen);
 
     uint32_t dataLen = plen - tlen;
-    if (ep == 0u) gWifi.htcEp0RxCount++;
+    if (ep == 0u) {
+        gWifi.htcEp0RxCount++;
+        gHtcEp0Last = dataLen >= 2u ? rdLe16(raw + 8u) : 0u;
+        gHtcEp0Seq = gHtcEp0Seq + 1u;
+    }
     else if (gWifi.wmiEp != 0u && ep != gWifi.wmiEp) gWifi.htcOtherEpRxCount++;
     if (gWifi.traceEvents && (ep != gWifi.wmiEp || dataLen < 4u)) {
         uint32_t w0 = (dataLen >= 4u) ? rdLe32(raw + 8u) : 0u;
@@ -2577,6 +2592,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
             }
         }
     } else {
+        if (evtId == kWmiEvtPdevResume) gFwResumeSeq = gFwResumeSeq + 1u;
         gWifi.wmiUnknownEvtCount++;
         uint32_t w0 = (tlvLen >= 4u) ? rdLe32(tlvs + 0u) : 0u;
         uint32_t w1 = (tlvLen >= 8u) ? rdLe32(tlvs + 4u) : 0u;
@@ -2991,7 +3007,7 @@ int wifiTxEthFrame(const uint8_t *frame, uint32_t len, bool forceEapol, uint32_t
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
-    if (recovering() || !gWifi.dpReady || ringFaulted()) {
+    if (recovering() || !gWifi.dpReady || ringFaulted() || socAsleep()) {
         IOLockUnlock(gWifi.txLock);
         return ENETDOWN;
     }
@@ -4215,7 +4231,7 @@ int wifiTxAwdlRawTcl(const uint8_t *rawFrm, uint32_t rawLen) {
 
     wifiEnsureLocks();
     IOLockLock(gWifi.txLock);
-    if (recovering() || !gWifi.dpReady || ringFaulted()) {
+    if (recovering() || !gWifi.dpReady || ringFaulted() || socAsleep()) {
         IOLockUnlock(gWifi.txLock);
         return ENETDOWN;
     }
@@ -5631,6 +5647,7 @@ void recoverWifi() {
                          isFatal, ringFaulted() ? 1u : 0u);
     // Capture SMEM 611/626 crash reason BEFORE opd2515_wpss_restart() overwrites it.
     opd2515_wpss_dump_crash_reason();
+    __atomic_store_n(&gSocAsleep, false, __ATOMIC_RELEASE);   // the restarted firmware is awake
 
     IOLockLock(gWifi.lock);
     const bool scanning = gWifi.scanActive || gWifi.pendScan.pending;
@@ -5675,6 +5692,86 @@ void recoverWifi() {
     sm8845_usbcon_printf("[wifi] WPSS recovery: %s\r\n", gWifi.autoInitDone ? "ready" : "offline");
     opd2515_wifi_net_end_recovery(epoch, ready);
     opd2515_wifi_release_recovery();
+}
+
+// Worker thread only: until the firmware has answered (the counter moves).
+bool wifiWaitAnswer(volatile uint32_t &seq, uint32_t old, uint32_t limitMs) {
+    for (uint32_t ms = 0; ms < limitMs; ms += 2u) {
+        (void)wmiDrainEvents(8u, false);
+        if (seq != old) return true;
+        IOSleep(2);
+    }
+    return false;
+}
+
+// Worker thread only. Follows gSocWantAsleep; true while the Wi-Fi processor may be powered down. It was kept awake from boot on
+// (wlan_soc_wake request, idle power save off), which alone keeps the whole SoC out of its low-power states.
+__attribute__((noinline))
+bool wifiSocTick() {
+    static bool sAwdlWasUp = false;
+    const bool want = __atomic_load_n(&gSocWantAsleep, __ATOMIC_ACQUIRE) != 0u;
+    if (want == socAsleep()) return want;
+    uint8_t buf[0x10];
+    if (want) {
+        if (gWifi.staState >= OPD_STA_AUTH) return false;   // the link is being closed; next round
+        if (gWifi.scanActive) wifiStopActiveScan(200u);
+        sAwdlWasUp = gWifi.awdlVdevUp;
+        if (sAwdlWasUp) wifiAwdlDoStop();
+        const uint32_t len = buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, 0x2cu, 1u);   // WMI_PDEV_PARAM_IDLE_PS_CONFIG
+        const bool ps = wmiSendCmd(kWmiCmdPdevSetParam, buf, len);
+        for (uint32_t ms = 0; ms < 60u; ms += 5u) {
+            (void)wmiDrainEvents(16u, false);
+            (void)wifiPollDp();
+            IOSleep(5);
+        }
+        if (ringFaulted()) return false;
+        uint32_t answer = 0u;
+        const uint32_t seq = gHtcEp0Seq;
+        const uint32_t n = buildWmiPdevSuspendCmd(buf, gWifi.vdevPdevId);   // the firmware suspends itself, as under Android
+        if (wmiSendCmd(kWmiCmdPdevSuspend, buf, n) && wifiWaitAnswer(gHtcEp0Seq, seq, 600u)) answer = gHtcEp0Last;
+        IOLockLock(gWifi.txLock);
+        __atomic_store_n(&gSocAsleep, true, __ATOMIC_RELEASE);
+        IOLockUnlock(gWifi.txLock);
+        const int rc = opd2515_wpss_smp2p_soc_wake(0);
+        (void)opd2515_wpss_smp2p_power_save(1);
+        gSocSleeps = gSocSleeps + 1u;
+        __atomic_fetch_add(&gSocDone, 1u, __ATOMIC_ACQ_REL);
+        sm8845_usbcon_printf("[wifi] processor may sleep now (idlePs=%u suspend answer=%u%s rc=%d awdl=%u)\r\n", ps ? 1u : 0u, answer,
+                             answer == kHtcMsgSuspendDone ? " done" : (answer == kHtcMsgSuspendRefused ? " refused" : ""), rc, sAwdlWasUp ? 1u : 0u);
+        return true;
+    }
+    __atomic_fetch_add(&gSocDone, 1u, __ATOMIC_ACQ_REL);
+    (void)opd2515_wpss_smp2p_power_save(0);
+    int rc = -1;
+    for (unsigned attempt = 0; attempt < 3u && rc != 0; ++attempt) {
+        rc = opd2515_wpss_smp2p_soc_wake(1);
+        if (rc != 0) IOSleep(20);
+    }
+    __atomic_store_n(&gSocAsleep, false, __ATOMIC_RELEASE);
+    if (rc != 0) {
+        gSocWakeFails = gSocWakeFails + 1u;
+        sm8845_usbcon_printf("[wifi] processor does not wake (rc=%d): restarting it\r\n", rc);
+        __atomic_store_n(&gRingFault, true, __ATOMIC_RELEASE);   // the recovery path restarts the firmware
+        return true;
+    }
+    const uint32_t seq = gFwResumeSeq;
+    const uint32_t n = buildWmiPdevResumeCmd(buf, gWifi.vdevPdevId);
+    const bool resumed = wmiSendCmd(kWmiCmdPdevResume, buf, n) && wifiWaitAnswer(gFwResumeSeq, seq, 1000u);
+    const uint32_t len = buildWmiPdevSetParamCmd(buf, gWifi.vdevPdevId, 0x2cu, 0u);
+    const bool ps = wmiSendCmd(kWmiCmdPdevSetParam, buf, len);
+    if (sAwdlWasUp) {
+        sAwdlWasUp = false;
+        IOLockLock(gWifi.lock);
+        if (!gWifi.pendAwdlCfg) {
+            gWifi.pendAwdlCfgEn = 1;
+            gWifi.pendAwdlCfgMode = gWifi.awdlOperMode;
+            gWifi.pendAwdlCfgHasMac = false;
+            gWifi.pendAwdlCfg = true;
+        }
+        IOLockUnlock(gWifi.lock);
+    }
+    sm8845_usbcon_printf("[wifi] processor awake again (resumed=%u idlePs off=%u, blocked accesses=%u)\r\n", resumed ? 1u : 0u, ps ? 1u : 0u, gSocBlocked);
+    return false;
 }
 
 // ---- Main Wi-Fi background worker thread ----
@@ -5731,8 +5828,12 @@ void wifiWorkerLoop(void *, wait_result_t) {
         }
 
         // 1. Handle disconnect request
-        if (__atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) {
+        if (!socAsleep() && __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE)) {
             wifiDoDisconnect();
+        }
+        if (wifiSocTick()) {
+            IOSleep(50);
+            continue;
         }
 
         // 1b. Handle scan abort request
@@ -5844,7 +5945,8 @@ void wifiWorkerLoop(void *, wait_result_t) {
                             ? (nowMs - gWifi.en0LastDataMs) : 10000ULL;
             sleepMs = (idleMs < 100u) ? 1u : (idleMs < 1000u) ? 4u : 8u;
         }
-        IOSleep(sleepMs);
+        const uint32_t quietMs = (sleepMs == 8u) ? opd2515_quiet_delay_ms(1u) : 0u;
+        IOSleep(quietMs != 0u ? quietMs : sleepMs);
     }
 }
 
@@ -6111,6 +6213,19 @@ extern "C" void opd2515_wifi_req_disconnect(void) {
 
 extern "C" bool opd2515_wifi_teardown_pending(void) {
     return __atomic_load_n(&gWifi.pendDisconnect, __ATOMIC_ACQUIRE);
+}
+
+// System sleep (1) and wake (0): let the Wi-Fi processor power down, or get it back. Waits for the worker to do it.
+extern "C" int opd2515_wifi_soc_sleep(int asleep) {
+    const uint32_t done = __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE);
+    if (socAsleep() == (asleep != 0)) { __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE); return 0; }
+    __atomic_store_n(&gSocWantAsleep, asleep ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gWifi.ceReady, __ATOMIC_ACQUIRE) || !gWifi.autoInitDone || recovering()) return -19;
+    for (uint32_t ms = 0; ms < 3000u; ms += 10u) {
+        if (socAsleep() == (asleep != 0) && __atomic_load_n(&gSocDone, __ATOMIC_ACQUIRE) != done) return 0;
+        IOSleep(10);
+    }
+    return -60;
 }
 
 extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
@@ -6706,6 +6821,12 @@ extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (!subcmd || !subcmd[0]) return;
     sm8845_usbcon_printf("\r\n[wifi] cmd: '%s'\r\n", subcmd);
 
+    if (strcmp(subcmd, "sleep") == 0 || strcmp(subcmd, "wake") == 0) {   // the same path as a system sleep, without one
+        opd2515_wifi_net_sleep(subcmd[0] == 's' ? 1 : 0);
+        sm8845_usbcon_printf("[wifi] processor: want=%s now=%s sleeps=%u wakeFails=%u blocked=%u\r\n", gSocWantAsleep ? "asleep" : "awake",
+                             socAsleep() ? "asleep" : "awake", gSocSleeps, gSocWakeFails, gSocBlocked);
+        return;
+    }
     if (strcmp(subcmd, "ce dump") == 0) { wifiDumpCeRegs("manual"); return; }
     if (strcmp(subcmd, "dp dump") == 0) { wifiDumpDpRegs("manual"); return; }
     if (strcmp(subcmd, "status") == 0) {

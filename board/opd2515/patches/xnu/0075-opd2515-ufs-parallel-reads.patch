@@ -1,0 +1,217 @@
+# One read has up to four commands of 256 KB on their way instead of one.
+#
+# sm8845_ufs_read_runs() takes several pieces at once. Whoever holds a slot never waits for a second one, so readers cannot
+# block each other: without a free slot the oldest command is finished first. A piece that failed is read again by itself.
+# kern.opd_ufs_read_pipe (4; 1 = one after the other).
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index fe7494e..d2ade97 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -111,6 +111,13 @@ struct ufs_cmd {
+ 	bool query;
+ };
+ 
++struct sm8845_ufs_run {             /* the same in the driver package, Opd2515RootWindows.cpp */
++	uint64_t lba;
++	uint32_t blocks;
++	void *dst;
++};
++int sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count);
++
+ struct ufs_slot_res {
+ 	vm_offset_t ucd_va;
+ 	uint64_t    ucd_pa;
+@@ -168,6 +175,9 @@ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++int opd_ufs_read_pipe = 4;
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_read_pipe, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_read_pipe, 0,
++    "commands one read may have in flight, 8 at most; 1: one after the other");
+ int opd_ufs_no_early_poll = 1;
+ int opd_ufs_spin_us = 80;
+ SYSCTL_INT(_kern, OID_AUTO, opd_ufs_no_early_poll, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_no_early_poll, 0,
+@@ -522,6 +532,18 @@ ufs_acquire_slot(uint32_t *out_slot, bool force_slot0)
+ 	}
+ }
+ 
++/* A slot if one is free now. A reader that already holds slots must not wait for more: others may be waiting for its slots. */
++static bool
++ufs_try_slot(uint32_t *out_slot)
++{
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	const bool ok = !g_dead && opd_ufs_q_alloc_slot(&g_q, out_slot);
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++	return ok;
++}
++
+ static void
+ ufs_release_slot(uint32_t slot, bool timed_out)
+ {
+@@ -541,11 +563,12 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+ 
+ /*
+  * Send a UFS command on any free slot (or slot 0 if c->nop); ufs_finish waits for it.
++ * *busy: may not wait for a slot; set to true when none was free (nothing sent).
+  * If c->read && dst != NULL, copies read data out of the slot's bounce buffer before releasing.
+  * If c->write && src != NULL, copies write data into the slot's bounce buffer before submitting.
+  */
+ static const char *
+-ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_t *t0_out)
++ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_t *t0_out, bool *busy)
+ {
+ 	uint32_t slot = 0u;
+ 	uint32_t prdt = 0u, dw0;
+@@ -570,7 +593,12 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 			return "UTRL not ready";
+ 		}
+ 	}
+-	if (!ufs_acquire_slot(&slot, c->nop)) {
++	if (busy != NULL) {
++		*busy = !ufs_try_slot(&slot);
++		if (*busy) {
++			return NULL;
++		}
++	} else if (!ufs_acquire_slot(&slot, c->nop)) {
+ 		return "slot acquire failed (dead)";
+ 	}
+ 
+@@ -813,7 +841,7 @@ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t
+ 			assert_wait_timeout(&opd_ufs_retries, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+ 			thread_block(THREAD_CONTINUE_NULL);
+ 		}
+-		err = ufs_submit(c, src, &slot, &t0);
++		err = ufs_submit(c, src, &slot, &t0, NULL);
+ 		if (err != NULL) {
+ 			return err;     /* refused or no controller: nothing was sent */
+ 		}
+@@ -1342,6 +1370,89 @@ read_blocks_lun_into(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ 	return run_cmd_slot(&c, dst, NULL, resp, 2000000ULL);
+ }
+ 
++/*
++ * Read several runs with up to opd_ufs_read_pipe commands in flight. An error or no free slot falls back to finishing the oldest
++ * command first; a failed piece is read again by itself through the path with retries.
++ */
++struct ufs_read_piece {
++	struct ufs_cmd c;
++	uint32_t slot;
++	uint64_t t0, lba;
++	uint32_t blocks;
++	uint8_t *dst;
++};
++
++#define READ_PIPE_MAX 8u
++
++static int
++read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
++{
++	struct ufs_read_piece p[READ_PIPE_MAX];
++	uint32_t head = 0u, sent = 0u, run = 0u, off = 0u;
++	uint32_t depth = (uint32_t)opd_ufs_read_pipe;
++	int rc = 0;
++	if (depth < 1u) depth = 1u;
++	if (depth > READ_PIPE_MAX) depth = READ_PIPE_MAX;
++
++	__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
++	if (hook != NULL) {
++		hook();
++	}
++	for (;;) {
++		bool stall = false;
++		while (rc == 0 && run < count && sent - head < depth && !stall) {
++			struct ufs_read_piece *q = &p[sent % READ_PIPE_MAX];
++			uint32_t left = runs[run].blocks - off;
++			uint8_t cdb[16];
++			bool busy = false;
++			q->blocks = left > BUF_BLOCKS ? BUF_BLOCKS : left;
++			q->lba = runs[run].lba + off;
++			q->dst = (uint8_t *)runs[run].dst + (size_t)off * BLOCK_SIZE;
++			bzero(cdb, sizeof(cdb));
++			cdb[0] = 0x88; /* READ(16) */
++			put_be32(cdb + 2, (uint32_t)(q->lba >> 32));
++			put_be32(cdb + 6, (uint32_t)q->lba);
++			put_be32(cdb + 10, q->blocks);
++			make_cmd(&q->c, 0, cdb, 16, q->blocks * BLOCK_SIZE);
++			if (ufs_submit(&q->c, NULL, &q->slot, &q->t0, sent == head ? NULL : &busy) != NULL) {
++				rc = -1;
++			} else if (busy) {
++				stall = true;
++			} else {
++				++sent;
++				off += q->blocks;
++				if (off == runs[run].blocks) {
++					++run;
++					off = 0u;
++				}
++			}
++		}
++		if (sent == head) {
++			break;
++		}
++		struct ufs_read_piece *q = &p[head % READ_PIPE_MAX];
++		uint8_t resp[64];
++		bool timed_out = false;
++		const char *err = ufs_finish(&q->c, q->slot, q->t0, q->dst, resp, 2000000ULL, &timed_out);
++		if (err != NULL && rc == 0 && opd_ufs_recover != 0) {
++			ufs_log("read of %u blocks at %llu failed (%s), read again\n", q->blocks, q->lba, err);
++			__atomic_fetch_add(&opd_ufs_retries, 1ULL, __ATOMIC_RELAXED);
++			err = run_cmd_slot_inner(&q->c, q->dst, NULL, resp, 2000000ULL);
++		}
++		if (err != NULL) {
++			rc = -1;
++		}
++		if (rc == 0) {
++			__atomic_fetch_add(&g_read_ops, 1u, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&g_read_blocks, q->blocks, __ATOMIC_RELAXED);
++		}
++		++head;
++	}
++	__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	return rc;
++}
++
+ static void
+ dump_lun0_gpt(uint64_t lun0_blocks)
+ {
+@@ -1644,27 +1755,22 @@ sm8845_ufs_wait_ready(uint32_t timeout_ms, uint64_t *out_blocks, uint32_t *out_b
+ int
+ sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst)
+ {
+-	uint8_t *out = (uint8_t *)dst;
+-	uint32_t done = 0u;
++	const struct sm8845_ufs_run one = { lba, count, dst };
++	return sm8845_ufs_read_runs(&one, 1u);
++}
+ 
+-	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !dst || count == 0u) {
+-		return -1;
+-	}
+-	if (lba >= g_lun0_blocks || count > g_lun0_blocks - lba) {
++int
++sm8845_ufs_read_runs(const struct sm8845_ufs_run *runs, uint32_t count)
++{
++	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !runs || count == 0u) {
+ 		return -1;
+ 	}
+-	/* Lock-free across concurrent callers: each chunk acquires an independent hardware slot! */
+-	while (done < count) {
+-		uint32_t chunk = (count - done > BUF_BLOCKS) ? BUF_BLOCKS : (count - done);
+-		const char *err = read_blocks_lun_into(0, lba + done, chunk, out + (size_t)done * BLOCK_SIZE);
+-		if (err != NULL) {
++	for (uint32_t i = 0u; i < count; ++i) {
++		if (!runs[i].dst || runs[i].blocks == 0u || runs[i].lba >= g_lun0_blocks || runs[i].blocks > g_lun0_blocks - runs[i].lba) {
+ 			return -1;
+ 		}
+-		__atomic_fetch_add(&g_read_ops, 1u, __ATOMIC_RELAXED);
+-		__atomic_fetch_add(&g_read_blocks, chunk, __ATOMIC_RELAXED);
+-		done += chunk;
+ 	}
+-	return 0;
++	return read_runs_lun0(runs, count);
+ }
+ 
+ int

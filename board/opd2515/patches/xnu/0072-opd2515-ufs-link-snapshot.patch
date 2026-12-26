@@ -1,0 +1,114 @@
+# The storage driver reads the link settings of the boot firmware once, before its first request.
+#
+# A reset of the controller clears its vendor registers and the UniPro attributes, and nobody but the boot firmware knows them.
+# Reads only (DME_GET, DME_PEER_GET, registers); one line in the log. The next patch needs the copy.
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 5910ad1..6158a91 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -784,6 +784,97 @@ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp,
+ 	return run_cmd_slot_inner(c, dst, src, resp, timeout_us);
+ }
+ 
++/*
++ * The link settings of the boot firmware, read once before the first request: a controller reset clears them, and nothing but this copy can bring
++ * them back. Only reads; without a complete copy there is no reset.
++ */
++#define UIC_DME_PEER_GET    0x03u
++#define ATTR_TX_GEAR        0x1568u
++#define ATTR_RX_GEAR        0x1583u
++#define ATTR_PWR_MODE       0x1571u
++
++static const uint16_t g_vendor_reg[] = { 0xc0, 0xc4, 0xd0, 0xd8, 0xdc, 0xe0, 0xf8, 0xfc, 0x284c };
++/* 0 before the link start, 1 after it, 2 with the power mode change (its last step, PA_PWRMODE, is the last entry) */
++static const struct { uint16_t id; uint8_t phase; } g_attr[] = {
++	{ 0xd002, 0 }, { 0x9007, 0 }, { 0x155e, 0 }, { 0xa00b, 0 }, { 0x9004, 0 },
++	{ 0x15a8, 1 }, { 0x15a7, 1 },
++	{ ATTR_TX_GEAR, 2 }, { ATTR_RX_GEAR, 2 }, { 0x1560, 2 }, { 0x1580, 2 }, { 0x1569, 2 }, { 0x1584, 2 }, { 0x156a, 2 },
++	{ 0x15b0, 2 }, { 0x15b1, 2 }, { 0x15b2, 2 }, { 0x15b3, 2 }, { 0x15b4, 2 }, { 0x15b5, 2 },
++	{ 0xd041, 2 }, { 0xd042, 2 }, { 0xd043, 2 }, { 0x15d4, 2 }, { ATTR_PWR_MODE, 2 } };
++static const uint16_t g_peer_attr[] = { 0x15a8, 0x15a7 };
++#define COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
++
++static struct {
++	bool taken;
++	uint32_t vendor[COUNT(g_vendor_reg)], attr[COUNT(g_attr)], attr_ok, peer[COUNT(g_peer_attr)], peer_ok, tx_gear, rx_gear, mode;
++} g_link;
++
++static bool
++reg_wait(uint32_t off, uint32_t mask, uint32_t want, uint32_t ms)
++{
++	for (uint64_t t0 = now_us(); (rd32(g_hc + off) & mask) != want;) {
++		const uint64_t dt = now_us() - t0;
++		if (dt > (uint64_t)ms * 1000ULL) {
++			return (rd32(g_hc + off) & mask) == want;
++		}
++		if (dt > 100ULL) {
++			delay_for_interval(20, NSEC_PER_USEC);
++		}
++	}
++	return true;
++}
++
++/* One UIC command; `follow`: the interrupt bit that ends a power mode change. */
++static bool
++uic(uint32_t command, uint32_t arg1, uint32_t arg3, uint32_t *value, uint32_t follow)
++{
++	if (!reg_wait(REG_HCS, HCS_UCRDY, HCS_UCRDY, 500u)) {
++		return false;
++	}
++	wr32(g_hc + REG_IS, IS_UCCS | follow);
++	wr32(g_hc + REG_UCMDARG1, arg1);
++	wr32(g_hc + REG_UCMDARG2, 0u);
++	wr32(g_hc + REG_UCMDARG3, arg3);
++	dsb_sy();
++	wr32(g_hc + REG_UICCMD, command);
++	if (!reg_wait(REG_IS, IS_UCCS, IS_UCCS, 500u) || (rd32(g_hc + REG_UCMDARG2) & 0xffu) != 0u) {
++		wr32(g_hc + REG_IS, IS_UCCS | follow);
++		return false;
++	}
++	if (value != NULL) {
++		*value = rd32(g_hc + REG_UCMDARG3);
++	}
++	bool ok = follow == 0u || (reg_wait(REG_IS, follow, follow, 500u) && ((rd32(g_hc + REG_HCS) >> 8) & 7u) == 1u);
++	wr32(g_hc + REG_IS, IS_UCCS | follow);
++	return ok;
++}
++
++static void
++ufs_link_snapshot(void)
++{
++	bzero(&g_link, sizeof(g_link));
++	for (uint32_t i = 0u; i < COUNT(g_vendor_reg); ++i) {
++		g_link.vendor[i] = rd32(g_hc + g_vendor_reg[i]);
++	}
++	for (uint32_t i = 0u; i < COUNT(g_attr); ++i) {
++		if (uic(UIC_DME_GET, (uint32_t)g_attr[i].id << 16, 0u, &g_link.attr[i], 0u)) {
++			g_link.attr_ok |= 1u << i;
++		}
++		if (g_attr[i].id == ATTR_TX_GEAR) g_link.tx_gear = g_link.attr[i];
++		if (g_attr[i].id == ATTR_RX_GEAR) g_link.rx_gear = g_link.attr[i];
++		if (g_attr[i].id == ATTR_PWR_MODE) g_link.mode = g_link.attr[i];
++	}
++	for (uint32_t i = 0u; i < COUNT(g_peer_attr); ++i) {
++		if (uic(UIC_DME_PEER_GET, (uint32_t)g_peer_attr[i] << 16, 0u, &g_link.peer[i], 0u)) {
++			g_link.peer_ok |= 1u << i;
++		}
++	}
++	g_link.taken = g_link.mode != 0u && g_link.tx_gear != 0u && g_link.rx_gear != 0u;
++	ufs_log("link snapshot: attributes %#x of %#x, peer %#x, gear %u/%u mode %#x, vendor %x %x %x %x %x %x %x %x %x\n", g_link.attr_ok,
++	    (1u << COUNT(g_attr)) - 1u, g_link.peer_ok, g_link.tx_gear, g_link.rx_gear, g_link.mode, g_link.vendor[0], g_link.vendor[1],
++	    g_link.vendor[2], g_link.vendor[3], g_link.vendor[4], g_link.vendor[5], g_link.vendor[6], g_link.vendor[7], g_link.vendor[8]);
++}
++
+ static bool
+ setup_own_list(uint32_t hw_nutrs)
+ {
+@@ -1070,6 +1161,7 @@ ufs_probe_thread(__unused void *arg, __unused wait_result_t wr_)
+ 		    pwr, p_ok, txg, t_ok, rxg, r_ok);
+ 	}
+ 
++	ufs_link_snapshot();
+ 	if (!setup_own_list((cap & 0x1fu) + 1u)) {
+ 		ufs_log("ownlist setup failed, stopping\n");
+ 		lck_mtx_unlock(&ufs_mtx);

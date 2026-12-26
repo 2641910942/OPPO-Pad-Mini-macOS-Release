@@ -1,0 +1,108 @@
+After a platform sleep the storage driver looks whether its proof of coherence still holds.
+
+Patch 0078 leaves the cache maintenance out because the boot firmware's settings of the translation unit let the controller look into the caches,
+which was proved. In a deep sleep the rail behind that unit sinks. sm8845_ufs_coherent_check() compares the settings with the ones that were
+proved: stream entry, S2CR, CBAR, CBA2R, SCTLR, sCR0.CLIENTPD. It is called after the clocks are back and before the link wakes, so before any
+request can move. If one of them differs the disk is given up: no disk is better than old data on it. kern.opd_ufs_coherent_lost counts.
+Only reads, no lock and no print: the boot core runs it with interrupts masked and every other core off.
+
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -1655,12 +1655,16 @@ SYSCTL_PROC(_kern, OID_AUTO, opd_ufs_wb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN
+  * (its reads must look there). One miss, and everything goes back. No read can show that the data of a write is looked up in the caches as
+  * well, so writes keep their maintenance until coh_prove_write() has seen it.
+  *
+- * A platform sleep that can take the setting away has to look at it again before the first request, or switch this off.
++ * After a platform sleep sm8845_ufs_coherent_check() compares the settings the proof rests on.
+  */
++#define COH_REGS 5u
++static uint32_t g_coh_regs[COH_REGS];
++static volatile bool g_coh_watch;       /* requests rely on g_coh_regs now, or the proof does */
++static int opd_ufs_coherent_lost;
+ 
+-/* Is the stream as described above? Only reads. 0 = yes. */
++/* Is the stream as described above? Only reads. 0 = yes, and regs has the settings. */
+ static int
+-coh_stream(void)
++coh_stream(uint32_t regs[COH_REGS])
+ {
+ 	static vm_offset_t smmu;
+ 	if (smmu == 0) {
+@@ -1678,7 +1682,17 @@ coh_stream(void)
+ 			return -3;      /* somebody else uses the bank too and may change it */
+ 		}
+ 	}
+-	return (rd32(smmu + cbs + bank * gr1) & 1u) != 0u ? -5 : 0;     /* -5: a translation is in use */
++	const uint32_t sctlr = rd32(smmu + cbs + bank * gr1);
++	if ((sctlr & 1u) != 0u) {
++		return -5;      /* a translation is in use */
++	}
++	/* without a translation the attributes come from these alone; TCR and MAIR are not used */
++	regs[0] = s2cr;
++	regs[1] = rd32(smmu + gr1 + 4u * bank);                 /* CBAR */
++	regs[2] = rd32(smmu + gr1 + 0x800u + 4u * bank);        /* CBA2R */
++	regs[3] = sctlr;
++	regs[4] = rd32(smmu) & 1u;                              /* sCR0.CLIENTPD: the whole unit is passed by */
++	return 0;
+ }
+ 
+ /*
+@@ -1766,7 +1780,7 @@ ufs_set_coherent(int on)
+ 		goto out;
+ 	}
+ 	if (on == 1) {
+-		rc = g_qd < 2u ? -4 : coh_stream();     /* -4: the proof compares two buffers */
++		rc = g_qd < 2u ? -4 : coh_stream(g_coh_regs);     /* -4: the proof compares two buffers */
+ 	}
+ 	if (rc == 0 && !coh_take_slots()) {     /* nothing is under way when all slots are ours */
+ 		rc = -6;
+@@ -1803,7 +1817,9 @@ ufs_set_coherent(int on)
+ 		g_coh_writes_seen = 0u;
+ 		if (on == 0) {
+ 			g_utrd_io = utrd_plain;
++			g_coh_watch = false;
+ 		} else {
++			g_coh_watch = true;
+ 			g_utrd_io = g_own_va;           /* the request list too is looked up in the caches now */
+ 			g_coh_probe = true;
+ 			for (uint32_t n = 0u; rc == 0 && n < 32u; ++n) {
+@@ -1824,6 +1840,7 @@ ufs_set_coherent(int on)
+ 				cache_sync((vm_offset_t)got, BLOCK_SIZE);
+ 				cache_sync(g_slots[0].ucd_va, PAGE_SIZE);
+ 				g_utrd_io = utrd_plain;
++				g_coh_watch = false;
+ 			}
+ 		}
+ 	}
+@@ -1886,6 +1903,31 @@ SYSCTL_PROC(_kern, OID_AUTO, opd_ufs_coherent, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
+     "1: the controller looks into the processors' caches, proved when it is switched on; 0: cache maintenance around every transfer");
+ SYSCTL_INT(_kern, OID_AUTO, opd_ufs_coherent_writes, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_coherent_writes, 0,
+     "1: that is so for the data of writes too, proved by the first writes; 0: not seen yet; -1: it is not");
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_coherent_lost, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_coherent_lost, 0,
++    "sleeps that took this away; the disk was given up then");
++
++/*
++ * After a platform sleep, with the controller's clocks on and its link still asleep: are the settings of the translation unit the ones that were
++ * proved? If not the disk is given up, since the next request would take old data from memory. The boot core calls this with interrupts masked
++ * and every other core off, so: reads only, no lock, no print. A request that is just being made looks at g_dead under the lock before it goes out.
++ */
++void sm8845_ufs_coherent_check(void);
++void
++sm8845_ufs_coherent_check(void)
++{
++	uint32_t now[COH_REGS] = {0u};
++	if (!g_coh_watch) {
++		return;
++	}
++	bool same = coh_stream(now) == 0;
++	for (uint32_t i = 0u; i < COH_REGS; ++i) {
++		same = same && now[i] == g_coh_regs[i];
++	}
++	if (!same) {
++		++opd_ufs_coherent_lost;
++		g_dead = true;
++	}
++}
+ 
+ static void
+ dump_lun0_gpt(uint64_t lun0_blocks)

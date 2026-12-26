@@ -645,6 +645,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
     private var sessionActiveObserver: NSObjectProtocol?
+    private var sleepObservers: [NSObjectProtocol] = []
+    private var sleepHold = OPDSleepSwitchHold()
     private var loginWindowKbdStarted = false
 
     private static var isLoginWindowSession: Bool {
@@ -858,6 +860,21 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         ) { _ in
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
         }
+        sleepObservers = [
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sleepHold.willSleep(now: ProcessInfo.processInfo.systemUptime) }
+            },
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.sleepHold.displayIsBack() else { return }
+                    self.redirectNativeLockToOPDUnlock(source: "after_sleep")
+                }
+            },
+        ]
         // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen.
         // Strictly skipped when the user opted into Native Aqua LockScreen so macOS handles
         // lock natively without hijacking to LoginWindow.
@@ -941,6 +958,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
                !onConsole {
                 return
             }
+            self.sleepHold.unlocked()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
     }
@@ -948,6 +966,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private func redirectNativeLockToOPDUnlock(source: String) {
         panelController?.hide()
         kbdController?.hide(animated: false, manual: false)
+        guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
         OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
     }
 
@@ -957,6 +976,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             sessionActiveObserver = nil
         }
+        sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        sleepObservers = []
         if let m = lockKeyMonitor {
             NSEvent.removeMonitor(m)
             lockKeyMonitor = nil

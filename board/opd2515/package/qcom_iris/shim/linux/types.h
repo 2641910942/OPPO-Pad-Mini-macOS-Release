@@ -6,6 +6,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+/* A host test on Linux: this file hides the system's own header of the same name, and glibc 2.41 and later need its __u32 and so on for <sched.h>. */
+#ifdef __linux__
+#include_next <linux/types.h>
+#endif
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;

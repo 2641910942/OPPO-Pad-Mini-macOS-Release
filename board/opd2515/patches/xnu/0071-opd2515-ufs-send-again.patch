@@ -1,0 +1,141 @@
+# A storage request that came back with an error is sent again, up to three times; for half a minute when the device is busy.
+#
+# The device may answer BUSY, TASK SET FULL or UNIT ATTENTION at any time; Linux sends such a request again. Here the error went
+# to the disk above. RamBlock answers a failed write or SYNCHRONIZE CACHE by refusing every further write until the restart.
+# - READ, WRITE and SYNCHRONIZE CACHE only. Writing the same blocks twice and emptying the cache twice change nothing.
+# - BUSY and TASK SET FULL are waited for by the clock, 30 s, with pauses of 4 to 100 ms, and cost no attempt. Linux does the same:
+#   ADD_TO_MLQUEUE in scsi_decide_disposition() (v6.12 drivers/scsi/scsi_error.c:1990-2004), ended by scsi_cmd_runtime_exceeced()
+#   (scsi_lib.c:752), six times SD_TIMEOUT for a disk.
+# - A request without any answer is sent again only if it is a read: a write may still be carried out later.
+# - Each request without an answer costs its slot. The disk is given up when eight are lost, or all of them (ufs-qd below 8).
+# - Not before the disk is ready: the probe at the start expects some errors.
+# kern.opd_ufs_recover (1; 0 = as before), kern.opd_ufs_retries counts.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+index 103f062..cdb23b6 100644
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -391,6 +391,13 @@ static inline void opd_ufs_q_free_slot(OpdUfsQueueState *st, uint32_t slot) {
+     st->cur_inflight = opd_ufs_popcount32(st->in_flight_mask);
+ }
+ 
++/* Whether a request that failed is sent again. scsi_op: the first byte of its SCSI command, 0 when it is none. answered: the controller came back
++   with a result, or was reset; otherwise nobody knows what became of it. SYNCHRONIZE CACHE changes nothing when it is done twice. */
++static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bool answered, uint32_t turn) {
++    if (!read && !write && scsi_op != 0x35u) return false;
++    return answered || (read && turn == 0u);
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 514b0fd..5910ad1 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -27,6 +27,7 @@
+ #include <vm/vm_kern_xnu.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/systm.h>
++#include <sys/sysctl.h>
+ 
+ #include "opd2515_ufs_queue.h"
+ 
+@@ -165,6 +166,17 @@ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+ static volatile uint32_t g_ufs_read_active;
+ static void (*g_ufs_io_boost_hook)(void);
++int opd_ufs_recover = 1;
++uint64_t opd_ufs_retries;
++SYSCTL_INT(_kern, OID_AUTO, opd_ufs_recover, CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_recover, 0,
++    "1: a request that failed is sent again; 0: its error goes to the caller at once");
++SYSCTL_QUAD(_kern, OID_AUTO, opd_ufs_retries, CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED, &opd_ufs_retries, "requests sent again after an error");
++/*
++ * BUSY and TASK SET FULL: the device takes the request later. That may last, so it is waited for by the clock and not by a number of attempts, as
++ * in Linux: ADD_TO_MLQUEUE in scsi_decide_disposition(), until scsi_cmd_runtime_exceeced(). Half a minute is one SD_TIMEOUT; Linux allows six.
++ */
++#define UFS_BUSY_US         30000000ULL
++static const char g_busy[] = "the device is busy";
+ 
+ static inline uint32_t
+ rd32(vm_offset_t a)
+@@ -500,7 +512,7 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+ 	lck_spin_lock(&g_q_lock);
+ 	if (timed_out) {
+ 		opd_ufs_q_mark_timeout(&g_q, slot);
+-		if (g_q.total_timeouts >= 4u) {
++		if (g_q.total_timeouts >= 8u || g_q.err_mask == opd_ufs_q_valid_mask(&g_q)) {  /* an unanswered read is sent again, so it counts more than once; or no slot is left */
+ 			g_dead = true;
+ 		}
+ 	}
+@@ -601,7 +613,10 @@ ufs_submit(const struct ufs_cmd *c, const void *src, uint32_t *slot_out, uint64_
+ 	return NULL;
+ }
+ 
+-/* Wait for a command sent by ufs_submit, copy read data to dst and give the slot back. *timed_out: the device never answered. */
++/*
++ * Wait for a command sent by ufs_submit, copy read data to dst and give the slot back. *timed_out: the device never answered;
++ * the request may still be carried out later, so it must not be sent again unless it is a read.
++ */
+ static const char *
+ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8_t *resp, uint64_t timeout_us, bool *timed_out)
+ {
+@@ -703,20 +718,54 @@ ufs_finish(const struct ufs_cmd *c, uint32_t slot, uint64_t t0, void *dst, uint8
+ 		}
+ 		return NULL;
+ 	}
++	if (local_resp[7] == 0x08u || local_resp[7] == 0x28u) {
++		return g_busy;
++	}
+ 	if (local_resp[6] != 0 || local_resp[7] != 0) {
+ 		return "device response/SCSI status error";
+ 	}
+ 	return NULL;
+ }
+ 
++/*
++ * A finished request that reported an error (unit attention, for one) is sent again up to three times, and a device that is busy is asked again
++ * for half a minute; one without an answer is sent again only when it is a read. SYNCHRONIZE CACHE too: it may be done twice, and one that
++ * failed stops all writing to the Data disk until the restart.
++ */
+ static const char *
+ run_cmd_slot_inner(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+-	uint32_t slot = 0u;
+-	uint64_t t0 = 0ULL;
+-	bool timed_out = false;
+-	const char *err = ufs_submit(c, src, &slot, &t0);
+-	return err != NULL ? err : ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
++	const char *err = NULL;
++	const uint8_t scsi_op = (c->nop || c->query) ? 0u : c->upiu[16];
++	const uint64_t began = now_us();
++	uint32_t turn = 0u, wait_ms = 0u;
++	for (;;) {
++		uint32_t slot = 0u;
++		uint64_t t0 = 0ULL;
++		bool timed_out = false;
++		if (wait_ms != 0u) {
++			__atomic_fetch_add(&opd_ufs_retries, 1ULL, __ATOMIC_RELAXED);
++			assert_wait_timeout(&opd_ufs_retries, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		err = ufs_submit(c, src, &slot, &t0);
++		if (err != NULL) {
++			return err;     /* refused or no controller: nothing was sent */
++		}
++		err = ufs_finish(c, slot, t0, dst, resp, timeout_us, &timed_out);
++		if (err == NULL || opd_ufs_recover == 0 || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || !opd_ufs_send_again(c->read, c->write, scsi_op, !timed_out, turn)) {
++			return err;
++		}
++		const bool busy = err == g_busy && now_us() - began < UFS_BUSY_US;
++		if (!busy && ++turn == 4u) {
++			ufs_log("request failed (%s), given up\n", err);
++			return err;
++		}
++		if (!busy || wait_ms == 0u) {
++			ufs_log("request failed (%s), sent again\n", err);
++		}
++		wait_ms = wait_ms == 0u ? 4u : MIN(wait_ms * 2u, 100u);
++	}
+ }
+ 
+ static const char *

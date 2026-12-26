@@ -261,6 +261,11 @@ kernel_args = [
   "awdl=1",
   "bt=1",
   "opd-stage7=2",
+  # Hang watchdog: a kernel that stands still restarts at most 30 s after its last sign of life instead of waiting for the power key. A crash
+  # then leaves no memory dump (05c6:900e) behind. During a sleep the sleep's own guard has the timer. See Opd2515Dog.cpp and XNU patch 0048,
+  # which reads it from this line before the built-in arguments can be read. The other switches (platform-sleep, opd-gpu-restart, opd-dispidle,
+  # opd-quiet) are on in PE_builtin_boot_args (KeyStoreProbe.cpp); each can be written here with =0.
+  "opd-dog=1",
   # SuperVOOC v5 67W fast charging (dual SC8547D 2:1 CP + WAS4783, fail-closed on USB data hosts,
   # capped by stock live.dts svooc_charge_strategy SOC/temp/VBAT curve, 1s HW WDT, A3.3 80% gate).
   # Set opd-fastchg=0 (or `sudo sysctl -w kern.opd2515_fastchg=0`) to disable.

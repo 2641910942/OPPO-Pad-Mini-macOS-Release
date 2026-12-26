@@ -70,6 +70,7 @@ constexpr uint32_t kSoccpPropOutputSuspend = 70u; // 0x46: val=0 pause charge, v
 constexpr uint32_t kChgLimitMinPct         = 60u;
 constexpr uint32_t kChgLimitMaxPct         = 100u;
 constexpr uint32_t kChgLimitHystPct        = 5u;
+constexpr uint32_t kChgAlwaysBelowPct      = 20u;   // an empty battery is charged, whatever was chosen
 
 struct ChargeLimitState {
     bool     enabled;
@@ -77,6 +78,8 @@ struct ChargeLimitState {
     bool     paused;        // true => prop=70 set to 0 (charging paused, USB still powers system)
     uint32_t pauseCount;
     uint32_t resumeCount;
+    bool     bypass;        // the user's "run from the charger": paused at any charge, not only at the limit
+    uint8_t  gapPct;        // charging starts again so far below the limit; 0 = kChgLimitHystPct
 };
 
 enum ChargeLimitAction : uint8_t {
@@ -100,7 +103,7 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
                                                 uint32_t socPct,
                                                 bool inputSuspActive) {
     // Safety: if disabled, invalid telemetry, unplugged, or input_suspend active -> ensure resumed.
-    if (!st.enabled || !telemetryValid || !usbOnline || inputSuspActive || st.limitPct >= 100u) {
+    if (!(st.enabled || st.bypass) || !telemetryValid || !usbOnline || inputSuspActive || (st.limitPct >= 100u && !st.bypass)) {
         if (st.paused) {
             st.paused = false;
             st.resumeCount++;
@@ -108,7 +111,7 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         }
         return kChgActionNone;
     }
-    if (socPct < 20u) {
+    if (socPct < kChgAlwaysBelowPct) {
         if (st.paused) {
             st.paused = false;
             st.resumeCount++;
@@ -116,8 +119,14 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         }
         return kChgActionNone;
     }
-    const uint32_t resumeFloor = (st.limitPct > kChgLimitHystPct)
-                               ? (st.limitPct - kChgLimitHystPct) : 50u;
+    if (st.bypass) {
+        if (st.paused || socPct < kChgAlwaysBelowPct + kChgLimitHystPct) return kChgActionNone;
+        st.paused = true;
+        st.pauseCount++;
+        return kChgActionPause;
+    }
+    const uint32_t gap = st.gapPct != 0u ? st.gapPct : kChgLimitHystPct;
+    const uint32_t resumeFloor = (st.limitPct > gap) ? (st.limitPct - gap) : 50u;
     if (!st.paused && socPct >= st.limitPct) {
         st.paused = true;
         st.pauseCount++;

@@ -2363,10 +2363,20 @@ penchg_src = KITS / 'Opd2515PenChg.cpp'
 usb_src = KITS / 'Opd2515Usb.cpp'
 dp_src = KITS / 'Opd2515Dp.cpp'
 lpm_src = KITS / 'Opd2515Lpm.cpp'
+dog_src = KITS / 'Opd2515Dog.cpp'
 bootguard_src = KITS / 'Opd2515BootGuard.cpp'
+sleep_src = KITS / 'Opd2515Sleep.cpp'
+# The board's sleep needs three entry points in UniXNU/ArmCpu. Without them it compiles all the same and stays off.
+armcpu_cpp = ROOT / 'drivers/ArmCpu/ArmCpu.cpp'
+sleep_flags = ('-DOPD_ARMCPU_SLEEP_POLL=1',) if armcpu_cpp.is_file() and 'armcpu_sleep_register_poll' in armcpu_cpp.read_text() else ()
+pcie_idle_src = KITS / 'Opd2515PcieIdle.cpp'
+disp_cold_src = KITS / 'Opd2515DispCold.cpp'
+ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
+pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
 camera_src = KITS / 'Opd2515Camera.cpp'
 camera_svc_src = KITS / 'Opd2515CameraService.cpp'
+smc_src = KITS / 'Opd2515Smc.cpp'
 
 # 4c2. Stage 5C Wave P4: Remoteproc (SOCCP / ADSP / WPSS) + GLINK + PMIC-GLINK Battery + LUN4 RO Firmware
 QCOM_DIR = KITS / 'qcom'
@@ -2391,10 +2401,17 @@ board_tasks = [
     (compile_cpp, usb_src, BOARD_OUT / 'Opd2515Usb.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, dp_src, BOARD_OUT / 'Opd2515Dp.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, lpm_src, BOARD_OUT / 'Opd2515Lpm.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, dog_src, BOARD_OUT / 'Opd2515Dog.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, bootguard_src, BOARD_OUT / 'Opd2515BootGuard.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, sleep_src, BOARD_OUT / 'Opd2515Sleep.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only') + sleep_flags, True),
+    (compile_cpp, pcie_idle_src, BOARD_OUT / 'Opd2515PcieIdle.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, pmic_irq_src, BOARD_OUT / 'Opd2515PmicIrq.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_src, BOARD_OUT / 'Opd2515Camera.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
 for qname in qcom_c_names:
     qsrc = QCOM_DIR / qname
@@ -2617,6 +2634,7 @@ run_parallel(board_tasks)
 agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
 battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
 camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
+smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
 audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
 vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
 run_parallel([
@@ -2629,6 +2647,9 @@ run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
            BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
+           BOARD_OUT / 'Opd2515Smc.o', smc_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
            BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
@@ -2971,9 +2992,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 ram_block_orig = (ROOT / 'drivers/RamBlock/NativeRamBlock.cpp').read_text()
 ram_block_patches = [
     ('#include "SparseDisk.h"',
-     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"'),
+     '#include "SparseDisk.h"\n#include "Opd2515RamPagePool.h"\n#include "Opd2515DiskWorkers.h"'),
     ('  SeedDisk big = {};',
-     '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;'),
+     '  SeedDisk big = {};\n  Opd2515RamPagePool pagePool;\n  Opd2515DiskWorkers workers;\n  void runJob(const Opd2515DiskJob &job);'),
+    ('          stageFree = (1u << stageCount) - 1;',
+     '          stageFree = (1u << stageCount) - 1;\n'
+     '          workers.start([](const Opd2515DiskJob &job) { static_cast<NativeRamBlock *>(job.disk)->runJob(job); });'),
     ('              if (!self->sparse.pages[i]) {\n'
      '                uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));',
      '              if (!self->sparse.pages[i]) {\n'
@@ -3006,11 +3030,80 @@ ram_block_patches = [
      '  }\n'
      '  pagePool.release();\n'
      '  if(false){'),
+    # One out-of-line body per disk kind: upstream clang inlines both into directReadWrite (544 B frame, limit 512 B).
+    (
+        '*actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)',
+        'auto runDisk = [&](auto &disk) __attribute__((noinline)) -> uint64_t {\n'
+        '      uint8_t *const at = bops.zero ? reinterpret_cast<uint8_t *>(kNoStage) : buf;\n'
+        '      return directDiskIO(disk, overlay, store, at, bops.zero ? static_cast<uint32_t>(kMaxTransferBytes / 4096) : kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);\n'
+        '    };\n'
+        '    *actual = isBig ? runDisk(big)',
+    ),
+    (
+        ' : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);',
+        ' : runDisk(sparse);',
+    ),
 ]
 ram_block_patched = ram_block_orig
 for old, new in ram_block_patches:
     assert old in ram_block_patched, f'NativeRamBlock RamPagePool patch anchor missing: {old[:60]!r}'
     ram_block_patched = ram_block_patched.replace(old, new, 1)
+for old, new in (
+    # Without a copy: the storage controller gets the pages of the request themselves (opd2515_store_pages). directDiskIO still decides page by
+    # page where the data is; its stage is an address nobody touches (kNoStage), and copying from or to it does nothing.
+    ('    IOMemoryDescriptor *buffer;\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }\n'
+     '  } bops = {buffer};',
+     '    IOMemoryDescriptor *buffer;\n    bool zero;\n'
+     '    static bool nowhere(const void *p) { return reinterpret_cast<uintptr_t>(p) < 2u * kNoStage; }\n'
+     '    uint64_t read(uint64_t at, void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->readBytes(at, p, n); }\n'
+     '    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return zero && nowhere(p) ? n : buffer->writeBytes(at, p, n); }\n'
+     '  } bops = {buffer, false};'),
+    ('  uint8_t *buf = takeStage();\n',
+     '  uint64_t few[16], *pages = few;\n'
+     '  bops.zero = opd2515_disk_zero_copy != 0 && ((offset | bytes) & 4095) == 0 && bytes <= kMaxTransferBytes;\n'
+     '  uint8_t *buf = bops.zero && bytes <= sizeof few / sizeof few[0] * 4096 ? nullptr : takeStage();\n'
+     '  if (bops.zero) {\n'
+     '    if (buf) pages = reinterpret_cast<uint64_t *>(buf);\n'
+     '    bops.zero = opd2515_disk_pages(buffer, bytes, pages);\n'
+     '    if (!bops.zero && !buf) buf = takeStage();\n'
+     '    __atomic_fetch_add(&opd2515_disk_zero_count[bops.zero ? 0 : 1], 1, __ATOMIC_RELAXED);\n'
+     '  }\n'),
+    ('  StoreOps store; store.cached = writeBack;\n',
+     '  StoreOps store; store.cached = writeBack;\n'
+     '  if (bops.zero) store.pages = {pages, persist::pageBlock(overlay.pages, first), bytes / 4096};\n'),
+    ('  if (!write && bytes > (uint64_t) kStagePages * 4096) {', '  if (!bops.zero && !write && bytes > (uint64_t) kStagePages * 4096) {'),
+    ('  giveStage(buf);\n  return *actual == bytes', '  if (buf) giveStage(buf);\n  return *actual == bytes'),
+    ('    bool cached = false;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { ',
+     '    bool cached = false;\n'
+     '    opd2515_disk::RequestPages pages;\n'
+     '    bool read(uint64_t b, uint32_t n, void *d) { if (const uint64_t *own = pages.at(b, n)) return opd2515_store_pages(b, n, own, 0, 0) != 0; '),
+    ('    bool write(uint64_t b, uint32_t n, const void *s) { return cached',
+     '    bool write(uint64_t b, uint32_t n, const void *s) { if (const uint64_t *own = pages.at(b, n)) return opd2515_store_pages(b, n, own, 1, cached ? 0 : 1) != 0; return cached'),
+    ('  static constexpr unsigned kReadExtra = 3;', '  static constexpr uint64_t kNoStage = 16ull << 20;   // no kernel address is this low\n  static constexpr unsigned kReadExtra = 3;'),
+):
+    require(ram_block_patched.count(old) == 1, f'NativeRamBlock directReadWrite anchor changed: {old[:60]!r}')
+    ram_block_patched = ram_block_patched.replace(old, new)
+# A request in direct mode: what doAsyncReadWrite did on the caller's thread moves into runJob, which one of the disk's own threads
+# (large requests) or still the caller (small ones) runs; see Opd2515DiskWorkers.h.
+job_from = '    uint64_t done = 0, waited = gated - entered;\n'
+job_to = '    completion->action(completion->target, completion->parameter, result, done);\n'
+require(ram_block_patched.count(job_from) == 1 and ram_block_patched.count(job_to) == 1, 'NativeRamBlock direct request anchors changed')
+job_at, job_end = ram_block_patched.index(job_from), ram_block_patched.index(job_to) + len(job_to)
+job_body = ram_block_patched[job_at:job_end]
+for old, new in (('gated - entered', 'job.waited'), ('block * 512', 'job.offset'), ('completion->', 'job.done.')):
+    require(old in job_body, f'NativeRamBlock direct request: {old} missing')
+    job_body = job_body.replace(old, new)
+ram_block_patched = (ram_block_patched[:job_at] +
+                     '    const Opd2515DiskJob job = {this, buffer, block * 512, bytes, entered, gated - entered, *completion};\n'
+                     '    if (!workers.give(job, opd2515_disk_async_kb)) runJob(job);\n' + ram_block_patched[job_end:])
+method_at = '// A direct-mode request, without the gate (see stagePool for what it locks).'
+require(ram_block_patched.count(method_at) == 1, 'NativeRamBlock directReadWrite anchor changed')
+ram_block_patched = ram_block_patched.replace(method_at, 'void NativeRamBlock::runJob(const Opd2515DiskJob &job)\n{\n'
+                     '    IOMemoryDescriptor *const buffer = job.buffer;\n'
+                     '    const uint64_t bytes = job.bytes, entered = job.entered;\n' + job_body + '}\n\n' + method_at)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
@@ -3064,10 +3157,17 @@ objects = [
     BOARD_OUT / 'Opd2515Usb.o',
     BOARD_OUT / 'Opd2515Dp.o',
     BOARD_OUT / 'Opd2515Lpm.o',
+    BOARD_OUT / 'Opd2515Dog.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
+    BOARD_OUT / 'Opd2515Sleep.o',
+    BOARD_OUT / 'Opd2515PcieIdle.o',
+    BOARD_OUT / 'Opd2515DispCold.o',
+    BOARD_OUT / 'Opd2515UfsPark.o',
+    BOARD_OUT / 'Opd2515PmicIrq.o',
     BOARD_OUT / 'Opd2515Flash.o',
     BOARD_OUT / 'Opd2515Camera.o',
     camera_svc_late,
+    smc_late,
     *qcom_objs,
     BOARD_OUT / 'Opd2515Firmware.o',
     BOARD_OUT / 'Opd2515Rproc.o',
@@ -3175,10 +3275,13 @@ sources = [
     hw_survey_src,
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
+    KITS / 'Opd2515BatteryPack.h',
     KITS / 'Opd2515IdleDisplay.h',
     KITS / 'Opd2515IdleDisplayProto.h',
+    KITS / 'Opd2515DispIdle.h',
     KITS / 'Opd2515Dp.h',
     KITS / 'Opd2515Sensors.h',
+    KITS / 'Opd2515Colour.h',
     *qcom_srcs,
     KITS / 'Opd2515FwSlot.h',
     fw_src,
@@ -3213,6 +3316,8 @@ sources = [
     flash_src,
     camera_src,
     camera_svc_src,
+    smc_src,
+    KITS / 'Opd2515SmcProto.h',
     KITS / 'Opd2515TelemetryProto.h',
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',

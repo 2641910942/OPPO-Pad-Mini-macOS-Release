@@ -49,6 +49,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDMainWindow.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
+  "$SCRIPT_DIR/OPDTuneView.swift" \
   "$SCRIPT_DIR/OPDAudioSettingsCore.swift" \
   "$SCRIPT_DIR/OPDAudioSettingsView.swift" \
   "$SCRIPT_DIR/OPDLogSanitizer.swift" \

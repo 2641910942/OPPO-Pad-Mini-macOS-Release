@@ -1,0 +1,111 @@
+# Boot argument opd-dog=1: arm the hypervisor's watchdog with 30 s before anything else in arm_init(), so that a start that hangs ends
+# in a restart (the loader's boot guard then counts it as failed). Without the argument nothing is called.
+# The drivers feed it from then on: board/opd2515/package/Opd2515Dog.cpp.
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -341,6 +341,95 @@
+ }
+ 
+ /*
++ * OPD2515: a kernel that stands still restarts by itself (boot argument opd-dog=1, off without it). The hypervisor's watchdog
++ * (Linux gunyah_wdt.c) gets 30 s before anything else is done; the drivers feed it (Opd2515Dog.cpp). The boot firmware also has
++ * to be told that a watchdog bite is a restart and no memory dump, or the tablet stays dark until somebody holds the power key:
++ * download mode off and SDI off (Linux qcom_scm.c). The download mode register is the one that the stock device tree names:
++ * qcom,scm { qcom,dload-mode = <&tcsr 0x19000> }, tcsr = 0x01fc0000. No global data in here: the image is not relocated yet.
++ */
++__startup_func
++__attribute__((noinline))
++static uint64_t
++opd2515_early_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *r1)
++{
++	const bool yields = (fn & 0x80000000u) == 0;    /* only such a call can be interrupted */
++	uint64_t session = 0;
++
++	for (unsigned turn = 0;; ++turn) {
++		register uint64_t x0 __asm__("x0") = fn;
++		register uint64_t x1 __asm__("x1") = a1;
++		register uint64_t x2 __asm__("x2") = a2;
++		register uint64_t x3 __asm__("x3") = a3;
++		register uint64_t x4 __asm__("x4") = 0;
++		register uint64_t x5 __asm__("x5") = 0;
++		register uint64_t x6 __asm__("x6") = session;
++		register uint64_t x7 __asm__("x7") = 0;
++		__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7) :
++		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++		const uint64_t answer = x0;
++		session = x6;
++		*r1 = x1;
++		if (!yields || answer != 1 || turn > 10000) {
++			return answer;
++		}
++		fn = 1;                 /* interrupted: the secure world wants to be resumed */
++	}
++}
++
++__startup_func
++__attribute__((noinline))
++static bool
++opd2515_early_dog_wanted(const char *line, unsigned size)
++{
++	const char *want = "opd-dog=1";
++	bool on = false;
++
++	/* The last one counts, as in PE_parse_boot_argn(). */
++	for (unsigned i = 0; i < size && line[i] != '\0'; ++i) {
++		unsigned n = 0;
++		if (i != 0 && line[i - 1] != ' ' && line[i - 1] != '\t') {
++			continue;
++		}
++		while (want[n] != '\0' && i + n < size && line[i + n] == want[n]) {
++			++n;
++		}
++		if (n < 7) {
++			continue;               /* not even "opd-dog" */
++		}
++		const char next = i + n < size ? line[i + n] : '\0';
++		const bool ends = next == '\0' || next == ' ' || next == '\t';
++		if (n == 7 && !ends) {
++			continue;               /* a longer name */
++		}
++		on = want[n] == '\0' && ends;
++	}
++	return on;
++}
++
++__startup_func
++__attribute__((noinline))
++static void
++opd2515_early_watchdog(const char *line, unsigned size)
++{
++	uint64_t mode = 0, r1 = 0;
++
++	if (!opd2515_early_dog_wanted(line, size) || (int32_t)opd2515_early_smc(0x86000006u, 0, 0, 0, &r1) != 0) {
++		return;                 /* not wanted, or this hypervisor has none */
++	}
++	(void)opd2515_early_smc(0x86000005u, 2, 0, 0, &r1);                             /* watchdog off, */
++	if ((int32_t)opd2515_early_smc(0x86000008u, 30000, 30000, 0, &r1) != 0) {       /* 30 s */
++		return;
++	}
++	if (opd2515_early_smc(0x42000501u, 0x1, 0x01fd9000u, 0, &mode) != 0 ||          /* download mode: read, take its bits out, write */
++	    opd2515_early_smc(0x42000502u, 0x2, 0x01fd9000u, mode & ~0x31ull, &r1) != 0 ||
++	    opd2515_early_smc(0x42000109u, 0x2, 1, 0, &r1) != 0 || r1 != 0) {           /* qcom_scm_disable_sdi */
++		return;                 /* a bite would end in the memory dump: no watchdog then */
++	}
++	(void)opd2515_early_smc(0x86000005u, 3, 0, 0, &r1);                             /* watchdog on, */
++	(void)opd2515_early_smc(0x86000007u, 0, 0, 0, &r1);                             /* from now */
++}
++
++/*
+  *		Routine:		arm_init
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+@@ -363,6 +452,8 @@
+ 	flush_core_tlb();
+ #endif /* T0SZ_USER != T0SZ_BOOT */
+ 
++	opd2515_early_watchdog(args->CommandLine, sizeof(args->CommandLine));
++
+ 	arm_slide_rebase_and_sign_image();
+ 
+ 	arm_static_if_init(args);
