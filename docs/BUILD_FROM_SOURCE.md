@@ -227,7 +227,7 @@ bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个
 
 | 输入 | 固定方式 |
 |---|---|
-| [Songyt1110/NativeMetal](https://github.com/Songyt1110/NativeMetal) 的 `opd2515` 分支，由本项目的贡献者维护，不是 UniXNU 的官方发行版 | `REVISION` 写完整提交，不跟随分支。改动基于 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)，来源和许可见该仓的 `NOTICE` |
+| [GuangYiDing/NativeMetal](https://github.com/GuangYiDing/NativeMetal) 的 `opd2515` 分支（同步自贡献者 `Songyt1110/NativeMetal` 的 OPD2515 适配），由项目维护者镜像托管，不是 UniXNU 的官方发行版 | `REVISION` 写完整提交，不跟随分支。改动基于 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)，来源和许可见该仓的 `NOTICE` |
 | Mesa `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49` | 核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae`，再应用该仓 `patches/` 里的补丁。`MESA_REMOTE` 只改变下载地址，不取消校验 |
 | Python、Meson、Ninja、Mako、MarkupSafe、PyYAML、packaging、Bison、Rust 1.98.0，以及 UniXNU 的 `rust-pac-rewrite.py` | 该仓 `manifests/bundle_downloads.txt` 逐个写明地址和 SHA-256，不符就停止 |
 | Rust 依赖 | 该仓没有外部 crate；标准库的依赖取自 Rust 源码包，编译时不联网 |

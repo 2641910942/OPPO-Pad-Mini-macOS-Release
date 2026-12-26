@@ -42,7 +42,7 @@ from prepare_runtime_inputs import (
     validate_trust_bundle,
 )
 
-SOURCE = "https://github.com/Songyt1110/NativeMetal.git"
+SOURCE = "https://github.com/GuangYiDing/NativeMetal.git"
 REVISION = "5b5e2af214cdce7d382ed4331344dbbbca9658a6"  # branch opd2515; the driver is built from exactly this commit
 WORK = ROOT / "work/nativemetal"
 GPU = "Payloads/kernel.macho.gpuaddon"

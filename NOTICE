@@ -30,7 +30,7 @@ and [`LICENSES/`](LICENSES/).
 Full verbatim notices and license texts are in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md):
 
 - **BSD-2-Clause-Patent**: `UniXNU` / `UniXNU-sheng` / `RamBlock` / `XnuPrelink` / `NativeMetal` (optional local build) (`Copyright (c) 2026, UniXNU contributors. All rights reserved.`), `DarwinBoot` (`Copyright (c) 2026, DarwinBoot contributors. All rights reserved.`), `ArmCpu` (`Copyright (c) 2026, ArmCpu contributors. All rights reserved.`), `ArmVirtPlatform` / `ArmDTPlatform` / `GopFramebuffer` / `SoftwareAES` / `AdrenoFirmware` (`Copyright (c) 2026, ArmVirtPlatform contributors. All rights reserved.`), `QcomGeniSpi` (`Copyright (c) 2026, NativeGeniSpi contributors. All rights reserved.`), `AppleKeyStoreState` (`Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.`), `VerifiedRoot` (`Copyright (c) 2026, VerifiedRoot contributors. All rights reserved.`), `UniXNU-iceland` (`Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.`), and `TianoCore EDK2`.
-- **NativeMetal** (`https://github.com/UniXNU/NativeMetal`), built from the fork `https://github.com/Songyt1110/NativeMetal`, branch `opd2515`
+- **NativeMetal** (`https://github.com/UniXNU/NativeMetal`), built from the fork `https://github.com/GuangYiDing/NativeMetal`, branch `opd2515` (synced from `Songyt1110/NativeMetal`)
   - `Copyright (c) 2026, UniXNU contributors. All rights reserved.`
   - Optional: the source is fetched and built on the user's own machine by `scripts/nativemetal.py`; no source or binary of it is distributed here.
   - The fork's Adreno 8xx code began as `mzakamin-hub/iceland-gpu-userland` (MIT and `BSD-2-Clause-Patent`) and contains code of
