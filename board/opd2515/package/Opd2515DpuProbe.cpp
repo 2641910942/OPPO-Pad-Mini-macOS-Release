@@ -250,15 +250,112 @@ void cbTlbAll() {
     }
 }
 
+#include "Opd2515PanelMask.h"
+
+// RC 1.1 sits after the two 840-pixel mixers in physical panel space.
+// See OPPO SM8845 alor-sde-common.dtsi and the SDE RC / unified DSPP flush
+// descriptions. Both halves use the same stream, loaded through RC0 once.
+constexpr uint32_t kRcBase[] = {0x109800u, 0x111800u};
+constexpr uint32_t kRcEnable = 0x0f11u; // All four slices, top and bottom.
+constexpr uint32_t kRcFlush = 1u << 29;
+constexpr uint32_t kRcRegisters[] = {0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x34};
+constexpr uint32_t kRcRegisterCount = sizeof(kRcRegisters) / sizeof(kRcRegisters[0]);
+static uint32_t gRcSaved[2][kRcRegisterCount];
+static bool gRcOwned = false;
+
+void stagePanelMaskFlush() {
+    // CTL0 DSPP_0_FLUSH and DSPP_1_FLUSH: only the RC sub-block.
+    mmioWr32(gDir.mdss, 0x2013cu, 1u << 10);
+    mmioWr32(gDir.mdss, 0x20140u, 1u << 10);
+}
+
+void restorePanelMask() {
+    for (uint32_t i = 0; i < 2; ++i) {
+        for (uint32_t j = 0; j < kRcRegisterCount; ++j)
+            mmioWr32(gDir.mdss, kRcBase[i] + kRcRegisters[j], gRcSaved[i][j]);
+    }
+    stagePanelMaskFlush();
+    gRcOwned = false;
+}
+
+void initPanelMask() {
+    unsigned enabled = 1;
+    if (PE_parse_boot_argn("dpu-panel-mask", &enabled, sizeof(enabled)) && !enabled) return;
+
+    volatile uint8_t *mdss = gDir.mdss;
+    // The direct-start handoff already checked HW_REV and VIG0/1. Only take
+    // over idle RC units on CTL0 driving LM0+LM1 to the built-in DSI panel.
+    if (mmioRd32(mdss, 0x20130u) != 3u || mmioRd32(mdss, 0x200f4u) != 2u ||
+        (mmioRd32(mdss, kCtl0FlushOff) & kRcFlush)) {
+        sm8845_usbcon_printf("[dpu] RC skipped: unexpected topology or pending flush\r\n");
+        return;
+    }
+    constexpr uint32_t mixerSize = (kPanelHeight << 16) | (kPanelWidth / 2);
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (mmioRd32(mdss, 0x104004u + i * 0x8000u) != mixerSize ||
+            mmioRd32(mdss, kRcBase[i]) != 0x20000000u || mmioRd32(mdss, kRcBase[i] + 4)) {
+            sm8845_usbcon_printf("[dpu] RC%u skipped: busy or incompatible handoff\r\n", i);
+            return;
+        }
+        for (uint32_t j = 0; j < kRcRegisterCount; ++j)
+            gRcSaved[i][j] = mmioRd32(mdss, kRcBase[i] + kRcRegisters[j]);
+    }
+
+    constexpr uint32_t words = sizeof(kMaskData) / sizeof(kMaskData[0]);
+    static_assert(words <= 2720 && kMaskSliceWidth * 4 == kPanelWidth, "RC geometry or capacity");
+    // The data port consumes the low and high 18 bits in sequence. The
+    // initial strobe selects SRAM address zero, then the port auto-increments.
+    for (uint32_t i = 0; i < words; ++i) {
+        uint32_t low = static_cast<uint32_t>(kMaskData[i] & 0x3ffffu);
+        if (i == 0) low |= 1u << 30;
+        mmioWr32(mdss, kRcBase[0] + 0x28, low);
+        mmioWr32(mdss, kRcBase[0] + 0x28, static_cast<uint32_t>(kMaskData[i] >> 18));
+    }
+    for (uint32_t base : kRcBase) {
+        mmioWr32(mdss, base + 0x34, 0); // Full-frame update, Y origin zero.
+        mmioWr32(mdss, base + 0x24, 1); // Dual-pipe merge.
+        mmioWr32(mdss, base + 0x08, kMaskTopEnd | (kMaskBottomStart << 16));
+        constexpr uint32_t widths = kMaskSliceWidth | (kMaskSliceWidth << 16);
+        mmioWr32(mdss, base + 0x0c, widths);
+        mmioWr32(mdss, base + 0x10, widths);
+        for (uint32_t j = 0; j < 4; ++j) {
+            uint32_t pair = kMaskOffsets[2 * j] | (kMaskOffsets[2 * j + 1] << 16);
+            mmioWr32(mdss, base + 0x14 + j * 4, pair);
+        }
+        mmioWr32(mdss, base + 4, kRcEnable);
+    }
+    stagePanelMaskFlush();
+    const uint32_t frame = mmioRd32(mdss, kIntf1Frame);
+    mmioWr32(mdss, kCtl0FlushOff, kRcFlush);
+    for (unsigned i = 0; i < 45; ++i) {
+        IOSleep(1);
+        if (mmioRd32(mdss, kIntf1Frame) == frame || (mmioRd32(mdss, kCtl0FlushOff) & kRcFlush))
+            continue;
+        if (mmioRd32(mdss, kRcBase[0] + 4) == kRcEnable && mmioRd32(mdss, kRcBase[1] + 4) == kRcEnable) {
+            gRcOwned = true;
+            sm8845_usbcon_printf("[dpu] RC panel mask active (%u words)\r\n", words);
+            return;
+        }
+    }
+    restorePanelMask();
+    mmioWr32(mdss, kCtl0FlushOff, kRcFlush);
+    sm8845_usbcon_printf("[dpu] RC latch failed, restored panel configuration\r\n");
+}
+
 void pipesToPanel(bool waitFlush) {
     for (uint32_t p = 0; p < 2u; ++p) {
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, static_cast<uint32_t>(kSplashPhys));
         mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, kPanelStride);
     }
-    mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
+    uint32_t flush = kFlushMask;
+    if (gRcOwned) {
+        restorePanelMask();
+        flush |= kRcFlush;
+    }
+    mmioWr32(gDir.mdss, kCtl0FlushOff, flush);
     if (waitFlush) {
         for (uint32_t i = 0; i < 60u; ++i) {
-            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & kFlushMask) == 0u) break;
+            if ((mmioRd32(gDir.mdss, kCtl0FlushOff) & flush) == 0u) break;
             IODelay(500);
         }
     }
@@ -481,6 +578,11 @@ void dumpMdssAndPipes(volatile uint8_t *mdss) {
         }
     }
 
+    if (gRcOwned) {
+        sm8845_usbcon_printf("[dpu] RC panel mask: op=%x,%x rows=%x,%x\r\n",
+            mmioRd32(mdss, kRcBase[0] + 4), mmioRd32(mdss, kRcBase[1] + 4),
+            mmioRd32(mdss, kRcBase[0] + 8), mmioRd32(mdss, kRcBase[1] + 8));
+    }
     static const uint32_t kAllVig[4] = { 0x2d000u, 0x36000u, 0x3f000u, 0x48000u };
     for (uint32_t i = 0; i < 4; ++i) {
         uint32_t b = kAllVig[i];
@@ -1559,6 +1661,7 @@ bool opd2515_dpu_direct_start(void) {
                  (!gDir.cb0Off || (mmioRd32(gDir.smmu, gDir.cb0Off + 0x00u) == gDir.ufsBefore[2] &&
                                    mmioRd32(gDir.smmu, gDir.cb0Off + 0x20u) == gDir.ufsBefore[3]));
     __atomic_store_n(&native_ufs_dpu_state, (1u << 31) | gDir.bank, __ATOMIC_RELEASE);
+    initPanelMask();
     initDpuHwVblankLocked();
     sm8845_usbcon_printf(
         "\r\n[dpu] DIRECT SCANOUT LIVE! CB%u (SMR%u, VA64=%u) 4x32MiB@0x%08x fr=%u->%u(+%u/100ms) UFS_CB0=%s\r\n",

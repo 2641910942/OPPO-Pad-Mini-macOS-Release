@@ -532,6 +532,21 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 self.assertEqual(after, before)
                 self.assertEqual(peu.ensure_boot_guard(updated), (updated, False))
 
+    def test_panel_mask_matches_coloros_codec(self) -> None:
+        import hashlib
+        import runpy
+        import struct
+
+        # Independent reference: ColorOS 17.0.2.300 RcMaskEncodeImage on the
+        # fitted 1680x2520 A8 mask, four 420 px slices. No vendor assets needed.
+        mask = runpy.run_path(str(BOARD_DIR / "package" / "panel_mask.py"))
+        offsets, words = mask["encode_panel"]()
+        self.assertEqual(offsets, [0, 242, 355, 468, 710, 954, 956, 958])
+        self.assertEqual(len(words), 1202)
+        data = struct.pack("<1202Q", *words)
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+                         "e34f2c58d3a3c94162a214066a7f99e85575a5ec3c7353dabcddb531495113e7")
+
     def test_display_rounded_corners_text_fixups_and_adt(self) -> None:
         board_toml = (BOARD_DIR / "board.toml").read_text(encoding="utf-8")
 

@@ -1347,6 +1347,7 @@ def gate_c_host_unit_test(
             ROOT / "scripts/setup_build.sh",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
+            ROOT / "board/opd2515/package/panel_mask.py",
             ROOT / "board/opd2515/configs/unixnu.toml.template",
             ROOT / "releases/efi/unixnu.toml.template",
             *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
