@@ -113,6 +113,12 @@ fi
 """
 
 
+@dataclass(frozen=True)
+class CommittedKit:
+    commit: str
+    sha256: str
+
+
 @dataclass
 class KitStatus:
     kit: str
@@ -215,11 +221,31 @@ def _dirty_paths(repo_root: Path, rel_paths: Sequence[str]) -> list[str]:
     return dirty
 
 
-def check_companions(repo_root: Path, only_kits: set[str] | None = None) -> list[KitStatus]:
-    """Return freshness status for all (or selected) companion kits."""
+def _shallow_boundaries(repo_root: Path) -> set[str] | None:
+    # A shallow root appears in git log as if it had introduced every tracked file.
+    path = _run_git(repo_root, ["rev-parse", "--git-path", "shallow"])
+    if path is None or path.returncode or not path.stdout.strip():
+        return None
+    try:
+        return set((repo_root / path.stdout.rstrip("\n")).read_text(encoding="ascii").splitlines())
+    except FileNotFoundError:
+        return set()  # Full checkout.
+    except (OSError, UnicodeError):
+        return None
+
+
+def check_companions(
+    repo_root: Path, only_kits: set[str] | None = None, *,
+    committed_kits: dict[str, CommittedKit] | None = None,
+) -> list[KitStatus]:
+    """Check kit freshness, optionally binding checked bytes and history to a release commit.
+
+    Path history is a heuristic, not proof of a rebuild (e.g. a mode-only commit also changes a path).
+    """
     releases_dir = repo_root / "releases"
     sums_map = _parse_sha256sums(releases_dir / "SHA256SUMS.txt")
     in_git = _is_git_repo(repo_root)
+    boundaries = _shallow_boundaries(repo_root) if committed_kits else set()
     results: list[KitStatus] = []
 
     for kit, archive_rel, src_rels in KIT_SPECS:
@@ -240,18 +266,26 @@ def check_companions(repo_root: Path, only_kits: set[str] | None = None) -> list
             results.append(KitStatus(kit, archive_rel, True, "SHA-256 mismatch vs releases/SHA256SUMS.txt"))
             continue
 
+        pinned = committed_kits.get(archive_rel) if committed_kits else None
+        if pinned and actual_sha != pinned.sha256:
+            results.append(KitStatus(kit, archive_rel, True, "local kit differs from the source-build commit"))
+            continue
+
         src_files = _iter_source_files(repo_root, src_rels)
         archive_mtime = archive_path.stat().st_mtime_ns
         max_src_mtime = _max_mtime_ns(src_files)
 
         if not in_git:
-            if max_src_mtime > archive_mtime:
+            if pinned:
+                results.append(KitStatus(kit, archive_rel, True, "cannot verify source-build history"))
+            elif max_src_mtime > archive_mtime:
                 results.append(KitStatus(kit, archive_rel, True, "source files newer than archive"))
             else:
                 results.append(KitStatus(kit, archive_rel, False, "up-to-date (mtime + SHA-256)"))
             continue
 
-        archive_dirty = bool(_dirty_paths(repo_root, [rel_from_repo]))
+        # Index-only differences never prove that the pinned archive was rebuilt.
+        archive_dirty = not pinned and bool(_dirty_paths(repo_root, [rel_from_repo]))
         dirty_srcs = _dirty_paths(repo_root, src_rels)
 
         if archive_dirty:
@@ -274,26 +308,37 @@ def check_companions(repo_root: Path, only_kits: set[str] | None = None) -> list
             )
             continue
 
-        r_pkg = _run_git(repo_root, ["log", "-n", "1", "--format=%H", "--", rel_from_repo])
+        revision = pinned.commit if pinned else "HEAD"
+        r_pkg = _run_git(repo_root, ["log", "-n", "1", "--format=%H", revision, "--", rel_from_repo])
         last_pkg = r_pkg.stdout.strip() if (r_pkg and r_pkg.returncode == 0) else ""
         if not last_pkg:
-            if max_src_mtime > archive_mtime:
+            if pinned:
+                results.append(KitStatus(kit, archive_rel, True, "cannot verify last packaged commit"))
+            elif max_src_mtime > archive_mtime:
                 results.append(KitStatus(kit, archive_rel, True, "untracked archive older than sources"))
             else:
                 results.append(KitStatus(kit, archive_rel, False, "up-to-date (untracked archive)"))
             continue
 
-        r_cnt = _run_git(repo_root, ["rev-list", "--count", f"{last_pkg}..HEAD", "--", *src_rels])
-        commits_ahead = int(r_cnt.stdout.strip()) if (r_cnt and r_cnt.returncode == 0 and r_cnt.stdout.strip().isdigit()) else 0
+        if pinned and (boundaries is None or last_pkg in boundaries):
+            results.append(KitStatus(kit, archive_rel, True, "cannot verify repack at shallow boundary; fetch full history"))
+            continue
+
+        r_cnt = _run_git(repo_root, ["rev-list", "--count", f"{last_pkg}..{revision}", "--", *src_rels])
+        count = r_cnt.stdout.strip() if r_cnt and r_cnt.returncode == 0 else ""
+        if pinned and not count.isdigit():
+            results.append(KitStatus(kit, archive_rel, True, "cannot verify commits since last repack"))
+            continue
+        commits_ahead = int(count) if count.isdigit() else 0
         if commits_ahead > 0:
-            r_latest = _run_git(repo_root, ["log", "-n", "1", "--format=%h", f"{last_pkg}..HEAD", "--", *src_rels])
+            r_latest = _run_git(repo_root, ["log", "-n", "1", "--format=%h", f"{last_pkg}..{revision}", "--", *src_rels])
             latest_sha = r_latest.stdout.strip() if (r_latest and r_latest.returncode == 0) else ""
             results.append(
                 KitStatus(
                     kit=kit,
                     archive_rel=archive_rel,
                     stale=True,
-                    reason=f"{commits_ahead} commit(s) since last repack {last_pkg[:7]} (latest {latest_sha or 'HEAD'})",
+                    reason=f"{commits_ahead} commit(s) since last repack {last_pkg[:7]} (latest {latest_sha or revision[:7]})",
                     commits_ahead=commits_ahead,
                     last_packaged_commit=last_pkg[:7],
                     latest_source_commit=latest_sha,

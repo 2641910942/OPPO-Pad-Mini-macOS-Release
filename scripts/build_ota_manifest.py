@@ -126,6 +126,10 @@ COMPANION_KITS = {
 CompanionSpec = tuple[str, str, str, Path]
 
 
+def is_standard_kit(cid: str, archive: Path) -> bool:
+    return cid in COMPANION_KITS and archive.name == COMPANION_KITS[cid][0]
+
+
 def release_companions(repo: Path, specs: list[CompanionSpec]) -> list[CompanionSpec]:
     result = list(specs)
     supplied = {item[0] for item in specs}
@@ -288,11 +292,12 @@ def build_compliant_ota_release(
     kernel_args: str = "",
     team_id: str = "NCZGHKR266",
     use_repacked_kits: bool = False,
+    source_commit: str | None = None,
 ) -> tuple[Path, Path, str]:
     assert mode in ("oss-only", "source-build")
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = load_ed25519_seed(signing_key_path)
-    source_commit = _resolve_head(repo_root) if mode == "source-build" else None
+    source_commit = (source_commit or _resolve_head(repo_root)) if mode == "source-build" else None
     copy_compliance_notices(repo_root, out_dir, commit=source_commit)
 
     comp_entries: list[dict[str, object]] = []
@@ -327,7 +332,7 @@ def build_compliant_ota_release(
         companions = release_companions(repo_root, companions)
     companion_entries: list[dict[str, object]] = []
     for cid, bundle_id, install_path, src_arc in companions:
-        is_kit = cid in COMPANION_KITS and src_arc.name == COMPANION_KITS[cid][0]
+        is_kit = is_standard_kit(cid, src_arc)
         asset_name = f"{cid}-{release}.tar.gz"
         dst = out_dir / asset_name
         if src_arc.is_dir() and not is_kit:
@@ -609,10 +614,13 @@ def main() -> int:
     if mode is None:
         mode = "local-offline-bootimg" if args.boot_img is not None else "oss-only"
 
+    source_commit = _resolve_head(repo_root) if mode == "source-build" else None
     git_sha = args.git_sha
     if not git_sha:
         try:
-            git_sha = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "--short=8", "HEAD"], text=True).strip()
+            git_sha = subprocess.check_output(
+                ["git", "-C", str(repo_root), "rev-parse", "--short=8", source_commit or "HEAD"], text=True,
+            ).strip()
         except Exception:
             git_sha = "unknown"
 
@@ -631,11 +639,21 @@ def main() -> int:
             comp_specs = release_companions(repo_root, comp_specs)
         releases_comp_dir = (repo_root / "releases" / "companion").resolve()
         referenced_kits: set[str] = set()
-        archive_to_kit = {
-            (repo_root / "releases" / archive_rel).resolve(): kit
-            for kit, archive_rel, _ in comp_fresh.KIT_SPECS
-        }
-        for _, _, _, src_arc in comp_specs:
+        kit_by_rel = {rel: kit for kit, rel, _ in comp_fresh.KIT_SPECS}
+        archive_to_kit = {(repo_root / "releases" / rel).resolve(): kit for rel, kit in kit_by_rel.items()}
+        check_snapshot = not args.auto_repack_companions and not args.allow_stale_companions
+        committed_kits: dict[str, comp_fresh.CommittedKit] = {}
+        for cid, _, _, src_arc in comp_specs:
+            if source_commit and check_snapshot and is_standard_kit(cid, src_arc):
+                # Standard kits are read from the pinned commit, even for a same-named external path.
+                rel = f"companion/{src_arc.name}"
+                referenced_kits.add(kit_by_rel[rel])
+                packed = _read_commit_file(repo_root, source_commit, f"releases/{rel}")
+                if not packed:
+                    print(f"ERROR: Missing committed companion: {src_arc.name}", file=sys.stderr)
+                    return 2
+                committed_kits[rel] = comp_fresh.CommittedKit(source_commit, hashlib.sha256(packed).hexdigest())
+                continue
             resolved_arc = src_arc.resolve()
             if resolved_arc in archive_to_kit:
                 referenced_kits.add(archive_to_kit[resolved_arc])
@@ -651,14 +669,21 @@ def main() -> int:
             if rc_sync != 0:
                 return rc_sync
         elif referenced_kits and not args.allow_stale_companions:
-            statuses = comp_fresh.check_companions(repo_root, only_kits=referenced_kits)
+            statuses = comp_fresh.check_companions(
+                repo_root, only_kits=referenced_kits, committed_kits=committed_kits,
+            )
             stale = [s for s in statuses if s.stale]
             if stale:
                 details = "; ".join(f"{s.kit} ({s.reason})" for s in stale)
+                if source_commit:
+                    advice = ("Verify the source history, repack if needed, then commit the kits "
+                              "and checksums before retrying.")
+                else:
+                    advice = ("Re-run with --auto-repack-companions, run 'bash scripts/package_companions.sh', "
+                              "or pass --allow-stale-companions to override.")
                 print(
                     f"ERROR: Refusing to build public OTA release with stale companion kit(s): {details}\n"
-                    f"       Re-run with --auto-repack-companions, run 'bash scripts/package_companions.sh', "
-                    f"or pass --allow-stale-companions to override.",
+                    f"       {advice}",
                     file=sys.stderr,
                 )
                 return 2
@@ -684,6 +709,7 @@ def main() -> int:
             darwinboot_efi=args.darwinboot_efi,
             companions=comp_specs,
             use_repacked_kits=args.auto_repack_companions,
+            source_commit=source_commit,
             signing_key_path=key_path,
             kernel_args=args.kernel_args,
         )
