@@ -58,7 +58,18 @@ struct OPDTouchSettingsView: View {
 
             Section("基础触控开关") {
                 Toggle("自然滚动", isOn: Binding(get: { store.naturalScroll }, set: { store.bridge.setNaturalScrollValue($0) }))
-                Toggle("轻点点按", isOn: Binding(get: { store.tapToClick }, set: { store.bridge.setTapToClickValue($0) }))
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("轻点点按（左键）")
+                        Text("虚拟触控板无物理按压微动，始终开启以防无法点击")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("始终开启")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle("双指右键", isOn: Binding(get: { store.twoFingerRightClick }, set: { store.bridge.setTwoFingerRightClickValue($0) }))
                 Toggle("双击拖移", isOn: Binding(get: { store.tapDrag }, set: { store.bridge.setTapDragValue($0) }))
             }

@@ -618,7 +618,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)setNaturalScrollValue:(BOOL)v        { _cfg.naturalScroll = v; [self commitConfigChange]; }
-- (void)setTapToClickValue:(BOOL)v           { _cfg.enableTapToClick = v; [self commitConfigChange]; }
+- (void)setTapToClickValue:(BOOL)v           { (void)v; _cfg.enableTapToClick = true; [self commitConfigChange]; }
 - (void)setTwoFingerRightClickValue:(BOOL)v  { _cfg.enableTwoFingerRightClick = v; [self commitConfigChange]; }
 - (void)setTapDragValue:(BOOL)v              { _cfg.enableTapDrag = v; [self commitConfigChange]; }
 - (void)setInertiaScrollValue:(BOOL)v        { _cfg.enableInertiaScroll = v; [self commitConfigChange]; }
@@ -1393,17 +1393,27 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // -----------------------------------------------------------------------------
 // Bidirectional Sync with macOS System Settings -> Trackpad Preferences
 // -----------------------------------------------------------------------------
-static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
+static BOOL readOptionalCFBoolPref(CFStringRef key, CFStringRef domain, BOOL *outVal) {
     CFPropertyListRef v = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    if (!v) return fallback;
-    BOOL res = fallback;
-    if (CFGetTypeID(v) == CFBooleanGetTypeID()) res = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
-    else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+    if (!v) return NO;
+    BOOL ok = NO;
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+        if (outVal) *outVal = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
+        ok = YES;
+    } else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
         int iv = 0;
-        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv)) res = (iv != 0);
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &iv)) {
+            if (outVal) *outVal = (iv != 0);
+            ok = YES;
+        }
     }
     CFRelease(v);
-    return res;
+    return ok;
+}
+
+static BOOL readCFBoolPref(CFStringRef key, CFStringRef domain, BOOL fallback) {
+    BOOL val = fallback;
+    return readOptionalCFBoolPref(key, domain, &val) ? val : fallback;
 }
 
 static int readCFIntPref(CFStringRef key, CFStringRef domain, int fallback) {
@@ -1441,9 +1451,19 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     next.scrollStepPx = opd2515_touch::macosScrollScaleToStepPx(scrollSpd);
 
     CFStringRef mt = (__bridge CFStringRef)kDomainMultitouch;
-    next.enableTapToClick          = readCFBoolPref(CFSTR("Clicking"), mt, YES);
+    CFStringRef app = (__bridge CFStringRef)kDomainApp;
+    BOOL appTapDragVal = YES;
+    BOOL hasAppTapDrag = readOptionalCFBoolPref(CFSTR("VirtualTrackpadTapDrag"), app, &appTapDragVal);
+    opd2515_touch::VirtualTrackpadTapPolicyInput tapIn = {};
+    tapIn.macosClicking     = readCFBoolPref(CFSTR("Clicking"), mt, YES) ? true : false;
+    tapIn.macosDragging     = readCFBoolPref(CFSTR("Dragging"), mt, YES) ? true : false;
+    tapIn.hasAppTapDragPref = hasAppTapDrag ? true : false;
+    tapIn.appTapDragPref    = appTapDragVal ? true : false;
+    opd2515_touch::VirtualTrackpadTapPolicyOutput tapOut = opd2515_touch::resolveVirtualTrackpadTapPolicy(tapIn);
+
+    next.enableTapToClick          = tapOut.enableTapToClick;
     next.enableTwoFingerRightClick = readCFBoolPref(CFSTR("TrackpadRightClick"), mt, YES);
-    next.enableTapDrag             = readCFBoolPref(CFSTR("Dragging"), mt, YES);
+    next.enableTapDrag             = tapOut.enableTapDrag;
     next.enableDragLock            = readCFBoolPref(CFSTR("DragLock"), mt, NO);
     next.enableInertiaScroll       = readCFBoolPref(CFSTR("TrackpadMomentumScroll"), mt, YES);
     next.enableThreeFingerVert     = (readCFIntPref(CFSTR("TrackpadThreeFingerVertSwipeGesture"), mt, 2) != 0);
@@ -1461,7 +1481,6 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
                                      (readCFIntPref(CFSTR("TrackpadFourFingerPinchGesture"), mt, 2) != 0);
     next.enableSmartZoom           = (readCFIntPref(CFSTR("TrackpadTwoFingerDoubleTapGesture"), mt, 1) != 0);
 
-    CFStringRef app = (__bridge CFStringRef)kDomainApp;
     next.enableFourFingerToggle    = readCFBoolPref(CFSTR("FourFingerDoubleTapToggle"), app, YES);
     next.fourFingerSingleTapToggle = readCFBoolPref(CFSTR("FourFingerToggleSingleTap"), app, NO);
     next.enableEdgeFilter          = readCFBoolPref(CFSTR("EdgePalmRejection"), app, YES);
@@ -1505,11 +1524,7 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
         CFPreferencesSetValue(key, n, mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
         CFRelease(n);
     };
-    CFPreferencesSetValue(CFSTR("Clicking"), _cfg.enableTapToClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("TrackpadRightClick"), _cfg.enableTwoFingerRightClick ? kCFBooleanTrue : kCFBooleanFalse,
-                          mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    CFPreferencesSetValue(CFSTR("Dragging"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("DragLock"), _cfg.enableDragLock ? kCFBooleanTrue : kCFBooleanFalse,
                           mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -1531,6 +1546,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     setMTInt(CFSTR("TrackpadTwoFingerDoubleTapGesture"), _cfg.enableSmartZoom ? 1 : 0);
     CFPreferencesSynchronize(mt, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
 
+    CFPreferencesSetValue(CFSTR("VirtualTrackpadTapDrag"), _cfg.enableTapDrag ? kCFBooleanTrue : kCFBooleanFalse,
+                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerDoubleTapToggle"), _cfg.enableFourFingerToggle ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("FourFingerToggleSingleTap"), _cfg.fourFingerSingleTapToggle ? kCFBooleanTrue : kCFBooleanFalse,

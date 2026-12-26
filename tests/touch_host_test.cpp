@@ -1426,6 +1426,90 @@ static void testKernelGestureActionSeqNoStaleReplay() {
     }
 }
 
+// Suite 21: Virtual Trackpad tap-to-click / tap-to-drag policy (Issue #169)
+// Stock macOS writes Clicking=0, Dragging=0 into com.apple.AppleMultitouchTrackpad (Force Touch
+// MacBook defaults). On OPD2515's capacitive touchscreen (no physical click switch), syncing
+// Clicking=0 soft-locks all left-clicking in Virtual Trackpad mode.
+static void testVirtualTrackpadTapPolicyPreventsMacosClickingLockout() {
+    // 21a. Stock macOS defaults (Clicking=0, Dragging=0) with no app override ->
+    //      both tap-to-click and double-tap-drag stay enabled, and wire round-trip +
+    //      gesture state machine still emit left click and tap-drag!
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = false;
+        in.macosDragging = false;
+        in.hasAppTapDragPref = false;
+        in.appTapDragPref = false;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == true);
+
+        GestureConfig cfg = defaultGestureConfig();
+        cfg.enableTapToClick = out.enableTapToClick;
+        cfg.enableTapDrag = out.enableTapDrag;
+        uint8_t pkt[kTouchCtrlReportLen] = {};
+        encodeTouchControlReport(kModeTrackpad, 1u, cfg, kCtrlApplyMode | kCtrlApplyConfig, pkt);
+        TouchControlDecoded dec = {};
+        assert(decodeTouchControlReport(pkt, defaultGestureConfig(), dec));
+        assert(dec.cfg.enableTapToClick == true);
+        assert(dec.cfg.enableTapDrag == true);
+
+        TouchGestureEngine g;
+        initGestureEngine(g);
+        g.cfg = dec.cfg;
+        int32_t x = 700, y = 1100, id = 0;
+        processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, 1000);
+        GestureOutput tap = processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1050);
+        assert(tap.emitTrackpad && tap.buttons == 0x01u && g.stats.taps == 1u);
+        GestureOutput rel = processGestureTick(g, 1080);
+        assert(rel.emitTrackpad && rel.buttons == 0x00u);
+
+        // Second tap down within dblTapGapMs engages tap-and-drag
+        GestureOutput drag = processGestureFrame(g, kModeTrackpad, 1, &x, &y, &id, 1140);
+        assert(drag.emitTrackpad && drag.buttons == 0x01u && g.stats.drags == 1u);
+        processGestureFrame(g, kModeTrackpad, 0, nullptr, nullptr, nullptr, 1200);
+    }
+
+    // 21b. User explicitly disables double-tap-drag in OPDTouchControl while macOS Clicking=0 ->
+    //      left-click STILL works, tap-drag stays off.
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = false;
+        in.macosDragging = false;
+        in.hasAppTapDragPref = true;
+        in.appTapDragPref = false;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == false);
+    }
+
+    // 21c. User explicitly enables double-tap-drag in OPDTouchControl while macOS Clicking=0, Dragging=0 ->
+    //      both stay enabled.
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = false;
+        in.macosDragging = false;
+        in.hasAppTapDragPref = true;
+        in.appTapDragPref = true;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == true);
+    }
+
+    // 21d. macOS Clicking=1, Dragging=1, but user explicitly disabled app tap-drag ->
+    //      app override for tap-drag is respected, tap-to-click stays enabled.
+    {
+        VirtualTrackpadTapPolicyInput in = {};
+        in.macosClicking = true;
+        in.macosDragging = true;
+        in.hasAppTapDragPref = true;
+        in.appTapDragPref = false;
+        VirtualTrackpadTapPolicyOutput out = resolveVirtualTrackpadTapPolicy(in);
+        assert(out.enableTapToClick == true);
+        assert(out.enableTapDrag == false);
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1447,6 +1531,7 @@ int main() {
     testFourWayTouchAndTrackpadGestureTrajectories();
     testGoodixHbpHeaderResetAndSpiPlan();
     testKernelGestureActionSeqNoStaleReplay();
-    printf("PASS: touch_host_test (20/20 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay 100%% GREEN)\n");
+    testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
+    printf("PASS: touch_host_test (21/21 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
     return 0;
 }

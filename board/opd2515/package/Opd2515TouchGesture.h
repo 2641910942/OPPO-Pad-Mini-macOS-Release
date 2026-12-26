@@ -377,6 +377,41 @@ inline double scrollStepPxToMacosScrollScale(uint8_t stepPx) {
     if (s > 1.0) s = 1.0;
     return s;
 }
+
+// Virtual Trackpad tap-to-click / tap-to-drag preference resolution:
+// OPD2515's capacitive touchscreen has NO physical Force Touch / mechanical click switch.
+// Stock macOS initializes `com.apple.AppleMultitouchTrackpad` with MacBook defaults
+// (`Clicking = 0`, `Dragging = 0`), which disables the ONLY left-click path on the
+// virtual trackpad and traps the user without a clickable way back to direct-touch mode.
+//
+// Policy:
+// 1. `enableTapToClick` is ALWAYS true for the touchscreen virtual trackpad so stock
+//    macOS `Clicking = 0` (or an external Magic Trackpad setting) can never lock out left-click.
+// 2. `enableTapDrag` follows OPDTouchControl's own `VirtualTrackpadTapDrag` preference
+//    (default true) rather than stock macOS `Dragging = 0`, while still allowing the user
+//    to explicitly toggle double-tap-and-drag in OPDTouchControl.
+struct VirtualTrackpadTapPolicyInput {
+    bool macosClicking;      // com.apple.AppleMultitouchTrackpad Clicking
+    bool macosDragging;      // com.apple.AppleMultitouchTrackpad Dragging
+    bool hasAppTapDragPref;  // org.unixnu.OPDTouchControl VirtualTrackpadTapDrag present
+    bool appTapDragPref;     // org.unixnu.OPDTouchControl VirtualTrackpadTapDrag value
+};
+
+struct VirtualTrackpadTapPolicyOutput {
+    bool enableTapToClick;
+    bool enableTapDrag;
+};
+
+inline VirtualTrackpadTapPolicyOutput resolveVirtualTrackpadTapPolicy(
+    const VirtualTrackpadTapPolicyInput &in
+) {
+    VirtualTrackpadTapPolicyOutput out = {};
+    (void)in.macosClicking;
+    (void)in.macosDragging;
+    out.enableTapToClick = true;
+    out.enableTapDrag = in.hasAppTapDragPref ? in.appTapDragPref : true;
+    return out;
+}
 #endif
 
 inline uint8_t encodeGainQ4(const GestureConfig &c) {
