@@ -95,12 +95,12 @@ public enum OPDUpdateUIStateMachine {
 
     public static func diffSummaryText(_ plan: OPDDiffPlan) -> String {
         if plan.downloadBytes == 0 && plan.reusedBytes > 0 {
-            return "全部 \(plan.items.count) 个组件均与本地一致（可复用 \(formatBytes(plan.reusedBytes))，无需下载）"
+            return OPDL10n.s(en: "All \(plan.items.count) components are consistent with local ones (reusable \(formatBytes(plan.reusedBytes)), no need to download)", zh: "全部 \(plan.items.count) 个组件均与本地一致（可复用 \(formatBytes(plan.reusedBytes))，无需下载）")
         }
         if plan.reusedBytes > 0 {
-            return "差分需下载 \(formatBytes(plan.downloadBytes))（已跳过 \(plan.skippedCount) 项未变组件，节省 \(formatBytes(plan.reusedBytes))）"
+            return OPDL10n.s(en: "The difference needs to be downloaded \(formatBytes(plan.downloadBytes)) (\(plan.skippedCount) unchanged components have been skipped, saving \(formatBytes(plan.reusedBytes)))", zh: "差分需下载 \(formatBytes(plan.downloadBytes))（已跳过 \(plan.skippedCount) 项未变组件，节省 \(formatBytes(plan.reusedBytes))）")
         }
-        return "完整下载体积 \(formatBytes(plan.downloadBytes))（共 \(plan.items.count) 项）"
+        return OPDL10n.s(en: "Complete download size \(formatBytes(plan.downloadBytes)) (Total \(plan.items.count) items)", zh: "完整下载体积 \(formatBytes(plan.downloadBytes))（共 \(plan.items.count) 项）")
     }
 
     public static func isSupportedLocalPackageURL(_ url: URL) -> Bool {
@@ -186,7 +186,7 @@ public enum OPDUpdateUIStateMachine {
         if case .stagedReadyToReboot(let rel) = phase {
             banners.append(.stagedAwaitingReboot(release: rel))
         } else if status.buildInfo.boot == "esp" && status.defaultEntry == "macos-next" && status.currentSlot != "next" {
-            let rel = status.pendingCommit?.release ?? "next 新版本"
+            let rel = status.pendingCommit?.release ?? OPDL10n.s(en: "new next-slot version", zh: "next 新版本")
             banners.append(.stagedAwaitingReboot(release: rel))
         }
 
@@ -196,13 +196,13 @@ public enum OPDUpdateUIStateMachine {
         let primary: OPDUpdatePrimaryAction
         switch phase {
         case .checking:
-            primary = .busy(label: "正在检查 GitHub Releases…")
+            primary = .busy(label: OPDL10n.s(en: "Checking GitHub Releases…", zh: "正在检查 GitHub Releases…"))
         case .staging(_, let msg, _, _, _):
             primary = .busy(label: msg)
         case .promoting:
-            primary = .busy(label: "正在升格为稳定槽位…")
+            primary = .busy(label: OPDL10n.s(en: "Being upgraded to a stable slot...", zh: "正在升格为稳定槽位…"))
         case .rollingBack:
-            primary = .busy(label: "正在切回稳定槽位…")
+            primary = .busy(label: OPDL10n.s(en: "Switching back to stable slot...", zh: "正在切回稳定槽位…"))
         case .stagedReadyToReboot(let rel):
             primary = .rebootToTryCanary(release: rel)
         default:
@@ -225,15 +225,15 @@ public enum OPDUpdateUIStateMachine {
 
         let slotBadge: String
         switch status.currentSlot {
-        case "stable":  slotBadge = "稳定槽位 (stable)"
-        case "next":    slotBadge = status.bootGuard.confirmed ? "试飞槽位 (next · 已验稳)" : "试飞槽位 (next · 确认中)"
-        case "ramdisk": slotBadge = "联机内存盘 (RAMDisk)"
-        default:        slotBadge = "未知槽位"
+        case "stable":  slotBadge = OPDL10n.s(en: "Stable slot (stable)", zh: "稳定槽位 (stable)")
+        case "next":    slotBadge = status.bootGuard.confirmed ? OPDL10n.s(en: "Canary slot (next · Verified stable)", zh: "试飞槽位 (next · 已验稳)") : OPDL10n.s(en: "Canary slot (next · Confirming)", zh: "试飞槽位 (next · 确认中)")
+        case "ramdisk": slotBadge = OPDL10n.s(en: "RAMDisk", zh: "联机内存盘 (RAMDisk)")
+        default:        slotBadge = OPDL10n.s(en: "Unknown slot", zh: "未知槽位")
         }
 
         let bootMode = (status.buildInfo.boot == "esp")
-            ? "脱线双系统 (p17 unixnu_esp)"
-            : "电脑联机 fastboot RAMDisk"
+            ? OPDL10n.s(en: "Offline dual system (p17 unixnu_esp)", zh: "脱线双系统 (p17 unixnu_esp)")
+            : OPDL10n.s(en: "Computer connection fastboot RAMDisk", zh: "电脑联机 fastboot RAMDisk")
 
         let ossFallbackAllowedCodes: Set<OPDBlockerCode> = [.builderNotReady, .ramdiskBoot, .espNotFound, .efiVersionTooOld]
         var canInstallOssOnly = false

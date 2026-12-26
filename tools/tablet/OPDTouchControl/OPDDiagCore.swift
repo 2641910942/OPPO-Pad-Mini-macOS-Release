@@ -699,15 +699,17 @@ enum OPDDiagCore {
         let versionStr = cleanBuild.isEmpty
             ? "OPD2515 (see SUMMARY.md)"
             : "OPD2515 · \(String(cleanBuild.prefix(120)))"
-        let stageVal = category.contains("崩溃") || category.contains("重启")
+        let categoryLower = category.lowercased()
+        let isCrashOrRestart = category.contains("崩溃") || category.contains("重启") || categoryLower.contains("crash") || categoryLower.contains("restart") || categoryLower.contains("stuck")
+        let stageVal = isCrashOrRestart
             ? "D. 脱线双系统日常使用中突发重启或卡死"
             : "E. 已进桌面，单个功能异常（Wi-Fi/蓝牙/触控/键盘/笔/显示/快充等）"
 
         let cleanSummary = OPDLogSanitizer.sanitize(summary)
         let cleanSteps = OPDLogSanitizer.sanitize(triggerSteps.trimmingCharacters(in: .whitespacesAndNewlines))
         let descBase = cleanSteps.isEmpty
-            ? "（请补充具体触发步骤、复现频率、预期行为与实际现象；完整脱敏摘要已复制到剪贴板）"
-            : "触发操作与现象：\n\(cleanSteps)"
+            ? OPDL10n.s(en: "(Please add specific trigger steps, recurrence frequency, expected behavior and actual phenomena; the complete sanitized summary has been copied to the clipboard)", zh: "（请补充具体触发步骤、复现频率、预期行为与实际现象；完整脱敏摘要已复制到剪贴板）")
+            : OPDL10n.s(en: "Trigger operations and phenomena: \n\(cleanSteps)", zh: "触发操作与现象：\n\(cleanSteps)")
 
         func truncate(_ s: String, maxLen: Int) -> String {
             guard s.count > maxLen else { return s }
@@ -741,7 +743,7 @@ enum OPDDiagCore {
             URLQueryItem(name: "title", value: String(finalTitle.prefix(100))),
             URLQueryItem(name: "stage", value: stageVal),
             URLQueryItem(name: "version", value: String(versionStr.prefix(120))),
-            URLQueryItem(name: "summary", value: "（完整脱敏摘要已复制到剪贴板，请直接粘贴并拖入桌面 opd2515-diag-*.zip）"),
+            URLQueryItem(name: "summary", value: OPDL10n.s(en: "(The complete sanitized summary has been copied to the clipboard, please paste and drag it directly to the desktop opd2515-diag-*.zip)", zh: "（完整脱敏摘要已复制到剪贴板，请直接粘贴并拖入桌面 opd2515-diag-*.zip）")),
             URLQueryItem(name: "description", value: truncate(descBase, maxLen: 300)),
         ]
         return fallback?.url

@@ -89,46 +89,46 @@ struct OPDUsbOtgStatus: Equatable {
     }
 
     var shortStatusText: String {
-        if !available { return "内核未支持" }
+        if !available { return OPDL10n.s(en: "Not supported by kernel", zh: "内核未支持") }
         if !isEnabled {
-            return usbconLive ? "已关闭 · 电脑调试" : "已关闭"
+            return usbconLive ? OPDL10n.s(en: "Off · PC Debugging", zh: "已关闭 · 电脑调试") : OPDL10n.s(en: "Off", zh: "已关闭")
         }
         if hostActive {
             let vstr = vbusOn ? String(format: " · %.2fV %dmA", Double(vbusMv) / 1000.0, abs(ibusMa)) : ""
-            return devCount > 0 ? "已连接 \(devCount) 台\(vstr)" : "主机已就绪\(vstr)"
+            return devCount > 0 ? OPDL10n.s(en: "\(devCount) device(s) connected\(vstr)", zh: "已连接 \(devCount) 台\(vstr)") : OPDL10n.s(en: "Host ready\(vstr)", zh: "主机已就绪\(vstr)")
         }
         if isDfp || usbconLive {
-            return "已连接电脑（调试优先）"
+            return OPDL10n.s(en: "Connected to computer (debugging priority)", zh: "已连接电脑（调试优先）")
         }
         if idleTimeoutSec > 0 && idleRemainSec > 0 {
             let m = idleRemainSec / 60
             let s = idleRemainSec % 60
-            return String(format: "等待外设 · %d:%02d", m, s)
+            return String(format: OPDL10n.s(en: "Waiting for peripherals · %d:%02d", zh: "等待外设 · %d:%02d"), m, s)
         }
-        return "等待外设（常开）"
+        return OPDL10n.s(en: "Waiting for peripherals", zh: "等待外设（常开）")
     }
 
     var detailStatusText: String {
-        if !available { return "当前内核未暴露 kern.opd2515.usb_otg，请升级至最新镜像。" }
+        if !available { return OPDL10n.s(en: "Current kernel does not expose kern.opd2515.usb_otg. Please update to the latest image.", zh: "当前内核未暴露 kern.opd2515.usb_otg，请升级至最新镜像。") }
         if !isEnabled {
-            return usbconLive ? "已关闭（当前处于 USB-C 电脑调试 / en1 网卡模式）。" : "已关闭（冷启零写入，点击即可启用外接键鼠/扩展坞）。"
+            return usbconLive ? OPDL10n.s(en: "Off (USB-C PC debug / en1 mode active).", zh: "已关闭（当前处于 USB-C 电脑调试 / en1 网卡模式）。") : OPDL10n.s(en: "Off (zero-write cold boot; click to enable USB keyboard/mouse/dock).", zh: "已关闭（冷启零写入，点击即可启用外接键鼠/扩展坞）。")
         }
-        let speed = superSpeed ? "USB 3.x（实验）" : "USB 2.0"
+        let speed = superSpeed ? OPDL10n.s(en: "USB 3.x (experimental)", zh: "USB 3.x（实验）") : "USB 2.0"
         if hostActive {
             let pwr = vbusOn
-                ? String(format: "5V 反向供电中（%.2fV / %dmA，上限 %dmA）", Double(vbusMv) / 1000.0, abs(ibusMa), vbusMaLimit)
-                : "外设自供电 / 边充边用"
-            return "\(speed) 主机在线 · 已枚举 \(devCount) 台设备 · \(pwr)"
+                ? String(format: OPDL10n.s(en: "5V reverse power (%.2f V / %d mA, limit %d mA)", zh: "5V 反向供电中（%.2fV / %dmA，上限 %dmA）"), Double(vbusMv) / 1000.0, abs(ibusMa), vbusMaLimit)
+                : OPDL10n.s(en: "Self-powered peripherals / use while charging", zh: "外设自供电 / 边充边用")
+            return OPDL10n.s(en: "\(speed) Host online · \(devCount) device(s) enumerated · \(pwr)", zh: "\(speed) 主机在线 · 已枚举 \(devCount) 台设备 · \(pwr)")
         }
         if isDfp || usbconLive {
-            return "\(speed) 已就绪 · 检测到电脑主机（DFP），自动保持串口与 en1 网卡模式。"
+            return OPDL10n.s(en: "\(speed) Ready · PC host (DFP) detected; serial console and en1 network stay enabled.", zh: "\(speed) 已就绪 · 检测到电脑主机（DFP），自动保持串口与 en1 网卡模式。")
         }
         if idleTimeoutSec > 0 && idleRemainSec > 0 {
             let m = idleRemainSec / 60
             let s = idleRemainSec % 60
-            return String(format: "%@ 等待插入外设 · 无外设闲置 %d:%02d 后自动关闭（插着使用不限时）", speed, m, s)
+            return String(format: OPDL10n.s(en: "%@ Waiting for peripherals · Idle %d:%02d before auto-off (no limit while in use)", zh: "%@ 等待插入外设 · 无外设闲置 %d:%02d 后自动关闭（插着使用不限时）"), speed, m, s)
         }
-        return "\(speed) 等待插入外设 · 常开模式（插着使用不限时）"
+        return OPDL10n.s(en: "\(speed) Waiting for peripherals · Always-on when in use", zh: "\(speed) 等待插入外设 · 常开模式（插着使用不限时）")
     }
 }
 
@@ -672,11 +672,11 @@ struct OPDPopoverView: View {
         let tColor: Color = s.tsensMaxC >= 85 ? .red : (s.tsensMaxC >= 70 ? .orange : .green)
         return VStack(spacing: 4) {
             HStack {
-                Label("SoC 频率", systemImage: "cpu")
+                Label(OPDL10n.s(en: "SoC frequency", zh: "SoC 频率"), systemImage: "cpu")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.88))
                 Spacer()
-                Text(s.tsensMaxC > -50 ? String(format: "峰值 %.1f°C", s.tsensMaxC) : "TSENS --")
+                Text(s.tsensMaxC > -50 ? String(format: OPDL10n.s(en: "Peak %.1f°C", zh: "峰值 %.1f°C"), s.tsensMaxC) : "TSENS --")
                     .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(tColor)
                     .padding(.horizontal, 6)
@@ -729,7 +729,7 @@ struct OPDPopoverView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
-                    Text(s.fbPerfActive ? String(format: "P99 %.1fms", s.frameP99Ms) : "未采样")
+                    Text(s.fbPerfActive ? String(format: "P99 %.1fms", s.frameP99Ms) : OPDL10n.s(en: "Not sampled", zh: "未采样"))
                         .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
                         .foregroundStyle(!s.fbPerfActive ? .white.opacity(0.55) : (s.frameP99Ms > budgetMs * 1.15 ? .orange : .white.opacity(0.8)))
                 }
@@ -802,7 +802,7 @@ struct OPDPopoverView: View {
             Button {
                 telemetry.setUsbOtgEnabled(!st.isEnabled)
             } label: {
-                Text(st.isEnabled ? "已开启" : "开启")
+                Text(st.isEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "On", zh: "开启"))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
@@ -824,10 +824,10 @@ struct OPDPopoverView: View {
         let on = telemetry.torchLevel > 0
         let accent: Color = on ? .yellow : .white.opacity(0.75)
         return HStack(spacing: 6) {
-            Image(systemName: on ? "flashlight.on.fill" : "flashlight.off.fill")
+            Image(systemName: on ? "Flashlight.on.fill" : "Flashlight.off.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(accent)
-            Text("手电筒")
+            Text(OPDL10n.s(en: "Flashlight", zh: "手电筒"))
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.92))
             if on {
@@ -853,13 +853,13 @@ struct OPDPopoverView: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("手电筒档位 \(lvl) (\(lvl * 50) mA)")
+                    .help(OPDL10n.s(en: "Flashlight level \(lvl) (\(lvl * 50) mA)", zh: "手电筒档位 \(lvl) (\(lvl * 50) mA)"))
                 }
             }
             Button {
                 telemetry.toggleTorch()
             } label: {
-                Text(on ? "关闭" : "开启")
+                Text(on ? OPDL10n.s(en: "Close", zh: "关闭") : OPDL10n.s(en: "On", zh: "开启"))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(on ? .black : .white)
                     .padding(.horizontal, 9)
@@ -915,7 +915,7 @@ struct OPDPopoverView: View {
                 onDismiss()
                 onOpenMainWindow(.overview)
             } label: {
-                Label("完整面板…", systemImage: "gauge.with.dots.needle.67percent")
+                Label(OPDL10n.s(en: "Full panel…", zh: "完整面板…"), systemImage: "gauge.with.dots.needle.67percent")
                     .font(.system(size: 10.5, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
@@ -940,13 +940,13 @@ struct OPDPopoverView: View {
             }
             .buttonStyle(.plain)
             .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .circle)
-            .help("保存脱敏诊断日志包 (.zip)")
+            .help(OPDL10n.s(en: "Save sanitized diagnostics package (.zip)", zh: "保存脱敏诊断日志包 (.zip)"))
 
             Button {
                 onDismiss()
                 onOpenMainWindow(.touch)
             } label: {
-                Label("设置…", systemImage: "gearshape.fill")
+                Label(OPDL10n.s(en: "Settings…", zh: "设置…"), systemImage: "gearshape.fill")
                     .font(.system(size: 10.5, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
@@ -969,7 +969,7 @@ struct OPDPopoverView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 10, weight: .semibold))
-                    Text("重启到 Android")
+                    Text(OPDL10n.s(en: "Reboot to Android", zh: "重启到 Android"))
                         .font(.system(size: 11, weight: .semibold))
                 }
                 .foregroundStyle(.white)

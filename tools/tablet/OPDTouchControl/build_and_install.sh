@@ -42,6 +42,7 @@ clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
 echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardware Monitor app..."
 swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
+  "$SCRIPT_DIR/OPDL10n.swift" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \

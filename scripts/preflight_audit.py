@@ -1160,10 +1160,20 @@ def gate_c_host_unit_test(
         jobs.append(_run_audiox)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
+    swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
+    swift_l10n_test = ROOT / "tests/l10n_swift_test.swift"
+    if run_macos and swift_l10n.is_file() and swift_l10n_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "l10n_swift_test",
+                [swift_l10n, swift_l10n_test],
+                frameworks=["Foundation"],
+            )
+        )
     swift_engine = kbd_dir / "OPDKeyboardEngine.swift"
     swift_test = ROOT / "tests/kbd_engine_swift_test.swift"
-    if run_macos and swift_engine.is_file() and swift_test.is_file():
-        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_engine, swift_test]))
+    if run_macos and swift_l10n.is_file() and swift_engine.is_file() and swift_test.is_file():
+        jobs.append(lambda: _run_swift("kbd_engine_swift_test", [swift_l10n, swift_engine, swift_test]))
 
     swift_interact = ROOT / "tools/tablet/OPDTouchControl/OPDInteractionCore.swift"
     swift_interact_test = ROOT / "tests/interaction_core_swift_test.swift"
@@ -1202,7 +1212,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "diag_core_swift_test",
-                [swift_sanitizer, swift_diag, swift_diag_test],
+                [swift_l10n, swift_sanitizer, swift_diag, swift_diag_test],
                 frameworks=["Foundation"],
             )
         )
@@ -1213,7 +1223,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "ota_updater_swift_test",
-                [swift_ota, swift_ota_test],
+                [swift_l10n, swift_ota, swift_ota_test],
                 frameworks=["Foundation", "CryptoKit"],
             )
         )
@@ -1224,7 +1234,7 @@ def gate_c_host_unit_test(
         jobs.append(
             lambda: _run_swift(
                 "update_ui_state_swift_test",
-                [swift_ota, swift_update_ui, swift_update_ui_test],
+                [swift_l10n, swift_ota, swift_update_ui, swift_update_ui_test],
                 frameworks=["Foundation", "CryptoKit"],
             )
         )
@@ -1271,6 +1281,7 @@ def gate_c_host_unit_test(
             ROOT / "scripts/prepare_runtime_inputs.py",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
             ROOT / "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+            ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift",
             ROOT / "tools/tablet/OPDUpdater/main.swift",
             ROOT / "board/opd2515/configs/unixnu.toml.template",
         ]
@@ -1283,6 +1294,7 @@ def gate_c_host_unit_test(
         )
 
     swift_ui_srcs = [
+        swift_l10n,
         kbd_dir / "OPDKeyboardEngine.swift",
         kbd_dir / "OPDKeyboardIPC.swift",
         kbd_dir / "OPDKeyboardLayout.swift",

@@ -188,11 +188,11 @@ final class OPDUpdateStore: ObservableObject {
     func upgradeDaemon() {
         guard !phase.isBusy else { return }
         guard let bin = OPDUpdaterDaemonClient.bundledCLIPath() else {
-            phase = .error("未找到内置 opd-updater 可执行文件")
+            phase = .error(OPDL10n.s(en: "Built-in opd-updater executable not found", zh: "未找到内置 opd-updater 可执行文件"))
             return
         }
         infoMessage = nil
-        phase = .staging(stage: "daemon", message: "正在升级后台更新服务 opd-updaterd…", fraction: 0.3, bytesDone: 0, bytesTotal: 0)
+        phase = .staging(stage: "daemon", message: OPDL10n.s(en: "Upgrading background update service opd-updaterd…", zh: "正在升级后台更新服务 opd-updaterd…"), fraction: 0.3, bytesDone: 0, bytesTotal: 0)
         let appPath = Bundle.main.bundlePath
         let escapedBin = bin.replacingOccurrences(of: "'", with: "'\\''")
         let escapedApp = appPath.replacingOccurrences(of: "'", with: "'\\''")
@@ -213,18 +213,18 @@ final class OPDUpdateStore: ObservableObject {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                     await MainActor.run {
                         self.phase = .idle
-                        self.infoMessage = "后台更新服务已升级至 opd-updaterd v\(OPDUpdaterConstants.updaterVersion)。"
+                        self.infoMessage = OPDL10n.s(en: "The background update service was upgraded to opd-updaterd v\(OPDUpdaterConstants.updaterVersion).", zh: "后台更新服务已升级至 opd-updaterd v\(OPDUpdaterConstants.updaterVersion)。")
                         self.refreshStatus()
                     }
                 } else {
                     let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
                     await MainActor.run {
-                        self.phase = .error("升级后台服务失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+                        self.phase = .error(OPDL10n.s(en: "Failed to upgrade background service: \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))", zh: "升级后台服务失败：\(errStr.trimmingCharacters(in: .whitespacesAndNewlines))"))
                     }
                 }
             } catch {
                 await MainActor.run {
-                    self.phase = .error("启动提权安装失败：\(error.localizedDescription)")
+                    self.phase = .error(OPDL10n.s(en: "Failed to start privilege escalation installation: \(error.localizedDescription)", zh: "启动提权安装失败：\(error.localizedDescription)"))
                 }
             }
         }
@@ -233,7 +233,7 @@ final class OPDUpdateStore: ObservableObject {
     func inspectLocalPackage(url: URL) {
         guard !phase.isBusy else { return }
         guard OPDUpdateUIStateMachine.isSupportedLocalPackageURL(url) else {
-            phase = .error("不支持的离线包格式：\(url.lastPathComponent)（请拖入 .opdpkg、boot.img.zst 或 boot.img）")
+            phase = .error(OPDL10n.s(en: "Unsupported offline package format: \(url.lastPathComponent) (please drag in .opdpkg, boot.img.zst or boot.img)", zh: "不支持的离线包格式：\(url.lastPathComponent)（请拖入 .opdpkg、boot.img.zst 或 boot.img）"))
             return
         }
         localPackagePath = url.path
@@ -251,7 +251,7 @@ final class OPDUpdateStore: ObservableObject {
     private func handleCheckResponse(_ data: Data?) async {
         guard let data else {
             await MainActor.run {
-                self.phase = .error("无法连接 opd-updaterd 或本地 opd-updater 引擎")
+                self.phase = .error(OPDL10n.s(en: "Unable to connect to opd-updaterd or local opd-updater engine", zh: "无法连接 opd-updaterd 或本地 opd-updater 引擎"))
             }
             return
         }
@@ -270,11 +270,11 @@ final class OPDUpdateStore: ObservableObject {
             }
         } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
             await MainActor.run {
-                self.phase = .error(errEnv.detail ?? errEnv.error ?? "检查更新失败")
+                self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Check for updates failed", zh: "检查更新失败"))
             }
         } else {
             await MainActor.run {
-                self.phase = .error("更新引擎返回格式异常")
+                self.phase = .error(OPDL10n.s(en: "Invalid response from update engine", zh: "更新引擎返回格式异常"))
             }
         }
     }
@@ -284,7 +284,7 @@ final class OPDUpdateStore: ObservableObject {
         if !ossOnly && !res.canInstall { return }
         infoMessage = nil
         let initTotal = ossOnly ? res.manifest.companions.reduce(0) { $0 &+ $1.size } : res.diffPlan.downloadBytes
-        phase = .staging(stage: "init", message: ossOnly ? "准备更新开源随行套件…" : "准备更新任务…", fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
+        phase = .staging(stage: "init", message: ossOnly ? OPDL10n.s(en: "Getting ready to update the open source companion suite…", zh: "准备更新开源随行套件…") : OPDL10n.s(en: "Preparing for update tasks…", zh: "准备更新任务…"), fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
 
         var req: [String: Any] = ["cmd": "stage-next", "channel": channel.rawValue]
         if ossOnly {
@@ -312,7 +312,7 @@ final class OPDUpdateStore: ObservableObject {
             }
             guard let data else {
                 await MainActor.run {
-                    self.phase = .error("后台服务 opd-updaterd 未响应（写入 p17 需通过 root 守护进程）")
+                    self.phase = .error(OPDL10n.s(en: "The background service opd-updaterd did not respond (writing to p17 requires the root daemon)", zh: "后台服务 opd-updaterd 未响应（写入 p17 需通过 root 守护进程）"))
                 }
                 return
             }
@@ -322,19 +322,19 @@ final class OPDUpdateStore: ObservableObject {
                     self.status = st
                     if isOssOnlyNoKernel {
                         self.phase = .upToDate
-                        self.infoMessage = "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。"
+                        self.infoMessage = OPDL10n.s(en: "Open source components (EFI / Companion Kit) have been updated with SHA-256 verification and security.", zh: "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。")
                     } else {
                         self.phase = .stagedReadyToReboot(release: targetRel)
-                        self.infoMessage = "已安全写入 next 槽位并通过 SHA-256 与 fsck_msdos 校验，p17 已自动回锁只读。"
+                        self.infoMessage = OPDL10n.s(en: "The next slot has been written safely and passed SHA-256 and fsck_msdos verification. p17 has been automatically locked back to read-only.", zh: "已安全写入 next 槽位并通过 SHA-256 与 fsck_msdos 校验，p17 已自动回锁只读。")
                     }
                 }
             } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
                 await MainActor.run {
-                    self.phase = .error(errEnv.detail ?? errEnv.error ?? "写入 next 槽位失败")
+                    self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Failed to write to next slot", zh: "写入 next 槽位失败"))
                 }
             } else {
                 await MainActor.run {
-                    self.phase = .error("写入阶段返回异常")
+                    self.phase = .error(OPDL10n.s(en: "Unexpected response during write", zh: "写入阶段返回异常"))
                 }
             }
         }
@@ -348,18 +348,18 @@ final class OPDUpdateStore: ObservableObject {
             let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "promote-stable"], timeoutSec: 180)
             await MainActor.run {
                 guard let data else {
-                    self.phase = .error("后台服务 opd-updaterd 未响应")
+                    self.phase = .error(OPDL10n.s(en: "Background service opd-updaterd is not responding", zh: "后台服务 opd-updaterd 未响应"))
                     return
                 }
                 if let env = try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: data),
                    env.ok, let st = env.data {
                     self.status = st
                     self.phase = .idle
-                    self.infoMessage = "已成功将 \(st.buildInfo.release) 升格为稳定槽位 (stable)。"
+                    self.infoMessage = OPDL10n.s(en: "Successfully upgraded \(st.buildInfo.release) to stable slot.", zh: "已成功将 \(st.buildInfo.release) 升格为稳定槽位 (stable)。")
                 } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
-                    self.phase = .error(errEnv.detail ?? errEnv.error ?? "升格失败")
+                    self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Upgrade failed", zh: "升格失败"))
                 } else {
-                    self.phase = .error("升格稳定槽位失败")
+                    self.phase = .error(OPDL10n.s(en: "Failed to upgrade stable slot", zh: "升格稳定槽位失败"))
                 }
             }
         }
@@ -373,18 +373,18 @@ final class OPDUpdateStore: ObservableObject {
             let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "rollback"], timeoutSec: 60)
             await MainActor.run {
                 guard let data else {
-                    self.phase = .error("后台服务 opd-updaterd 未响应")
+                    self.phase = .error(OPDL10n.s(en: "Background service opd-updaterd is not responding", zh: "后台服务 opd-updaterd 未响应"))
                     return
                 }
                 if let env = try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: data),
                    env.ok, let st = env.data {
                     self.status = st
                     self.phase = .idle
-                    self.infoMessage = "已将默认启动项切回稳定槽位 (macos-stable)，重启后即可回到旧版。"
+                    self.infoMessage = OPDL10n.s(en: "Default boot entry switched back to the stable slot (macos-stable); restart to return to the previous version.", zh: "已将默认启动项切回稳定槽位 (macos-stable)，重启后即可回到旧版。")
                 } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
-                    self.phase = .error(errEnv.detail ?? errEnv.error ?? "回退失败")
+                    self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Rollback failed", zh: "回退失败"))
                 } else {
-                    self.phase = .error("切回稳定槽位失败")
+                    self.phase = .error(OPDL10n.s(en: "Failed to switch back to stable slot", zh: "切回稳定槽位失败"))
                 }
             }
         }

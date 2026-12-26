@@ -799,7 +799,7 @@ public final class OPDLocalPackage {
                 requiredRootVrootSha256: "",
                 requiredFirmware: [],
                 kernelArgs: newArgs,
-                changelogMd: "本地离线镜像导入：\(url.lastPathComponent)（未附带 Ed25519 在线清单签名，请确认来源可信）",
+                changelogMd: OPDL10n.s(en: "Local offline image import: \(url.lastPathComponent) (Ed25519 online manifest signature is not attached, please confirm the source is trustworthy)", zh: "本地离线镜像导入：\(url.lastPathComponent)（未附带 Ed25519 在线清单签名，请确认来源可信）"),
                 components: comps,
                 companions: []
             )
@@ -868,8 +868,8 @@ public enum OPDLocalBuilderBridge {
         guard let script = builderScriptPath() else {
             return OPDLocalBuilderCheck(
                 ready: false,
-                detail: "未找到本机构建辅助脚本 ota_local_build.py",
-                remediation: "请先升级新版 OPDTouchControl.app（内置 ota_local_build.py）或设置 OPD_OTA_BUILDER_SCRIPT。"
+                detail: OPDL10n.s(en: "Native build helper script ota_local_build.py not found", zh: "未找到本机构建辅助脚本 ota_local_build.py"),
+                remediation: OPDL10n.s(en: "Please upgrade the new version of OPDTouchControl.app (built-in ota_local_build.py) or set OPD_OTA_BUILDER_SCRIPT first.", zh: "请先升级新版 OPDTouchControl.app（内置 ota_local_build.py）或设置 OPD_OTA_BUILDER_SCRIPT。")
             )
         }
         do {
@@ -888,13 +888,13 @@ public enum OPDLocalBuilderBridge {
             return OPDLocalBuilderCheck(
                 ready: out.exitCode == 0,
                 detail: (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines),
-                remediation: "运行 `sudo opd-updater init-builder` 初始化本地构建工作区。"
+                remediation: OPDL10n.s(en: "Run `sudo opd-updater init-builder` to initialize the local build workspace.", zh: "运行 `sudo opd-updater init-builder` 初始化本地构建工作区。")
             )
         } catch {
             return OPDLocalBuilderCheck(
                 ready: false,
                 detail: error.localizedDescription,
-                remediation: "请确认本机已安装 python3 与 Xcode CLT。"
+                remediation: OPDL10n.s(en: "Please confirm that python3 and Xcode CLT are installed on this machine.", zh: "请确认本机已安装 python3 与 Xcode CLT。")
             )
         }
     }
@@ -1259,7 +1259,7 @@ public final class OPDUpdaterEngine {
         ossOnly: Bool = false,
         onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) throws -> OPDUpdaterStatus {
-        onProgress?(OPDProgressEvent(stage: "check", message: "校验签名与破坏性门禁…", fraction: 0.05))
+        onProgress?(OPDProgressEvent(stage: "check", message: OPDL10n.s(en: "Verifying signatures and breaking-change gates…", zh: "校验签名与破坏性门禁…"), fraction: 0.05))
 
         let localPkg: OPDLocalPackage? = (localPath != nil && !localPath!.isEmpty) ? try OPDLocalPackage.load(from: localPath!) : nil
         let checkRes: OPDCheckResult
@@ -1298,7 +1298,7 @@ public final class OPDUpdaterEngine {
         for item in toDownload {
             onProgress?(OPDProgressEvent(
                 stage: "download",
-                message: "获取 \(item.id)…",
+                message: OPDL10n.s(en: "Fetching \(item.id)…", zh: "获取 \(item.id)…"),
                 fraction: 0.10 + 0.50 * (Double(bytesDone) / Double(totalDl)),
                 bytesDone: bytesDone,
                 bytesTotal: totalDl
@@ -1311,7 +1311,7 @@ public final class OPDUpdaterEngine {
                     let tot = bytesDone &+ cur
                     onProgress?(OPDProgressEvent(
                         stage: "download",
-                        message: "下载 \(item.id)…",
+                        message: OPDL10n.s(en: "Download \(item.id)…", zh: "下载 \(item.id)…"),
                         fraction: 0.10 + 0.50 * min(1.0, Double(tot) / Double(totalDl)),
                         bytesDone: tot,
                         bytesTotal: totalDl
@@ -1338,7 +1338,7 @@ public final class OPDUpdaterEngine {
             guard let srcTar = fetchedAssets[sb.sourceTarballAsset] else {
                 throw OPDUpdaterSysError.invalidPackage("Source tarball \(sb.sourceTarballAsset) not downloaded")
             }
-            onProgress?(OPDProgressEvent(stage: "local_build", message: "开始本机合规增量编译与本地 XnuPrelink…", fraction: 0.25))
+            onProgress?(OPDProgressEvent(stage: "local_build", message: OPDL10n.s(en: "Starting native compliant incremental compilation with native XnuPrelink…", zh: "开始本机合规增量编译与本地 XnuPrelink…"), fraction: 0.25))
             let buildOutDir = dlDir.appendingPathComponent("local-build-out")
             let built = try OPDLocalBuilderBridge.buildFromSourceTarball(
                 tarballURL: srcTar,
@@ -1367,7 +1367,7 @@ public final class OPDUpdaterEngine {
 
         // Write ONLY `next` slot (and/or open-source EFI) on p17 unixnu_esp under timed RW lease
         if !effectiveComponents.isEmpty {
-            onProgress?(OPDProgressEvent(stage: "esp_write", message: "申请 p17 临时写租约并写入更新组件…", fraction: 0.65))
+            onProgress?(OPDProgressEvent(stage: "esp_write", message: OPDL10n.s(en: "Requesting a temporary write lease on p17 and writing update components…", zh: "申请 p17 临时写租约并写入更新组件…"), fraction: 0.65))
             try OPDEspMountSession.withMountedESP(writable: true) { mnt in
                 let uniDir = mnt.appendingPathComponent("EFI/UniXNU")
                 let tomlURL = uniDir.appendingPathComponent("unixnu.toml")
@@ -1420,7 +1420,7 @@ public final class OPDUpdaterEngine {
                 }
 
                 // Re-verify all target components on ESP before unmount + fsck_msdos -n + lease relock
-                onProgress?(OPDProgressEvent(stage: "esp_verify", message: "复核 p17 SHA-256 并回锁只读…", fraction: 0.85))
+                onProgress?(OPDProgressEvent(stage: "esp_verify", message: OPDL10n.s(en: "Verifying p17 SHA-256 and restoring read-only mode…", zh: "复核 p17 SHA-256 并回锁只读…"), fraction: 0.85))
                 for comp in effectiveComponents {
                     let targetURL = uniDir.appendingPathComponent(comp.espRelpath)
                     let actual = try OPDOtaCrypto.sha256Hex(fileURL: targetURL)
@@ -1435,7 +1435,7 @@ public final class OPDUpdaterEngine {
         // or immediate atomic install for pure oss_only companion/EFI updates!
         var state = OPDSystemProbe.loadState()
         if !manifest.companions.isEmpty && !hasKernelPayload && (manifest.otaMode == "oss_only" || ossOnly) {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: "原子更新开源随行套件…", fraction: 0.92))
+            onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Atomically updating open-source companion kit…", zh: "原子更新开源随行套件…"), fraction: 0.92))
             let downloaded = manifest.companions.filter { fetchedAssets[$0.assetName] != nil }
             let installed = try installCompanions(from: dlDir, companions: downloaded, reloadProcesses: true)
             for (k, v) in installed {
@@ -1445,7 +1445,7 @@ public final class OPDUpdaterEngine {
             state.lastCommittedGitSha = manifest.gitSha
             state.pendingCommit = nil
         } else if !manifest.companions.isEmpty {
-            onProgress?(OPDProgressEvent(stage: "stage_companions", message: "暂存随行套件，待重启进新内核后原子切换…", fraction: 0.92))
+            onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Staging companion kit for atomic switch after rebooting into the new kernel…", zh: "暂存随行套件，待重启进新内核后原子切换…"), fraction: 0.92))
             let pendingRoot = OPDSystemProbe.supportDirURL
                 .appendingPathComponent(OPDUpdaterConstants.pendingDirName)
                 .appendingPathComponent(manifest.release)
@@ -1480,8 +1480,8 @@ public final class OPDUpdaterEngine {
         try OPDSystemProbe.saveState(state)
 
         let doneMsg = hasKernelPayload
-            ? "next 槽位准备就绪，重启后将自动试飞新版本。"
-            : "开源组件更新已完成。"
+            ? OPDL10n.s(en: "The next slot is ready, and the new version will be automatically tested after restarting.", zh: "next 槽位准备就绪，重启后将自动试飞新版本。")
+            : OPDL10n.s(en: "Open source component updates have been completed.", zh: "开源组件更新已完成。")
         onProgress?(OPDProgressEvent(stage: "done", message: doneMsg, fraction: 1.0))
         return status()
     }
@@ -1873,9 +1873,9 @@ public final class OPDUpdaterEngine {
         guard st.canPromoteStable else {
             throw OPDUpdaterSysError.blocked([OPDGateBlocker(
                 code: .noNextCanaryConfirmed,
-                title: "当前不满足升格稳定槽位条件",
-                detail: "仅当设备正在运行已通过 Boot Guard 健康确认（confirmed=1）的 next 槽位时才允许升格。",
-                remediation: "请先重启进入 next 槽位并等待桌面确认健康后再执行 promote-stable。"
+                title: OPDL10n.s(en: "Current state does not meet the requirements to promote to stable", zh: "当前不满足升格稳定槽位条件"),
+                detail: OPDL10n.s(en: "Upgrade is allowed only if the device is running next slot that has passed Boot Guard health confirmation (confirmed=1).", zh: "仅当设备正在运行已通过 Boot Guard 健康确认（confirmed=1）的 next 槽位时才允许升格。"),
+                remediation: OPDL10n.s(en: "Please reboot into the next slot first and wait for the desktop to confirm its health before executing promote-stable.", zh: "请先重启进入 next 槽位并等待桌面确认健康后再执行 promote-stable。")
             )])
         }
 
