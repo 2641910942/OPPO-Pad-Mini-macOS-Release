@@ -486,7 +486,19 @@ func runAll() {
     keyView.injectSyntheticTouchMove(id: 401, point: NSPoint(x: bsPt.x - 18.0, y: bsPt.y))
     keyView.injectSyntheticTouchMove(id: 401, point: NSPoint(x: bsPt.x - 42.0, y: bsPt.y))
     keyView.injectSyntheticTouchUp(id: 401)
-    check(mockDelegate.bulkDeleteCount > bulkBefore, "G4: Backspace left-swipe did not trigger bulk delete")
+    check(mockDelegate.bulkDeleteCount == bulkBefore + 1, "G4: Expected one bulk-delete callback per word")
+    keyView.injectSyntheticTouchDown(id: 402, point: bsPt)
+    for _ in 0..<4 {
+        keyView.injectSyntheticTouchMove(id: 402, point: NSPoint(x: bsPt.x - 8, y: bsPt.y))
+        keyView.injectSyntheticTouchMove(id: 402, point: bsPt)
+    }
+    keyView.injectSyntheticTouchUp(id: 402)
+    check(mockDelegate.bulkDeleteCount == bulkBefore + 1, "G4: Backspace jitter triggered a bulk delete")
+    func deleteModifiers() -> [UInt8] {
+        bridge.sentReports.filter { $0.keys.contains(OPDHidKey.backspace) }.map { $0.mods }
+    }
+    drainRunLoop { deleteModifiers().count >= 3 && bridge.sentReports.last?.keys.isEmpty == true }
+    check(deleteModifiers() == [0, OPDHidMod.opt, 0], "G4: Expected Delete, Option+Delete, then only Delete for jitter")
     check(keyView.keyplaneRebuildCount == rebuildsBeforeG4, "G4: Backspace swipe rebuilt keyplane!")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G4: Backspace swipe invoked full-view draw(_:)!")
 
@@ -522,6 +534,36 @@ func runAll() {
     let idxN = g6Usages.firstIndex(of: OPDHidKey.n)
     let idxI = g6Usages.firstIndex(of: 0x0C) // HID usage for 'i'
     check(idxN != nil && idxI != nil && idxN! < idxI!, "G6: 2-finger rollover order broken: \(g6Usages)")
+
+    // G6b: The second finger lifts first. Verify actual reports, including
+    // the key-up between pulses, for both cancellation and confirmation.
+    let returnPt = centerOf("ret")
+    drainRunLoop { bridge.sentReports.last?.keys.isEmpty == true }
+    for cancel in [true, false] {
+        bridge.sentReports.removeAll()
+        keyView.injectSyntheticTouchDown(id: 603, point: returnPt)
+        keyView.injectSyntheticTouchDown(id: 604, point: nPt)
+        keyView.injectSyntheticTouchUp(id: 604)
+        check(bridge.emittedUsages().isEmpty, "G6b: Input escaped before Return lifted")
+        keyView.injectSyntheticTouchUp(id: 603, cancelled: cancel)
+        let expected = cancel ? [OPDHidKey.n] : [OPDHidKey.enter, OPDHidKey.n]
+        drainRunLoop { bridge.emittedUsages().count >= expected.count && bridge.sentReports.last?.keys.isEmpty == true }
+        check(bridge.sentReports.map { $0.keys } == expected.flatMap { [[$0], []] },
+              "G6b: Lost, duplicated or reordered input after Return")
+        let letterMods = bridge.sentReports.first { $0.keys.contains(OPDHidKey.n) }?.mods
+        check(letterMods == (cancel ? 0 : OPDHidMod.shift), "G6b: Wrong capitalization after Return")
+    }
+    // Missing touch-up followed by reuse of the same contact ID.
+    bridge.sentReports.removeAll()
+    keyView.injectSyntheticTouchDown(id: 605, point: returnPt)
+    keyView.injectSyntheticTouchDown(id: 605, point: nPt)
+    keyView.injectSyntheticTouchUp(id: 605)
+    drainRunLoop { bridge.sentReports.last?.keys.isEmpty == true }
+    check(bridge.emittedUsages() == [OPDHidKey.n], "G6b: Stale Return submitted or blocked the next key")
+    bridge.sentReports.removeAll()
+    keyView.injectSyntheticTouchDown(id: 606, point: returnPt)
+    keyView.injectSyntheticTouchUp(id: 606, point: NSPoint(x: returnPt.x - 100, y: returnPt.y))
+    check(bridge.emittedUsages().isEmpty, "G6b: Coalesced slide-off submitted Return")
     check(keyView.keyplaneRebuildCount == rebuildsBeforeG6, "G6: 2-finger rollover rebuilt keyplane!")
     check(keyView.fullViewDrawCount == drawsBeforeG1, "G6: 2-finger rollover invoked full-view draw(_:)!")
 

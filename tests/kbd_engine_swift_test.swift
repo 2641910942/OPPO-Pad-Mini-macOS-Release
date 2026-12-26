@@ -158,6 +158,79 @@ func testRolloverFastTwoThumbTyping(_ keys: [OPDEngineKeyRect]) {
     check(out == "the", "3-finger rollover expected 'the', got '\(out)'")
 }
 
+func testReturnNeedsItsOwnRelease(_ keys: [OPDEngineKeyRect]) {
+    let sm = OPDKeyStrokeStateMachine()
+    let ret = centerOf("return", in: keys)
+    let letter = centerOf("l", in: keys)
+    func overlap() {
+        check(sm.handleTouchDown(touchID: 1, point: ret, timestamp: 1, keys: keys).isEmpty, "Return on down")
+        check(sm.handleTouchDown(touchID: 2, point: letter, timestamp: 1.032, keys: keys).isEmpty,
+              "Another finger committed Return before its own release")
+    }
+    overlap()
+    sm.handleTouchCancel(touchID: 1)
+    sm.handleTouchCancel(touchID: 2)
+    check(sm.typedBuffer.isEmpty && !sm.shiftEngaged, "Cancelled Return changed context")
+
+    // The second finger can lift first. Capitalization must wait for the
+    // decision on Return, just like the actual character.
+    overlap()
+    check(sm.handleTouchUp(touchID: 2, point: letter, timestamp: 1.05, keys: keys).isEmpty &&
+          sm.typedBuffer.isEmpty, "Letter overtook Return")
+    let confirmed = sm.handleTouchUp(touchID: 1, point: ret, timestamp: 1.08, keys: keys)
+    check(confirmed == [.emitReturn, .requestAutoCapitalize(true),
+                        .emitChar(keyID: "l", char: "L", isFlick: false, uppercase: true), .requestAutoCapitalize(false)] &&
+          sm.typedBuffer == "\nL", "Return and letter out of order: \(confirmed)")
+
+    sm.clearContext()
+    overlap()
+    _ = sm.handleTouchUp(touchID: 2, point: letter, timestamp: 1.05, keys: keys)
+    let away = CGPoint(x: ret.x - 100, y: ret.y)
+    let slidOff = sm.handleTouchUp(touchID: 1, point: away, timestamp: 1.08, keys: keys)
+    check(slidOff == [.emitChar(keyID: "l", char: "l", isFlick: false, uppercase: false)] &&
+          sm.typedBuffer == "l", "Sliding off Return must keep only the confirmed letter")
+    // The center of the adjacent row is closer than the generic 78 pt
+    // slide-off threshold, especially on a compact keyboard.
+    let above = CGPoint(x: ret.x, y: centerOf("backspace", in: keys).y)
+    _ = sm.handleTouchDown(touchID: 1, point: ret, timestamp: 1.1, keys: keys)
+    check(sm.handleTouchUp(touchID: 1, point: above, timestamp: 1.18, keys: keys).isEmpty,
+          "Releasing over an adjacent row submitted Return")
+
+    // Return, letter, Return. Resolving one must not confirm the other.
+    overlap()
+    check(sm.handleTouchDown(touchID: 3, point: ret, timestamp: 1.06, keys: keys).isEmpty,
+          "Second Return bypassed the first")
+    check(sm.handleTouchUp(touchID: 3, point: ret, timestamp: 1.08, keys: keys).isEmpty,
+          "Later Return escaped out of order")
+    check(sm.handleTouchCancel(touchID: 1) == [.emitChar(keyID: "l", char: "l", isFlick: false, uppercase: false),
+                                               .emitReturn, .requestAutoCapitalize(true)], "Wrong Return cancelled")
+    check(sm.handleTouchUp(touchID: 2, point: letter, timestamp: 1.1, keys: keys).isEmpty, "Letter committed twice")
+
+    // Backspace normally fires on down. Do not send or accumulate repeats
+    // while waiting, even if the word acceleration delay has elapsed.
+    let bs = centerOf("backspace", in: keys)
+    sm.setExternalContext("one two!")
+    _ = sm.handleTouchDown(touchID: 3, point: ret, timestamp: 2, keys: keys)
+    check(sm.handleTouchDown(touchID: 4, point: bs, timestamp: 2.03, keys: keys).isEmpty, "Early delete")
+    check(sm.handleBackspaceRepeatTick(timestamp: 3.3) == nil && sm.typedBuffer == "one two!",
+          "Auto-repeat overtook Return")
+    check(sm.handleTouchCancel(touchID: 3) == [.emitBackspace(wordLevel: false)] &&
+          sm.typedBuffer == "one two", "Cancelling Return lost or repeated Backspace")
+    check(sm.handleBackspaceRepeatTick(timestamp: 3.36) == .emitBackspace(wordLevel: false),
+          "Waiting for Return accelerated Backspace to word delete")
+    sm.handleTouchCancel(touchID: 4)
+    check(sm.handleBackspaceRepeatTick(timestamp: 3.42) == nil && sm.typedBuffer == "one tw",
+          "Stale timer deleted after cancel")
+
+    overlap()
+    _ = sm.handleTouchUp(touchID: 2, point: letter, timestamp: 1.05, keys: keys)
+    sm.reset()
+    check(sm.handleTouchUp(touchID: 1, point: ret, timestamp: 1.08, keys: keys).isEmpty, "Late release after reset")
+    _ = sm.handleTouchDown(touchID: 1, point: ret, timestamp: 4, keys: keys)
+    check(sm.handleTouchUp(touchID: 1, point: ret, timestamp: 4.08, keys: keys) ==
+          [.emitReturn, .requestAutoCapitalize(true)], "Reset leaked pending input into the next tap")
+}
+
 func testHidStateComposerZeroOverwrite() {
     var comp = OPDHidStateComposer()
     // Hold Cmd (0x08) + key 'a' (0x04)
@@ -241,6 +314,27 @@ func testKeyFlickSwipeDeleteAndModifiers(_ keys: [OPDEngineKeyRect]) {
     check(sw1 == [.emitBackspace(wordLevel: true)], "Backspace left-swipe must emit word-level delete, got \(sw1)")
     _ = sm.handleTouchUp(touchID: 15, point: CGPoint(x: bsPt.x - 36, y: bsPt.y), timestamp: 3.12, keys: keys)
 
+    // Four small round trips must not add up to a word. Only new leftward
+    // distance counts, including after crossing the first 32 pt boundary.
+    sm.setExternalContext("one two three!")
+    let first = sm.handleTouchDown(touchID: 16, point: bsPt, timestamp: 3.2, keys: keys)
+    check(first == [.emitBackspace(wordLevel: false)], "Backspace must still delete one character on down")
+    var time = 3.2
+    func moveLeft(_ distance: CGFloat, dy: CGFloat = 0) -> [OPDEngineAction] {
+        time += 0.016
+        let point = CGPoint(x: bsPt.x - distance, y: bsPt.y + dy)
+        return sm.handleTouchMove(touchID: 16, point: point, timestamp: time, keys: keys)
+    }
+    for _ in 0..<4 {
+        check(moveLeft(8).isEmpty && moveLeft(0).isEmpty, "Backspace jitter deleted a word")
+    }
+    check(moveLeft(31).isEmpty && sm.typedBuffer == "one two three", "No word below the threshold")
+    check(moveLeft(32) == [.emitBackspace(wordLevel: true)] && sm.typedBuffer == "one two ", "First word")
+    check(moveLeft(0).isEmpty && moveLeft(63).isEmpty, "Revisiting the first step deleted twice")
+    check(moveLeft(64) == [.emitBackspace(wordLevel: true)] && sm.typedBuffer == "one ", "Second word")
+    check(moveLeft(100, dy: 40).isEmpty && moveLeft(100).isEmpty, "Vertical travel counted as a swipe")
+    sm.handleTouchCancel(touchID: 16)
+
     // 4. Modifier 3-state tracker
     var mt = OPDModifierTracker()
     check(mt.toggleTap(bit: 0x08, timestamp: 1.0) == .oneShot, "1st tap -> oneShot")
@@ -273,9 +367,14 @@ func testErgonomicsDoubleSpaceAutoCapAndWordBackspace(_ keys: [OPDEngineKeyRect]
     _ = sm.handleTouchDown(touchID: 5, point: spPt, timestamp: 2.0, keys: keys)
     check(sm.handleTouchUp(touchID: 5, point: spPt, timestamp: 2.05, keys: keys).contains(.requestReturnToLettersLayer), "123->ABC")
 
+    sm.setExternalContext("one two three!!")
     _ = sm.handleTouchDown(touchID: 6, point: bsPt, timestamp: 3.0, keys: keys)
     check(sm.handleBackspaceRepeatTick(timestamp: 3.5) == .emitBackspace(wordLevel: false), "0.5s char BS")
     check(sm.handleBackspaceRepeatTick(timestamp: 4.3) == .emitBackspace(wordLevel: true), "1.3s word BS")
+    check(sm.handleBackspaceRepeatTick(timestamp: 4.355) == nil && sm.typedBuffer == "one two ",
+          "Throttled word repeat changed context without sending a key")
+    check(sm.handleBackspaceRepeatTick(timestamp: 4.41) == .emitBackspace(wordLevel: true) &&
+          sm.typedBuffer == "one ", "Word repeat didn't resume on the next tick")
 }
 
 func testFloatingKeyboardQuadrantAvoidance() {
@@ -337,6 +436,7 @@ struct KbdEngineSwiftTestMain {
         let keys = buildIPadMiniKeyplane()
         testDynamicHitTestingAndDefaults(keys)
         testRolloverFastTwoThumbTyping(keys)
+        testReturnNeedsItsOwnRelease(keys)
         testHidStateComposerZeroOverwrite()
         testChineseTerminalPasswordGuards(keys)
         testKeyFlickSwipeDeleteAndModifiers(keys)
@@ -344,6 +444,6 @@ struct KbdEngineSwiftTestMain {
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (9/9 suites: defaults + rollover/spacebar + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        print("PASS: kbd_engine_swift_test (10/10 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
     }
 }
