@@ -12,7 +12,9 @@
 //   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <libkern/c++/OSData.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -22,6 +24,7 @@
 #include "Opd2515Rproc.h"
 #include "Opd2515VideoProto.h"
 #include "QcomIrisDevice.h"
+#include "qcom_iris/kernel/VtWire.h"
 extern "C" {
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
@@ -1060,6 +1063,26 @@ static int parseVideoCmd(const char *line) {
     return 0;
 }
 
+static void ensureArmIoVmappleCompatible() {
+    IORegistryEntry *armIo = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!armIo) {
+        IOLog("OPD2515-VIDEO: /arm-io missing in gIODTPlane; VCPRealtimeEncoder passthrough compat skipped\n");
+        return;
+    }
+    if (!armIo->getProperty("compatible")) {
+        OSData *compat = OSData::withBytes(vtwire::kArmIoVmappleCompat,
+                                           sizeof(vtwire::kArmIoVmappleCompat));
+        if (compat) {
+            armIo->setProperty("compatible", compat);
+            compat->release();
+            IOLog("OPD2515-VIDEO: published /arm-io compatible=\"%s\" (%u bytes) for VCPRealtimeEncoder\n",
+                  vtwire::kArmIoVmappleCompat,
+                  static_cast<unsigned>(sizeof(vtwire::kArmIoVmappleCompat)));
+        }
+    }
+    armIo->release();
+}
+
 static void videoBootInitThread(void *, wait_result_t) {
     // Wait briefly so Audio/WiFi/Touch SMMU banks settle before we pick a free CB in [8..77]
     IOSleep(8000);
@@ -1190,6 +1213,7 @@ extern "C" void opd2515_video_get_hwmon(uint8_t *outReady, uint8_t *outPowered, 
 }
 
 extern "C" void opd2515_video_init(void) {
+    ensureArmIoVmappleCompatible();
     sm8845_usbcon_register_cmd(parseVideoCmd);
     thread_t th = nullptr;
     if (kernel_thread_start(videoBootInitThread, nullptr, &th) == KERN_SUCCESS) {
