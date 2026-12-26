@@ -1525,6 +1525,7 @@ def gate_c_host_unit_test(
             "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py",
         ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_diag_airdrop", "tests/test_diag_airdrop.py", ["scripts/diag_airdrop.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),
         ("test_hot_deploy", "tests/test_hot_deploy.py", ["scripts/hot_deploy.py"]),
