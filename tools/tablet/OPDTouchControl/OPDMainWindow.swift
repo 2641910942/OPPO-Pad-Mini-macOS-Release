@@ -13,6 +13,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case touch
     case keyboard
     case display
+    case audio
     case power
     case update
 
@@ -23,6 +24,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .touch:    return "触控与手势"
         case .keyboard: return "虚拟键盘"
         case .display:  return "显示与传感"
+        case .audio:    return "音效设置"
         case .power:    return "电源与系统"
         case .update:   return "系统更新"
         }
@@ -33,6 +35,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .touch:    return "hand.point.up.left.and.text"
         case .keyboard: return "keyboard"
         case .display:  return "display"
+        case .audio:    return "hifispeaker.2"
         case .power:    return "battery.75percent"
         case .update:   return "arrow.triangle.2.circlepath.circle"
         }
@@ -160,6 +163,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
     private let store: TouchControlStore
     private let kbd: OPDKeyboardController
     private let telemetry: OPDTelemetryStore
+    private let audioStore = OPDAudioSettingsStore()
     private let updateStore = OPDUpdateStore()
     private let rootContainer = OPDPersistentDetailRootView()
     private var controllers: [OPDControlCenterSection: NSViewController] = [:]
@@ -190,6 +194,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             targetVC = existing
             if section == .display {
                 NotificationCenter.default.post(name: .opdRefreshIdleDisplay, object: nil)
+            } else if section == .audio {
+                audioStore.refresh()
             }
         } else {
             let hosting = makeHostingController(for: section)
@@ -223,7 +229,9 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             if let win = view.window, win.title != section.title {
                 win.title = section.title
             }
-            if section == .power {
+            if section == .audio {
+                audioStore.refresh()
+            } else if section == .power {
                 telemetry.refreshRecorderStatus()
                 store.unlockStore.refresh()
             } else if section == .update {
@@ -242,6 +250,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             return NSHostingController(rootView: AnyView(OPDKeyboardSettingsView(store: store, kbd: kbd)))
         case .display:
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
+        case .audio:
+            return NSHostingController(rootView: AnyView(OPDAudioSettingsView(audioStore: audioStore)))
         case .power:
             return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, telemetry: telemetry)))
         case .update:

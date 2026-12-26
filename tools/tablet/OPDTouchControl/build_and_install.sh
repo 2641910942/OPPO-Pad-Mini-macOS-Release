@@ -49,6 +49,8 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$SCRIPT_DIR/OPDMainWindow.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
+  "$SCRIPT_DIR/OPDAudioSettingsCore.swift" \
+  "$SCRIPT_DIR/OPDAudioSettingsView.swift" \
   "$SCRIPT_DIR/OPDLogSanitizer.swift" \
   "$SCRIPT_DIR/OPDDiagCore.swift" \
   "$SCRIPT_DIR/OPDLogRecorder.swift" \
@@ -77,7 +79,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   "$OUT_DIR/OPDTelemetryBridge.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
-  -framework ApplicationServices -framework AVFoundation -framework CryptoKit -framework UniformTypeIdentifiers \
+  -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CryptoKit -framework UniformTypeIdentifiers \
   -Xlinker -lc++ \
   -o "$APP/Contents/MacOS/OPDTouchControl"
 

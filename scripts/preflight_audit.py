@@ -1103,6 +1103,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_audio_core = ROOT / "tools/tablet/OPDTouchControl/OPDAudioSettingsCore.swift"
+    swift_audio_test = ROOT / "tests/audio_settings_core_swift_test.swift"
+    if run_macos and swift_audio_core.is_file() and swift_audio_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "audio_settings_core_swift_test",
+                [swift_audio_core, swift_audio_test],
+                frameworks=["Foundation"],
+            )
+        )
+
     ota_manifest_test = ROOT / "tests/test_build_ota_manifest.py"
     if run_portable and ota_manifest_test.is_file():
         jobs.append(
