@@ -70,10 +70,53 @@ enum EvCode : uint32_t {
 
 constexpr uint32_t kBssCacheMax = 256u;
 constexpr uint64_t kBssCacheMaxAgeMs = 60000ULL;
+constexpr uint64_t kBssSameChanRevalidateGuardMs = 100ULL;
 
 inline bool bssIsFresh(uint64_t nowMs, uint64_t lastSeenMs, uint64_t maxAgeMs = kBssCacheMaxAgeMs) {
     return lastSeenMs != 0 && nowMs >= lastSeenMs && nowMs - lastSeenMs <= maxAgeMs;
 }
+
+inline bool bssNeedsRevalidation(const Opd2515WifiBss &ap) {
+    return (ap.cacheFlags & kBssFlagRevalidate) != 0u;
+}
+
+inline bool bssIsFresh(uint64_t nowMs, const Opd2515WifiBss &ap, uint64_t maxAgeMs = kBssCacheMaxAgeMs) {
+    return !bssNeedsRevalidation(ap) && bssIsFresh(nowMs, ap.lastSeenMs, maxAgeMs);
+}
+
+inline uint16_t bssGuardRemainingMs(uint64_t nowMs, uint64_t lastSeenMs, uint64_t guardMs) {
+    const uint64_t elapsed = nowMs >= lastSeenMs ? nowMs - lastSeenMs : 0u;
+    return elapsed < guardMs ? static_cast<uint16_t>(guardMs - elapsed) : 0u;
+}
+
+inline bool bssInRevalidateHolddown(uint64_t nowMs, uint64_t lossMs) {
+    return !lossMs || bssGuardRemainingMs(nowMs, lossMs, kBssSameChanRevalidateGuardMs) != 0u;
+}
+
+inline bool bssInRevalidateHolddown(uint64_t nowMs, const Opd2515WifiBss &ap) {
+    if (bssNeedsRevalidation(ap)) return bssInRevalidateHolddown(nowMs, ap.lastSeenMs);
+    return ap.failedFreqMhz && bssGuardRemainingMs(nowMs, ap.lastSeenMs, ap.failedGuardRemMs) != 0u;
+}
+
+// Keep all Open Auth descriptors until the last drain: a completion may lag a retry.
+struct AuthTxTracker {
+    static constexpr unsigned kAttempts = 3u;
+    uint16_t descIds[kAttempts];
+    uint8_t count;
+    bool overAirDone;
+
+    void begin() { count = 0u; overAirDone = false; }
+    void recordSubmit(uint16_t descId) {
+        if (count < kAttempts) descIds[count++] = descId;
+    }
+    void noteComp(uint32_t descId, uint32_t status) {
+        if (status != 0u && status != 3u) return; // Only OK / NO_ACK prove transmission.
+        for (unsigned i = 0; i < count; ++i) {
+            if (descIds[i] == descId) overAirDone = true;
+        }
+    }
+    void end() { begin(); }
+};
 
 inline bool hasJoinBssid(const uint8_t *bssid) {
     return bssid && (bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]) != 0u;
@@ -88,22 +131,21 @@ inline bool isAllZeroSsid(const uint8_t *ssid, uint8_t len) {
 }
 
 // Select which BSS slot to evict when the cache is full:
-// 1) never evict pinnedBssid (connected/joining AP) when other slots exist;
-// 2) evict stale (> kBssCacheMaxAgeMs) entries first (oldest lastSeenMs, tie-break weakest RSSI);
+// 1) protect the current pin and recent losses so delayed RX cannot recreate a fresh row;
+// 2) evict stale or invalidated entries first (oldest lastSeenMs, tie-break weakest RSSI);
 // 3) when all candidates are fresh, evict weakest RSSI (tie-break oldest lastSeenMs) so nearby
 //    hotspots survive dense -90 dBm office AP floods across 38-channel sweeps.
-inline uint32_t selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
-                                      const uint8_t *pinnedBssid, uint64_t nowMs) {
-    if (!aps || count == 0u) return 0u;
+inline int selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
+                                const uint8_t *pinnedBssid, uint64_t nowMs) {
+    if (!aps || count == 0u) return -1;
     const bool hasPin = hasJoinBssid(pinnedBssid);
     int bestStale = -1;
     int bestFresh = -1;
-    int firstNonPin = -1;
     for (uint32_t i = 0u; i < count; ++i) {
         const auto &ap = aps[i];
         if (hasPin && memcmp(ap.bssid, pinnedBssid, 6u) == 0) continue;
-        if (firstNonPin < 0) firstNonPin = static_cast<int>(i);
-        const bool fresh = bssIsFresh(nowMs, ap.lastSeenMs);
+        if (bssInRevalidateHolddown(nowMs, ap)) continue;
+        const bool fresh = bssIsFresh(nowMs, ap);
         if (!fresh) {
             if (bestStale < 0 ||
                 ap.lastSeenMs < aps[bestStale].lastSeenMs ||
@@ -118,9 +160,7 @@ inline uint32_t selectBssEvictionSlot(const Opd2515WifiBss *aps, uint32_t count,
             }
         }
     }
-    if (bestStale >= 0) return static_cast<uint32_t>(bestStale);
-    if (bestFresh >= 0) return static_cast<uint32_t>(bestFresh);
-    return (firstNonPin >= 0) ? static_cast<uint32_t>(firstNonPin) : 0u;
+    return bestStale >= 0 ? bestStale : bestFresh; // -1 if every slot is protected.
 }
 
 // A non-null target pins the BSSID, including when a directed scan is needed.
@@ -131,7 +171,7 @@ inline int selectJoinBss(const Opd2515WifiBss *aps, uint32_t count, const uint8_
     int bestScore = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &ap = aps[i];
-        if (!bssIsFresh(nowMs, ap.lastSeenMs)) continue;
+        if (!bssIsFresh(nowMs, ap)) continue;
         const bool sameSsid = ap.ssidLen == ssidLen && memcmp(ap.ssid, ssid, ssidLen) == 0;
         if (target) {
             if ((!ap.ssidLen || sameSsid) && memcmp(ap.bssid, target, 6u) == 0)
@@ -389,8 +429,8 @@ inline bool isRadarChannelMhz(uint32_t mhz) {
 
 inline void fillChannel(WifiChannel &c, uint32_t mhz) {
     c.version = 1u;
-    if (mhz >= 5955u && mhz <= 7115u) {
-        c.channel = (mhz - 5950u) / 5u;
+    if (mhz == 5935u || (mhz >= 5955u && mhz <= 7115u)) {
+        c.channel = mhz == 5935u ? 2u : (mhz - 5950u) / 5u;
         c.flags = 0x2u | 0x2000u; // 20MHz | 6GHz
     } else if (mhz >= 4900u) {
         c.channel = (mhz - 5000u) / 5u;
@@ -403,6 +443,7 @@ inline void fillChannel(WifiChannel &c, uint32_t mhz) {
 
 inline uint32_t channelToMhz(uint32_t channel, uint32_t flags) {
     if (flags & 0x2000u) {
+        if (channel == 2u) return 5935u;
         if (channel >= 1u && channel <= 233u) return 5950u + 5u * channel;
         return 0u;
     }
@@ -603,7 +644,9 @@ struct BssCacheUpdateDecision {
     bool acceptRssi;      // Update ap.rssiDbm / beaconInt / caps / lastSeenMs
     bool acceptIe;        // Eligible to update ap.ie (caller still applies hidden-SSID guard)
     bool channelChanged;  // Existing entry's declared primaryFreqMhz changed
-    bool suppressedBleed; // Off-channel bleed against an already-fresh same-channel entry
+    bool suppressedBleed;
+    bool suppressedRevalidate; // Same-channel RX inside the post-loss guard
+    bool clearRevalidate;
 };
 
 inline bool isValid5gPrimaryChan(uint8_t ch) {
@@ -614,7 +657,7 @@ inline bool isValid5gPrimaryChan(uint8_t ch) {
 }
 
 inline uint16_t bssChanToFreqForBand(uint8_t ch, uint32_t rxFreqMhz) {
-    if (rxFreqMhz >= 5955u && rxFreqMhz <= 7115u) {
+    if (rxFreqMhz == 5935u || (rxFreqMhz >= 5955u && rxFreqMhz <= 7115u)) {
         // 6 GHz: IE 3 / IE 61 do not carry 6 GHz channel numbers; rely on rxFreqMhz.
         return 0u;
     }
@@ -638,11 +681,40 @@ inline uint16_t bssChanToFreqForBand(uint8_t ch, uint32_t rxFreqMhz) {
 }
 
 inline uint8_t bssFreqToChan(uint32_t freqMhz) {
-    if (freqMhz >= 2412u && freqMhz <= 2472u) return static_cast<uint8_t>((freqMhz - 2407u) / 5u);
+    if (freqMhz >= 2412u && freqMhz <= 2472u && (freqMhz - 2412u) % 5u == 0u)
+        return static_cast<uint8_t>((freqMhz - 2407u) / 5u);
     if (freqMhz == 2484u) return 14u;
-    if (freqMhz >= 5180u && freqMhz <= 5885u) return static_cast<uint8_t>((freqMhz - 5000u) / 5u);
-    if (freqMhz >= 5955u && freqMhz <= 7115u) return static_cast<uint8_t>((freqMhz - 5950u) / 5u);
+    if (freqMhz >= 5180u && freqMhz <= 5885u && (freqMhz - 5180u) % 5u == 0u) {
+        const auto ch = static_cast<uint8_t>((freqMhz - 5000u) / 5u);
+        return isValid5gPrimaryChan(ch) ? ch : 0u;
+    }
+    if (freqMhz == 5935u) return 2u;
+    if (freqMhz >= 5955u && freqMhz <= 7115u && (freqMhz - 5955u) % 20u == 0u)
+        return static_cast<uint8_t>(1u + ((freqMhz - 5955u) / 20u) * 4u);
     return 0u;
+}
+
+// A probe may already have found this BSSID on a different primary channel.
+inline bool invalidateBssEntry(Opd2515WifiBss &ap, uint16_t failedFreqMhz, uint64_t nowMs) {
+    if (failedFreqMhz && ap.freqMhz && ap.freqMhz != failedFreqMhz) return false;
+    if (failedFreqMhz && !ap.freqMhz) {
+        ap.freqMhz = failedFreqMhz;
+        ap.channel = bssFreqToChan(failedFreqMhz);
+        ap.ieLen = 0u;
+    }
+    if (bssNeedsRevalidation(ap)) return false; // Preserve the first loss timestamp.
+    // Re-anchor any other failed channel's deadline before replacing lastSeenMs.
+    const uint16_t prevRem = ap.failedFreqMhz
+        ? bssGuardRemainingMs(nowMs, ap.lastSeenMs, ap.failedGuardRemMs) : 0u;
+    if (prevRem && ap.failedFreqMhz != ap.freqMhz) {
+        ap.failedGuardRemMs = prevRem;
+    } else {
+        ap.failedFreqMhz = 0u;
+        ap.failedGuardRemMs = 0u;
+    }
+    ap.cacheFlags |= kBssFlagRevalidate;
+    ap.lastSeenMs = nowMs;
+    return true;
 }
 
 inline BssChannelInfo resolveBssChannelFromIes(const uint8_t *ies, uint32_t ieLen, uint32_t rxFreqMhz) {
@@ -673,10 +745,9 @@ inline BssChannelInfo resolveBssChannelFromIes(const uint8_t *ies, uint32_t ieLe
         info.primaryFreqMhz = htFreq;
         info.primaryChan    = info.htPrimaryChan;
         info.fromIe         = true;
-    } else if (rxFreqMhz != 0u) {
-        info.primaryFreqMhz = static_cast<uint16_t>(rxFreqMhz);
-        info.primaryChan    = bssFreqToChan(rxFreqMhz);
-        info.fromIe         = false;
+    } else {
+        info.primaryChan = bssFreqToChan(rxFreqMhz);
+        if (info.primaryChan) info.primaryFreqMhz = static_cast<uint16_t>(rxFreqMhz);
     }
 
     info.offChannelBleed = (rxFreqMhz != 0u &&
@@ -689,19 +760,41 @@ inline BssCacheUpdateDecision evaluateBssCacheUpdate(uint16_t existingFreqMhz,
                                                      uint64_t existingLastSeenMs,
                                                      uint16_t existingIeLen,
                                                      const BssChannelInfo &ch,
-                                                     uint64_t nowMs) {
+                                                     uint64_t nowMs,
+                                                     bool existingNeedsRevalidation = false,
+                                                     uint32_t incomingIeLen = 0u,
+                                                     uint16_t guardedFreqMhz = 0u) {
     BssCacheUpdateDecision d = {};
+    if (!bssFreqToChan(ch.primaryFreqMhz)) return d;
+    if (ch.primaryFreqMhz == guardedFreqMhz) {
+        d.suppressedRevalidate = true;
+        return d;
+    }
+    if (existingNeedsRevalidation) {
+        // In-flight RX on the failed channel can predate the loss. A move needs fresh IEs.
+        if (ch.offChannelBleed) {
+            d.suppressedBleed = true;
+            return d;
+        }
+        if (ch.primaryFreqMhz != existingFreqMhz) {
+            if (!incomingIeLen) return d;
+            d.channelChanged = true;
+        } else if (bssInRevalidateHolddown(nowMs, existingLastSeenMs)) {
+            d.suppressedRevalidate = true;
+            return d;
+        }
+        d.clearRevalidate = true;
+        d.acceptFreq = d.acceptRssi = d.acceptIe = true;
+        return d;
+    }
+
     const bool hasExisting = (existingFreqMhz != 0u && existingLastSeenMs != 0u);
     const bool existingFresh = hasExisting &&
                                (nowMs >= existingLastSeenMs) &&
                                ((nowMs - existingLastSeenMs) <= kBssFreshWindowMs);
-    const bool samePrimary = hasExisting &&
-                             (ch.primaryFreqMhz == 0u || ch.primaryFreqMhz == existingFreqMhz);
-    d.channelChanged = hasExisting &&
-                       (ch.primaryFreqMhz != 0u) &&
-                       (ch.primaryFreqMhz != existingFreqMhz);
+    d.channelChanged = hasExisting && ch.primaryFreqMhz != existingFreqMhz;
 
-    if (ch.offChannelBleed && existingFresh && samePrimary) {
+    if (ch.offChannelBleed && existingFresh && !d.channelChanged) {
         d.acceptFreq      = false;
         d.acceptRssi      = false;
         d.acceptIe        = (existingIeLen == 0u);
@@ -709,11 +802,69 @@ inline BssCacheUpdateDecision evaluateBssCacheUpdate(uint16_t existingFreqMhz,
         return d;
     }
 
-    d.acceptFreq      = (ch.primaryFreqMhz != 0u);
+    d.acceptFreq      = true;
     d.acceptRssi      = true;
     d.acceptIe        = true;
     d.suppressedBleed = false;
     return d;
+}
+
+struct BssObservation {
+    int16_t rssiDbm;
+    uint16_t beaconInt;
+    uint16_t caps;
+    uint8_t secFlags;
+    const uint8_t *ssid;
+    uint8_t ssidLen;
+    const uint8_t *ies;
+    uint32_t iesLen;
+    bool probeResponse;
+};
+
+inline bool updateBssObservation(Opd2515WifiBss &ap, const BssChannelInfo &ch,
+                                 const BssObservation &rx, uint64_t nowMs) {
+    const uint32_t rawIeLen = trimIeToBoundary(rx.ies, rx.iesLen, sizeof(ap.ie));
+    const bool pending = bssNeedsRevalidation(ap);
+    const uint16_t prevGuardRem = ap.failedFreqMhz
+        ? bssGuardRemainingMs(nowMs, ap.lastSeenMs, ap.failedGuardRemMs) : 0u;
+    if (ap.failedFreqMhz && !prevGuardRem) {
+        ap.failedFreqMhz = 0u;
+        ap.failedGuardRemMs = 0u;
+    }
+    const uint16_t activeRevalRem = pending
+        ? bssGuardRemainingMs(nowMs, ap.lastSeenMs, kBssSameChanRevalidateGuardMs) : 0u;
+    const auto upd = evaluateBssCacheUpdate(ap.freqMhz, ap.lastSeenMs, ap.ieLen, ch, nowMs,
+                                            pending, rawIeLen, ap.failedFreqMhz);
+    if (pending && !upd.clearRevalidate) return false;
+    if (!upd.acceptFreq && !upd.suppressedBleed) return false;
+    if (upd.clearRevalidate) {
+        ap.cacheFlags &= ~kBssFlagRevalidate;
+        ap.failedFreqMhz = upd.channelChanged && activeRevalRem ? ap.freqMhz : 0u;
+    }
+    if (rx.ssidLen > 0u && (!upd.suppressedBleed || ap.ssidLen == 0u)) {
+        memcpy(ap.ssid, rx.ssid, rx.ssidLen);
+        ap.ssidLen = rx.ssidLen;
+    }
+    if (upd.acceptFreq) {
+        ap.freqMhz = ch.primaryFreqMhz;
+        if (ch.primaryChan) ap.channel = ch.primaryChan;
+    }
+    if (upd.acceptRssi) {
+        ap.rssiDbm    = rx.rssiDbm;
+        ap.beaconInt  = rx.beaconInt ? rx.beaconInt : 100u;
+        ap.caps       = rx.caps;
+        ap.failedGuardRemMs = ap.failedFreqMhz ? (upd.clearRevalidate ? activeRevalRem : prevGuardRem) : 0u;
+        ap.lastSeenMs = nowMs;
+    }
+    if (!upd.suppressedBleed || ap.secFlags == 0u) ap.secFlags |= rx.secFlags;
+    // Preserve the learned SSID on hidden beacons, but refresh channel IEs after a move.
+    const bool keepProbeIe = !upd.channelChanged && ap.ssidLen > 0u && rx.ssidLen == 0u && ap.ieLen > 0u;
+    if (upd.acceptIe && rawIeLen > 0u && !keepProbeIe &&
+        (upd.channelChanged || rx.probeResponse || ap.ieLen == 0u || rawIeLen >= ap.ieLen)) {
+        memcpy(ap.ie, rx.ies, rawIeLen);
+        ap.ieLen = static_cast<uint16_t>(rawIeLen);
+    }
+    return true;
 }
 
 } // namespace opd2515_a80211

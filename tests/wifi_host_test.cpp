@@ -22,6 +22,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace opd2515_wmi;
@@ -766,8 +767,11 @@ static void testApple80211Abi() {
     assert((caps[75u / 8u] & (1u << (75u % 8u))) != 0u);
     assert((caps[76u / 8u] & (1u << (76u % 8u))) != 0u);
 
-    // 6 GHz channel mapping readiness (5955..7115 MHz, flags = 0x2 | 0x2000)
+    // 6 GHz channel 2 has a separate center frequency from the 5955..7115 MHz grid.
     WifiChannel ch6g = {};
+    fillChannel(ch6g, 5935u);
+    assert(ch6g.channel == 2u && ch6g.flags == 0x2002u);
+    assert(channelToMhz(ch6g.channel, ch6g.flags) == 5935u);
     fillChannel(ch6g, 5955u);
     assert(ch6g.channel == 1u && ch6g.flags == 0x2002u);
     assert(channelToMhz(1u, 0x2002u) == 5955u);
@@ -1851,6 +1855,71 @@ static void testWifiDiagAndVrmAgg() {
     }
 }
 
+// Run the driver's request handlers and worker queue against a ready, idle radio.
+namespace wifi_queue_test {
+using IOLock = bool;
+static void IOLockLock(IOLock *lock) { assert(!*lock); *lock = true; }
+static void IOLockUnlock(IOLock *lock) { assert(*lock); *lock = false; }
+static void wifiEnsureLocks() {}
+static bool recovering() { return false; }
+
+template <typename Request>
+struct WifiQueueFixture {
+    IOLock mutex = false;
+    IOLock *lock = &mutex;
+    bool vdevCreated = true, dpReady = true, scanActive = false;
+    bool pendDisconnect = false, pendAbortScan = false;
+    uint32_t nextConnGen = 0, queuedConnGen = 0, doneConnGen = 0;
+    Request pendConn = {}, activeConnReq = {};
+};
+
+static std::string started;
+template <typename Request>
+static void wifiDoConnect(const Request &req) {
+    assert(!opd2515_wifi_teardown_pending());
+    assert(req.ssidLen == 1);
+    started.push_back(static_cast<char>(req.ssid[0]));
+}
+
+static void queueJoin(uint8_t ssid) {
+    assert(opd2515_wifi_req_connect(&ssid, 1, nullptr, nullptr, 0) == 0);
+    assert(opd2515_wifi_has_pending_connect());
+}
+
+static void wifiStopActiveScan(uint32_t) {
+    // Inject both requests between the worker's disconnect poll and dequeue.
+    opd2515_wifi_req_disconnect();
+    queueJoin('D');
+}
+
+#define OPD2515_WIFI_QUEUE_HOST_TEST
+#include "../board/opd2515/package/Opd2515Wifi.cpp"
+#undef OPD2515_WIFI_QUEUE_HOST_TEST
+
+static void testDisconnectOrdering() {
+    queueJoin('A');
+    opd2515_wifi_req_disconnect();
+    assert(opd2515_wifi_teardown_pending() && !opd2515_wifi_has_pending_connect());
+    runQueueStep();
+    assert(!opd2515_wifi_teardown_pending() && started.empty());
+
+    queueJoin('B'); // submitted after teardown
+    runQueueStep();
+    assert(started == "B" && !opd2515_wifi_has_pending_connect());
+
+    opd2515_wifi_req_disconnect();
+    queueJoin('C'); // submitted before teardown
+    runQueueStep();
+    assert(started == "BC" && !opd2515_wifi_has_pending_connect());
+
+    gWifi.scanActive = gWifi.pendAbortScan = true;
+    runQueueStep();
+    assert(started == "BC" && opd2515_wifi_teardown_pending() && opd2515_wifi_has_pending_connect());
+    runQueueStep();
+    assert(started == "BCD" && !opd2515_wifi_has_pending_connect());
+}
+} // namespace wifi_queue_test
+
 static void testJoinBssSelection() {
     constexpr uint64_t now = 400000;
     assert(bssIsFresh(now, now - 60000));
@@ -1987,6 +2056,275 @@ static void testScanCoverage() {
     assert(!h.covers(ch1, kScanMaxFreqs + 1, 22001));
     h.clear();
     assert(!h.covers(nullptr, 0, 22001));
+}
+
+static void testKickoutFailover() {
+    constexpr uint8_t ssid[] = "TLYT-Office";
+    constexpr uint8_t len = sizeof(ssid) - 1;
+    constexpr uint64_t seen = 100000, loss = seen + 100;
+    Opd2515WifiBss aps[2] = {};
+    for (auto &ap : aps) {
+        ap.bssid[0] = 0x02;
+        memcpy(ap.ssid, ssid, len);
+        ap.ssidLen = len;
+        ap.freqMhz = 5220;
+        ap.channel = 44;
+        ap.lastSeenMs = seen;
+    }
+    auto &lost = aps[0];
+    lost.bssid[4] = 0xe3;
+    lost.bssid[5] = 0xb1;
+    lost.rssiDbm = -49;
+    aps[1].bssid[4] = 0xc8;
+    aps[1].bssid[5] = 0x11;
+    aps[1].rssiDbm = -73;
+    const uint8_t probe[] = {0, len, 'T','L','Y','T','-','O','f','f','i','c','e', 3, 1, 44};
+    memcpy(lost.ie, probe, sizeof(probe));
+    lost.ieLen = sizeof(probe);
+
+    assert(selectJoinBss(aps, 2, ssid, len, nullptr, loss) == 0);
+    assert(invalidateBssEntry(lost, 5220, loss));
+    assert(!bssIsFresh(loss, lost));
+    assert(selectBssEvictionSlot(aps, 2, nullptr, loss) == 1);
+    assert(selectBssEvictionSlot(aps, 2, lost.bssid, loss) == 1);
+    const unsigned retryAges[] = {3387, 5344, 11186, 13124, 15666, 17619};
+    for (unsigned age : retryAges) {
+        assert(selectJoinBss(aps, 2, ssid, len, nullptr, seen + age) == 1);
+        assert(selectJoinBss(aps, 2, ssid, len, lost.bssid, seen + age) == -1);
+    }
+
+    // A hard pin misses until the directed scan finds the AP on channel 60.
+    uint8_t cmd[512] = {};
+    assert(buildWmiStartScanCmd(cmd, sizeof(cmd), 7, 0, kDefaultScanFreqs, kDefaultScanFreqCount, ssid, len));
+    const auto *ssidTlv = cmd + 0xb0 + kDefaultScanFreqCount * 4 + 4;
+    assert(opd2515_wmi::rdLe32(ssidTlv) == len && !memcmp(ssidTlv + 4, ssid, len));
+    bool scans5300 = false;
+    for (unsigned i = 0; i < kDefaultScanFreqCount; ++i)
+        if (opd2515_wmi::rdLe32(cmd + 0xb0 + i * 4) == 5300) scans5300 = true;
+    assert(scans5300);
+    const uint8_t hidden[] = {0, 0, 3, 1, 60, 61, 1, 60};
+    const BssObservation rx = {-51, 100, 0x11, 5, nullptr, 0, hidden, sizeof(hidden), false};
+    const auto ch = resolveBssChannelFromIes(hidden, sizeof(hidden), 5300);
+    const auto scanMs = seen + 17620;
+    assert(updateBssObservation(lost, ch, rx, scanMs));
+    assert(lost.freqMhz == 5300 && lost.channel == 60 && bssIsFresh(scanMs, lost));
+    assert(lost.ieLen == sizeof(hidden) && !memcmp(lost.ie, hidden, sizeof(hidden)));
+    assert(lost.ssidLen == len && !memcmp(lost.ssid, ssid, len));
+    assert(selectJoinBss(aps, 2, ssid, len, lost.bssid, scanMs) == 0);
+
+    // A late failure for ch 44 must preserve the beacon already learned on ch 60.
+    assert(!invalidateBssEntry(lost, 5220, scanMs + 1));
+    assert(lost.freqMhz == 5300 && lost.channel == 60 && lost.lastSeenMs == scanMs);
+    assert(lost.ieLen == sizeof(hidden) && !memcmp(lost.ie, hidden, sizeof(hidden)));
+    assert(selectJoinBss(aps, 2, ssid, len, lost.bssid, scanMs + 1) == 0);
+
+    // A row lacking a frequency must drop old HT Operation IEs before hidden RX.
+    lost.freqMhz = 0;
+    assert(invalidateBssEntry(lost, 5220, scanMs + 2));
+    assert(lost.freqMhz == 5220 && lost.channel == 44 && lost.ieLen == 0);
+    const uint8_t ht44[] = {0, 0, 61, 1, 44};
+    const BssObservation same = {-52, 100, 0x11, 5, nullptr, 0, ht44, sizeof(ht44), false};
+    assert(updateBssObservation(lost, resolveBssChannelFromIes(ht44, sizeof(ht44), 5220), same, scanMs + 102));
+    assert(lost.freqMhz == 5220 && lost.channel == 44 && !bssNeedsRevalidation(lost));
+    assert(lost.ieLen == sizeof(ht44) && !memcmp(lost.ie, ht44, sizeof(ht44)));
+    assert(lost.ssidLen == len && !memcmp(lost.ssid, ssid, len));
+}
+
+static void testFullCacheRevalidationGuard() {
+    constexpr uint64_t loss = 100000;
+    std::vector<Opd2515WifiBss> aps(kBssCacheMax);
+    for (unsigned i = 0; i < aps.size(); ++i) {
+        aps[i].bssid[0] = 0x02;
+        aps[i].bssid[5] = static_cast<uint8_t>(i);
+        aps[i].lastSeenMs = loss - 1;
+        aps[i].rssiDbm = -50;
+    }
+    auto &lost = aps[0];
+    assert(invalidateBssEntry(lost, 5220, loss));
+    aps[7].rssiDbm = -95;
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss - 1) == 7);
+    // IDLE has no pin. Insert another BSSID, then replay delayed ch 44 RX.
+    const auto slot = selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss + 40);
+    assert(slot == 7);
+    aps[slot] = {};
+    aps[slot].bssid[0] = 0x06;
+    const uint8_t ies[] = {0, 1, 'X', 61, 1, 44};
+    const BssObservation rx = {-45, 100, 0x11, 5, ies + 2, 1, ies, sizeof(ies), false};
+    const auto ch = resolveBssChannelFromIes(ies, sizeof(ies), 5220);
+    assert(updateBssObservation(aps[slot], ch, rx, loss + 40));
+    assert(!updateBssObservation(lost, ch, rx, loss + 41));
+    assert(bssNeedsRevalidation(lost) && lost.lastSeenMs == loss);
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss + 99) != 0);
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss + 100) == 0);
+    lost.lastSeenMs = 0;
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss + 100) != 0);
+    // A pin plus 255 guarded rows leaves no victim, even for a new BSSID.
+    lost.lastSeenMs = loss;
+    for (unsigned i = 1; i < aps.size() - 1; ++i) assert(invalidateBssEntry(aps[i], 5220, loss));
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, aps.back().bssid, loss + 40) == -1);
+    assert(invalidateBssEntry(aps.back(), 5220, loss));
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss + 40) == -1);
+    assert(!updateBssObservation(lost, ch, rx, loss + 41));
+    assert(bssNeedsRevalidation(lost) && lost.lastSeenMs == loss);
+    assert(selectBssEvictionSlot(aps.data(), kBssCacheMax, nullptr, loss + 100) >= 0);
+}
+
+static void testBssRevalidationGuard() {
+    constexpr uint64_t loss = 100000;
+    const uint8_t ies[] = {0, 1, 'X', 61, 1, 44};
+    const BssObservation rx = {-45, 100, 0x11, 5, ies + 2, 1, ies, sizeof(ies), false};
+    Opd2515WifiBss ap = {};
+    ap.lastSeenMs = 1;
+    ap.freqMhz = 5220;
+    assert(invalidateBssEntry(ap, 5220, loss));
+    assert(!invalidateBssEntry(ap, 5220, loss + 90)); // duplicate KICKOUT
+    assert(ap.lastSeenMs == loss && bssNeedsRevalidation(ap));
+    const auto same = resolveBssChannelFromIes(ies, sizeof(ies), 0);
+    const auto bleed = resolveBssChannelFromIes(ies, sizeof(ies), 5240);
+    const auto early = evaluateBssCacheUpdate(ap.freqMhz, ap.lastSeenMs, ap.ieLen, same, loss + 99,
+                                              bssNeedsRevalidation(ap), sizeof(ies));
+    assert(early.suppressedRevalidate && !early.clearRevalidate);
+    assert(!early.acceptFreq && !early.acceptRssi && !early.acceptIe);
+    assert(!updateBssObservation(ap, same, rx, loss - 1));
+    assert(!updateBssObservation(ap, same, rx, loss + 99));
+    assert(!updateBssObservation(ap, {}, rx, loss + 100));
+    assert(!updateBssObservation(ap, bleed, rx, loss + kBssCacheMaxAgeMs + 1));
+    assert(bssNeedsRevalidation(ap) && ap.lastSeenMs == loss && ap.freqMhz == 5220);
+    assert(!ap.ssidLen && !ap.ieLen && !ap.secFlags && !ap.rssiDbm);
+    assert(updateBssObservation(ap, same, rx, loss + 100));
+    assert(bssIsFresh(loss + 100, ap) && ap.rssiDbm == -45 && ap.ieLen == sizeof(ies));
+
+    // A truncated first IE has no complete TLVs, even on an empty cache row.
+    const uint8_t truncated[] = {3, 1};
+    const BssObservation bad = {-29, 100, 0x11, 5, nullptr, 0, truncated, sizeof(truncated), false};
+    const auto moved = resolveBssChannelFromIes(truncated, sizeof(truncated), 5300);
+    assert(invalidateBssEntry(ap, 5220, loss + 200));
+    assert(!updateBssObservation(ap, moved, bad, loss + 200));
+    assert(ap.freqMhz == 5220 && bssNeedsRevalidation(ap) && !memcmp(ap.ie, ies, sizeof(ies)));
+    ap.ieLen = 0;
+    assert(!updateBssObservation(ap, moved, bad, loss + 200));
+    const uint8_t valid[] = {3, 1, 60};
+    const BssObservation good = {-29, 100, 0x11, 5, nullptr, 0, valid, sizeof(valid), false};
+    const auto validMove = resolveBssChannelFromIes(valid, sizeof(valid), 5300);
+    assert(updateBssObservation(ap, validMove, good, loss + 200));
+    assert(ap.freqMhz == 5300 && ap.channel == 60 && !bssNeedsRevalidation(ap));
+}
+
+static void testBssGuardAfterChannelMove() {
+    constexpr uint64_t loss = 100000;
+    const uint8_t ies44[] = {0, 1, 'X', 61, 1, 44};
+    const uint8_t ies60[] = {0, 1, 'X', 61, 1, 60};
+    const BssObservation oldRx = {-45, 100, 0x11, 5, ies44 + 2, 1, ies44, sizeof(ies44), false};
+    const BssObservation newRx = {-60, 100, 0x11, 5, ies60 + 2, 1, ies60, sizeof(ies60), false};
+    const auto ch44 = resolveBssChannelFromIes(ies44, sizeof(ies44), 5220);
+    const auto ch60 = resolveBssChannelFromIes(ies60, sizeof(ies60), 5300);
+    const auto bleed44 = resolveBssChannelFromIes(ies44, sizeof(ies44), 5240);
+    const auto bleed60 = resolveBssChannelFromIes(ies60, sizeof(ies60), 5320);
+    Opd2515WifiBss ap = {};
+    ap.bssid[0] = 0x02;
+    assert(updateBssObservation(ap, ch44, oldRx, loss - 1));
+    assert(invalidateBssEntry(ap, 5220, loss));
+    assert(updateBssObservation(ap, ch60, newRx, loss + 2));
+    assert(ap.freqMhz == 5300 && selectJoinBss(&ap, 1, newRx.ssid, 1, ap.bssid, loss + 2) == 0);
+
+    const auto moved = ap;
+    assert(!updateBssObservation(ap, ch44, oldRx, loss + 3));
+    assert(!updateBssObservation(ap, bleed44, oldRx, loss + 3));
+    assert(!memcmp(&ap, &moved, sizeof(ap)));
+
+    // Suppressed bleed on the new channel must not spend the guard twice.
+    assert(updateBssObservation(ap, bleed60, newRx, loss + 20));
+    assert(ap.lastSeenMs == loss + 2);
+    assert(updateBssObservation(ap, ch60, newRx, loss + 50));
+    assert(ap.lastSeenMs == loss + 50);
+    assert(!updateBssObservation(ap, ch44, oldRx, loss + 99));
+    assert(ap.freqMhz == 5300 && ap.rssiDbm == -60 && ap.lastSeenMs == loss + 50);
+    assert(selectBssEvictionSlot(&ap, 1, nullptr, loss + 99) == -1);
+    assert(selectBssEvictionSlot(&ap, 1, nullptr, loss + 100) == 0);
+    auto viaBleed = ap;
+    assert(updateBssObservation(viaBleed, bleed44, oldRx, loss + 100));
+    assert(viaBleed.freqMhz == 5220 && viaBleed.channel == 44);
+    assert(updateBssObservation(ap, ch44, oldRx, loss + 100));
+    assert(ap.freqMhz == 5220 && ap.channel == 44 && ap.rssiDbm == -45);
+
+    // A second loss on ch 60 leaves ch 44 guarded until +100 ms and ch 60 until +170 ms.
+    auto twice = moved;
+    assert(invalidateBssEntry(twice, 5300, loss + 70));
+    assert(!updateBssObservation(twice, ch44, oldRx, loss + 85));
+    assert(!updateBssObservation(twice, ch60, newRx, loss + 85));
+    assert(selectJoinBss(&twice, 1, oldRx.ssid, 1, twice.bssid, loss + 85) == -1);
+    assert(!updateBssObservation(twice, ch44, oldRx, loss + 99));
+    assert(selectJoinBss(&twice, 1, oldRx.ssid, 1, twice.bssid, loss + 99) == -1);
+    assert(twice.failedFreqMhz == 5220 && twice.failedGuardRemMs == 30 && twice.lastSeenMs == loss + 70);
+    assert(updateBssObservation(twice, ch44, oldRx, loss + 100));
+    assert(twice.freqMhz == 5220 && selectJoinBss(&twice, 1, oldRx.ssid, 1, twice.bssid, loss + 100) == 0);
+    assert(twice.failedFreqMhz == 5300 && twice.failedGuardRemMs == 70);
+    assert(!updateBssObservation(twice, ch60, newRx, loss + 169));
+    assert(updateBssObservation(twice, ch60, newRx, loss + 170));
+    assert(twice.freqMhz == 5300 && !twice.failedFreqMhz && !twice.failedGuardRemMs);
+}
+
+static void testAuthTxTracker() {
+    AuthTxTracker tx = {};
+    tx.begin();
+    tx.recordSubmit(0);
+    tx.recordSubmit(7);
+    tx.recordSubmit(9);
+    tx.noteComp(0x8007, 0); // AWDL
+    tx.noteComp(8, 3);
+    tx.noteComp(7, 1);
+    tx.noteComp(9, 2);
+    assert(!tx.overAirDone);
+    tx.noteComp(0, 3); // late NO_ACK for attempt one
+    assert(tx.overAirDone);
+    tx.end();
+    tx.noteComp(0, 0);
+    assert(!tx.overAirDone);
+
+    tx.begin();
+    tx.recordSubmit(12);
+    tx.recordSubmit(13);
+    tx.recordSubmit(14);
+    const uint32_t ids[] = {9, 12, 14, 13}, status[] = {0, 2, 0, 1};
+    for (unsigned i = 0; i < 4; ++i) {
+        tx.noteComp(ids[i], status[i]); // WMI bundle reports
+        assert(tx.overAirDone == (i >= 2));
+    }
+    tx.end();
+    assert(!tx.overAirDone);
+}
+
+static void testBssChannelGrid() {
+    assert(bssFreqToChan(2412) == 1 && bssFreqToChan(2472) == 13 && bssFreqToChan(2484) == 14);
+    assert(bssFreqToChan(2413) == 0 && bssFreqToChan(2477) == 0);
+    assert(bssFreqToChan(5180) == 36 && bssFreqToChan(5885) == 177 && bssFreqToChan(5221) == 0);
+    assert(bssFreqToChan(5210) == 0 && bssFreqToChan(5340) == 0 && bssFreqToChan(5740) == 0);
+    const uint8_t ies[] = {0, 1, 'X'};
+    const BssObservation rx = {-48, 100, 0x11, 5, ies + 2, 1, ies, sizeof(ies), false};
+    const auto center = resolveBssChannelFromIes(ies, sizeof(ies), 5210);
+    assert(!center.primaryFreqMhz && !center.primaryChan);
+    Opd2515WifiBss ap = {};
+    assert(!updateBssObservation(ap, center, rx, 900));
+    assert(!ap.freqMhz && !ap.lastSeenMs && !ap.ssidLen && !ap.ieLen);
+    assert(updateBssObservation(ap, resolveBssChannelFromIes(ies, sizeof(ies), 5220), rx, 1000));
+    assert(!updateBssObservation(ap, center, rx, 1100));
+    assert(ap.freqMhz == 5220 && ap.channel == 44 && ap.lastSeenMs == 1000);
+    assert(invalidateBssEntry(ap, 5220, 1200));
+    assert(!updateBssObservation(ap, center, rx, 1400));
+    assert(ap.freqMhz == 5220 && ap.lastSeenMs == 1200 && bssNeedsRevalidation(ap));
+    assert(bssFreqToChan(5935) == 2 && bssFreqToChan(5955) == 1 && bssFreqToChan(5975) == 5);
+    assert(bssFreqToChan(7115) == 233 && bssFreqToChan(5960) == 0 && bssFreqToChan(7135) == 0);
+
+    const uint8_t ds[] = {3, 1, 6}, ht[] = {61, 1, 60};
+    const BssObservation probe = {-40, 100, 0, 0, nullptr, 0, ht, sizeof(ht), true};
+    assert(updateBssObservation(ap, resolveBssChannelFromIes(ht, sizeof(ht), 0), probe, 1500));
+    assert(ap.freqMhz == 5300 && ap.channel == 60 && !bssNeedsRevalidation(ap));
+    ap = {};
+    assert(updateBssObservation(ap, resolveBssChannelFromIes(ht, sizeof(ht), 5210), probe, 1600));
+    assert(ap.freqMhz == 5300 && ap.channel == 60);
+    assert(resolveBssChannelFromIes(ds, sizeof(ds), 0).primaryFreqMhz == 2437);
+    assert(resolveBssChannelFromIes(ht, sizeof(ht), 0).primaryFreqMhz == 5300);
+    assert(resolveBssChannelFromIes(ht, sizeof(ht), 5935).primaryFreqMhz == 5935);
 }
 
 static void testBssPrimaryChannelAndBleed() {
@@ -2357,6 +2695,7 @@ void testWifiSuspendCommands() {
 
 int main() {
     testWifiSuspendCommands();
+    wifi_queue_test::testDisconnectOrdering();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
     testBootAndRestartTickets();
@@ -2364,6 +2703,12 @@ int main() {
     testWifiRecovery();
     testScanCacheRefresh();
     testScanCoverage();
+    testKickoutFailover();
+    testFullCacheRevalidationGuard();
+    testBssRevalidationGuard();
+    testBssGuardAfterChannelMove();
+    testAuthTxTracker();
+    testBssChannelGrid();
     testBssPrimaryChannelAndBleed();
     testCeHtcWmiWire();
     testDpAndHttCodecs();

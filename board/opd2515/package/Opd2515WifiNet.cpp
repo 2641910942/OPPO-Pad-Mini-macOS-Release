@@ -1062,7 +1062,8 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
                 bool ok = opd2515_wifi_bss_get(static_cast<int>(gNet.scanCursor), &gNet.bssTmp);
                 gNet.scanCursor++;
                 if (!ok) break;
-                if (isCurrentBss(gNet.bssTmp, st) || bssIsFresh(nowMsVal, gNet.bssTmp.lastSeenMs)) {
+                if (bssIsFresh(nowMsVal, gNet.bssTmp) ||
+                    (isCurrentBss(gNet.bssTmp, st) && !bssNeedsRevalidation(gNet.bssTmp))) {
                     found = true;
                     break;
                 }
