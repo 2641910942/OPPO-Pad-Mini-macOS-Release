@@ -197,6 +197,455 @@ public func opdClampOriginAfterResize(actual: CGRect, targetVisible: CGRect) -> 
     return CGPoint(x: rx, y: ry)
 }
 
+// MARK: - Portrait Secondary Window (AXSheet / AXDialog / Oversized Panel) Overflow Fit
+
+public enum OPDSecondaryWindowKind: Equatable, Sendable {
+    /// Attached modal sheet (AppKit `AXSheet`), bound to a parent window and not independently draggable.
+    case sheet
+    /// Modal or auxiliary dialog (`AXDialog` / `AXSystemDialog`), which may be resizable and/or movable.
+    case dialog
+    /// Standalone top-level window/panel (e.g. macOS 27 `NSOpenPanel` opened via Cmd+O) whose width
+    /// physically exceeds the portrait visible frame width.
+    case oversizedPanel
+}
+
+public struct OPDSecondaryWindowAdjustment: Equatable, Sendable {
+    public let targetSecondaryFrame: CGRect?
+    public let targetParentFrame: CGRect?
+
+    public init(targetSecondaryFrame: CGRect?, targetParentFrame: CGRect?) {
+        self.targetSecondaryFrame = targetSecondaryFrame
+        self.targetParentFrame = targetParentFrame
+    }
+}
+
+/// Geometry state for the floating horizontal pan HUD shown ONLY when a secondary window or panel
+/// enforces a hard minimum width wider than the portrait screen (e.g. macOS 27 `NSOpenPanel` `1059 pt`
+/// on an `840 pt` portrait display) and cannot be shrunk to fit.
+public struct OPDSecondaryPanState: Equatable, Sendable {
+    public let secondaryFrame: CGRect
+    public let visibleFrame: CGRect
+    /// Negative deltaX required to align the secondary window's right edge with `visibleFrame.maxX`
+    /// (revealing right-side action buttons such as Cancel / Open and Search).
+    public let minDeltaX: CGFloat
+    /// Positive deltaX required to align the secondary window's left edge with `visibleFrame.minX`
+    /// (revealing the left sidebar).
+    public let maxDeltaX: CGFloat
+    /// Normalized viewport position in `[0, 1]`: `0` = viewing left edge, `1` = viewing right edge.
+    public let progress: CGFloat
+    /// Viewport width fraction `visibleFrame.width / secondaryFrame.width` in `(0, 1]`.
+    public let visibleFraction: CGFloat
+    /// Suggested non-overlapping AppKit screen frame for the floating pan capsule.
+    public let hudFrame: CGRect
+
+    public init(
+        secondaryFrame: CGRect,
+        visibleFrame: CGRect,
+        minDeltaX: CGFloat,
+        maxDeltaX: CGFloat,
+        progress: CGFloat,
+        visibleFraction: CGFloat,
+        hudFrame: CGRect
+    ) {
+        self.secondaryFrame = secondaryFrame
+        self.visibleFrame = visibleFrame
+        self.minDeltaX = minDeltaX
+        self.maxDeltaX = maxDeltaX
+        self.progress = progress
+        self.visibleFraction = visibleFraction
+        self.hudFrame = hudFrame
+    }
+}
+
+/// Classifies an AX element as a secondary modal surface (sheet, dialog, or oversized standalone panel)
+/// eligible for portrait overflow recovery. Returns `nil` for standard windows that fit within
+/// `visibleFrame.width`, menus, popovers, or minimized/fullscreen windows.
+public func opdClassifySecondaryWindow(
+    role: String,
+    subrole: String,
+    isMinimized: Bool,
+    isFullScreen: Bool,
+    frame: CGRect? = nil,
+    visibleFrame: CGRect? = nil
+) -> OPDSecondaryWindowKind? {
+    guard !isMinimized, !isFullScreen else { return nil }
+    if role == "AXSheet" || subrole == "AXSheet" {
+        return .sheet
+    }
+    if (role.isEmpty || role == "AXWindow")
+        && (subrole == "AXDialog" || subrole == "AXSystemDialog") {
+        return .dialog
+    }
+    if let frame, let vf = visibleFrame,
+       vf.width >= 200,
+       (role.isEmpty || role == "AXWindow"),
+       (subrole.isEmpty || subrole == "AXStandardWindow" || subrole == "AXFloatingWindow"),
+       frame.width > vf.width + 2.0,
+       frame.height >= 120.0 {
+        return .oversizedPanel
+    }
+    return nil
+}
+
+/// Enables event-driven secondary-window overflow monitoring only in portrait / narrow-width orientations
+/// so landscape desktop usage stays at zero extra AX observer overhead.
+public func opdShouldMonitorSecondaryOverflow(
+    rotationDeg: Int,
+    visibleFrame: CGRect
+) -> Bool {
+    guard visibleFrame.width >= 200, visibleFrame.height >= 200 else { return false }
+    if !opdIsLandscapeRotation(rotationDeg) {
+        return true
+    }
+    return visibleFrame.width < visibleFrame.height
+}
+
+/// Phase 1: computes a shrunk target size for a resizable secondary window/panel whose width or
+/// height exceeds `visibleFrame` (inset by `margin`). Callers should apply this resize first and
+/// read back the actual frame before calling `opdComputeSecondaryPositionFit`, because some macOS
+/// panels (notably `NSOpenPanel` / Powerbox `NSRemoteView` with hard `minSize = 1059x266`) refuse
+/// to shrink below their minimum width.
+public func opdComputeSecondaryResizeTarget(
+    secondary: CGRect,
+    secondarySizeSettable: Bool,
+    visibleFrame: CGRect,
+    margin: CGFloat = 8.0
+) -> CGSize? {
+    guard secondarySizeSettable,
+          secondary.width >= 40, secondary.height >= 40,
+          visibleFrame.width >= 200, visibleFrame.height >= 200 else {
+        return nil
+    }
+    let safeMargin = max(0.0, min(margin, min(visibleFrame.width, visibleFrame.height) * 0.1))
+    let maxW = max(160.0, visibleFrame.width - safeMargin * 2.0)
+    let maxH = max(160.0, visibleFrame.height - safeMargin * 2.0)
+
+    let newW = (secondary.width > maxW + 2.0) ? round(maxW) : secondary.width
+    let newH = (secondary.height > maxH + 2.0) ? round(maxH) : secondary.height
+    guard abs(newW - secondary.width) >= 2.0 || abs(newH - secondary.height) >= 2.0 else {
+        return nil
+    }
+    return CGSize(width: newW, height: newH)
+}
+
+/// Phase 2: computes position clamping (in uniform AppKit bottom-left coordinates) using the ACTUAL
+/// post-resize secondary frame.
+///
+/// Key guarantees:
+///   - If `actualSecondary` fits within `visibleFrame` (±2 pt), returns `nil`.
+///   - If `actualSecondary.width > visibleFrame.width` (an unshrinkable panel such as macOS 27
+///     `NSOpenPanel` at `1059 pt` on an `840 pt` portrait screen):
+///       * Eliminates wasted off-screen gaps (never leaves `minX > visibleFrame.minX` while right
+///         overflows, or `maxX < visibleFrame.maxX` while left overflows).
+///       * When already spanning the entire viewport width (`minX <= visibleFrame.minX` and
+///         `maxX >= visibleFrame.maxX`), preserves the user's current horizontal pan offset (`dx = 0`)
+///         instead of fighting manual panning or centering into double-sided clipping.
+///   - If `actualSecondary.width <= visibleFrame.width`, shifts the movable panel or attached sheet's
+///     parent window so the entire secondary surface sits cleanly inside `visibleFrame`.
+public func opdComputeSecondaryPositionFit(
+    actualSecondary: CGRect,
+    kind: OPDSecondaryWindowKind,
+    secondaryPosSettable: Bool,
+    parent: CGRect?,
+    parentSizeSettable: Bool,
+    parentPosSettable: Bool,
+    visibleFrame: CGRect,
+    margin: CGFloat = 8.0,
+    preferLeftAlignWhenDoubleClipped: Bool = false
+) -> OPDSecondaryWindowAdjustment? {
+    guard actualSecondary.width >= 40, actualSecondary.height >= 40,
+          visibleFrame.width >= 200, visibleFrame.height >= 200 else {
+        return nil
+    }
+
+    let tol: CGFloat = 2.0
+    let safeMargin = max(0.0, min(margin, min(visibleFrame.width, visibleFrame.height) * 0.1))
+
+    // Compute minimal horizontal deltaX needed to eliminate illegal gaps or edge overflow.
+    let dx: CGFloat
+    if actualSecondary.width > visibleFrame.width + tol {
+        if actualSecondary.minX > visibleFrame.minX + tol {
+            dx = visibleFrame.minX - actualSecondary.minX
+        } else if actualSecondary.maxX < visibleFrame.maxX - tol {
+            dx = visibleFrame.maxX - actualSecondary.maxX
+        } else if preferLeftAlignWhenDoubleClipped
+            && actualSecondary.minX < visibleFrame.minX - tol
+            && actualSecondary.maxX > visibleFrame.maxX + tol {
+            // Freshly opened oversized surface clipped on BOTH left and right edges (e.g. -110..949):
+            // align cleanly to the left edge so the sidebar is unobstructed while the Pan Pill handles panning.
+            dx = visibleFrame.minX - actualSecondary.minX
+        } else {
+            dx = 0.0
+        }
+    } else {
+        let effMX = min(safeMargin, (visibleFrame.width - actualSecondary.width) * 0.5)
+        if actualSecondary.maxX > visibleFrame.maxX + tol {
+            dx = (visibleFrame.maxX - effMX) - actualSecondary.maxX
+        } else if actualSecondary.minX < visibleFrame.minX - tol {
+            dx = (visibleFrame.minX + effMX) - actualSecondary.minX
+        } else {
+            dx = 0.0
+        }
+    }
+
+    let dy: CGFloat
+    if actualSecondary.height > visibleFrame.height + tol {
+        if actualSecondary.maxY > visibleFrame.maxY + tol {
+            dy = visibleFrame.maxY - actualSecondary.maxY
+        } else if actualSecondary.minY < visibleFrame.minY - tol {
+            dy = visibleFrame.minY - actualSecondary.minY
+        } else {
+            dy = 0.0
+        }
+    } else {
+        let effMY = min(safeMargin, (visibleFrame.height - actualSecondary.height) * 0.5)
+        if actualSecondary.minY < visibleFrame.minY - tol {
+            dy = (visibleFrame.minY + effMY) - actualSecondary.minY
+        } else if actualSecondary.maxY > visibleFrame.maxY + tol {
+            dy = (visibleFrame.maxY - effMY) - actualSecondary.maxY
+        } else {
+            dy = 0.0
+        }
+    }
+
+    guard abs(dx) >= 2.0 || abs(dy) >= 2.0 else {
+        return nil
+    }
+
+    // Independent movable dialogs and oversized standalone panels move directly without touching a parent.
+    if kind != .sheet && secondaryPosSettable {
+        let targetSec = CGRect(
+            x: round(actualSecondary.minX + dx),
+            y: round(actualSecondary.minY + dy),
+            width: actualSecondary.width,
+            height: actualSecondary.height
+        )
+        let changed = abs(targetSec.minX - actualSecondary.minX) >= 2.0
+            || abs(targetSec.minY - actualSecondary.minY) >= 2.0
+        return changed ? OPDSecondaryWindowAdjustment(targetSecondaryFrame: targetSec, targetParentFrame: nil) : nil
+    }
+
+    // Attached sheet (or non-movable dialog): shift owning parent window while keeping parent title bar
+    // at or below `visibleFrame.maxY` and retaining a usable on-screen anchor.
+    guard let parent, parentPosSettable, parent.width >= 40, parent.height >= 40 else {
+        return nil
+    }
+
+    let newParentW = (parentSizeSettable && parent.width > visibleFrame.width && abs(dx) >= 2.0)
+        ? round(visibleFrame.width)
+        : parent.width
+    let newParentH = parent.height
+
+    var newParentX = (newParentW < parent.width && abs(newParentW - visibleFrame.width) <= 2.0)
+        ? round(visibleFrame.minX)
+        : round(parent.minX + dx)
+    var newParentY = round(parent.minY + dy)
+
+    if newParentY + newParentH > visibleFrame.maxY {
+        newParentY = round(visibleFrame.maxY - newParentH)
+    }
+
+    let minVisibleOverlap = min(120.0, newParentW * 0.5)
+    let minAllowedX = round(visibleFrame.minX - newParentW + minVisibleOverlap)
+    let maxAllowedX = round(visibleFrame.maxX - minVisibleOverlap)
+    newParentX = min(max(newParentX, minAllowedX), maxAllowedX)
+
+    let candidateParent = CGRect(x: newParentX, y: newParentY, width: newParentW, height: newParentH)
+    let parentChanged = abs(candidateParent.minX - parent.minX) >= 2.0
+        || abs(candidateParent.minY - parent.minY) >= 2.0
+        || abs(candidateParent.width - parent.width) >= 2.0
+        || abs(candidateParent.height - parent.height) >= 2.0
+    guard parentChanged else { return nil }
+    return OPDSecondaryWindowAdjustment(targetSecondaryFrame: nil, targetParentFrame: candidateParent)
+}
+
+/// Combined single-step convenience helper (used by in-process AppKit sheets and unit tests):
+/// computes resize target (Phase 1) plus predicted post-resize position fit (Phase 2).
+public func opdComputeSecondaryWindowFit(
+    secondary: CGRect,
+    kind: OPDSecondaryWindowKind,
+    secondarySizeSettable: Bool,
+    secondaryPosSettable: Bool,
+    parent: CGRect?,
+    parentSizeSettable: Bool,
+    parentPosSettable: Bool,
+    visibleFrame: CGRect,
+    margin: CGFloat = 8.0
+) -> OPDSecondaryWindowAdjustment? {
+    guard secondary.width >= 40, secondary.height >= 40,
+          visibleFrame.width >= 200, visibleFrame.height >= 200 else {
+        return nil
+    }
+
+    let tol: CGFloat = 2.0
+    let fits = secondary.minX >= visibleFrame.minX - tol
+        && secondary.maxX <= visibleFrame.maxX + tol
+        && secondary.minY >= visibleFrame.minY - tol
+        && secondary.maxY <= visibleFrame.maxY + tol
+    if fits {
+        return nil
+    }
+
+    let resizeTarget = opdComputeSecondaryResizeTarget(
+        secondary: secondary,
+        secondarySizeSettable: secondarySizeSettable,
+        visibleFrame: visibleFrame,
+        margin: margin
+    )
+
+    let predSec: CGRect
+    if let sz = resizeTarget {
+        if kind != .sheet && secondaryPosSettable {
+            predSec = CGRect(x: secondary.minX, y: secondary.minY, width: sz.width, height: sz.height)
+        } else {
+            // Attached sheets stay horizontally centered on midX and anchored to top edge (maxY).
+            predSec = CGRect(
+                x: round(secondary.midX - sz.width * 0.5),
+                y: round(secondary.maxY - sz.height),
+                width: sz.width,
+                height: sz.height
+            )
+        }
+    } else {
+        predSec = secondary
+    }
+
+    let posAdj = opdComputeSecondaryPositionFit(
+        actualSecondary: predSec,
+        kind: kind,
+        secondaryPosSettable: secondaryPosSettable,
+        parent: parent,
+        parentSizeSettable: parentSizeSettable,
+        parentPosSettable: parentPosSettable,
+        visibleFrame: visibleFrame,
+        margin: margin
+    )
+
+    let finalSec: CGRect?
+    if let posSec = posAdj?.targetSecondaryFrame {
+        finalSec = posSec
+    } else if resizeTarget != nil {
+        finalSec = predSec
+    } else {
+        finalSec = nil
+    }
+
+    let finalParent = posAdj?.targetParentFrame
+    if finalSec == nil && finalParent == nil {
+        return nil
+    }
+    return OPDSecondaryWindowAdjustment(
+        targetSecondaryFrame: finalSec,
+        targetParentFrame: finalParent
+    )
+}
+
+/// Computes horizontal pan range and HUD capsule placement for an unshrinkable secondary window
+/// whose width still exceeds `visibleFrame.width` after attempted resize (e.g. `1059 pt` `NSOpenPanel`
+/// on `840 pt` portrait). Returns `nil` whenever the window fits within `visibleFrame.width` (±4 pt).
+public func opdComputeSecondaryPanState(
+    secondary: CGRect,
+    visibleFrame: CGRect,
+    hudSize: CGSize = CGSize(width: 272, height: 54),
+    gap: CGFloat = 8.0
+) -> OPDSecondaryPanState? {
+    guard visibleFrame.width >= 200, visibleFrame.height >= 200,
+          secondary.height >= 40,
+          secondary.width > visibleFrame.width + 4.0 else {
+        return nil
+    }
+
+    let leftAlignedX = visibleFrame.minX
+    let rightAlignedX = visibleFrame.maxX - secondary.width
+    let maxDeltaX = round(leftAlignedX - secondary.minX)
+    let minDeltaX = round(rightAlignedX - secondary.minX)
+    let span = max(1.0, leftAlignedX - rightAlignedX)
+    let progress = min(max((leftAlignedX - secondary.minX) / span, 0.0), 1.0)
+    let visibleFraction = min(max(visibleFrame.width / secondary.width, 0.1), 1.0)
+
+    let hudX = round(min(
+        max(visibleFrame.midX - hudSize.width * 0.5, visibleFrame.minX + 4.0),
+        visibleFrame.maxX - hudSize.width - 4.0
+    ))
+
+    let aboveY = secondary.maxY + gap
+    let belowY = secondary.minY - gap - hudSize.height
+    let chosenY: CGFloat
+    if aboveY + hudSize.height <= visibleFrame.maxY - 4.0 {
+        chosenY = aboveY
+    } else if belowY >= visibleFrame.minY + 4.0 {
+        chosenY = belowY
+    } else {
+        chosenY = min(max(aboveY, visibleFrame.minY + 4.0), visibleFrame.maxY - hudSize.height - 4.0)
+    }
+
+    let hudFrame = CGRect(x: hudX, y: round(chosenY), width: hudSize.width, height: hudSize.height)
+    return OPDSecondaryPanState(
+        secondaryFrame: secondary,
+        visibleFrame: visibleFrame,
+        minDeltaX: minDeltaX,
+        maxDeltaX: maxDeltaX,
+        progress: progress,
+        visibleFraction: visibleFraction,
+        hudFrame: hudFrame
+    )
+}
+
+/// Computes the clamped target AppKit origin for the movable window (either the parent window for
+/// an attached `AXSheet`, or the panel itself for a standalone `NSOpenPanel`) given a requested
+/// horizontal pan `deltaX`, ensuring the secondary window never pans past `[rightAlignedX, leftAlignedX]`.
+public func opdComputePanTargetOrigin(
+    currentMovableOrigin: CGPoint,
+    currentSecondary: CGRect,
+    requestedDeltaX: CGFloat,
+    visibleFrame: CGRect
+) -> CGPoint {
+    guard currentSecondary.width > visibleFrame.width + 2.0 else {
+        return currentMovableOrigin
+    }
+    let minDeltaX = (visibleFrame.maxX - currentSecondary.width) - currentSecondary.minX
+    let maxDeltaX = visibleFrame.minX - currentSecondary.minX
+    let clampedDelta = min(max(requestedDeltaX, minDeltaX), maxDeltaX)
+    return CGPoint(x: round(currentMovableOrigin.x + clampedDelta), y: round(currentMovableOrigin.y))
+}
+
+/// Bounded per-window cooldown tracker for secondary windows whose `AXSize` shrink attempt was
+/// clamped/rejected by AppKit `minSize` (e.g. `1059x266` `NSOpenPanel`). Prevents bursty
+/// `AXFocusedWindowChanged` / `AXMainWindowChanged` notifications from repeatedly issuing futile
+/// `AXSize` Mach IPC writes on the same window.
+public struct OPDSecondaryResizeCooldown: Equatable, Sendable {
+    private var rejectedAt: [UInt: Double] = [:]
+
+    public init() {}
+
+    public func shouldSkipResize(windowKey: UInt, now: Double, cooldown: Double = 2.0) -> Bool {
+        guard windowKey != 0, let ts = rejectedAt[windowKey] else { return false }
+        let dt = now - ts
+        return dt >= 0.0 && dt < cooldown
+    }
+
+    public mutating func recordRejected(windowKey: UInt, now: Double, maxEntries: Int = 16) {
+        guard windowKey != 0 else { return }
+        if rejectedAt.count >= maxEntries && rejectedAt[windowKey] == nil {
+            if let oldestKey = rejectedAt.min(by: { $0.value < $1.value })?.key {
+                rejectedAt.removeValue(forKey: oldestKey)
+            }
+        }
+        rejectedAt[windowKey] = now
+    }
+
+    public mutating func pruneExpired(now: Double, cooldown: Double = 2.0) {
+        rejectedAt = rejectedAt.filter { _, ts in
+            let dt = now - ts
+            return dt >= 0.0 && dt < cooldown
+        }
+    }
+
+    public mutating func reset() {
+        rejectedAt.removeAll(keepingCapacity: false)
+    }
+}
+
 // MARK: - Double-Tap Focused Input Detection
 
 /// Detects double-taps from both native `clickCount >= 2` mouse events and touch-synthesized

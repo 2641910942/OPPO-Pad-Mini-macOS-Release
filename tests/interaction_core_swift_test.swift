@@ -6,6 +6,8 @@
 //   4. Post-resize origin clamping when app enforces a larger minSize
 //   5. Double-tap detector (native clickCount == 2, touch-synthesized clickCount == 1, jitter/timeout/triple-tap)
 //   6. Focused input hit-testing with tolerance and empty-frame fallback
+//   7. Multi-display built-in selection, external orientation alignment, and window scoping
+//   8. Portrait secondary window (AXSheet / AXDialog / oversized panel) fit, pan HUD, and cooldown
 
 import CoreGraphics
 import Foundation
@@ -45,12 +47,13 @@ struct InteractionCoreSwiftTest {
         testDoubleTapDetector()
         testPointMatchesFocusedInput()
         testMultiDisplayOrientationAndWindowScoping()
+        testPortraitSecondaryWindowFit()
 
         if failures > 0 {
             fputs("FAILED: interaction_core_swift_test (\(failures) failures)\n", stderr)
             exit(1)
         }
-        print("PASS: interaction_core_swift_test (7/7 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display 100% GREEN)")
+        print("PASS: interaction_core_swift_test (8/8 suites: rotation/coords + AX filter + adapt geometry + clamp + double-tap + hit-test + multi-display + secondary-sheet fit 100% GREEN)")
     }
 
     private static func testRotationAndCoords() {
@@ -257,5 +260,300 @@ struct InteractionCoreSwiftTest {
                 check(restore == 0, "mirror propagation at \(deg) deg restores external to 0 deg")
             }
         }
+    }
+
+    private static func testPortraitSecondaryWindowFit() {
+        // 1. Secondary window classification
+        check(opdClassifySecondaryWindow(role: "AXSheet", subrole: "", isMinimized: false, isFullScreen: false) == .sheet, "AXSheet role")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXSheet", isMinimized: false, isFullScreen: false) == .sheet, "AXSheet subrole")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXDialog", isMinimized: false, isFullScreen: false) == .dialog, "AXDialog")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXSystemDialog", isMinimized: false, isFullScreen: false) == .dialog, "AXSystemDialog")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXStandardWindow", isMinimized: false, isFullScreen: false) == nil, "standard ignored")
+        check(opdClassifySecondaryWindow(role: "AXSheet", subrole: "", isMinimized: true, isFullScreen: false) == nil, "minimized ignored")
+        check(opdClassifySecondaryWindow(role: "AXWindow", subrole: "AXDialog", isMinimized: false, isFullScreen: true) == nil, "fullscreen ignored")
+
+        // 2. Portrait / narrow monitoring gate
+        let portVF = CGRect(x: 0, y: 80, width: 840, height: 1117) // Real OPD2515 2.0x HiDPI portrait visibleFrame
+        let landVF = CGRect(x: 0, y: 80, width: 1260, height: 700)
+        check(opdShouldMonitorSecondaryOverflow(rotationDeg: 0, visibleFrame: portVF), "0 deg portrait monitored")
+        check(opdShouldMonitorSecondaryOverflow(rotationDeg: 180, visibleFrame: portVF), "180 deg portrait monitored")
+        check(!opdShouldMonitorSecondaryOverflow(rotationDeg: 90, visibleFrame: landVF), "90 deg landscape idle")
+        check(!opdShouldMonitorSecondaryOverflow(rotationDeg: 270, visibleFrame: landVF), "270 deg landscape idle")
+
+        // 3. In-bounds sheet in portrait or landscape -> nil (no-op)
+        let inBoundsSheet = CGRect(x: 120, y: 400, width: 600, height: 480)
+        let centeredParent = CGRect(x: 43, y: 350, width: 754, height: 685)
+        check(opdComputeSecondaryWindowFit(
+            secondary: inBoundsSheet,
+            kind: .sheet,
+            secondarySizeSettable: false,
+            secondaryPosSettable: false,
+            parent: centeredParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) == nil, "in-bounds sheet unchanged")
+
+        // 4. Non-draggable System Settings AXSheet overflowing right edge -> shift parent left
+        let rightParent = CGRect(x: 160, y: 512, width: 754, height: 685)
+        let rightOverflowSheet = CGRect(x: 197, y: 650, width: 680, height: 520) // maxX = 877 > 840
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: rightOverflowSheet,
+            kind: .sheet,
+            secondarySizeSettable: false,
+            secondaryPosSettable: false,
+            parent: rightParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            check(adj.targetSecondaryFrame == nil, "fixed sheet not resized directly")
+            if let tp = adj.targetParentFrame {
+                let shiftedSheetMaxX = rightOverflowSheet.maxX + (tp.minX - rightParent.minX)
+                let shiftedSheetMinX = rightOverflowSheet.minX + (tp.minX - rightParent.minX)
+                check(shiftedSheetMaxX <= portVF.maxX && shiftedSheetMinX >= portVF.minX,
+                      "shifted sheet fits horizontally: [\(shiftedSheetMinX), \(shiftedSheetMaxX)]")
+                check(tp.maxY <= portVF.maxY, "parent title bar stays below menu bar: \(tp)")
+            } else {
+                check(false, "expected targetParentFrame for right-overflowing sheet")
+            }
+        } else {
+            check(false, "right-overflowing fixed sheet should produce adjustment")
+        }
+
+        // 5. Real OPD2515 vector: resizable NSOpenPanel sheet caching landscape width 1059x448
+        //    attached to right-aligned System Settings main window (x=86, w=754) on 840x1117 portrait
+        let realParent = CGRect(x: 86, y: 512, width: 754, height: 685)
+        let cachedOpenSheet = CGRect(x: -67, y: 720, width: 1059, height: 448) // overflows both sides
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: cachedOpenSheet,
+            kind: .sheet,
+            secondarySizeSettable: true,
+            secondaryPosSettable: false,
+            parent: realParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            if let ts = adj.targetSecondaryFrame {
+                check(ts.width <= portVF.width - 16 + 1, "oversized open-panel sheet shrunk to fit: \(ts)")
+                check(abs(ts.width - 824) <= 1, "expected 824pt width: \(ts)")
+            } else {
+                check(false, "resizable oversized sheet should shrink")
+            }
+            if let tp = adj.targetParentFrame {
+                check(tp.minX < realParent.minX, "right-biased parent shifted left to center shrunk sheet: \(tp)")
+                check(tp.maxY <= portVF.maxY, "parent top edge stays within visibleFrame: \(tp)")
+            } else {
+                check(false, "right-biased parent should shift left for shrunk sheet")
+            }
+        } else {
+            check(false, "cached 1059pt open-panel sheet should produce adjustment")
+        }
+
+        // 6. Bottom-overflowing attached sheet -> lift parent window without pushing title bar above menu bar
+        let lowParent = CGRect(x: 43, y: 180, width: 754, height: 685)
+        let lowSheet = CGRect(x: 120, y: 10, width: 600, height: 620) // minY = 10 < 80 (behind Dock)
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: lowSheet,
+            kind: .sheet,
+            secondarySizeSettable: false,
+            secondaryPosSettable: false,
+            parent: lowParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            if let tp = adj.targetParentFrame {
+                let liftedSheetMinY = lowSheet.minY + (tp.minY - lowParent.minY)
+                check(liftedSheetMinY >= portVF.minY, "lifted sheet clears bottom Dock: \(liftedSheetMinY)")
+                check(tp.maxY <= portVF.maxY, "lifted parent does not exceed menu bar: \(tp)")
+            } else {
+                check(false, "low sheet should lift parent")
+            }
+        } else {
+            check(false, "bottom-overflowing sheet should produce adjustment")
+        }
+
+        // 7. Movable + resizable AXDialog overflowing screen -> resize & clamp directly without moving parent
+        let bigDialog = CGRect(x: 500, y: 20, width: 920, height: 500)
+        if let adj = opdComputeSecondaryWindowFit(
+            secondary: bigDialog,
+            kind: .dialog,
+            secondarySizeSettable: true,
+            secondaryPosSettable: true,
+            parent: centeredParent,
+            parentSizeSettable: true,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) {
+            check(adj.targetParentFrame == nil, "independent movable dialog should not move parent")
+            if let ts = adj.targetSecondaryFrame {
+                check(ts.minX >= portVF.minX && ts.maxX <= portVF.maxX, "dialog fits X: \(ts)")
+                check(ts.minY >= portVF.minY && ts.maxY <= portVF.maxY, "dialog fits Y: \(ts)")
+            } else {
+                check(false, "movable dialog should return targetSecondaryFrame")
+            }
+        } else {
+            check(false, "overflowing movable dialog should produce adjustment")
+        }
+
+        // 8. Standalone oversized NSOpenPanel (TextEdit Cmd+O, 1059x448) classified as .oversizedPanel,
+        //    whereas normal portrait windows (754x715 System Settings) remain nil.
+        let standaloneOpen = CGRect(x: 0, y: 581, width: 1059, height: 448)
+        check(opdClassifySecondaryWindow(
+            role: "AXWindow", subrole: "AXStandardWindow",
+            isMinimized: false, isFullScreen: false,
+            frame: standaloneOpen, visibleFrame: portVF
+        ) == .oversizedPanel, "standalone 1059pt panel classified as oversizedPanel")
+        check(opdClassifySecondaryWindow(
+            role: "AXWindow", subrole: "AXStandardWindow",
+            isMinimized: false, isFullScreen: false,
+            frame: centeredParent, visibleFrame: portVF
+        ) == nil, "normal 754pt window ignored even with frame")
+
+        // 9. Round 2 real-hardware regression vector: macOS 27 Powerbox NSOpenPanel refuses resize
+        //    below minSize (1059x448). Phase 1 requests 824x448, readback still reports (0, 535, 1059, 448).
+        //    Phase 2 MUST NOT blindly shift parent by -110 into double-sided clipping (-110..949)!
+        let phase1Sz = opdComputeSecondaryResizeTarget(
+            secondary: CGRect(x: 0, y: 535, width: 1059, height: 448),
+            secondarySizeSettable: true,
+            visibleFrame: portVF
+        )
+        check(phase1Sz == CGSize(width: 824, height: 448), "phase 1 requests 824x448 shrink")
+        let alignedOversizedSheet = CGRect(x: 0, y: 535, width: 1059, height: 448)
+        let alignedParent = CGRect(x: 152, y: 401, width: 754, height: 715)
+        check(opdComputeSecondaryPositionFit(
+            actualSecondary: alignedOversizedSheet,
+            kind: .sheet,
+            secondaryPosSettable: false,
+            parent: alignedParent,
+            parentSizeSettable: false,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ) == nil, "left-aligned unshrinkable 1059pt sheet keeps position instead of double-clipping")
+
+        // Freshly opened double-clipped 1059pt sheet (-110..949) aligns cleanly to minX=0 when requested,
+        // while preserving mid-pan offsets when preferLeftAlignWhenDoubleClipped == false.
+        let doubleClippedSheet = CGRect(x: -110, y: 535, width: 1059, height: 448)
+        let centeredDoubleParent = CGRect(x: 42, y: 401, width: 754, height: 715)
+        check(opdComputeSecondaryPositionFit(
+            actualSecondary: doubleClippedSheet,
+            kind: .sheet,
+            secondaryPosSettable: false,
+            parent: centeredDoubleParent,
+            parentSizeSettable: false,
+            parentPosSettable: true,
+            visibleFrame: portVF,
+            preferLeftAlignWhenDoubleClipped: false
+        ) == nil, "mid-pan double-clipped offset preserved when not fresh open")
+        if let freshAdj = opdComputeSecondaryPositionFit(
+            actualSecondary: doubleClippedSheet,
+            kind: .sheet,
+            secondaryPosSettable: false,
+            parent: centeredDoubleParent,
+            parentSizeSettable: false,
+            parentPosSettable: true,
+            visibleFrame: portVF,
+            preferLeftAlignWhenDoubleClipped: true
+        ), let tp = freshAdj.targetParentFrame {
+            let newSheetMinX = doubleClippedSheet.minX + (tp.minX - centeredDoubleParent.minX)
+            check(abs(newSheetMinX - portVF.minX) <= 1, "fresh double-clipped sheet aligns left cleanly: \(newSheetMinX)")
+        } else {
+            check(false, "fresh double-clipped sheet should align cleanly to left edge")
+        }
+
+        // If an unshrinkable 1059pt sheet has wasted right gap (-300..759), Phase 2 shifts it back to -219..840.
+        let rightGapSheet = CGRect(x: -300, y: 535, width: 1059, height: 448)
+        if let gapAdj = opdComputeSecondaryPositionFit(
+            actualSecondary: rightGapSheet,
+            kind: .sheet,
+            secondaryPosSettable: false,
+            parent: CGRect(x: -148, y: 401, width: 754, height: 715),
+            parentSizeSettable: false,
+            parentPosSettable: true,
+            visibleFrame: portVF
+        ), let tp = gapAdj.targetParentFrame {
+            let newSheetMaxX = rightGapSheet.maxX + (tp.minX - (-148))
+            check(abs(newSheetMaxX - portVF.maxX) <= 1, "eliminates wasted right gap: \(newSheetMaxX)")
+        } else {
+            check(false, "oversized sheet with wasted right gap should shift back flush to maxX")
+        }
+
+        // 10. Floating Pan HUD geometry & clamped panning for unshrinkable 1059pt sheet/panel
+        check(opdComputeSecondaryPanState(secondary: inBoundsSheet, visibleFrame: portVF) == nil,
+              "in-bounds 600pt sheet has no pan HUD")
+        if let panLeft = opdComputeSecondaryPanState(secondary: alignedOversizedSheet, visibleFrame: portVF) {
+            check(abs(panLeft.progress - 0.0) < 0.01, "left-aligned progress == 0: \(panLeft.progress)")
+            check(abs(panLeft.minDeltaX - (-219.0)) <= 1.0, "minDeltaX == -219: \(panLeft.minDeltaX)")
+            check(abs(panLeft.maxDeltaX - 0.0) <= 1.0, "maxDeltaX == 0: \(panLeft.maxDeltaX)")
+            check(panLeft.hudFrame.minY >= alignedOversizedSheet.maxY, "HUD floats above sheet when room exists: \(panLeft.hudFrame)")
+            check(panLeft.hudFrame.maxY <= portVF.maxY, "HUD stays below menu bar: \(panLeft.hudFrame)")
+
+            // Snap right -> reveals right-side Cancel / Open buttons (sheet x = -219..840, parent x = -67)
+            let snappedRightParent = opdComputePanTargetOrigin(
+                currentMovableOrigin: alignedParent.origin,
+                currentSecondary: alignedOversizedSheet,
+                requestedDeltaX: -500, // over-request clamped cleanly to -219
+                visibleFrame: portVF
+            )
+            check(abs(snappedRightParent.x - (-67.0)) <= 1.0, "clamped right snap moves parent to -67: \(snappedRightParent)")
+
+            let rightAlignedSheet = CGRect(x: -219, y: 535, width: 1059, height: 448)
+            if let panRight = opdComputeSecondaryPanState(secondary: rightAlignedSheet, visibleFrame: portVF) {
+                check(abs(panRight.progress - 1.0) < 0.01, "right-aligned progress == 1: \(panRight.progress)")
+                check(abs(panRight.maxDeltaX - 219.0) <= 1.0, "maxDeltaX == +219: \(panRight.maxDeltaX)")
+            } else {
+                check(false, "right-aligned 1059pt sheet should report pan state")
+            }
+
+            // Snap left -> reveals left sidebar (sheet x = 0..1059, parent x = +152)
+            let snappedLeftParent = opdComputePanTargetOrigin(
+                currentMovableOrigin: snappedRightParent,
+                currentSecondary: rightAlignedSheet,
+                requestedDeltaX: 500, // over-request clamped cleanly to +219
+                visibleFrame: portVF
+            )
+            check(abs(snappedLeftParent.x - 152.0) <= 1.0, "clamped left snap restores parent to +152: \(snappedLeftParent)")
+        } else {
+            check(false, "1059pt unshrinkable sheet should produce pan state")
+        }
+
+        // High sheet touching menu bar -> HUD automatically drops below sheet
+        let topSheet = CGRect(x: 0, y: 740, width: 1059, height: 448) // maxY = 1188 near 1197
+        if let panTop = opdComputeSecondaryPanState(secondary: topSheet, visibleFrame: portVF) {
+            check(panTop.hudFrame.maxY <= topSheet.minY, "top-hugging sheet places HUD below: \(panTop.hudFrame)")
+            check(panTop.hudFrame.minY >= portVF.minY, "below HUD stays above Dock: \(panTop.hudFrame)")
+        } else {
+            check(false, "top-hugging 1059pt sheet should produce pan state")
+        }
+
+        // 11. Per-window minSize-rejection cooldown prevents bursty AXSize retry loops
+        var cd = OPDSecondaryResizeCooldown()
+        let winA: UInt = 0x1001
+        let winB: UInt = 0x2002
+        check(!cd.shouldSkipResize(windowKey: winA, now: 10.0), "fresh window not cooled down")
+        cd.recordRejected(windowKey: winA, now: 10.0)
+        check(cd.shouldSkipResize(windowKey: winA, now: 10.5, cooldown: 2.0), "rejected window skipped inside cooldown")
+        check(!cd.shouldSkipResize(windowKey: winB, now: 10.5, cooldown: 2.0), "different window unaffected")
+        check(!cd.shouldSkipResize(windowKey: winA, now: 12.1, cooldown: 2.0), "cooldown expires after 2s")
+        cd.pruneExpired(now: 12.1, cooldown: 2.0)
+        check(!cd.shouldSkipResize(windowKey: winA, now: 12.1, cooldown: 2.0), "pruned entry cleared")
+        cd.recordRejected(windowKey: winA, now: 20.0)
+        cd.reset()
+        check(!cd.shouldSkipResize(windowKey: winA, now: 20.1, cooldown: 2.0), "reset clears cooldown")
+
+        // 12. Multi-display scoping: oversized 1059pt panel on built-in portrait display stays eligible
+        //     both left-aligned and right-panned, while a 1400pt window on external DP is excluded.
+        let builtinPortFrame = CGRect(x: 1920, y: 0, width: 840, height: 1260)
+        let extPanel = CGRect(x: 200, y: 100, width: 1400, height: 900)
+        let builtinOpenLeft = CGRect(x: 1920, y: 447, width: 1059, height: 448)
+        let builtinOpenRight = CGRect(x: 1701, y: 447, width: 1059, height: 448)
+        check(!opdShouldAdaptWindowOnBuiltinRotation(windowFrameAppKit: extPanel, builtinScreenFrame: builtinPortFrame),
+              "1400pt window on external DP must not trigger portrait oversized-panel guard")
+        check(opdShouldAdaptWindowOnBuiltinRotation(windowFrameAppKit: builtinOpenLeft, builtinScreenFrame: builtinPortFrame),
+              "left-aligned 1059pt panel on built-in portrait display remains eligible")
+        check(opdShouldAdaptWindowOnBuiltinRotation(windowFrameAppKit: builtinOpenRight, builtinScreenFrame: builtinPortFrame),
+              "right-panned 1059pt panel on built-in portrait display remains eligible")
     }
 }
