@@ -392,7 +392,8 @@ public final class OPDKeyStrokeStateMachine {
         t.currentPoint = point
         var actions: [OPDEngineAction] = []
 
-        // Backspace left-swipe batch word deletion
+        // Backspace left-swipe batch word deletion (stay char-level in password fields because
+        // macOS NSSecureTextField ignores Option+Backspace word-boundary deletion).
         if t.key.isBackspace && !t.cancelledByGesture {
             // Count only new leftward travel. Retracing the same few points
             // (or returning from a vertical excursion) must not delete words.
@@ -404,7 +405,8 @@ public final class OPDKeyStrokeStateMachine {
                     t.swipeDeleteAccumX -= config.backspaceSwipeWordStepPt
                     t.didSwipeDelete = true
                     backspaceHoldStart = nil // pause auto-repeat while actively swiping
-                    actions.append(contentsOf: submit(.backspace(wordLevel: true)))
+                    // Stay char-level in password fields because macOS NSSecureTextField ignores Option+Backspace.
+                    actions.append(contentsOf: submit(.backspace(wordLevel: !isPasswordField)))
                 }
             }
             activeTouches[touchID] = t
@@ -527,7 +529,7 @@ public final class OPDKeyStrokeStateMachine {
             backspaceHoldStart = timestamp
             return nil
         }
-        let wordLevel = timestamp - start >= config.backspaceWordAccelDelaySec
+        let wordLevel = !isPasswordField && (timestamp - start >= config.backspaceWordAccelDelaySec)
         if wordLevel {
             // Throttle before editing the buffer so it follows the HID reports.
             defer { skipNextWordRepeat.toggle() }

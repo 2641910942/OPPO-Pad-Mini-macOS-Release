@@ -501,6 +501,15 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
+    private static func formatDaemonError(_ resp: [String: Any]?, fallback: String = "daemon_unreachable") -> String {
+        let err = (resp?["error"] as? String) ?? fallback
+        if let detail = (resp?["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detail.isEmpty, detail != err {
+            return "\(err)（\(detail)）"
+        }
+        return err
+    }
+
     /// The service wants the macOS password for this, as for switching on.
     func disableUnlock(password: String, reenableAutoLogin: Bool = false, completion: @escaping (Bool, String) -> Void) {
         let user = username
@@ -521,7 +530,7 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "服务未响应"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "停用失败：\(err)"
+                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "停用失败：\(Self.formatDaemonError(resp, fallback: "服务未响应"))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -548,7 +557,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码不正确" : "启用失败：\(err)"
+                    let msg = (err == "invalid_macos_password")
+                        ? "系统登录密码不正确"
+                        : "启用失败：\(Self.formatDaemonError(resp))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -575,10 +586,19 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 ])
                 await MainActor.run {
                     self.busy = false
-                    self.apply(enResp ?? resp)
-                    self.feedbackIsError = false
-                    self.feedbackText = "已保存 \(pin.count) 位 PIN 并启用触控解锁"
-                    completion(true, self.feedbackText)
+                    if (enResp?["ok"] as? Bool) == true {
+                        self.apply(enResp)
+                        self.feedbackIsError = false
+                        self.feedbackText = "已保存 \(pin.count) 位 PIN 并启用触控解锁"
+                        completion(true, self.feedbackText)
+                    } else {
+                        self.apply(resp)
+                        if enResp == nil { self.daemonReachable = false }
+                        let msg = "已保存 \(pin.count) 位 PIN，但未能启用触控锁屏：\(Self.formatDaemonError(enResp))"
+                        self.feedbackIsError = true
+                        self.feedbackText = msg
+                        completion(false, msg)
+                    }
                 }
                 return
             }
@@ -591,7 +611,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码错误" : "保存失败：\(err)"
+                    let msg = (err == "invalid_macos_password")
+                        ? "系统登录密码错误"
+                        : "保存失败：\(Self.formatDaemonError(resp))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -619,10 +641,19 @@ final class OPDUnlockSettingsStore: ObservableObject {
                 ])
                 await MainActor.run {
                     self.busy = false
-                    self.apply(enResp ?? resp)
-                    self.feedbackIsError = false
-                    self.feedbackText = "已保存手势并启用触控解锁"
-                    completion(true, self.feedbackText)
+                    if (enResp?["ok"] as? Bool) == true {
+                        self.apply(enResp)
+                        self.feedbackIsError = false
+                        self.feedbackText = "已保存手势并启用触控解锁"
+                        completion(true, self.feedbackText)
+                    } else {
+                        self.apply(resp)
+                        if enResp == nil { self.daemonReachable = false }
+                        let msg = "已保存手势，但未能启用触控锁屏：\(Self.formatDaemonError(enResp))"
+                        self.feedbackIsError = true
+                        self.feedbackText = msg
+                        completion(false, msg)
+                    }
                 }
                 return
             }
@@ -635,7 +666,9 @@ final class OPDUnlockSettingsStore: ObservableObject {
                     completion(true, self.feedbackText)
                 } else {
                     let err = (resp?["error"] as? String) ?? "daemon_unreachable"
-                    let msg = (err == "invalid_macos_password") ? "系统登录密码错误" : "保存失败：\(err)"
+                    let msg = (err == "invalid_macos_password")
+                        ? "系统登录密码错误"
+                        : "保存失败：\(Self.formatDaemonError(resp))"
                     self.feedbackIsError = true
                     self.feedbackText = msg
                     completion(false, msg)
@@ -767,9 +800,15 @@ enum OPDUnlockEditorMode {
 
 @available(macOS 26.0, *)
 struct OPDUnlockControlCard: View {
+    private enum FocusField: Hashable {
+        case macosPassword
+        case newPin
+    }
+
     @ObservedObject var unlockStore: OPDUnlockSettingsStore
     @Binding var expanded: Bool
     let onDismissPanel: () -> Void
+    var onRequestKeyboard: ((Bool) -> Void)? = nil
 
     @State private var editor: OPDUnlockEditorMode = .none
     @State private var macosPassword: String = ""
@@ -777,6 +816,7 @@ struct OPDUnlockControlCard: View {
     @State private var recordedPattern: [Int] = []
     @State private var localMsg: String = ""
     @State private var localErr: Bool = false
+    @FocusState private var focusedField: FocusField?
 
     private var cardPresentation: OPDUnlockCardPresentation {
         OPDUnlockCardPresentation.resolve(
@@ -1032,6 +1072,15 @@ struct OPDUnlockControlCard: View {
         .onAppear {
             unlockStore.refresh()
         }
+        .onChange(of: editor) { _, next in
+            if next == .none {
+                focusedField = nil
+            } else {
+                DispatchQueue.main.async {
+                    focusedField = .macosPassword
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -1041,22 +1090,124 @@ struct OPDUnlockControlCard: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
 
-            SecureField("输入当前 macOS 登录密码校验", text: $macosPassword)
+            // Explicit .labelsHidden() + prompt prevents macOS grouped Form from turning the
+            // placeholder title into an unclickable left-side static label and hiding the actual
+            // plain NSSecureTextField at the trailing edge.
+            HStack(spacing: 6) {
+                SecureField(
+                    "",
+                    text: $macosPassword,
+                    prompt: Text("输入当前 macOS 登录密码校验").foregroundStyle(Color.white.opacity(0.55))
+                )
+                .labelsHidden()
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focused($focusedField, equals: .macosPassword)
+                .onSubmit {
+                    if editor == .pin || editor == .syncPassword {
+                        focusedField = .newPin
+                    } else {
+                        commitEditor()
+                    }
+                }
+
+                if !macosPassword.isEmpty {
+                    Button {
+                        macosPassword = ""
+                        focusedField = .macosPassword
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.60))
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空已输入密码")
+                }
+
+                if let onRequestKeyboard {
+                    Button {
+                        focusedField = .macosPassword
+                        onRequestKeyboard(true)
+                    } label: {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .frame(width: 24, height: 22)
+                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("呼出虚拟键盘")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(
+                                focusedField == .macosPassword ? kUnlockBlue.opacity(0.95) : Color.white.opacity(0.16),
+                                lineWidth: focusedField == .macosPassword ? 1.25 : 0.75
+                            )
+                    )
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                focusedField = .macosPassword
+                onRequestKeyboard?(false)
+            }
 
             if editor == .pin || editor == .syncPassword {
-                SecureField("输入 4 或 6 位数字 PIN", text: $newPin)
+                HStack(spacing: 6) {
+                    SecureField(
+                        "",
+                        text: $newPin,
+                        prompt: Text("输入 4 或 6 位数字 PIN").foregroundStyle(Color.white.opacity(0.55))
+                    )
+                    .labelsHidden()
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focused($focusedField, equals: .newPin)
+                    .onSubmit {
+                        commitEditor()
+                    }
+
+                    if !newPin.isEmpty {
+                        Button {
+                            newPin = ""
+                            focusedField = .newPin
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.60))
+                        }
+                        .buttonStyle(.plain)
+                        .help("清空已输入 PIN")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    focusedField == .newPin ? kUnlockBlue.opacity(0.95) : Color.white.opacity(0.16),
+                                    lineWidth: focusedField == .newPin ? 1.25 : 0.75
+                                )
+                        )
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    focusedField = .newPin
+                    onRequestKeyboard?(false)
+                }
             }
 
             if editor == .pattern {
@@ -1078,6 +1229,7 @@ struct OPDUnlockControlCard: View {
 
             HStack(spacing: 8) {
                 Button("取消") {
+                    focusedField = nil
                     editor = .none
                     macosPassword = ""
                     newPin = ""
@@ -1133,7 +1285,7 @@ struct OPDUnlockControlCard: View {
                 localErr = true; localMsg = "PIN 需为 4–8 位纯数字"; return
             }
             unlockStore.savePin(pin: digits, password: pw, autoEnable: !unlockStore.authdbEnabled) { ok, msg in
-                if ok { editor = .none; macosPassword = ""; newPin = "" }
+                if ok { focusedField = nil; editor = .none; macosPassword = ""; newPin = "" }
                 else { localErr = true; localMsg = msg }
             }
         case .pattern:
@@ -1141,12 +1293,12 @@ struct OPDUnlockControlCard: View {
                 localErr = true; localMsg = "手势至少需连接 4 个节点"; return
             }
             unlockStore.savePattern(nodes: recordedPattern, password: pw, autoEnable: !unlockStore.authdbEnabled) { ok, msg in
-                if ok { editor = .none; macosPassword = ""; recordedPattern = [] }
+                if ok { focusedField = nil; editor = .none; macosPassword = ""; recordedPattern = [] }
                 else { localErr = true; localMsg = msg }
             }
         case .enableAuth:
             unlockStore.enableUnlock(password: pw) { ok, msg in
-                if ok { editor = .none; macosPassword = "" }
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
                 else { localErr = true; localMsg = msg }
             }
         case .disableAuth:

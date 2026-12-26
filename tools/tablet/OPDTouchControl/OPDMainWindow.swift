@@ -258,7 +258,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         case .audio:
             return NSHostingController(rootView: AnyView(OPDAudioSettingsView(audioStore: audioStore)))
         case .power:
-            return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, telemetry: telemetry)))
+            return NSHostingController(rootView: AnyView(OPDPowerSystemSettingsView(store: store, kbd: kbd, telemetry: telemetry)))
         case .update:
             return NSHostingController(rootView: AnyView(OPDUpdateView(updateStore: updateStore, telemetry: telemetry)))
         }

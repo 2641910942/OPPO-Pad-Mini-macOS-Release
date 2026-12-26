@@ -1994,7 +1994,9 @@ final class OPDMultiTouchKeyView: NSView {
 
             case .emitBackspace(let wordLevel):
                 let mods = wordLevel ? OPDHidMod.opt : (effectiveAllMods() & ~OPDHidMod.shift)
-                enqueueQuickTap(mods: mods, usage: OPDHidKey.backspace)
+                if !deliverInProcessBackspaceIfApplicable(wordLevel: wordLevel, mods: mods) {
+                    enqueueQuickTap(mods: mods, usage: OPDHidKey.backspace)
+                }
                 if wordLevel { delegate?.keyboardViewDidBulkDelete() }
                 contextDirty = true
 
@@ -2048,10 +2050,42 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Auto-Repeat
 
+    /// When OPDTouchControl itself is the frontmost application (`NSApp.isActive`),
+    /// `Backspace` fires on `touchesBegan` / `touchesMoved` / repeat timers while a direct
+    /// touch contact is still active on our same-process `OPDNonActivatingPanel`. macOS AppKit
+    /// drops kernel-injected `keyDown(0x2A)` events targeted at an application that currently
+    /// has an active touch/mouse interaction on one of its own windows, so tapping or swiping
+    /// Backspace inside Control Center's password or text fields would otherwise delete nothing.
+    /// Route in-process Backspace directly to the active `NSTextView` / `NSSecureTextView` field
+    /// editor while keeping the zero-TCC HID path untouched for all external applications.
+    private func deliverInProcessBackspaceIfApplicable(wordLevel: Bool, mods: UInt8) -> Bool {
+        guard let app = NSApp,
+              app.isActive,
+              let textView = app.keyWindow?.firstResponder as? NSTextView,
+              textView.isEditable else {
+            return false
+        }
+        let isSecure = (textView.delegate is NSSecureTextField)
+            || NSStringFromClass(type(of: textView)).contains("Secure")
+        if mods == OPDHidMod.cmd {
+            textView.deleteToBeginningOfLine(nil)
+            return true
+        }
+        if (wordLevel || mods == OPDHidMod.opt) && !isSecure {
+            textView.deleteWordBackward(nil)
+            return true
+        }
+        if mods == 0 || (isSecure && (wordLevel || mods == OPDHidMod.opt)) {
+            textView.deleteBackward(nil)
+            return true
+        }
+        return false
+    }
+
     private func scheduleBackspaceRepeat(for id: TouchContactID) {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.contacts[id] != nil else { return }
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.055, repeats: true) { [weak self] t in
+            let timer = Timer(timeInterval: 0.055, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
                     guard let self, self.contacts[id]?.repeatTimer === t else {
                         t.invalidate()
@@ -2063,6 +2097,7 @@ final class OPDMultiTouchKeyView: NSView {
                     if case .emitBackspace(wordLevel: true) = act { self.soundEngine.play(.delete) }
                 }
             }
+            RunLoop.main.add(timer, forMode: .common)
             self.contacts[id]?.repeatTimer = timer
         }
         contacts[id]?.longPressWork = work
