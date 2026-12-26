@@ -106,31 +106,51 @@ uint32_t readLiveDisplayRotationDeg(CGDirectDisplayID d) {
     return normalizeDisplayRotationDeg(static_cast<int>(llround(CGDisplayRotation(d))));
 }
 
-uint32_t readLiveEffectiveScaleMilli(CGDirectDisplayID d) {
+void snapshotLiveScaleMilliAndHz(CGDirectDisplayID d, uint32_t *outScaleMilli, double *outHz) {
+    if (outScaleMilli) *outScaleMilli = 0u;
+    if (outHz) *outHz = 0.0;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return 0u;
+    if (!cur) return;
     size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
     size_t shortSide = (w < h) ? w : h;
-    if (shortSide == 0u) return 0u;
-    double eff = 1680.0 / static_cast<double>(shortSide);
-    return clampDisplayScaleMilli(static_cast<uint32_t>(llround(eff * 1000.0)));
+    if (outScaleMilli && shortSide > 0u) {
+        double eff = 1680.0 / static_cast<double>(shortSide);
+        *outScaleMilli = clampDisplayScaleMilli(static_cast<uint32_t>(llround(eff * 1000.0)));
+    }
+    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
 }
 
-void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
+uint32_t readLiveEffectiveScaleMilli(CGDirectDisplayID d) {
+    uint32_t scaleMilli = 0u;
+    snapshotLiveScaleMilliAndHz(d, &scaleMilli, nullptr);
+    return scaleMilli;
+}
+
+void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli, double targetHz) {
     if (targetScaleMilli < 1000u) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
     bool landscape = (cw > ch);
     CGDisplayModeRelease(cur);
+
+    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
+        ? targetHz
+        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
 
     double targetEff = static_cast<double>(targetScaleMilli) / 1000.0;
     size_t shortTarget = static_cast<size_t>(llround(1680.0 / targetEff));
     size_t longTarget  = static_cast<size_t>(llround(2520.0 / targetEff));
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
-    if (cw == tw && ch == th) return;
+    if (cw == tw && ch == th &&
+        (targetHz <= 0.0 || !isfinite(targetHz) ||
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
+        return;
+    }
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
@@ -138,6 +158,8 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
 
     CGDisplayModeRef best = nullptr;
     double bestDiff = 1e9;
+    double bestHzDiff = 1e9;
+    double bestHz = -1.0;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = reinterpret_cast<CGDisplayModeRef>(
             const_cast<void *>(CFArrayGetValueAtIndex(modes, i)));
@@ -147,8 +169,25 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
         if ((landscape && w <= h) || (!landscape && h <= w)) continue;
         double diff = fabs(static_cast<double>(w) - static_cast<double>(tw)) +
                       fabs(static_cast<double>(h) - static_cast<double>(th));
-        if (diff < bestDiff) {
+        double hz = CGDisplayModeGetRefreshRate(m);
+        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
+        bool better = false;
+        if (!best || diff < bestDiff - 0.01) {
+            better = true;
+        } else if (fabs(diff - bestDiff) <= 0.01) {
+            if (desiredHz > 0.0) {
+                if (hzDiff < bestHzDiff - 0.01 ||
+                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
+                    better = true;
+                }
+            } else if (hz > bestHz) {
+                better = true;
+            }
+        }
+        if (better) {
             bestDiff = diff;
+            bestHzDiff = hzDiff;
+            bestHz = hz;
             best = m;
         }
     }
@@ -157,8 +196,9 @@ void applyHiDPIScaleForSession(CGDirectDisplayID d, uint32_t targetScaleMilli) {
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             CGConfigureDisplayWithDisplayMode(cfg, d, best, nullptr);
             CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
-            pluginLog("Align HiDPI mode %zux%zu (target=%u/1000) -> err=%d",
+            pluginLog("Align HiDPI mode %zux%zu @ %.1f Hz (target=%u/1000) -> err=%d",
                       CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best),
+                      CGDisplayModeGetRefreshRate(best),
                       targetScaleMilli, static_cast<int>(err));
         }
     }
@@ -404,11 +444,14 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
         //    desktop orientation BEFORE creating OPDUnlockWindow so the very first frame is aligned.
         CGDirectDisplayID mainDisp = resolveBuiltinDisplayID();
         uint32_t liveDeg = readLiveDisplayRotationDeg(mainDisp);
-        uint32_t liveScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
+        uint32_t liveScaleMilli = 0u;
+        double savedHz = 0.0;
+        snapshotLiveScaleMilliAndHz(mainDisp, &liveScaleMilli, &savedHz);
         uint32_t targetDeg = computeLockscreenTargetRotation(savedDisplay, static_cast<int>(liveDeg));
         uint32_t targetScaleMilli = computeLockscreenTargetScaleMilli(savedDisplay, liveScaleMilli);
 
         if (savedDisplay.hasSaved) {
+            bool rotated = false;
             if (targetDeg != liveDeg) {
                 CGError rotErr = callSLSSetDisplayRotation(mainDisp, targetDeg);
                 uint32_t afterDeg = readLiveDisplayRotationDeg(mainDisp);
@@ -419,12 +462,16 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     // pre-login alignment is driven by system DisplaySets synced by opd-unlockd.
                     m->realignRetries = 2u;
                 }
+                rotated = (rotErr == kCGErrorSuccess);
                 liveDeg = afterDeg;
             }
-            uint32_t curScaleMilli = readLiveEffectiveScaleMilli(mainDisp);
+            uint32_t curScaleMilli = 0u;
+            double curHz = 0.0;
+            snapshotLiveScaleMilliAndHz(mainDisp, &curScaleMilli, &curHz);
             int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) - static_cast<int32_t>(targetScaleMilli);
-            if (targetScaleMilli >= 1000u && (scaleDiff > 25 || scaleDiff < -25)) {
-                applyHiDPIScaleForSession(mainDisp, targetScaleMilli);
+            bool hzDropped = rotated && savedHz > 0.0 && (curHz <= 0.0 || fabs(curHz - savedHz) > 0.5);
+            if (targetScaleMilli >= 1000u && (scaleDiff > 25 || scaleDiff < -25 || hzDropped)) {
+                applyHiDPIScaleForSession(mainDisp, targetScaleMilli, savedHz);
             }
             // Keep kernel Opd2515DisplayRotation + dynamic volume keys aligned during lockscreen
             uint32_t kernelRot = liveDeg;
@@ -593,6 +640,9 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             if (!w || m->completed) return;
             CGDirectDisplayID d = resolveBuiltinDisplayID();
             uint32_t curDeg = readLiveDisplayRotationDeg(d);
+            double savedHz = 0.0;
+            snapshotLiveScaleMilliAndHz(d, nullptr, &savedHz);
+            bool rotated = false;
             if (m->targetDisplayState.hasSaved && m->realignRetries < 2u) {
                 uint32_t wantDeg = normalizeDisplayRotationDeg(static_cast<int>(m->targetDisplayState.rotationDeg));
                 if (curDeg != wantDeg) {
@@ -603,18 +653,22 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     if (err == 1014) {
                         m->realignRetries = 2u;
                     }
+                    rotated = (err == kCGErrorSuccess);
                     curDeg = readLiveDisplayRotationDeg(d);
                 }
             }
             if (m->targetDisplayState.hasSaved &&
                 m->targetDisplayState.scaleMilli >= 1000u &&
                 m->scaleRealignRetries < 2u) {
-                uint32_t curScaleMilli = readLiveEffectiveScaleMilli(d);
+                uint32_t curScaleMilli = 0u;
+                double curHz = 0.0;
+                snapshotLiveScaleMilliAndHz(d, &curScaleMilli, &curHz);
                 int32_t scaleDiff = static_cast<int32_t>(curScaleMilli) -
                                     static_cast<int32_t>(m->targetDisplayState.scaleMilli);
-                if (scaleDiff > 25 || scaleDiff < -25) {
+                bool hzDropped = rotated && savedHz > 0.0 && (curHz <= 0.0 || fabs(curHz - savedHz) > 0.5);
+                if (scaleDiff > 25 || scaleDiff < -25 || hzDropped) {
                     m->scaleRealignRetries++;
-                    applyHiDPIScaleForSession(d, m->targetDisplayState.scaleMilli);
+                    applyHiDPIScaleForSession(d, m->targetDisplayState.scaleMilli, savedHz);
                 }
             }
             NSRect f = currentBuiltinDisplayFrame();

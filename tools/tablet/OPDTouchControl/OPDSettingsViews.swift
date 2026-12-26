@@ -396,26 +396,48 @@ struct OPDDisplaySensorsSettingsView: View {
     private func applyHiDpiScale(_ factor: Double) {
         let d = CGDirectDisplayID(store.bridge.builtinDisplayID)
         guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let landscape = cur.width > cur.height
-        let (tw, th): (Int, Int)
-        if abs(factor - 2.0) < 0.01 {
-            (tw, th) = landscape ? (1260, 840) : (840, 1260)
-        } else if abs(factor - 2.5) < 0.01 {
-            (tw, th) = landscape ? (1008, 672) : (672, 1008)
-        } else {
-            (tw, th) = landscape ? (960, 640) : (640, 960)
-        }
+        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
+            factor: factor,
+            landscape: cur.width > cur.height
+        )
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return }
-        guard let best = modes.first(where: { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }) else {
+        let candidates = modes.map {
+            OPDDisplayModeCandidate(
+                width: $0.width,
+                height: $0.height,
+                pixelWidth: $0.pixelWidth,
+                refreshRate: $0.refreshRate
+            )
+        }
+        guard let bestIndex = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: candidates,
+            targetWidth: tw,
+            targetHeight: th,
+            preferredRefreshRate: cur.refreshRate
+        ) else {
             scaleStatus = "未找到 \(tw)×\(th) HiDPI 模式"
             return
         }
+        let best = modes[bestIndex]
         var cfg: CGDisplayConfigRef?
-        CGBeginDisplayConfiguration(&cfg)
-        CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
+        let beginErr = CGBeginDisplayConfiguration(&cfg)
+        guard beginErr == .success, let cfg else {
+            scaleStatus = "切换失败 err=\(beginErr.rawValue)"
+            return
+        }
+        let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
+        guard cfgErr == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            scaleStatus = "切换失败 err=\(cfgErr.rawValue)"
+            return
+        }
         let err = CGCompleteDisplayConfiguration(cfg, .permanently)
-        scaleStatus = err == .success ? "已切换至 \(tw)×\(th) pt（\(factor)×）" : "切换失败 err=\(err.rawValue)"
+        if err == .success {
+            refreshScaleStatus()
+        } else {
+            scaleStatus = "切换失败 err=\(err.rawValue)"
+        }
     }
 }
 

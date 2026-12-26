@@ -935,9 +935,13 @@ nld_patches = [
         '        }\n'
         '        if(!dpout && us>native_legacy_direct[4])native_legacy_direct[4]=us;',
     ),
-    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer)
-    # so macOS WindowServer/QuartzCore performs 100% GPU rotation (0/90/180/270) & HiDPI scaling (2.5x/2.625x)
-    # into a 1:1 1680x2520 scanout surface for DPU13 120Hz zero-copy direct flips, plus reason=3 diag capture.
+    # Phase R0: Truthful IOMFB capability properties (no HW scaler, no HW rotation/flip, single full-frame layer).
+    # Built-in RGBLayer_MaxScale=2 unlocks 2.5x/2.625x HiDPI modes in SkyLight and is paired with
+    # board/opd2515/board.toml text_fixups (dyld_shared_cache_arm64e.03 +0x5de5d24 in QuartzCore
+    # IOMFBDisplay::use_assembly_surface() const) so scaled backing modes force GPU assembly
+    # (MetalContext::copy_surface -> Context::copy_surface) into a 1:1 1680x2520 scanout surface for
+    # DPU13 direct scanout (when render rect == physical output rect, e.g. native 2.0x 1680x2520,
+    # tbz w9, #4 skips this patch without forcing extra GPU assembly), plus reason=3 diag capture.
     (
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);',
         'extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);\n'
@@ -966,8 +970,10 @@ nld_patches = [
         '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);',
-        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) ||\n'
-        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;\n'
+        '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",dpout?opd2515_disp::kDpoutScaleLimit:opd2515_disp::kPanelRgbMinScaleFraction) ||\n'
+        '               !putNumber(scaling,"RGBLayer_MaxScale",dpout?opd2515_disp::kDpoutScaleLimit:opd2515_disp::kPanelRgbMaxScale) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MinScaleFraction",opd2515_disp::kDpoutScaleLimit) ||\n'
+        '               !putNumber(scaling,"YUVLayer_MaxScale",opd2515_disp::kDpoutScaleLimit))break;\n'
         '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
         '                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
         '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&\n'
@@ -1105,7 +1111,7 @@ nld_patches = [
         '                if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
         '                   !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;\n'
         '            } else {\n'
-        '                if(!putString(product,"ManufacturerID","BOE") || !putNumber(product,"ProductID",0x2515) || !putNumber(product,"SerialNumber",0) ||\n'
+        '                if(!putString(product,"ManufacturerID","BOE") || !putNumber(product,"ProductID",opd2515_disp::kPanelProductIdEncoded,64) || !putNumber(product,"SerialNumber",0) ||\n'
         '                   !putString(product,"ProductName","OPD2515 OLED P3"))break;\n'
         '                if(!putPoint(chromaticity,"Red",opd2515_disp::kP3RedX_Q16,opd2515_disp::kP3RedY_Q16) ||\n'
         '                   !putPoint(chromaticity,"Green",opd2515_disp::kP3GreenX_Q16,opd2515_disp::kP3GreenY_Q16) ||\n'

@@ -398,6 +398,114 @@ static void test_dpu_vblank_irq_state_machine() {
     assert(shouldReleaseWedgedSwap(true, false));
 }
 
+static void test_hidpi_scaling_and_product_id() {
+    // 1. Apple internal display vendor/product IDs and SkyLight ASCII 'A<decimal>' codec
+    static_assert(kPanelVendorIdApple == 0x0610u && kPanelVendorIdApple == 1552u,
+                  "Apple internal vendor ID must be 0x0610 (1552)");
+    static_assert(kPanelProductIdOpd2515 == 0x2515u && kPanelProductIdOpd2515 == 9493u,
+                  "OPD2515 product ID must be 0x2515 (9493)");
+    static_assert(kPanelProductIdEncoded == 0x3339343941ULL,
+                  "0x2515 must encode as little-endian ASCII 'A9493'");
+
+    // Round-trip valid range including boundary values 0 and 9999999
+    assert(encodeAppleInternalProductId(0x2515u) == 0x3339343941ULL);
+    assert(decodeAppleInternalProductId(0x3339343941ULL) == 0x2515u);
+    assert(encodeAppleInternalProductId(0u) == 0x3041ULL);
+    assert(decodeAppleInternalProductId(0x3041ULL) == 0u);
+    assert(encodeAppleInternalProductId(9999999u) == 0x3939393939393941ULL);
+    assert(decodeAppleInternalProductId(0x3939393939393941ULL) == 9999999u);
+    const uint32_t sampleIds[] = { 1u, 9u, 10u, 42u, 1000u, 9493u, 65535u, 1234567u };
+    for (uint32_t id : sampleIds) {
+        const uint64_t enc = encodeAppleInternalProductId(id);
+        assert(enc != 0ULL);
+        assert(decodeAppleInternalProductId(enc) == id);
+    }
+
+    // Out-of-range inputs return 0 on encode and decode to 'unkn'
+    assert(encodeAppleInternalProductId(10000000u) == 0ULL);
+    assert(encodeAppleInternalProductId(UINT32_MAX) == 0ULL);
+    assert(decodeAppleInternalProductId(0ULL) == kPanelProductIdUnknown);
+
+    // 32-bit truncation regression: passing bits=32 drops byte 4 ('3'), yielding "A949" != 0x2515
+    const uint64_t truncated32 = static_cast<uint32_t>(kPanelProductIdEncoded);
+    assert(truncated32 == 0x39343941ULL);
+    assert(decodeAppleInternalProductId(truncated32) == 949u);
+    assert(decodeAppleInternalProductId(truncated32) != kPanelProductIdOpd2515);
+
+    // Invalid encodings fall back to 'unkn' (0x756e6b6e)
+    assert(decodeAppleInternalProductId(0x2515ULL) == kPanelProductIdUnknown);     // raw int, missing 'A'
+    assert(decodeAppleInternalProductId(0x41ULL) == kPanelProductIdUnknown);       // 'A' with 0 digits
+    assert(decodeAppleInternalProductId(0x3142ULL) == kPanelProductIdUnknown);     // wrong prefix 'B'
+    assert(decodeAppleInternalProductId(0x3161ULL) == kPanelProductIdUnknown);     // lowercase prefix 'a'
+    assert(decodeAppleInternalProductId(0x2f41ULL) == kPanelProductIdUnknown);     // '/' (< '0')
+    assert(decodeAppleInternalProductId(0x3a41ULL) == kPanelProductIdUnknown);     // ':' (> '9')
+    assert(decodeAppleInternalProductId(0x583941ULL) == kPanelProductIdUnknown);   // "A9X"
+    assert(decodeAppleInternalProductId(0x203941ULL) == kPanelProductIdUnknown);   // "A9 "
+    assert(decodeAppleInternalProductId(0x33003941ULL) == kPanelProductIdUnknown); // embedded NUL "A9\03"
+
+    // 2. IOMFBScalingLimits constants and QuartzCore scale range acceptance/rejection
+    static_assert(kPanelRgbMinScaleFraction == 1u, "Built-in MinScaleFraction must be 1");
+    static_assert(kPanelRgbMaxScale == 2u, "Built-in MaxScale must be 2");
+    static_assert(kDpoutScaleLimit == 1u, "dpout scaling limits must remain {1, 1}");
+
+    const double builtinMinScale = 1.0 / static_cast<double>(kPanelRgbMinScaleFraction);
+    const double builtinMaxScale = static_cast<double>(kPanelRgbMaxScale);
+    const double dpoutMinScale   = 1.0 / static_cast<double>(kDpoutScaleLimit);
+    const double dpoutMaxScale   = static_cast<double>(kDpoutScaleLimit);
+
+    const double scale20xW   = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kDefaultHiDpiLogicalW * 2u);
+    const double scale20xH   = static_cast<double>(kPanelHeightPx) / static_cast<double>(kDefaultHiDpiLogicalH * 2u);
+    const double scale25xW   = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled25xBackingW);
+    const double scale25xH   = static_cast<double>(kPanelHeightPx) / static_cast<double>(kScaled25xBackingH);
+    const double scale2625xW = static_cast<double>(kPanelWidthPx)  / static_cast<double>(kScaled2625xBackingW);
+    const double scale2625xH = static_cast<double>(kPanelHeightPx) / static_cast<double>(kScaled2625xBackingH);
+    const double scaleOverW  = static_cast<double>(kPanelWidthPx)  / 3360.0; // oversized 3360x5040 backing
+
+    assert(scale20xW == 1.0 && scale20xH == 1.0);
+    assert(scale25xW == 1.25 && scale25xH == 1.25);
+    assert(scale2625xW == 1.3125 && scale2625xH == 1.3125);
+    assert(scale25xW >= builtinMinScale && scale25xW <= builtinMaxScale);
+    assert(scale2625xW >= builtinMinScale && scale2625xW <= builtinMaxScale);
+    assert(scaleOverW == 0.5 && scaleOverW < builtinMinScale);
+    assert(!(scale25xW >= dpoutMinScale && scale25xW <= dpoutMaxScale));
+    assert(!(scale2625xW >= dpoutMinScale && scale2625xW <= dpoutMaxScale));
+
+    // 3. Big-endian resolution byte codecs matching DisplayProductID-2515 plist entries
+    uint8_t defBytes[12] = {};
+    encodeDefaultResolutionBe(kDefaultHiDpiLogicalW, kDefaultHiDpiLogicalH, 0u, defBytes);
+    const uint8_t expectDef[12] = {
+        0x00u, 0x00u, 0x03u, 0x48u, // 840
+        0x00u, 0x00u, 0x04u, 0xecu, // 1260
+        0x00u, 0x00u, 0x00u, 0x00u, // flags=0
+    };
+    assert(memcmp(defBytes, expectDef, sizeof(expectDef)) == 0);
+
+    uint8_t defWithFlags[12] = {};
+    encodeDefaultResolutionBe(kDefaultHiDpiLogicalW, kDefaultHiDpiLogicalH, 0x01020304u, defWithFlags);
+    assert(defWithFlags[8] == 0x01u && defWithFlags[9] == 0x02u &&
+           defWithFlags[10] == 0x03u && defWithFlags[11] == 0x04u);
+
+    uint8_t s25Bytes[8] = {};
+    encodeScaleResolutionBe(kScaled25xBackingW, kScaled25xBackingH, s25Bytes);
+    const uint8_t expectS25[8] = {
+        0x00u, 0x00u, 0x05u, 0x40u, // 1344
+        0x00u, 0x00u, 0x07u, 0xe0u, // 2016
+    };
+    assert(memcmp(s25Bytes, expectS25, sizeof(expectS25)) == 0);
+
+    uint8_t s2625Bytes[8] = {};
+    encodeScaleResolutionBe(kScaled2625xBackingW, kScaled2625xBackingH, s2625Bytes);
+    const uint8_t expectS2625[8] = {
+        0x00u, 0x00u, 0x05u, 0x00u, // 1280
+        0x00u, 0x00u, 0x07u, 0x80u, // 1920
+    };
+    assert(memcmp(s2625Bytes, expectS2625, sizeof(expectS2625)) == 0);
+
+    // Null output buffer guard
+    encodeScaleResolutionBe(kScaled25xBackingW, kScaled25xBackingH, nullptr);
+    encodeDefaultResolutionBe(kDefaultHiDpiLogicalW, kDefaultHiDpiLogicalH, 0u, nullptr);
+}
+
 int main() {
     testNativeBrightness();
     test_fps_modes_and_batches();
@@ -405,7 +513,8 @@ int main() {
     testScreenOffPacing();
     test_dci_p3_edid_chromaticity();
     test_dpu_vblank_irq_state_machine();
+    test_hidpi_scaling_and_product_id();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x)\n");
     return 0;
 }

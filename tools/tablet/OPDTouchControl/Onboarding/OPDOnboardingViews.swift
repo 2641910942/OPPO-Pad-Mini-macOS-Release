@@ -788,11 +788,25 @@ private struct OPDDisplayStepView: View {
                 ForEach(options, id: \.factor) { opt in
                     let isSelected = abs(selectedFactor - opt.factor) < 0.05
                     Button {
-                        withAnimation(OPDOnboardingTheme.snappySpring) {
-                            selectedFactor = opt.factor
+                        switch applyHiDpiScale(opt.factor) {
+                        case .applied:
+                            withAnimation(OPDOnboardingTheme.snappySpring) {
+                                selectedFactor = opt.factor
+                            }
+                            onFeedback(opt.label, String(format: "%.3g× HiDPI 已生效", opt.factor))
+                        case .modeNotFound:
+                            let actual = detectCurrentScaleFactor()
+                            withAnimation(OPDOnboardingTheme.snappySpring) {
+                                selectedFactor = actual
+                            }
+                            onFeedback(opt.label, "未找到对应 HiDPI 模式（需先安装显示配置）")
+                        case .configFailed(let errCode):
+                            let actual = detectCurrentScaleFactor()
+                            withAnimation(OPDOnboardingTheme.snappySpring) {
+                                selectedFactor = actual
+                            }
+                            onFeedback(opt.label, "显示模式配置失败（err=\(errCode)）")
                         }
-                        applyHiDpiScale(opt.factor)
-                        onFeedback(opt.label, String(format: "%.3g× HiDPI 已生效", opt.factor))
                     } label: {
                         VStack(spacing: 10) {
                             ZStack {
@@ -974,37 +988,57 @@ private struct OPDDisplayStepView: View {
         }
     }
 
-    private func detectCurrentScaleFactor() -> Double {
-        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.5 }
-        let shortEdge = Double(min(cur.width, cur.height))
-        guard shortEdge > 0 else { return 2.5 }
-        let eff = 1680.0 / shortEdge
-        if abs(eff - 2.0) < 0.2 { return 2.0 }
-        if abs(eff - 2.625) < 0.08 { return 2.625 }
-        return 2.5
+    private enum HiDpiApplyResult {
+        case applied
+        case modeNotFound
+        case configFailed(Int32)
     }
 
-    private func applyHiDpiScale(_ factor: Double) {
+    private func detectCurrentScaleFactor() -> Double {
+        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()) else { return 2.5 }
+        return OPDDisplayScaleCore.detectFactor(width: cur.width, height: cur.height)
+    }
+
+    private func applyHiDpiScale(_ factor: Double) -> HiDpiApplyResult {
         let d = opdResolveBuiltinDisplayID()
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return }
-        let landscape = cur.width > cur.height
-        let (tw, th): (Int, Int)
-        if abs(factor - 2.0) < 0.01 {
-            (tw, th) = landscape ? (1260, 840) : (840, 1260)
-        } else if abs(factor - 2.5) < 0.01 {
-            (tw, th) = landscape ? (1008, 672) : (672, 1008)
-        } else {
-            (tw, th) = landscape ? (960, 640) : (640, 960)
-        }
+        guard let cur = CGDisplayCopyDisplayMode(d) else { return .modeNotFound }
+        let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(
+            factor: factor,
+            landscape: cur.width > cur.height
+        )
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode],
-              let best = modes.first(where: { $0.width == tw && $0.height == th && $0.pixelWidth == tw * 2 }) else {
-            return
+        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else {
+            return .modeNotFound
         }
+        let candidates = modes.map {
+            OPDDisplayModeCandidate(
+                width: $0.width,
+                height: $0.height,
+                pixelWidth: $0.pixelWidth,
+                refreshRate: $0.refreshRate
+            )
+        }
+        guard let bestIndex = OPDDisplayScaleCore.selectBestHiDpiModeIndex(
+            candidates: candidates,
+            targetWidth: tw,
+            targetHeight: th,
+            preferredRefreshRate: cur.refreshRate
+        ) else {
+            return .modeNotFound
+        }
+        let best = modes[bestIndex]
         var cfg: CGDisplayConfigRef?
-        CGBeginDisplayConfiguration(&cfg)
-        CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
-        CGCompleteDisplayConfiguration(cfg, .permanently)
+        let beginErr = CGBeginDisplayConfiguration(&cfg)
+        guard beginErr == .success, let cfg else {
+            return .configFailed(beginErr.rawValue)
+        }
+        let cfgErr = CGConfigureDisplayWithDisplayMode(cfg, d, best, nil)
+        guard cfgErr == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            return .configFailed(cfgErr.rawValue)
+        }
+        let completeErr = CGCompleteDisplayConfiguration(cfg, .permanently)
+        return completeErr == .success ? .applied : .configFailed(completeErr.rawValue)
     }
 }
 

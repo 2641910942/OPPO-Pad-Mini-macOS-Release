@@ -21,7 +21,9 @@ Validates:
 from __future__ import annotations
 
 import os
+import plistlib
 import re
+import struct
 import subprocess
 import sys
 import tomllib
@@ -598,6 +600,18 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         # 3. Required rounded-corner, orientation-aware Menu Bar height, ATLM cursor & DP mirroring fixups (26C5035r)
         # QuartzCore IOMFBDisplay::clone_update: allow MetalContext::copy_surface GPU fallback for Display Mirroring
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DFDE50), parsed)
+        # QuartzCore IOMFBDisplay::use_assembly_surface: force GPU assembly when render rect != output rect
+        # (enables 2.5x 1344x2016 / 2.625x 1280x1920 HiDPI without patching detachable_layer_impl)
+        self.assertIn("dyld_shared_cache_arm64e.03,5de5d24,09030037,18000014", entries)
+        self.assertIn(("dyld_shared_cache_arm64e.03", 0x5DE5D24), parsed)
+        self.assertNotIn(("dyld_shared_cache_arm64e.03", 0x5AFAC80), parsed)
+        self.assertEqual(0x5DE5D24 % 4, 0)
+        use_asm_orig, use_asm_repl = parsed[("dyld_shared_cache_arm64e.03", 0x5DE5D24)]
+        self.assertEqual((len(use_asm_orig), len(use_asm_repl)), (4, 4))
+        self.assertEqual(
+            (use_asm_orig, use_asm_repl),
+            (bytes.fromhex("09030037"), bytes.fromhex("18000014")),
+        )
         # CoreUI part=9 (Dynamic Island) suppression
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD28C), parsed)
         self.assertIn(("dyld_shared_cache_arm64e.03", 0x6FCD7B4), parsed)
@@ -672,6 +686,49 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "com.apple.macos.driver.AppleUSBEthernetHost",
             ):
                 self.assertIn(f'"{kext_id}"', prof_txt, f"profile.toml missing USB-C Continuity kext {kext_id}")
+
+    def test_display_override_plist_contents(self) -> None:
+        """Directly parse tools/tablet/DisplayVendorID-610/DisplayProductID-2515 via plistlib."""
+        override_plist = (
+            RELEASE_ROOT
+            / "tools"
+            / "tablet"
+            / "DisplayVendorID-610"
+            / "DisplayProductID-2515"
+        )
+        self.assertTrue(override_plist.is_file(), f"missing display override plist: {override_plist}")
+        data = plistlib.loads(override_plist.read_bytes())
+        self.assertIsInstance(data, dict)
+        self.assertEqual(data.get("DisplayVendorID"), 0x610)
+        self.assertEqual(data.get("DisplayProductID"), 0x2515)
+
+        product_name = data.get("DisplayProductName")
+        self.assertIsInstance(product_name, str)
+        self.assertTrue(product_name.strip(), "DisplayProductName must be non-empty")
+        self.assertEqual(data.get("IOGFlags"), 4)
+
+        # Default resolution: 840x1260 logical (native 2.0x HiDPI on 1680x2520 panel)
+        self.assertEqual(
+            data.get("default-resolution"),
+            struct.pack(">III", 840, 1260, 0),
+        )
+
+        # Scaled HiDPI backing resolutions: 1344x2016 (2.5x) and 1280x1920 (2.625x)
+        scale_res = data.get("scale-resolutions")
+        self.assertIsInstance(scale_res, list)
+        expected_entries = [
+            struct.pack(">II", 1344, 2016),  # 2.5x HiDPI backing (672x1008 @ 2x)
+            struct.pack(">II", 1280, 1920),  # 2.625x HiDPI backing (640x960 @ 2x)
+        ]
+        self.assertEqual(scale_res, expected_entries)
+        for entry in scale_res:
+            self.assertIsInstance(entry, bytes)
+            self.assertEqual(len(entry), 8)
+            w, h = struct.unpack(">II", entry)
+            self.assertGreater(w, 0)
+            self.assertGreater(h, 0)
+            self.assertLessEqual(w, 1680, f"backing width {w} exceeds native 1680 px")
+            self.assertLessEqual(h, 2520, f"backing height {h} exceeds native 2520 px")
 
     def test_build_identity_wiring_and_parser(self) -> None:
         # 1. Static invariants across build-opd2515-drivers.py, Opd2515HwMon.cpp, and build_and_audit.sh

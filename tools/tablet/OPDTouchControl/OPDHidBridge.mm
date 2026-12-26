@@ -67,28 +67,47 @@ static CGError callSLSSetDisplayRotation(CGDirectDisplayID d, uint32_t deg) {
     return fn(d, deg);
 }
 
-static double currentEffectiveScale(CGDirectDisplayID d) {
+static void snapshotDisplayScaleAndHz(CGDirectDisplayID d, double *outEff, double *outHz) {
+    if (outEff) *outEff = 0.0;
+    if (outHz) *outHz = 0.0;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
-    if (!cur) return 0.0;
+    if (!cur) return;
     size_t w = CGDisplayModeGetWidth(cur), h = CGDisplayModeGetHeight(cur);
+    double hz = CGDisplayModeGetRefreshRate(cur);
     CGDisplayModeRelease(cur);
     size_t shortSide = w < h ? w : h;
-    return shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    if (outEff) *outEff = shortSide ? (1680.0 / (double)shortSide) : 0.0;
+    if (outHz) *outHz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
 }
 
-static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
+static double currentEffectiveScale(CGDirectDisplayID d) {
+    double eff = 0.0;
+    snapshotDisplayScaleAndHz(d, &eff, NULL);
+    return eff;
+}
+
+static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff, double targetHz) {
     if (targetEff <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
     size_t cw = CGDisplayModeGetWidth(cur), ch = CGDisplayModeGetHeight(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
     BOOL landscape = (cw > ch);
     CGDisplayModeRelease(cur);
+
+    double desiredHz = (targetHz > 0.0 && isfinite(targetHz))
+        ? targetHz
+        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
 
     size_t shortTarget = (size_t)llround(1680.0 / targetEff);
     size_t longTarget  = (size_t)llround(2520.0 / targetEff);
     size_t tw = landscape ? longTarget : shortTarget;
     size_t th = landscape ? shortTarget : longTarget;
-    if (cw == tw && ch == th) return;
+    if (cw == tw && ch == th &&
+        (targetHz <= 0.0 || !isfinite(targetHz) ||
+         (curHz > 0.0 && isfinite(curHz) && fabs(curHz - targetHz) <= 0.5))) {
+        return;
+    }
 
     NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
@@ -96,6 +115,8 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
 
     CGDisplayModeRef best = NULL;
     double bestDiff = 1e9;
+    double bestHzDiff = 1e9;
+    double bestHz = -1.0;
     for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
         CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
         size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
@@ -103,9 +124,29 @@ static void preserveHiDPIScale(CGDirectDisplayID d, double targetEff) {
         if (pw != w * 2) continue;
         if ((landscape && w <= h) || (!landscape && h <= w)) continue;
         double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
-        if (diff < bestDiff) { bestDiff = diff; best = m; }
+        double hz = CGDisplayModeGetRefreshRate(m);
+        double hzDiff = (desiredHz > 0.0) ? fabs(hz - desiredHz) : 0.0;
+        BOOL better = NO;
+        if (!best || diff < bestDiff - 0.01) {
+            better = YES;
+        } else if (fabs(diff - bestDiff) <= 0.01) {
+            if (desiredHz > 0.0) {
+                if (hzDiff < bestHzDiff - 0.01 ||
+                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
+                    better = YES;
+                }
+            } else if (hz > bestHz) {
+                better = YES;
+            }
+        }
+        if (better) {
+            bestDiff = diff;
+            bestHzDiff = hzDiff;
+            bestHz = hz;
+            best = m;
+        }
     }
-    if (best) {
+    if (best && bestDiff <= 4.0) {
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
@@ -627,7 +668,9 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     const CGDirectDisplayID builtinBefore = static_cast<CGDirectDisplayID>(
         opd2515_orient::selectBuiltinDisplayId(beforeDisplays.data(), beforeDisplays.size(),
                                                static_cast<uint32_t>(CGMainDisplayID())));
-    double savedScale = currentEffectiveScale(builtinBefore);
+    double savedScale = 0.0;
+    double savedHz = 0.0;
+    snapshotDisplayScaleAndHz(builtinBefore, &savedScale, &savedHz);
     if (self.onBeforeDisplayRotation) {
         self.onBeforeDisplayRotation(norm);
     }
@@ -646,7 +689,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             if (savedScale > 0.5 &&
                 opd2515_orient::shouldPreserveBuiltinHiDpiScale(static_cast<uint32_t>(d),
                                                                 static_cast<uint32_t>(builtinBefore))) {
-                preserveHiDPIScale(d, savedScale);
+                preserveHiDPIScale(d, savedScale, savedHz);
             }
             guardExternalDisplaysAfterRotation(static_cast<uint32_t>(norm), beforeDisplays);
             s->_displayRotDeg = readCurrentDisplayRotationDeg();
@@ -862,7 +905,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         uint32_t curScale = readCurrentEffectiveScaleMilli(d);
         int32_t diff = (int32_t)curScale - (int32_t)saved.scaleMilli;
         if (curScale > 0u && (diff > 25 || diff < -25)) {
-            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0);
+            preserveHiDPIScale(d, (double)saved.scaleMilli / 1000.0, 0.0);
         }
     }
 }
