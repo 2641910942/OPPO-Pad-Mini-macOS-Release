@@ -17,6 +17,7 @@ static void IOLockLock(IOLock *l) { assert(++*l == 1); }
 static void IOLockUnlock(IOLock *l) { assert(--*l == 0); }
 static void IORWLockRead(IORWLock *l) { ++*l; }
 static void IORWLockUnlock(IORWLock *l) { assert(--*l >= 0); }
+#define RAMBLOCK_HAS(fn) ((fn) != nullptr)
 static uint64_t mach_absolute_time() { return 0; }
 
 // The memory of a request: pages of 4 KB anywhere, beginning `skew` bytes into the first one. `seen` counts the bytes that were copied.
@@ -80,7 +81,7 @@ RAMBLOCK_CONSTANTS
     void giveRange(uint64_t, uint64_t) { --ranges; }
     void armFlush() {}
 RAMBLOCK_STORE
-    IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
+    IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited, uint64_t bufferOffset = 0);
 };
 RAMBLOCK_DIRECT
 
@@ -96,9 +97,10 @@ int main() {
         const bool isBig = round & 1, writeBack = round & 2, switchedOff = round & 4;
         opd2515_disk_zero_copy = !switchedOff;
         gDisk.assign(persist::windowBlocks(kPages) * 4096, 0xa5); gDurable = gDisk; gFailAt = ~0u; gForced = gPageCommands = 0;
-        opd2515_disk_zero_count[0] = opd2515_disk_zero_count[1] = 0;
+        opd2515_disk_zero_count[0] = 0;
+        opd2515_disk_zero_count[1] = 0;
         NativeRamBlock disk;
-        std::vector<uint8_t> want(kPages * 4096), bits(persist::bitmapBlocks(kPages) * 4096), dirty(persist::bitmapBlocks(kPages));
+        std::vector<uint8_t> want(kPages * 4096), bits(persist::bitmapBlocks(kPages) * 4096), dirty(persist::bitmapBlocks(kPages)), scratch(persist::kBlock);
         std::vector<std::vector<uint8_t>> seed; std::vector<uint64_t> index; std::vector<uint8_t *> sorted, all(kPages);
         for (uint64_t i = 0; i < kPages; i += 1 + rnd(40)) { seed.emplace_back(4096, uint8_t(1 + rnd(255))); index.push_back(i); }
         for (size_t k = 0; k < seed.size(); ++k) { sorted.push_back(seed[k].data()); all[index[k]] = seed[k].data(); memcpy(&want[index[k] * 4096], seed[k].data(), 4096); }
@@ -107,7 +109,7 @@ int main() {
         disk.sparse = {all.data(), kPages * 4096, 0};
         if (writeBack) disk.overlay.dirty = dirty.data();
         NativeRamBlock::StoreOps store;
-        assert(disk.overlay.open(store, kPages, digest, false, bits.data(), true) == persist::Open::Fresh);
+        assert(disk.overlay.open(store, kPages, digest, false, bits.data(), scratch.data(), true) == persist::Open::Fresh);
         for (int op = 0; op < 350; ++op) {
             const bool whole = rnd(4) != 0;
             const uint64_t most = rnd(12) == 0 ? 1024 : rnd(3) ? 20 : 300;
@@ -151,6 +153,21 @@ int main() {
             assert(there == disk.overlay.has(p));
             static const uint8_t none[4096] = {};
             assert(!memcmp(there ? &gDurable[persist::pageBlock(kPages, p) * 4096] : all[p] ? all[p] : none, &want[p * 4096], 4096));
+        }
+        // Virtual GPT mixed read: non-zero bufferOffset must bypass zero-copy and copy into [bufferOffset, bufferOffset + bytes).
+        {
+            const uint64_t prefix = 4096, segBytes = 4 * 4096, off = 0;
+            IOMemoryDescriptor io;
+            io.length = prefix + segBytes;
+            io.direction = kIODirectionIn;
+            for (uint64_t k = 0; k < 5; ++k) io.pages.push_back(arena + k * 4096);
+            memset(arena, 0xCC, 5 * 4096);
+            const uint64_t zeroBefore = opd2515_disk_zero_count[0];
+            uint64_t actual = 0, waited = 0;
+            assert(disk.directReadWrite(&io, off, segBytes, &actual, &waited, prefix) == kIOReturnSuccess && actual == segBytes);
+            assert(opd2515_disk_zero_count[0] == zeroBefore);
+            for (uint64_t i = 0; i < prefix; ++i) assert(*io.at(i) == 0xCC);
+            for (uint64_t i = 0; i < segBytes; ++i) assert(*io.at(prefix + i) == want[off + i]);
         }
         // A command that fails: the request is an error; after a failed write nothing is written any more.
         for (int out = 0; out < 2; ++out) {

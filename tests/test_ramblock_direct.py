@@ -52,7 +52,7 @@ class RamBlockDirectTests(unittest.TestCase):
             "RAMBLOCK_PAGES\n": cut(workers, "inline bool opd2515_disk_pages(", "struct Opd2515DiskJob"),
             "RAMBLOCK_CONSTANTS\n": cut(source, "  static constexpr uint64_t kNoStage", "  uint8_t *stagePool"),
             "RAMBLOCK_STORE\n": cut(source, "  struct StoreOps {", "  static bool fuaRequested") + cut(source, "  struct BitCommit {", "  IOReturn directReadWrite"),
-            "RAMBLOCK_DIRECT\n": cut(source, "IOReturn NativeRamBlock::directReadWrite(", "\nvoid NativeRamBlock::stop("),
+            "RAMBLOCK_DIRECT\n": cut(source, "IOReturn NativeRamBlock::directReadWrite(", "\nvoid NativeRamBlock::drainIO("),
         }.items():
             self.assertEqual(test.count("\n" + name), 1, name)
             test = test.replace("\n" + name, "\n" + text)

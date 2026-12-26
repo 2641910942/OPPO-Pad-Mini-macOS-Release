@@ -80,6 +80,8 @@ struct Opd2515DiskJob {
     IOMemoryDescriptor *buffer;
     uint64_t offset, bytes, entered, waited;
     IOStorageCompletion done;
+    uint64_t rawOffset = 0u;
+    bool mixed = false;
 };
 
 struct Opd2515DiskWorkers {

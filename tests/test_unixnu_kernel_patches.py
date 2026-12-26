@@ -262,6 +262,7 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         if gitmodules.is_file():
             gm_text = gitmodules.read_text(encoding="utf-8")
             for sub, name in (
+                ("drivers/ArmCpu", "ArmCpu"),
                 ("drivers/DarwinBoot", "DarwinBoot"),
                 ("drivers/RamBlock", "RamBlock"),
                 ("kits/ArmSmmu4K", "ArmSmmu4K"),

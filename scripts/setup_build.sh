@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bootstrap the gitignored work/UniXNU checkout from the OPD2515 fork.
 #
-# All OPD2515 changes to UniXNU, its 5 modified submodules (DarwinBoot,
+# All OPD2515 changes to UniXNU, its 6 modified submodules (ArmCpu, DarwinBoot,
 # RamBlock, ArmSmmu4K, XnuPrelink, AdrenoMetal), and gbl_root_canoe (efisp)
 # live directly as commits on the `opd2515` branch under
 # https://github.com/GuangYiDing/.
@@ -17,7 +17,7 @@ WORK_DIR="$ROOT/work"
 UNIXNU_URL="https://github.com/GuangYiDing/UniXNU.git"
 UNIXNU_UPSTREAM_URL="https://github.com/UniXNU/UniXNU.git"
 UNIXNU_BRANCH="opd2515"
-UNIXNU_COMMIT="c7797ce"
+UNIXNU_COMMIT="29bda12"
 GBL_URL="https://github.com/GuangYiDing/gbl_root_canoe.git"
 GBL_UPSTREAM_URL="https://github.com/SuperTurtleDev/gbl_root_canoe.git"
 GBL_BRANCH="opd2515"

@@ -135,6 +135,7 @@ DRIVER_MODEL = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#undef __printflike
 #define __printflike(a, b)                      /* uint64_t is no "unsigned long long" on Linux */
 #define BOOT_LINE_LENGTH 1024
 #define KERN_SUCCESS 0
