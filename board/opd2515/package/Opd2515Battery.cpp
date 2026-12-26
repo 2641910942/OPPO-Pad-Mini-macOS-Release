@@ -297,6 +297,7 @@ struct Opd2515Battery : BatteryPollFixture {
     uint64_t plugReadAt = 0ULL;     // plugMs
     uint32_t plugFails = 0u;
     volatile uint64_t plugWord = 0ULL, plugSeenAt = 0ULL;   // for the charging thread
+    opd2515_power::BatteryTimeEstimator timeEst = {};
 
     // Diagnostic scan state (`rproc bat scan`)
     bool scanning = false;
@@ -599,6 +600,7 @@ struct Opd2515Battery : BatteryPollFixture {
         cursor = kPollCount;
         retryCount = 0;
         reqStartMs = 0;
+        timeEst.reset();
     }
 
     // An answer. The value stays when a later question gets none: how old it is decides what it is still good for.
@@ -905,6 +907,22 @@ public:
             cursor++;
             pumpNext();
         }
+    }
+
+    opd2515_power::BatteryTimeEstimate updateAndPublishTimeTelemetry(
+        bool present, bool ext, bool charging, bool full, int ma) {
+        const auto has = [&](unsigned idx) -> bool { return ((validMask >> idx) & 1u) != 0u; };
+        int32_t estPct = 0;
+        const bool hasEstPct = opd2515_power::batteryDecodeSocPct(has(2), vals[2], estPct);
+        const int32_t curMah = opd2515_power::batteryResolveCurMah(has(6), vals[6], hasEstPct, estPct);
+        const int32_t maxMah = opd2515_power::batteryResolveMaxMah(has(9), vals[9], has(8), vals[8]);
+        const auto est = timeEst.update(present, ext, charging, full, hasEstPct, estPct,
+                                        curMah >= 0, curMah, maxMah > 0, maxMah, has(4), ma);
+        setAtWarnLevel(est.atWarnLevel);
+        setTimeRemaining(est.timeRemaining);
+        setNum("AvgTimeToEmpty", est.avgTimeToEmpty);
+        setNum("AvgTimeToFull", est.avgTimeToFull);
+        return est;
     }
 
 #ifdef OPD2515_BATTERY_POLL_HOST_TEST
@@ -1257,7 +1275,7 @@ public:
         const bool ext      = !ownBus && (wasOnline || keptNow);
         const bool full     = has(0) && vals[0] == 4;
         const int mv        = has(3) ? (vals[3] / 1000) : 0;
-        const int ma        = has(4) ? (-vals[4] / 1000) : 0; // macOS: positive = charging
+        const int ma        = has(4) ? opd2515_power::batteryRawUaToSignedMa(vals[4]) : 0; // macOS: positive = charging
         const int temp      = has(5) ? vals[5] : 0;           // 0.01 C (e.g. 3300 = 33.00 C)
         const bool fc       = (__atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u);
         const bool charging = ext && ((has(0) && vals[0] == 1) || (!full && !chgLimit.paused && (fcNote != 0u || (fc && ma > 50))));
@@ -1269,6 +1287,7 @@ public:
         setIsCharging(charging);
         setFlag("FullyCharged", full);
         setAtCriticalLevel(!ext && pct <= 5);
+        (void)updateAndPublishTimeTelemetry(present, ext, charging, full, ma);
         setCurrentCapacity(static_cast<unsigned>(pct));
         setMaxCapacity(100u);
         if (mv > 0) setVoltage(static_cast<unsigned>(mv));
