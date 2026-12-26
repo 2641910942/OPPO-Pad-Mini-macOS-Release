@@ -403,6 +403,52 @@ static void testSmmuPlanAndTable() {
     CHECK((l1[40] >> 30) == 40ULL); // 0xA_0000_0000
 }
 
+static void testBatterySleepPoll() {
+    // OPD2515 sends BAT_STATUS roughly every 12 s, even when unplugged.
+    for (uint32_t code : {0x30u, 0x80u, 0x81u}) CHECK(routineBatteryNotification(code));
+    for (uint32_t code : {0x00u, 0x32u, 0x50u, 0x51u, 0x53u, 0x82u, 0xffffffffu})
+        CHECK(!routineBatteryNotification(code));
+
+    CHECK(clampSleepPollMs(0u) == 0u);
+    CHECK(clampSleepPollMs(1u) == 5000u);
+    CHECK(clampSleepPollMs(4999u) == 5000u);
+    CHECK(clampSleepPollMs(5000u) == 5000u);
+    CHECK(clampSleepPollMs(5001u) == 5001u);
+    CHECK(clampSleepPollMs(120000u) == 120000u);
+    CHECK(clampSleepPollMs(120001u) == 120000u);
+    CHECK(clampSleepPollMs(0xffffffffu) == 120000u);
+    CHECK(effectiveBatteryRefreshMs(4999u, false, true, false) == 5000u);
+    CHECK(effectiveBatteryRefreshMs(120001u, false, true, false) == 120000u);
+
+    for (uint32_t ms : {0u, 5000u, 5001u, 30000u, 120000u}) {
+        CHECK(effectiveBatteryRefreshMs(ms, false, true, false) == (ms ? ms : 5000u));
+        CHECK(effectiveBatteryRefreshMs(ms, false, false, false) == 5000u);
+        CHECK(effectiveBatteryRefreshMs(ms, true, true, false) == 5000u);
+        CHECK(effectiveBatteryRefreshMs(ms, true, false, false) == 5000u);
+        CHECK(effectiveBatteryRefreshMs(ms, false, true, true) == 2000u);
+        CHECK(effectiveBatteryRefreshMs(ms, false, false, true) == 2000u);
+        CHECK(effectiveBatteryRefreshMs(ms, true, true, true) == 2000u);
+        CHECK(effectiveBatteryRefreshMs(ms, true, false, true) == 2000u);
+    }
+
+    // Neither a suppressed notification nor an unset timestamp moves the window.
+    constexpr uint64_t start = 0x100000000ULL;
+    CHECK(!batteryNotificationInWindow(5000u, start + 1u, start, start));
+    CHECK(!batteryNotificationInWindow(2000u, start + 1u, start, start));
+    CHECK(batteryNotificationInWindow(5001u, start + 5000u, start, 0u));
+    CHECK(!batteryNotificationInWindow(5001u, start + 5001u, start, 0u));
+    CHECK(!batteryNotificationInWindow(30000u, 1000u, 0u, 0u));
+    CHECK(batteryNotificationInWindow(30000u, start + 12000u, start, 0u));
+    CHECK(batteryNotificationInWindow(30000u, start + 24000u, start, 0u));
+    CHECK(batteryNotificationInWindow(30000u, start + 29999u, 0u, start));
+    CHECK(!batteryNotificationInWindow(30000u, start + 30000u, start, 0u));
+    CHECK(batteryNotificationInWindow(30000u, start + 30001u, start, start + 30000u));
+    CHECK(batteryNotificationInWindow(30000u, start + 30001u, start + 30000u, start));
+    CHECK(!batteryNotificationInWindow(30000u, start + 60000u, start, start + 30000u));
+    CHECK(batteryNotificationInWindow(120000u, start + 119999u, start, 0u));
+    CHECK(!batteryNotificationInWindow(120000u, start + 120000u, start, 0u));
+}
+
 static void testOtgVbusPolicyAndPackets() {
     uint8_t pkt[kBattmgrSoccpPktBytes];
     CHECK(buildBattmgrSoccpGet(pkt, kSoccpPropCidStatus) == 24u);
@@ -553,8 +599,9 @@ int main() {
     testAltmode();
     testHostGateAndInterlocks();
     testSmmuPlanAndTable();
+    testBatterySleepPoll();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (9/9 suites)\n");
+    std::printf("usb_host_test: ALL PASS (10/10 suites)\n");
     return 0;
 }

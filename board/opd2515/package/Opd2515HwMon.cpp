@@ -1142,6 +1142,18 @@ static int sysctlIdleStatus(struct sysctl_oid *, void *, int, struct sysctl_req 
     return sysctlDiagString(req, gIdleStatusLock, 768u, opd2515_idle_status);
 }
 
+extern "C" uint32_t opd2515_battery_get_sleep_poll_ms(void);
+extern "C" int opd2515_battery_set_sleep_poll_ms(uint32_t ms);
+
+static int sysctlBattSleepPollMs(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int ms = static_cast<int>(opd2515_battery_get_sleep_poll_ms());
+    const int err = sysctl_handle_int(nullptr, &ms, 0, req);
+    if (err == ERANGE) return EINVAL;
+    if (err || req->newptr == USER_ADDR_NULL) return err;
+    if (ms < 0) return EINVAL;
+    return opd2515_battery_set_sleep_poll_ms(static_cast<uint32_t>(ms));
+}
+
 static void registerSysctls() {
     if (gSysctlRegistered) return;
     gSysctlRegistered = true;
@@ -1225,6 +1237,18 @@ static void registerSysctls() {
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");
     regChild(&gOidDpStatus,    "dp_status",    kRoString, sysctlDpStatus,    "A", "USB-C DisplayPort Alt-Mode PAN, WAS4783 SBU, DPCD, and EDID status");
+
+    static struct sysctl_oid sleepPollOid = {
+        .oid_parent = &gOpd2515Children,
+        .oid_number = OID_AUTO,
+        .oid_kind = kRwIntRoot,
+        .oid_name = "batt_sleep_poll_ms",
+        .oid_handler = sysctlBattSleepPollMs,
+        .oid_fmt = "I",
+        .oid_descr = "Unplugged screen-off battery refresh (0=off, 5000..120000 ms)",
+        .oid_version = SYSCTL_OID_VERSION,
+    };
+    sysctl_register_oid(&sleepPollOid);
 }
 
 static void registerBuiltins() {

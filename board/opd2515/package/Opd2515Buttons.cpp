@@ -49,6 +49,7 @@ int  opd2515_sensors_get_telemetry(int32_t accel[3], int8_t *orient, uint8_t *al
 }
 
 extern "C" void opd2515_penchg_set_screen_on(int on);
+extern "C" void opd2515_battery_wake_if_slow(void);
 extern "C" void opd2515_flash_set_screen_off(int off);
 extern "C" int  opd2515_lpm_is_sleeping(void);
 extern "C" volatile uint64_t opd2515_ui_touch_abs;
@@ -371,6 +372,7 @@ bool applyScreenOffHardwareLocked(bool wantOff, const char *reason, bool skipLoc
         panelOk = opd2515_dpu_panel_transition(false, epoch);
         __atomic_store_n(&gLastWakeAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gScreenOff, 0u, __ATOMIC_RELEASE);
+        opd2515_battery_wake_if_slow();
         opd2515_kbd_set_keepalive(ka ? ka : 45u);
         opd2515_touch_set_sleep(0);
         opd2515_sensors_set_sleep(0);      // Resume IMU/ALS streams on screen wake
