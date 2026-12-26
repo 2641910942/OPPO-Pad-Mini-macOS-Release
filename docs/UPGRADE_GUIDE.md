@@ -264,11 +264,23 @@ bash scripts/boot_macos.sh
    # 在平板 macOS 终端中执行（首次安装约需几分钟）
    xcode-select --install
    brew install python@3.12 llvm lld dtc
+   ```
 
+   **首次初始化**时，除固件外还需提供[构建指南第 4 步](BUILD_FROM_SOURCE.md)中的 GPU 插件、信任缓存和一份与本机容量匹配的 Data 成品。请将示例目录改为自己的实际路径。使用 96 或 128 GiB 种子时，需安装支持该容量的构建助手。
+
+   ```bash
+   sudo opd-updater init-builder --fw-dir "$HOME/Library/Firmware" --runtime-dir "$HOME/Library/OPD2515/runtime" --json
+   ```
+
+   也可将 `--runtime-dir` 及其路径换成 `--esp-dir` 和本机已有的 ESP 目录备份或只读挂载根目录。初始化不会自动挂载 ESP。
+
+   **工作区已有上述三个运行时文件**时，才可只提供固件目录。以下路径按实际账户调整。
+
+   ```bash
    # 一次性初始化免电脑构建工作区（自动克隆 UniXNU、从 Apple CDN HTTP Range 拉取并校验 26C5035r KernelCache、校验本机 5 个固件）
    sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
    ```
-   检查状态：`opd-updater builder-status` 返回 `ready: true`。
+   在初始化输出中确认 `"ready": true`。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在。
 
 ### 3.2 日常一键在线双槽升级
 
