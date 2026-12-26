@@ -293,6 +293,35 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
 
 ### 5.2 维护者签发合规 GitHub Release OTA 清单
 
+#### 从 v0.5.2 分两步升级
+
+v0.5.2 自带的更新器 2.0.1 只支持单个应用的安装布局。维护者先构建并签名包含新版守护进程的控制中心，发布一个独立的 `oss_only` 过渡版本。清单仅包含控制中心，最低更新器版本设为 2.0.1。
+
+```bash
+python3 scripts/build_ota_manifest.py --mode oss-only --release <bridge-tag> \
+  --min-updater-version 2.0.1 \
+  --companion releases/companion/OPDTouchControl.app.tar.zst \
+  --key /path/to/ota-release.ed25519.key --out out/ota-bridge
+```
+
+用户在系统更新中安装过渡版本，重新打开控制中心。若提示后台服务版本过低，先更新服务，用 `opd-updater status --json` 确认 `updaterVersion` 至少为 2.1.0。跳过过渡版本的用户可从该版本的 Release 下载官方签名的控制中心，按升级指南安装并更新后台服务。
+
+随后用更高的版本号发布 `source_build` 清单。完整源码升级和多文件套件要求 2.1.0，避免旧客户端遗漏 GPU 或只替换部分文件。
+
+#### 构建账户与依赖
+
+后台服务以 root 运行，默认读取 `/var/root/.cargo` 和 `/var/root/.rustup`。仅在个人账户安装 Rust 时，需为构建账户安装同样的工具链，或显式配置受信任的 `CARGO_HOME`、`RUSTUP_HOME` 和 `PATH`。可用以下命令检查默认构建环境。
+
+```bash
+sudo -H /opt/homebrew/opt/rustup/bin/rustup toolchain install 1.98.0 --profile minimal --component rust-src
+sudo -H xcrun --sdk macosx --show-sdk-version
+sudo -H xcrun --find xcodebuild
+```
+
+需要完整 Xcode 27 和 macOS 27 SDK。缺少依赖时，按报错补齐后重试，或先在构建工作区准备匹配版本的图形插件。
+
+#### 发布模式
+
 - **纯开源 EFI + 随行套件模式（`oss_only`）**：
   ```bash
   python3 scripts/build_ota_manifest.py --mode oss-only --release <tag> \
@@ -303,7 +332,7 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
     --companion releases/companion/OPDUnlock-kit.tar.zst \
     --companion releases/companion/OPDPenBridge-kit.tar.zst \
     --companion releases/companion/opd-hw-check.tar.zst \
-    --sign-key /path/to/ota-release.ed25519.key \
+    --key /path/to/ota-release.ed25519.key \
     --out out/ota-oss
   ```
 - **零电脑平板本机源码编译双槽模式（`source_build`）**：
@@ -311,10 +340,13 @@ sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
   python3 scripts/build_ota_manifest.py --mode source-build --release <tag> \
     --unixnu-efi releases/efi/UniXNU.efi \
     --darwinboot-efi releases/efi/DarwinBoot.efi \
-    --companion releases/companion/OPDTouchControl.app.tar.zst \
-    --sign-key /path/to/ota-release.ed25519.key \
+    --key /path/to/ota-release.ed25519.key \
     --out out/ota-src
   ```
+  发布前先运行 `bash scripts/package_companions.sh` 并提交更新后的套件。默认检查所有引用套件的新鲜度，指定 `--auto-repack-companions` 时使用本次检查和重打包后的本地文件。源码模式默认从同一提交读取控制中心、手写笔、相机、解锁和硬件检查工具。将输出目录中的五份版本化 `.tar.gz` 与源码包、清单和签名一起上传。可选套件只更新已安装的项目。
+
+  每次源码 OTA 都按 UniXNU 的 AdrenoMetal 子模块版本检查本机 GPU 插件。版本变化时优先复用匹配的本地构建产物，否则从源码重编。请在构建用户的环境中准备 Python 3.11+、文首列出的 GPU 工具链和 Rust 依赖，首次构建需要联网。构建失败时会在写入 ESP 前停止。更新器在本次构建目录生成配对的 GPU 附加包和信任缓存，保留本机自动登录等数据。仅更新随行套件时不会编译 GPU。
+
   `build_ota_manifest.py` 会机械扫描源码归档，拒绝任何闭源二进制或私有固件进入发布包。源码包、UniXNU pin 与合规声明均取自同一次 Git HEAD 的提交快照；发布前请先提交需要进入源码包的更改。
 
 ---

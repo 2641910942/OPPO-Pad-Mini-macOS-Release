@@ -95,6 +95,31 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.mod.validate_gpu_addon(bad)
 
+    def test_cold_gpu_build_reports_missing_daemon_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "rustup.*rust-src"):
+                self.mod.gpu_build_environment({"PATH": tmp, "HOME": tmp})
+
+    def test_ota_gpu_refresh_preserves_non_graphics_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, rebuilt, result = (root / x for x in ("old", "built", "new"))
+            metadata = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+            local = [("sbin/BlueTool", 0o755, b"local"), ("Library/AutoLogin/user", 0o600, b"owner")]
+            make_synthetic_addon(original, [(metadata, 0o644, b'{"component":"old"}'), *local,
+                                            ("Applications/Shader Cache.app/obsolete", 0o755, b"stale")])
+            make_synthetic_addon(rebuilt, [(metadata, 0o644, b'{"component":"new"}')])
+            self.mod.merge_gpu_addon(original, rebuilt, result)
+            self.assertEqual(self.mod.gpu_component(result), "new")
+            self.assertEqual(self.mod.validate_gpu_addon(result)["entries"],
+                             ["sbin/BlueTool", "Library/AutoLogin/user", metadata])
+            expected = root / "expected"
+            make_synthetic_addon(expected, local + [(metadata, 0o644, b'{"component":"new"}')])
+            self.assertEqual(result.read_bytes(), expected.read_bytes())
+            make_synthetic_addon(rebuilt, [("sbin/BlueTool", 0o755, b"unexpected")])
+            with self.assertRaises(ValueError):
+                self.mod.merge_gpu_addon(original, rebuilt, result)
+
     def test_validate_trust_bundle_and_reject_unsorted(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "trust.bundle"

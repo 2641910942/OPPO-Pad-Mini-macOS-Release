@@ -742,6 +742,7 @@ def ensure_defconfig(
 def build_from_source_tarball(
     *,
     source_tarball: Path,
+    camera_kit: Path | None = None,
     workspace: Path,
     out_dir: Path,
     unixnu_commit: str = "",
@@ -811,7 +812,8 @@ def build_from_source_tarball(
                 if not has_local:
                     subprocess.run(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], check=True)
                 subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True)
-                subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
+            # An interrupted checkout may already have moved HEAD without updating gitlinks.
+            subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
@@ -831,11 +833,22 @@ def build_from_source_tarball(
             env["OPD_BUILD_SHA"] = git_sha[:8]
 
         ensure_defconfig(unixnu_dir, source_tarball, local_toml, env, progress)
+        emit_progress(progress, "local_build", "核对图形驱动版本，按需重建 AdrenoMetal 与信任缓存…", 0.41)
+        gpu_stage = out_dir.resolve() / "runtime"
+        gpu_stage.mkdir(exist_ok=True)
+        gpu_args = [sys.executable, str(Path(__file__).with_name("prepare_runtime_inputs.py")),
+                    "--unixnu", str(unixnu_dir), "ota-gpu", "--stage", str(gpu_stage),
+                    "--board", str(src_root / "board/opd2515")]
+        if camera_kit:
+            gpu_args.extend(["--camera-kit", str(camera_kit)])
+        subprocess.run(gpu_args, env=env, check=True)
 
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
         subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)
         emit_progress(progress, "local_build", "打包 FAT32 载荷并执行 Gate A 二进制安全审计…", 0.56)
-        subprocess.run(["./unixnu", "payload"], cwd=str(unixnu_dir), env=env, check=True)
+        subprocess.run(["./unixnu", "payload", "--gpu-addon", str(gpu_stage / "gpu.bin"),
+                        "--owner-trust-cache", str(gpu_stage / "trust.bundle")],
+                       cwd=str(unixnu_dir), env=env, check=True)
 
         audit_py = src_root / "scripts" / "preflight_audit.py"
         if audit_py.is_file():
@@ -1012,6 +1025,7 @@ def main() -> int:
     p_init.add_argument("--json", action="store_true")
 
     p_bld = sub.add_parser("build", help="Extract verified source tarball and build local ESP kernel payloads")
+    p_bld.add_argument("--camera-kit", type=Path)
     p_bld.add_argument("--source-tarball", type=Path, required=True)
     p_bld.add_argument("--workspace", type=Path, default=Path(os.environ.get("OPD_OTA_BUILDER_ROOT") or str(DEFAULT_WORKSPACE)))
     p_bld.add_argument("--out-dir", type=Path, required=True)
@@ -1059,6 +1073,7 @@ def main() -> int:
     if args.cmd == "build":
         res = build_from_source_tarball(
             source_tarball=args.source_tarball,
+            camera_kit=args.camera_kit,
             workspace=args.workspace,
             out_dir=args.out_dir,
             unixnu_commit=args.unixnu_commit,

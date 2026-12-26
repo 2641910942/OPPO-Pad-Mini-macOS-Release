@@ -300,6 +300,14 @@ with (root / ".trust_log").open("a", encoding="utf-8") as f:
         self.assertEqual(r_refuse.returncode, 2, r_refuse.stdout + r_refuse.stderr)
         self.assertIn("stale companion kit", r_refuse.stderr)
 
+        # Source-mode defaults must be checked even with no explicit --companion.
+        source_cmd = base_cmd[:]
+        source_cmd[source_cmd.index("oss-only")] = "source-build"
+        del source_cmd[source_cmd.index("--companion"):source_cmd.index("--out")]
+        refused = subprocess.run(source_cmd, cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("stale companion kit", refused.stderr)
+
         # 2. --allow-stale-companions bypasses the gate without repacking.
         r_allow = subprocess.run(base_cmd + ["--allow-stale-companions"], cwd=self.repo, capture_output=True, text=True, check=False)
         self.assertEqual(r_allow.returncode, 0, r_allow.stdout + r_allow.stderr)
