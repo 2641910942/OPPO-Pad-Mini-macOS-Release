@@ -151,6 +151,15 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
   (
     cd "$ROOT/work/UniXNU"
     unset SDKROOT
+    # XNU's newvers.pl stamps `date` into version[], and ArmDTPlatform parses only the C-locale form.
+    export LC_ALL=C
+    # make never refreshes version.c for a locale change, so drop a stamp left by a localized build.
+    C_STAMP='Darwin Kernel Version|OSTYPE " Kernel Version'
+    C_DATE=': (Sun|Mon|Tue|Wed|Thu|Fri|Sat) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ 0-9][0-9] [0-9:]{8} [^ ]+ [0-9]{4};'
+    for v in "$OUT_BASE"/tree/build/xnu/ios-obj/*/version.c; do
+      [[ -f "$v" ]] || continue
+      grep -Eq "($C_STAMP) [0-9.]+$C_DATE" "$v" || rm -f "$v"
+    done
     UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel
     UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload
   )
