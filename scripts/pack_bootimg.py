@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 PAGE = 4096
@@ -188,6 +189,7 @@ def main() -> None:
     ap.add_argument("--payload", type=Path, required=True)
     ap.add_argument("--darwinboot-efi", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument("--gpu-backend", choices=("turnip", "nativemetal"), default="turnip")
     ap.add_argument("--patched-payload", type=Path, default=None,
                     help="Keep patched payload at this path (default: use temporary clone on same volume)")
     ap.add_argument("--base", type=lambda s: int(s, 0), default=0x10000000)
@@ -199,17 +201,17 @@ def main() -> None:
 
     verify_aarch64_pe(args.darwinboot_efi.read_bytes(), str(args.darwinboot_efi))
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    if args.patched_payload is not None:
-        args.patched_payload.parent.mkdir(parents=True, exist_ok=True)
-        inject_darwinboot(args.payload, args.patched_payload, args.darwinboot_efi)
-        pack_and_verify(args.unixnu_efi, args.patched_payload, args.output,
+    temp = (tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".pack-")
+            if args.patched_payload is None else nullcontext())
+    with temp as td:
+        patched = args.patched_payload or Path(td) / "payload.img"
+        patched.parent.mkdir(parents=True, exist_ok=True)
+        inject_darwinboot(args.payload, patched, args.darwinboot_efi)
+        if args.gpu_backend == "nativemetal":
+            from nativemetal import inject
+            inject(patched)
+        pack_and_verify(args.unixnu_efi, patched, args.output,
                         args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
-    else:
-        with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".pack-") as td:
-            patched = Path(td) / "payload.img"
-            inject_darwinboot(args.payload, patched, args.darwinboot_efi)
-            pack_and_verify(args.unixnu_efi, patched, args.output,
-                            args.base, args.kernel_offset, args.ramdisk_offset, args.tags_offset, args.cmdline)
 
 
 if __name__ == "__main__":

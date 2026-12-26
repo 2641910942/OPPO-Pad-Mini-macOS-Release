@@ -698,6 +698,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                     print(f"  [FAIL] {label}: missing NativeAdrenoMetal.bundle in {path.name}")
                 else:
                     bt_note = "+ BlueTool" if meta["has_bluetool"] else "(no BlueTool!)"
+                    if "GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal" in meta["entries"]:
+                        bt_note += " + NativeMetal (off by default)"
                     print(f"  [PASS] {label}: {path.name} ({meta['bytes']:,} B, {meta['entry_count']} files {bt_note})")
             elif label == "owner_trust_cache":
                 print(f"  [PASS] {label}: {path.name} ({meta['bytes']:,} B, {meta['module_count']} modules, {meta['total_entries']} CDHashes)")
@@ -1233,6 +1235,9 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         print(f"SUCCESS: Built {dst_gpu.name} ({gpu_meta['bytes']:,} B, {gpu_meta['entry_count']} entries)")
         print(f"SUCCESS: Built {dst_trust.name} ({trust_meta['bytes']:,} B, {trust_meta['module_count']} modules / {trust_meta['total_entries']} CDHashes)")
         print(f"SUCCESS: VerifiedRoot policies ready at verified-root-26C5035r (key={pmeta['trusted_key_sha256'][:16]}...)")
+    if args.with_nativemetal:
+        import nativemetal
+        nativemetal.add(unixnu_dir)
     return 0
 
 
@@ -1272,6 +1277,8 @@ def main() -> int:
     p_gpu.add_argument("--user", default="macos:macos", help="AutoLogin user:password (default: macos:macos)")
     p_gpu.add_argument("--extra-cdhash", action="append", default=[], help="Additional 40-hex CDHash to append to owner trust module")
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
+    p_gpu.add_argument("--with-nativemetal", action="store_true",
+                       help="Also put the optional NativeMetal driver beside the default one (see scripts/nativemetal.py)")
 
     p_rp = sub.add_parser("build-root-policies", help="Generate & verify local RSA-3072 VerifiedRoot policies (verified-root-26C5035r)")
     p_rp.add_argument("--force", action="store_true", help="Regenerate owner RSA-3072 key and policies even if valid")

@@ -177,6 +177,68 @@ bash scripts/boot_macos.sh
 # 存量升级用户请按 docs/UPGRADE_GUIDE.md 完成双槽无损升级（严禁 --init-data）！
 ```
 
+### 可选：原生 Metal 驱动 NativeMetal（默认关闭）
+
+默认图形驱动仍是 AdrenoMetal（metal2vulkan + Turnip）。NativeMetal 把 Metal 着色器和绘图命令直接编译成 Adreno 指令。它和默认驱动装在同一个镜像里，由启动参数决定用哪一个。默认驱动必须保留：内核回退时要用它。
+
+**1. 编译并放进运行时输入**（先按上面的步骤准备好普通镜像，确认能启动）
+
+```bash
+python3 scripts/nativemetal.py add        # 编译固定提交，和默认驱动放在一起；默认驱动不变
+python3 scripts/nativemetal.py status     # 查看固定的提交、已编译和已放入的版本
+bash scripts/build_and_audit.sh           # 照常打包，之后的镜像两个驱动都有
+```
+
+只需要 Command Line Tools（含 macOS 27 SDK）。Python、Meson、Ninja、Bison、Rust 和 Mesa 按哈希下载到 `work/nativemetal/`，不装进系统，不需要 root；共约 2 GB，删掉该目录就清干净。全新生成运行时输入时，也可以用 `prepare_runtime_inputs.py build-gpu-and-trust --with-nativemetal` 一步完成。
+
+**2. 打开**（二选一）
+
+| 方式 | 命令 | 何时失效 |
+|---|---|---|
+| 单独的 RAM 镜像 | `bash scripts/build_and_audit.sh --pack-and-audit-only --gpu-backend nativemetal`，再用 `scripts/boot_macos.sh --image out/opd2515-stage6b-nativemetal.img` 启动 | 重启 |
+| ESP 的 `macos-next` 启动项 | `python3 scripts/nativemetal.py select <unixnu.toml> on --apply` | 执行 `select … off --apply` |
+
+`select` 只改 `macos-next` 的启动参数，原文件留作 `unixnu.toml.before-nm`。它拒绝改 `macos-stable`：Boot Guard 要靠这个启动项退回。
+
+确认方法：`ioreg -rc IOAccelerator -l | grep MetalPluginName` 应显示 `NMAdrenoMetal`。只想给个别程序用：把启动参数写成 `agx-nmv2=程序名,程序名`，其他程序仍用默认驱动。
+
+**3. 退回**
+
+- 从启动项去掉：`python3 scripts/nativemetal.py select <unixnu.toml> off --apply`。
+- 从运行时输入去掉：`python3 scripts/nativemetal.py remove`，两个文件恢复成加入前的内容。
+
+**4. 自动回退**
+
+| 情况 | 结果 |
+|---|---|
+| WindowServer 用 NativeMetal 启动后，还没显示画面就退出，连续两次（插件无法加载、签名不受信任、着色器编译失败等） | 内核在本次启动中改回默认驱动，下一个 WindowServer 使用 AdrenoMetal。不需要重启 |
+| 内核崩溃，或 WindowServer 在 120 秒内没有稳定运行 | Boot Guard 重启；`macos-next` 连续失败两次后，改为启动 `macos-stable` |
+| WindowServer 一直在运行，但亮屏累计 60 秒没有显示任何画面 | 内核结束这个 WindowServer，本次启动改回默认驱动 |
+| WindowServer 显示过画面以后才退出 | 不计入，仍用 NativeMetal |
+| 只有某个普通程序崩溃或显示错误 | 不会自动处理，改用上面按程序名打开的方式 |
+
+每次启动都会重新尝试 NativeMetal，回退不会写入磁盘。第一种和第三种（内核内的回退）有主机单测（`tests/agx_nm_fallback_host_test.cpp`），也在真机上用两个故意弄坏的驱动包各触发过一次（一个启动就崩，一个卡住不出画面，用的是贡献者自己分支的内核），都自动换回了默认驱动。`agx-nmfb=0` 关闭内核回退。
+
+**已知限制**：RAM 镜像不要用于首次初始化、导入运行时或升级 ESP。连续运行 2 小时以上还没有测过。
+
+#### NativeMetal 供应链与更新规则
+
+[`scripts/nativemetal.py`](../scripts/nativemetal.py) 只在执行 `build`、`add`、`--with-nativemetal` 或 `--gpu-backend nativemetal` 时下载并运行外部代码。默认构建、CI 和 Gate C 都不运行它。它以当前用户的权限运行，不是沙箱；不接受这些来源时，继续使用默认驱动即可。
+
+| 输入 | 固定方式 |
+|---|---|
+| [Songyt1110/NativeMetal](https://github.com/Songyt1110/NativeMetal) 的 `opd2515` 分支，由本项目的贡献者维护，不是 UniXNU 的官方发行版 | `REVISION` 写完整提交，不跟随分支。改动基于 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)，来源和许可见该仓的 `NOTICE` |
+| Mesa `1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49` | 核对 Git tree `b7eb8787f9d499670539a56cf22f57748a579eae`，再应用该仓 `patches/` 里的补丁。`MESA_REMOTE` 只改变下载地址，不取消校验 |
+| Python、Meson、Ninja、Mako、MarkupSafe、PyYAML、packaging、Bison、Rust 1.98.0，以及 UniXNU 的 `rust-pac-rewrite.py` | 该仓 `manifests/bundle_downloads.txt` 逐个写明地址和 SHA-256，不符就停止 |
+| Rust 依赖 | 该仓没有外部 crate；标准库的依赖取自 Rust 源码包，编译时不联网 |
+| 编译器和 SDK | 由本机的 Command Line Tools 提供，未固定；版本写进 `build.txt` |
+
+固定提交便于复核，但不能证明代码安全，也不保证在不同的 Mac 上逐字节相同。插件是本地 ad hoc 签名，`codesign --verify --strict` 只检查完整性。只有它的 CDHash 会加入信任缓存。
+
+**更新**：在 PR 里写明旧提交和新提交，审阅两者之间的全部差异，重点看下载地址、构建脚本和补丁。改 `REVISION`，重跑 Gate C，在真机上跑驱动自带的测试并确认能退回默认驱动。校验失败时停止，不改用浮动版本。如果项目希望由维护者掌握来源，只需把 `SOURCE` 换成维护者的镜像仓，提交号不变。
+
+RAM 镜像和启动路由的做法来自 Weverses 的 [PR #137](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/137)。
+
 ---
 
 ## 四、编译开源随行应用与工具（`tools/tablet/`）
