@@ -151,9 +151,9 @@ static inline bool mapDspPathToVirtual(const char *env, const char *dspPath,
         return cstrJoin(outVpath, outCap, "sensors/sns_reg.conf", "");
     }
 
-    // Relative name via env (e.g. ADSP_LIBRARY_PATH / SNS_REG_CONFIG_PATH)
+    // Relative name via env (e.g. ADSP_LIBRARY_PATH / DSP_LIBRARY_PATH)
     if (norm[0] != '/') {
-        if (env && cstrEq(env, "ADSP_LIBRARY_PATH")) {
+        if (env && (cstrEq(env, "ADSP_LIBRARY_PATH") || cstrEq(env, "DSP_LIBRARY_PATH"))) {
             return cstrJoin(outVpath, outCap, "dsp/adsp/", norm);
         }
         return false;
@@ -222,13 +222,17 @@ static inline bool lookupSensorRegFile(const uint8_t *blob, uint64_t blobSize,
 // ---------------------------------------------------------------------------
 // 4. FastRPC Reverse-Tunnel Buffer Marshalling (`frpcEnc` / `frpcDec`)
 // ---------------------------------------------------------------------------
+static constexpr uint32_t kFrpcPdRoot          = 0u;
+static constexpr uint32_t kFrpcPdAudio         = 1u;
 static constexpr uint32_t kFrpcPdSensors       = 2u;
 static constexpr uint32_t kFrpcSessionSid      = 3u;
+static constexpr uint32_t kFrpcAudioSessionSid = 4u;
 static constexpr uint32_t kFrpcSidPos          = 56u;
 static constexpr uint32_t kFrpcHandleInit      = 1u;
 static constexpr uint32_t kFrpcHandleListener  = 3u;
-static constexpr uint32_t kFrpcRmidAttach      = 0u;
-static constexpr uint32_t kFrpcRmidRelease     = 1u;
+static constexpr uint32_t kFrpcRmidAttach       = 0u;
+static constexpr uint32_t kFrpcRmidRelease      = 1u;
+static constexpr uint32_t kFrpcRmidCreateStatic = 8u;
 static constexpr uint32_t kFrpcReadMax         = 32768u;
 static constexpr uint32_t kAeeSuccess          = 0u;
 static constexpr uint32_t kAeeEFailed          = 1u;

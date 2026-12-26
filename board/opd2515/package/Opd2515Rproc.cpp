@@ -23,15 +23,20 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IORegistryEntry.h>
 #include "Opd2515WpssProto.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "Opd2515Tfa9866Proto.h"
+#include "Opd2515Tfa9866Cnt.h"
 
 extern "C" {
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include "qcom/QcomGlink.h"
 #include "qcom/QcomMdt.h"
 #include "qcom/QcomQmp.h"
@@ -54,6 +59,9 @@ int opd2515_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void opd2515_fw_close(void *handle);
 void opd2515_fw_survey(void);
+int opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
+int opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
+void opd2515_vfs_fw_close(void *handle);
 
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
@@ -286,6 +294,13 @@ enum CmdKind : uint32_t {
     kCmdDpAudioStatus = 31,
     kCmdDpAudioBeep   = 32,
     kCmdDpAudioStop   = 33,
+    kCmdTfaS1         = 34,
+    kCmdTfaS2Start    = 35,
+    kCmdTfaS2Stop     = 36,
+    kCmdTfaS2Telemetry = 37,
+    kCmdTfaS2Rot      = 38,
+    kCmdTfaS2CalKey   = 39,
+    kCmdTfaS2Cmd      = 40,
 };
 constexpr uint32_t kCmdRingCap   = 16u;
 IOSimpleLock *gCmdLock           = nullptr;
@@ -353,6 +368,7 @@ volatile uint32_t gWpssSocWakeDoneSeq = 0u;
 volatile uint32_t gTfaArgAddr   = 0x34u;
 volatile uint32_t gTfaArgReg    = 0x03u;
 volatile uint32_t gTfaArgVal    = 0u;
+volatile uint32_t gTfaS1Pd      = 1u; // default AUDIO_PD=1
 volatile uint32_t gAudArgMs     = 1500u;
 volatile uint32_t gAudSdLine    = 2u; // 2=SD1 (GPIO124, hardware-verified on OPD2515 Boot #60), 1=SD0, 3=SD0|SD1
 volatile uint32_t gAudI2sFunc   = 1u; // TLMM mux function for GPIO 121..124 (i2s1_*)
@@ -757,6 +773,81 @@ ScmResult callScm(uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, ui
         IOSleep(30);
     }
     return res;
+}
+
+ScmResult callScmExt(uint32_t svc, uint32_t command, uint32_t arginfo,
+                     uint64_t a, uint64_t b, uint64_t c, uint64_t extPa) {
+    ScmResult res = { -1, 0 };
+    for (unsigned busy = 0; busy < 20; ++busy) {
+        uint64_t fn = qcom_scm_fn(svc, command);
+        uint64_t session = 0;
+        unsigned resumes = 0;
+        for (;;) {
+            register uint64_t x0 __asm__("x0") = fn;
+            register uint64_t x1 __asm__("x1") = arginfo;
+            register uint64_t x2 __asm__("x2") = a;
+            register uint64_t x3 __asm__("x3") = b;
+            register uint64_t x4 __asm__("x4") = c;
+            register uint64_t x5 __asm__("x5") = extPa;
+            register uint64_t x6 __asm__("x6") = session;
+            register uint64_t x7 __asm__("x7") = 0;
+            __asm__ volatile("smc #0"
+                             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                             :
+                             : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+            res = { static_cast<int64_t>(x0), x1 };
+            if (static_cast<int64_t>(x0) != QCOM_SCM_INTERRUPTED || ++resumes > 100000u) break;
+            fn = QCOM_SCM_INTERRUPTED;
+            session = x6;
+        }
+        if (res.x0 != QCOM_SCM_V2_EBUSY) break;
+        IOSleep(30);
+    }
+    return res;
+}
+
+bool gAdspHeapAssigned = false;
+
+bool verifyRangeInUefiConv(uint64_t phys, uint64_t size) {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!chosen) return false;
+    OSData *data = OSDynamicCast(OSData, chosen->getProperty("opd2515-efi-map"));
+    bool ok = false;
+    if (data && data->getLength() >= 24u) {
+        const uint8_t *p = static_cast<const uint8_t *>(data->getBytesNoCopy());
+        const unsigned count = data->getLength() / 24u;
+        for (unsigned i = 0u; i < count; ++i) {
+            uint64_t base = 0, sz = 0;
+            uint32_t type = 0;
+            memcpy(&base, p + i * 24u, 8u);
+            memcpy(&sz,   p + i * 24u + 8u, 8u);
+            memcpy(&type, p + i * 24u + 16u, 4u);
+            if (!sz) break;
+            if (type == 7u && phys >= base && (phys + size) <= (base + sz)) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok) {
+            sm8845_usbcon_printf("[rproc] ADSP heap 0x%llx+0x%llx NOT in UEFI EfiConventionalMemory! Low-DDR map:\r\n",
+                                 (unsigned long long)phys, (unsigned long long)size);
+            for (unsigned i = 0u; i < count; ++i) {
+                uint64_t base = 0, sz = 0;
+                uint32_t type = 0;
+                memcpy(&base, p + i * 24u, 8u);
+                memcpy(&sz,   p + i * 24u + 8u, 8u);
+                memcpy(&type, p + i * 24u + 16u, 4u);
+                if (!sz) break;
+                if (base < 0x100000000ULL && sz >= 0x100000ULL) {
+                    sm8845_usbcon_printf("[rproc]   efi[%2u]: type=%u 0x%08llx..0x%08llx (%llu MiB)\r\n",
+                                         i, type, (unsigned long long)base,
+                                         (unsigned long long)(base + sz), (unsigned long long)(sz >> 20));
+                }
+            }
+        }
+    }
+    OSSafeReleaseNULL(chosen);
+    return ok;
 }
 
 void cleanToPoc(const void *start, size_t length) {
@@ -1661,12 +1752,14 @@ constexpr uint64_t kAudioIova      = 0x20000000ULL; // Above live.dts audio_cnss
 constexpr uint64_t kAudioSidTag    = 1ULL;          // live.dts qcom,msm-audio-ion: (0x1001 & 0x0f) = 1
 constexpr uint64_t kAudioDspAddr   = kAudioIova | (kAudioSidTag << 32);
 constexpr uint32_t kAudioCbar      = (1u << 16) | (0xfu << 12) | (3u << 8); // 0x1f300: Stage-1, WB, NSH
-constexpr uint32_t kAudioSlots     = 24u;           // 0..7 Speaker (32 KiB), 8..15 Mic (32 KiB), 16..23 DP Audio (32 KiB)
+constexpr uint32_t kAudioSlots     = 26u;           // 0..7 Speaker, 8..15 Mic, 16..23 DP Audio, 24 AMDB/TFA OOB, 25 TFA Rsp
 constexpr uint32_t kAudioPlaySlots = 8u;            // First 32 KiB (0x0000..0x7fff) for speaker; 0x8000..0xffff exclusive to mic capture
 constexpr uint32_t kDpAudioSlot0   = 16u;           // 0x10000..0x17fff exclusive to DISPLAY_PORT_RX_0
 constexpr uint32_t kDpAudioSlots   = 8u;
+constexpr uint32_t kAudioAmdbSlot  = 24u;           // 0x18000..0x18fff exclusive to AMDB / TFA OOB control payload
+[[maybe_unused]] constexpr uint32_t kAudioTfaRspSlot = 25u; // 0x19000..0x19fff reserved for S2 TFA GET_CFG reply buffer
 constexpr uint32_t kAudioSlotStride = 4096u;
-constexpr uint32_t kAudioBufSize   = kAudioSlots * kAudioSlotStride; // 96 KiB
+constexpr uint32_t kAudioBufSize   = kAudioSlots * kAudioSlotStride; // 104 KiB
 constexpr uint32_t kAudioPeriodFr  = 480u;          // 10 ms @ 48 kHz (= 2 x 240-frame IOAudio2Device period)
 constexpr uint32_t kAudioPeriodB   = kAudioPeriodFr * 4u; // 1920 B (stereo 16-bit)
 constexpr uint32_t kAudioInFlight  = 4u;            // 40 ms queued at ADSP
@@ -1680,6 +1773,7 @@ GprSpfProbe gSpfProbe = {};
 bool gGprUp = false;
 volatile uint32_t gArRxSeq = 0;
 ArAnswer gArLastAns = {};
+opd2515_tfa9866_cnt::GprSyncReplyRing gArReplyRing = {};
 
 struct AudioPipeState {
     // SMMU context bank state
@@ -1705,7 +1799,13 @@ struct AudioPipeState {
     // AudioReach graph & stream state
     bool prmClkOn = false;
     bool spkOpen = false, spkStarted = false;
+    bool viTxOpen = false, viTxStarted = false;
     bool playOpen = false, playStarted = false;
+    bool smartPaActive = false;
+    bool amdbRegistered = false;
+    int32_t r0LeftMohm = opd2515_tfa9866_cnt::kR0DefaultMohm;
+    int32_t r0RightMohm = opd2515_tfa9866_cnt::kR0DefaultMohm;
+    bool r0FromFile = false;
     uint32_t mapHandle = 0;
     uint32_t nextTok = 200u;
 
@@ -1882,7 +1982,13 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
         }
         gAud.writesDone++;
         __atomic_store_n(&gAud.lastWriteDoneMs, rprocNowMs(), __ATOMIC_RELEASE);
-        if (ans.status != 0u) gAud.writeErrs++;
+        if (ans.status != 0u) {
+            gAud.writeErrs++;
+            if (gAud.writeErrs <= 4u || (gAud.writeErrs & 0xfffu) == 0u) {
+                sm8845_usbcon_printf("[rproc] audio WRITE_DONE err #%llu: st=0x%x slot=%u h=0x%x\r\n",
+                                     (unsigned long long)gAud.writeErrs, ans.status, slot, ans.handle);
+            }
+        }
         return;
     }
     if (ak == ArReadDone) {
@@ -1898,6 +2004,12 @@ void gprRecvCb(void *, const uint8_t *data, uint32_t len) {
         return;
     }
     if (ak >= 0) {
+        GprPacket rawHdr = {};
+        const uint32_t dstPort = (gpr_decode(data, len, &rawHdr) == GprOk) ? rawHdr.dst_port : 0u;
+        const opd2515_tfa9866_cnt::GprSyncReply rep = {
+            dstPort, ans.src_port, ans.token, ans.opcode, ans.result_opcode, ans.status, ans.handle
+        };
+        opd2515_tfa9866_cnt::gprReplyRingPush(&gArReplyRing, &rep);
         gArLastAns = ans;
         __atomic_fetch_add(&gArRxSeq, 1u, __ATOMIC_RELEASE);
     }
@@ -1993,19 +2105,52 @@ void notifyAdspSsctl(const char *subsysName, uint32_t event, uint32_t driven) {
                          res, err, (unsigned long long)(ns / 1000000ULL));
 }
 
-bool sendArSync(const uint8_t *pkt, uint32_t n, const char *label, ArAnswer *outAns = nullptr) {
+bool sendArSyncMs(const uint8_t *pkt, uint32_t n, const char *label, uint32_t timeoutMs, ArAnswer *outAns = nullptr) {
     if (!pkt || !n || !gGprChan || !gGprUp) return false;
-    uint32_t seq0 = __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE);
+    GprPacket reqHdr = {};
+    const bool hasReq = (gpr_decode(pkt, n, &reqHdr) == GprOk);
+    const uint32_t cursor0 = opd2515_tfa9866_cnt::gprReplyRingCursor(&gArReplyRing);
+    const uint32_t seq0 = __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE);
     opd2515_glink_send(gGprChan, pkt, n);
     pumpEdgeSends(gEdges[OPD_EDGE_ADSP]);
-    bool ok = waitUntil(1500, [&] { return __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE) != seq0; });
-    if (outAns) *outAns = gArLastAns;
+    opd2515_tfa9866_cnt::GprSyncReply rep = {};
+    bool ok = false;
+    if (hasReq) {
+        ok = waitUntil(timeoutMs, [&] {
+            return opd2515_tfa9866_cnt::gprReplyRingFindSince(&gArReplyRing, cursor0,
+                                                              reqHdr.src_port, reqHdr.token, &rep);
+        });
+    } else {
+        ok = waitUntil(timeoutMs, [&] { return __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE) != seq0; });
+        if (ok) {
+            rep.opcode = gArLastAns.opcode;
+            rep.resultOpcode = gArLastAns.result_opcode;
+            rep.status = gArLastAns.status;
+            rep.handle = gArLastAns.handle;
+            rep.token = gArLastAns.token;
+            rep.srcPort = gArLastAns.src_port;
+        }
+    }
+    ArAnswer matched = {};
+    if (ok) {
+        matched.opcode = rep.opcode;
+        matched.result_opcode = rep.resultOpcode;
+        matched.status = rep.status;
+        matched.handle = rep.handle;
+        matched.token = rep.token;
+        matched.src_port = rep.srcPort;
+    }
+    if (outAns) *outAns = matched;
     sm8845_usbcon_printf("[rproc] AR %s: %s (op=0x%x resOp=0x%x st=0x%x h=0x%x)\r\n",
                          label, ok ? "OK" : "TIMEOUT",
-                         gArLastAns.opcode, gArLastAns.result_opcode, gArLastAns.status, gArLastAns.handle);
+                         matched.opcode, matched.result_opcode, matched.status, matched.handle);
     if (!ok) return false;
-    if (gArLastAns.opcode == AR_OP_MEM_MAP_DONE) return gArLastAns.handle != 0u;
-    return gArLastAns.status == 0u;
+    if (matched.opcode == AR_OP_MEM_MAP_DONE) return matched.handle != 0u;
+    return matched.status == 0u;
+}
+
+bool sendArSync(const uint8_t *pkt, uint32_t n, const char *label, ArAnswer *outAns = nullptr) {
+    return sendArSyncMs(pkt, n, label, 1500u, outAns);
 }
 
 // ---- Strictly Read-Only apps-SMMU Census (`rproc smmu`) + Safe LPASS Audio CB Setup/Teardown ----
@@ -2390,6 +2535,16 @@ void runAudioStop() {
             (void)sendArSync(pkt, n, "GRAPH_CLOSE(play)");
             gAud.playOpen = false;
         }
+        if (gAud.viTxStarted) {
+            uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_TFA_VI_TX);
+            (void)sendArSync(pkt, n, "GRAPH_STOP(vi_tx)");
+            gAud.viTxStarted = false;
+        }
+        if (gAud.viTxOpen) {
+            uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_TFA_VI_TX);
+            (void)sendArSync(pkt, n, "GRAPH_CLOSE(vi_tx)");
+            gAud.viTxOpen = false;
+        }
         if (gAud.spkStarted) {
             uint32_t n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
             (void)sendArSync(pkt, n, "GRAPH_STOP(spk)");
@@ -2415,6 +2570,7 @@ void runAudioStop() {
     audioSmmuDown();
     bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
     gAud.inFlight = 0;
+    gAud.smartPaActive = false;
     sm8845_usbcon_printf("[rproc] AudioReach playback STOPPED (sent=%llu done=%llu errs=%llu)\r\n",
                          (unsigned long long)gAud.writesSent, (unsigned long long)gAud.writesDone,
                          (unsigned long long)gAud.writeErrs);
@@ -2793,6 +2949,99 @@ void runAudioGraphProbe() {
     n = ar_prm_clock(pkt, sizeof(pkt), kAudioPort, ++tok, 0x102u, 0u);
     (void)sendArSync(pkt, n, "PRM_CLK_RELEASE(0x102)");
     audioPinsSet(false);
+}
+
+// ---- Smart PA S1 Probe: AudioPD FastRPC + AMDB Dynamic Registration + TFA_RX/TX CAPIv2 Load ----
+__attribute__((noinline))
+void runTfaS1Probe() {
+    const uint32_t pd = __atomic_load_n(&gTfaS1Pd, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("\r\n[rproc] === SmartPA S1 Probe (AudioPD=%u FastRPC + AMDB + TFA_RX/TX + IMCL) ===\r\n", pd);
+    if (!gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) {
+        sm8845_usbcon_printf("[rproc] tfa s1 FAILED: ADSP adsp_apps not UP\r\n");
+        return;
+    }
+
+    // 1. Bring up AudioPD FastRPC reverse-tunnel (non-blocking start + waitUntil so rprocThread pumps GLINK!)
+    int frc = opd2515_sensors_start_audio_pd(pd);
+    int32_t pdErr = 0;
+    if (frc == 0) {
+        (void)waitUntil(4500u, [&] {
+            return opd2515_sensors_audio_pd_state(&pdErr) != 0;
+        });
+    }
+    int pdSt = opd2515_sensors_audio_pd_state(&pdErr);
+    sm8845_usbcon_printf("[rproc] tfa s1 step1 AudioPD(pd=%u) start=%d state=%d err=%d ready=%d\r\n",
+                         pd, frc, pdSt, pdErr, opd2515_sensors_audio_pd_ready());
+    if (pdSt != 1) {
+        sm8845_usbcon_printf("[rproc] tfa s1 ABORTED: AudioPD not ready (state=%d err=%d)\r\n", pdSt, pdErr);
+        return;
+    }
+    // Let audioFrpcWorkerThread post its first next2 reverse-tunnel call before GRAPH_OPEN fires.
+    (void)waitUntil(250u, [&] { return false; });
+
+    // 2. Ensure Audio SMMU CB7 + shmem map handle exist (does NOT touch running speaker graphs!)
+    if (!gAud.smmuLive && !audioSmmuUp()) {
+        sm8845_usbcon_printf("[rproc] tfa s1 FAILED: audioSmmuUp failed\r\n");
+        return;
+    }
+    uint8_t pkt[GPR_MAX_PACKET];
+    if (!gAud.mapHandle) {
+        ArAnswer mapAns = {};
+        uint32_t mn = ar_map(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
+        if (!sendArSync(pkt, mn, "S1_MEM_MAP", &mapAns) || !mapAns.handle) {
+            sm8845_usbcon_printf("[rproc] tfa s1 FAILED: MEM_MAP failed\r\n");
+            return;
+        }
+        gAud.mapHandle = mapAns.handle;
+    }
+
+    // 3. Register 0x1700b911 (TFA_RX) & 0x1700b912 (TFA_TX) in ADSP AMDB (IID 3, op 0x0100101e)
+    uint8_t *amdbBuf = gAud.dmaVa + static_cast<size_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    bzero(amdbBuf, kAudioSlotStride);
+    uint32_t amdbLen = ar_build_amdb_tfa_payload(amdbBuf, 256u);
+    cleanDcache(amdbBuf, 256u);
+    sm8845_usbcon_printf("[rproc] tfa s1 step2 AMDB(dst=%u) payload=%uB @dsp=0x%llx h=0x%x\r\n",
+                         AR_AMDB_IID, amdbLen,
+                         (unsigned long long)(kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride),
+                         gAud.mapHandle);
+    uint32_t n = ar_amdb_register_oob(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok,
+                                      kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride,
+                                      gAud.mapHandle, amdbLen);
+    bool regOk = sendArSyncMs(pkt, n, "S1_AMDB_REG_OOB", 3000u);
+    if (!regOk) {
+        n = ar_amdb_register_inband(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, amdbBuf, amdbLen);
+        regOk = sendArSyncMs(pkt, n, "S1_AMDB_REG_INBAND", 3000u);
+    }
+
+    // 4. Instantiate TFA_RX (0x1700b911 -> dlopen libtfadsp_sb7_0_rx.so via AudioPD apps_std!)
+    bool rxOk = false, txOk = false;
+    n = ar_open_tfa_probe_rx(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok);
+    rxOk = sendArSyncMs(pkt, n, "S1_GRAPH_OPEN(TFA_RX 0x1700b911)", 6000u);
+
+    // 5. Instantiate TFA_TX (0x1700b912 -> dlopen libtfadsp_sb7_0_tx.so) + IMCL (0x08001231)
+    if (rxOk) {
+        n = ar_open_tfa_probe_tx(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok);
+        txOk = sendArSyncMs(pkt, n, "S1_GRAPH_OPEN(TFA_TX 0x1700b912+IMCL)", 6000u);
+    }
+
+    // 6. Cleanly close temporary probe subgraphs (never disturbs active speaker playback)
+    if (txOk) {
+        n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_TFA_PROBE_TX);
+        (void)sendArSync(pkt, n, "S1_GRAPH_CLOSE(TFA_TX)");
+    }
+    if (rxOk) {
+        n = ar_graph_command(pkt, sizeof(pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_TFA_PROBE_RX);
+        (void)sendArSync(pkt, n, "S1_GRAPH_CLOSE(TFA_RX)");
+    }
+
+    uint32_t reqs = 0u, opens = 0u, miss = 0u, reads = 0u, bytes = 0u;
+    opd2515_sensors_audio_pd_stats(&reqs, &opens, &miss, &reads, &bytes);
+    uint32_t cb7Fsr = opd2515_adsp_get_cb7_fsr();
+    uint32_t frpcFsr = opd2515_sensors_get_cb_fsr();
+    sm8845_usbcon_printf(
+        "[rproc] === SmartPA S1 Summary: audPd=%d reg=%u rx=%u tx=%u | audFrpc(reqs=%u opens=%u miss=%u reads=%u bytes=%u) | fsr(cb7=0x%x frpc=0x%x) ===\r\n",
+        opd2515_sensors_audio_pd_ready(), regOk ? 1u : 0u, rxOk ? 1u : 0u, txOk ? 1u : 0u,
+        reqs, opens, miss, reads, bytes, cb7Fsr, frpcFsr);
 }
 
 // ---- WCN7750 WPSS IPCRTR passive QRTR observer + HELLO handshake + Stage-6 QMI bridge ----
@@ -3507,6 +3756,951 @@ void runTfaPower(bool up) {
     bus.end();
 }
 
+// ---- Smart PA S2: Closed-Loop TFA9866 + ADSP SpeakerBoost 7.0 (Hot-Toggle First) ----
+struct SmartPaS2Scratch {
+    uint8_t pkt[GPR_MAX_PACKET];
+    opd2515_tfa9866_cnt::TfaBitfieldOp opsL[96];
+    opd2515_tfa9866_cnt::TfaBitfieldOp opsR[96];
+    opd2515_tfa9866_cnt::AcdbParamSlice rxSlices[48];
+    opd2515_tfa9866_cnt::AcdbParamSlice txSlices[8];
+    uint8_t respBuf[160];
+    char pathBuf[128];
+    uint8_t apiVer[3];
+    bool    hasApiVer;
+    volatile uint32_t ctrlDoneSeq;
+    volatile uint32_t sensorOrientPacked;   // 0=unknown, 1..4 = macOS orient 0..3
+    volatile uint32_t overrideOrientPacked; // 0=auto-follow sensor, 1..4 = manual macOS orient 0..3
+    volatile uint32_t calKey;               // 0xEF000000 ACDB calibration key (default 0; valid {0,2,3,4,5,7})
+    volatile uint32_t rotDoneSeq;
+    volatile uint32_t calKeyDoneSeq;
+    volatile int32_t  lastCalKeyErr;
+    int32_t           appliedOrient;
+    uint32_t          appliedCalKey;
+    uint32_t          rotUpdates;
+    bool              rotApplied;
+    bool              appliedSwapped;
+    struct sysctl_oid oidEnable;
+    struct sysctl_oid oidStatus;
+    struct sysctl_oid oidRot;
+    struct sysctl_oid oidCalKey;
+    bool sysctlRegistered;
+    volatile uint32_t probeCmdPacked;       // (b0 << 16) | (b1 << 8) | b2
+    volatile uint32_t probeWantBytes;       // 0 = SET_CFG only; 1..64 = SET_CFG + GET_CFG
+};
+SmartPaS2Scratch gTfaS2;
+
+__attribute__((noinline))
+bool tfaVfsFileExists(const char *baseName) {
+    if (!baseName || !baseName[0]) return false;
+    static const char *const kDirs[] = {
+        "/Users/macos/Library/Firmware/",
+        "/private/var/ngpu/firmware/",
+    };
+    for (unsigned d = 0u; d < 2u; ++d) {
+        size_t dl = strlen(kDirs[d]);
+        size_t bl = strlen(baseName);
+        if (dl + bl + 1u > sizeof(gTfaS2.pathBuf)) continue;
+        memcpy(gTfaS2.pathBuf, kDirs[d], dl);
+        memcpy(gTfaS2.pathBuf + dl, baseName, bl + 1u);
+        void *hdl = nullptr;
+        uint64_t sz = 0ULL;
+        int rc = opd2515_vfs_fw_open(gTfaS2.pathBuf, &hdl, &sz);
+        if (hdl) opd2515_vfs_fw_close(hdl);
+        if (rc == 0 && sz > 0ULL) return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+bool tfaReadVfsFile(const char *baseName, uint32_t maxBytes, uint8_t **outBuf, uint32_t *outSize) {
+    if (outBuf) *outBuf = nullptr;
+    if (outSize) *outSize = 0u;
+    if (!baseName || !baseName[0] || !outBuf || !outSize) return false;
+    static const char *const kDirs[] = {
+        "/Users/macos/Library/Firmware/",
+        "/private/var/ngpu/firmware/",
+    };
+    for (unsigned d = 0u; d < 2u; ++d) {
+        size_t dl = strlen(kDirs[d]);
+        size_t bl = strlen(baseName);
+        if (dl + bl + 1u > sizeof(gTfaS2.pathBuf)) continue;
+        memcpy(gTfaS2.pathBuf, kDirs[d], dl);
+        memcpy(gTfaS2.pathBuf + dl, baseName, bl + 1u);
+        void *hdl = nullptr;
+        uint64_t sz = 0ULL;
+        int rc = opd2515_vfs_fw_open(gTfaS2.pathBuf, &hdl, &sz);
+        if (rc != 0 || !hdl) {
+            if (hdl) opd2515_vfs_fw_close(hdl);
+            continue;
+        }
+        if (sz == 0ULL || sz > maxBytes) {
+            opd2515_vfs_fw_close(hdl);
+            sm8845_usbcon_printf("[rproc] tfa s2: %s invalid size %llu (max=%u)\r\n",
+                                 gTfaS2.pathBuf, (unsigned long long)sz, maxBytes);
+            return false;
+        }
+        uint8_t *buf = static_cast<uint8_t *>(IOMallocData(static_cast<vm_size_t>(sz)));
+        if (!buf) {
+            opd2515_vfs_fw_close(hdl);
+            return false;
+        }
+        rc = opd2515_vfs_fw_read(hdl, 0ULL, buf, static_cast<size_t>(sz));
+        opd2515_vfs_fw_close(hdl);
+        if (rc != 0) {
+            IOFreeData(buf, static_cast<vm_size_t>(sz));
+            return false;
+        }
+        *outBuf = buf;
+        *outSize = static_cast<uint32_t>(sz);
+        return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+bool tfaEnsureAmdbRegistered() {
+    if (gAud.amdbRegistered) return true;
+    uint8_t *amdbBuf = gAud.dmaVa + static_cast<size_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    bzero(amdbBuf, kAudioSlotStride);
+    uint32_t amdbLen = ar_build_amdb_tfa_payload(amdbBuf, 256u);
+    cleanDcache(amdbBuf, 256u);
+    uint32_t n = ar_amdb_register_oob(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok,
+                                      kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride,
+                                      gAud.mapHandle, amdbLen);
+    ArAnswer ans = {};
+    bool ok = sendArSyncMs(gTfaS2.pkt, n, "S2_AMDB_REG", 3000u, &ans);
+    if (ok || (ans.opcode == GPR_OP_BASIC_RESULT && ans.status == 9u)) {
+        gAud.amdbRegistered = true;
+        return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+bool tfaPushAcdbRxParams(const uint8_t *acdbBuf, uint32_t acdbLen,
+                         int32_t r0L, int32_t r0R, uint32_t calKey) {
+    uint32_t nRx = 0u;
+    if (!opd2515_tfa9866_cnt::extractAcdbModuleParams(
+            acdbBuf, acdbLen, opd2515_tfa9866_cnt::kAcdbIidTfaRx, true, calKey,
+            gTfaS2.rxSlices, 48u, &nRx) || nRx == 0u) {
+        sm8845_usbcon_printf("[rproc] tfa s2: acdb_cal.acdb TFA_RX(0x40cc, key=%u) extract FAILED\r\n", calKey);
+        return false;
+    }
+    uint8_t *oob = gAud.dmaVa + static_cast<size_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    const uint64_t oobDsp = kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    uint32_t okCnt = 0u, failCnt = 0u;
+    uint8_t re25Patch[12] = {};
+    bool haveRe25Patch = opd2515_tfa9866_cnt::encodeSetRe25c(r0L, r0R, re25Patch);
+
+    for (uint32_t i = 0u; i < nRx; ++i) {
+        const auto &sl = gTfaS2.rxSlices[i];
+        const uint8_t *src = acdbBuf + sl.dataOffset;
+        uint32_t sz = sl.dataSize;
+        if (sl.paramId == opd2515_tfa9866_cnt::kTfaParamSetRe25c && haveRe25Patch && sz == 12u) {
+            src = re25Patch;
+        }
+        if (sz + 24u > kAudioSlotStride) {
+            sm8845_usbcon_printf("[rproc] tfa s2: param 0x%08x size %u exceeds 4KiB OOB slot\r\n", sl.paramId, sz);
+            return false;
+        }
+        bzero(oob, kAudioSlotStride);
+        uint32_t packed = ar_pack_param_oob(oob, kAudioSlotStride, AR_IID_SPEAKER_TFA_RX, sl.paramId, src, sz);
+        cleanDcache(oob, packed);
+        uint32_t n = ar_set_cfg_oob(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, AR_APM_IID,
+                                    ++gAud.nextTok, oobDsp, gAud.mapHandle, packed);
+        ArAnswer ans = {};
+        if (!sendArSyncMs(gTfaS2.pkt, n, "S2_TFA_RX_CFG", 1500u, &ans)) {
+            failCnt++;
+            sm8845_usbcon_printf("[rproc] tfa s2: SET_CFG FAILED idx=%u pid=0x%08x sz=%u st=0x%x\r\n",
+                                 i, sl.paramId, sz, ans.status);
+        } else {
+            okCnt++;
+        }
+    }
+    sm8845_usbcon_printf("[rproc] tfa s2: pushed TFA_RX ACDB params %u/%u OK (fail=%u, key=%u, R0=%d/%d mOhm %s)\r\n",
+                         okCnt, nRx, failCnt, calKey, r0L, r0R, gAud.r0FromFile ? "tfa_cali.bin" : "default");
+    return failCnt == 0u;
+}
+
+__attribute__((noinline))
+bool tfaProgramAmpsFromCnt(const uint8_t *cntBuf, uint32_t cntLen, bool powerUp) {
+    uint32_t nL = 0u, nR = 0u;
+    if (!opd2515_tfa9866_cnt::extractTfaCntDeviceBitfields(
+            cntBuf, cntLen, opd2515_tfa9866::kLeftAddr, "speaker", gTfaS2.opsL, 96u, &nL) ||
+        !opd2515_tfa9866_cnt::extractTfaCntDeviceBitfields(
+            cntBuf, cntLen, opd2515_tfa9866::kRightAddr, "speakerR", gTfaS2.opsR, 96u, &nR)) {
+        sm8845_usbcon_printf("[rproc] tfa s2: tfa98xx.cnt parse FAILED (nL=%u nR=%u)\r\n", nL, nR);
+        return false;
+    }
+    BbI2c bus;
+    if (!bus.begin()) {
+        sm8845_usbcon_printf("[rproc] tfa s2: I2C20 bus not idle\r\n");
+        bus.end();
+        return false;
+    }
+    const uint8_t addrs[2] = { opd2515_tfa9866::kLeftAddr, opd2515_tfa9866::kRightAddr };
+    const opd2515_tfa9866_cnt::TfaBitfieldOp *opLists[2] = { gTfaS2.opsL, gTfaS2.opsR };
+    const uint32_t opCnts[2] = { nL, nR };
+    bool allOk = true;
+
+    for (unsigned idx = 0u; idx < 2u; ++idx) {
+        uint8_t a = addrs[idx];
+        int32_t rev = bus.read16(a, opd2515_tfa9866::kRegRev);
+        if (rev != opd2515_tfa9866::kChipRev9866) {
+            sm8845_usbcon_printf("[rproc] tfa s2: 0x%02x unexpected REV=0x%04x\r\n", a, rev & 0xffff);
+            allOk = false;
+            continue;
+        }
+        gTfaRev[idx] = static_cast<uint16_t>(rev);
+        // 1. Soft-reset restores factory OTP + PWDN=1
+        bus.write16(a, opd2515_tfa9866::kRegControl0, 0x0002u);
+        IODelay(2000);
+        // 2. Apply all device + enter-profile bitfields from tfa98xx.cnt via RMW
+        uint32_t wrErr = 0u;
+        for (uint32_t k = 0u; k < opCnts[idx]; ++k) {
+            const auto &op = opLists[idx][k];
+            if (!bus.update16(a, op.reg, op.mask, static_cast<uint16_t>(op.value << op.shift))) {
+                wrErr++;
+            }
+        }
+        // 3. Clear latched status/IRQs and optionally power up while preserving cnt bitfields in reg 0x00!
+        bus.write16(a, opd2515_tfa9866::kRegStatus0, 0xffffu);
+        bus.write16(a, opd2515_tfa9866::kRegIntClear, 0xffffu);
+        if (powerUp) {
+            bus.update16(a, 0x01u, 0x0004u, 0x0004u); // MANSCONF=1
+            bus.update16(a, 0x00u, 0x0009u, 0x0008u); // PWDN=0, AMPE=1 (preserves cnt 0x00[4]=1 & 0x00[10]=1)
+            bus.update16(a, 0x58u, 0x0002u, 0x0000u); // H_MUTE=0
+            IODelay(4000);
+        }
+        int32_t r00 = bus.read16(a, 0x00u);
+        int32_t r20 = bus.read16(a, 0x20u);
+        int32_t r21 = bus.read16(a, 0x21u);
+        int32_t r22 = bus.read16(a, 0x22u);
+        int32_t r10 = bus.read16(a, 0x10u);
+        int32_t r11 = bus.read16(a, 0x11u);
+        int32_t r12 = bus.read16(a, 0x12u);
+        sm8845_usbcon_printf(
+            "[rproc] tfa s2 0x%02x: cnt=%u(err=%u) CTL0=0x%04x TDM=0x%04x/0x%04x/0x%04x STS=0x%04x/0x%04x/0x%04x(st=%d)\r\n",
+            a, opCnts[idx], wrErr, r00 & 0xffff, r20 & 0xffff, r21 & 0xffff, r22 & 0xffff,
+            r10 & 0xffff, r11 & 0xffff, r12 & 0xffff, r12 >= 0 ? (r12 & 0xf) : -1);
+        if (wrErr != 0u) allOk = false;
+    }
+    bus.end();
+    return allOk;
+}
+
+__attribute__((noinline))
+bool tfaDspCmdRead(const uint8_t *cmd, uint32_t cmdLen, uint8_t *outResp, uint32_t wantBytes, uint32_t *outGot) {
+    if (outGot) *outGot = 0u;
+    if (!gAud.smartPaActive || !gAud.dmaVa || !gAud.mapHandle || !cmd || !cmdLen || !outResp || !wantBytes) {
+        return false;
+    }
+    uint8_t *cmdSlot = gAud.dmaVa + static_cast<size_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    uint8_t *rspSlot = gAud.dmaVa + static_cast<size_t>(kAudioTfaRspSlot) * kAudioSlotStride;
+    const uint64_t cmdDsp = kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    const uint64_t rspDsp = kAudioDspAddr + static_cast<uint64_t>(kAudioTfaRspSlot) * kAudioSlotStride;
+
+    // 1. Send command via SET_CFG param 0x1800B921
+    bzero(cmdSlot, 256u);
+    uint32_t packedCmd = ar_pack_param_oob(cmdSlot, 256u, AR_IID_SPEAKER_TFA_RX,
+                                           opd2515_tfa9866_cnt::kTfaParamCmd, cmd, cmdLen);
+    cleanDcache(cmdSlot, packedCmd);
+    uint32_t n = ar_set_cfg_oob(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, AR_APM_IID,
+                                ++gAud.nextTok, cmdDsp, gAud.mapHandle, packedCmd);
+    if (!sendArSyncMs(gTfaS2.pkt, n, "S2_DSP_CMD", 1500u)) return false;
+
+    // Wait for tfadsp_bgth_process (signaled every 4ms by capi_tfadsp_rx_process) to execute
+    // the queued command and clear bit 0 of state+0x978 before GET_CFG reads +0x1b80.
+    // Stock libopluspal.so::setCmdAndGetResult (@0x11932c) sleeps 5 ms; use 15 ms for margin.
+    (void)waitUntil(15u, [&] { return false; });
+
+    // 2. Read response via GET_CFG param 0x1800B922 with 4B-aligned >= 52B buffer
+    // (matches stock libopluspal.so::getAlgorithmVersion / getSpkInfoAndCheckFeedback = 0x34).
+    const uint32_t reqBytes = wantBytes < opd2515_tfa9866_cnt::kTfaRespBufBytes
+                              ? opd2515_tfa9866_cnt::kTfaRespBufBytes
+                              : ((wantBytes + 3u) & ~3u);
+    bzero(rspSlot, 512u);
+    uint32_t packedRsp = ar_pack_param_oob(rspSlot, 512u, AR_IID_SPEAKER_TFA_RX,
+                                           opd2515_tfa9866_cnt::kTfaParamResp, nullptr, reqBytes);
+    cleanDcache(rspSlot, packedRsp);
+    n = ar_get_cfg_oob(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, AR_APM_IID,
+                       ++gAud.nextTok, rspDsp, gAud.mapHandle, packedRsp);
+    if (!sendArSyncMs(gTfaS2.pkt, n, "S2_DSP_RSP", 1500u)) return false;
+
+    cleanDcache(rspSlot, packedRsp);
+    uint32_t gotSz = opd2515_tfa9866_cnt::rdLe32(rspSlot + 8u);
+    uint32_t errCd = opd2515_tfa9866_cnt::rdLe32(rspSlot + 12u);
+    if (errCd != 0u) {
+        sm8845_usbcon_printf("[rproc] tfa telemetry: GET_CFG param err=0x%x sz=%u\r\n", errCd, gotSz);
+        return false;
+    }
+    uint32_t copyN = gotSz < wantBytes ? gotSz : wantBytes;
+    memcpy(outResp, rspSlot + 16u, copyN);
+    if (outGot) *outGot = copyN;
+    return copyN > 0u;
+}
+
+__attribute__((noinline))
+bool tfaApplyRotation(bool force) {
+    const uint32_t ovr = __atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE);
+    const uint32_t sns = __atomic_load_n(&gTfaS2.sensorOrientPacked, __ATOMIC_ACQUIRE);
+    const bool isAuto = (ovr == 0u);
+    const int32_t targetOrient = (ovr >= 1u && ovr <= 4u)
+                                 ? static_cast<int32_t>(ovr - 1u)
+                                 : ((sns >= 1u && sns <= 4u) ? static_cast<int32_t>(sns - 1u) : 0);
+    if (!gAud.smartPaActive || !gAud.dmaVa || !gAud.mapHandle) {
+        __atomic_fetch_add(&gTfaS2.rotDoneSeq, 1u, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (!force && gTfaS2.rotApplied && gTfaS2.appliedOrient == targetOrient) {
+        __atomic_fetch_add(&gTfaS2.rotDoneSeq, 1u, __ATOMIC_RELEASE);
+        return true;
+    }
+    uint8_t cmd6[6] = {};
+    bool swapped = false;
+    if (!opd2515_tfa9866_cnt::encodeTfaRotationCmdForMacOrient(targetOrient, cmd6, &swapped)) {
+        __atomic_fetch_add(&gTfaS2.rotDoneSeq, 1u, __ATOMIC_RELEASE);
+        return false;
+    }
+    uint8_t *cmdSlot = gAud.dmaVa + static_cast<size_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    const uint64_t cmdDsp = kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride;
+    bzero(cmdSlot, 256u);
+    uint32_t packed = ar_pack_param_oob(cmdSlot, 256u, AR_IID_SPEAKER_TFA_RX,
+                                        opd2515_tfa9866_cnt::kTfaParamCmd, cmd6, 6u);
+    cleanDcache(cmdSlot, packed);
+    uint32_t n = ar_set_cfg_oob(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, AR_APM_IID,
+                                ++gAud.nextTok, cmdDsp, gAud.mapHandle, packed);
+    ArAnswer ans = {};
+    bool ok = sendArSyncMs(gTfaS2.pkt, n, "S2_ROT_SWAP", 1500u, &ans);
+    if (ok) {
+        gTfaS2.appliedOrient  = targetOrient;
+        gTfaS2.appliedSwapped = swapped;
+        gTfaS2.rotApplied     = true;
+        gTfaS2.rotUpdates++;
+        sm8845_usbcon_printf(
+            "[rproc] tfa s2 rot: orient=%d(%ddeg macOS, android=%ddeg) auto=%u swap=%u cmd=00803e00%02x00 (n=%u)\r\n",
+            targetOrient, targetOrient * 90,
+            opd2515_tfa9866_cnt::macOrientToAndroidRotDeg(targetOrient),
+            isAuto ? 1u : 0u, swapped ? 1u : 0u, cmd6[4], gTfaS2.rotUpdates);
+    } else {
+        sm8845_usbcon_printf("[rproc] tfa s2 rot FAILED orient=%d st=0x%x\r\n", targetOrient, ans.status);
+    }
+    __atomic_fetch_add(&gTfaS2.rotDoneSeq, 1u, __ATOMIC_RELEASE);
+    return ok;
+}
+
+__attribute__((noinline))
+void runTfaS2CalKeyApply() {
+    const uint32_t key = __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE);
+    if (!opd2515_tfa9866_cnt::isValidAcdbTfaCalKey(key)) {
+        __atomic_store_n(&gTfaS2.lastCalKeyErr, EINVAL, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gTfaS2.calKeyDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!gAud.smartPaActive) {
+        sm8845_usbcon_printf("[rproc] tfa s2 calkey=%u queued (will apply on next tfa start)\r\n", key);
+        __atomic_store_n(&gTfaS2.lastCalKeyErr, 0, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gTfaS2.calKeyDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    uint8_t *acdbBuf = nullptr;
+    uint32_t acdbLen = 0u;
+    if (!tfaReadVfsFile("acdb_cal.acdb", opd2515_tfa9866_cnt::kAcdbMaxBytes, &acdbBuf, &acdbLen)) {
+        sm8845_usbcon_printf("[rproc] tfa s2 calkey=%u FAILED: acdb_cal.acdb unreadable\r\n", key);
+        __atomic_store_n(&gTfaS2.lastCalKeyErr, ENOENT, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gTfaS2.calKeyDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    bool ok = tfaPushAcdbRxParams(acdbBuf, acdbLen, gAud.r0LeftMohm, gAud.r0RightMohm, key);
+    IOFreeData(acdbBuf, acdbLen);
+    if (ok) {
+        gTfaS2.appliedCalKey = key;
+        __atomic_store_n(&gTfaS2.lastCalKeyErr, 0, __ATOMIC_RELEASE);
+        (void)tfaApplyRotation(true);
+    } else {
+        __atomic_store_n(&gTfaS2.lastCalKeyErr, EIO, __ATOMIC_RELEASE);
+    }
+    __atomic_fetch_add(&gTfaS2.calKeyDoneSeq, 1u, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline))
+void tfaTeardownGraphsKeepSmmu() {
+    __atomic_store_n(&gAud.running, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAud.beepFramesLeft, 0u, __ATOMIC_RELEASE);
+    // Pause pump & drain in-flight GPR writes (leave opd2515_audio_set_sink untouched -> L-19 safe!)
+    (void)waitUntil(60u, [&] { return gAud.inFlight == 0u; });
+    serviceEdgeGlink(gEdges[OPD_EDGE_ADSP]);
+
+    bool teardownErr = false;
+    if (gGprChan && gGprUp) {
+        if (gAud.playStarted) {
+            uint32_t n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_PLAY);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_STOP(play)")) teardownErr = true;
+            gAud.playStarted = false;
+        }
+        if (gAud.playOpen) {
+            uint32_t n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_CLOSE(play)")) teardownErr = true;
+            gAud.playOpen = false;
+        }
+        if (gAud.viTxStarted) {
+            uint32_t n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_TFA_VI_TX);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_STOP(vi_tx)")) teardownErr = true;
+            gAud.viTxStarted = false;
+        }
+        if (gAud.viTxOpen) {
+            uint32_t n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_TFA_VI_TX);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_CLOSE(vi_tx)")) teardownErr = true;
+            gAud.viTxOpen = false;
+        }
+        if (gAud.spkStarted) {
+            uint32_t n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_STOP(spk)")) teardownErr = true;
+            gAud.spkStarted = false;
+        }
+        if (gAud.spkOpen) {
+            uint32_t n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_CLOSE(spk)")) teardownErr = true;
+            gAud.spkOpen = false;
+        }
+        if (gAud.prmClkOn) {
+            uint32_t n = ar_prm_clock(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, 0x102u, 0u);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_CLK_RELEASE(0x102)")) teardownErr = true;
+            gAud.prmClkOn = false;
+        }
+        if (teardownErr) {
+            // AudioPD reset/PDR invalidates both dynamic AMDB entries and SHMEM map handles.
+            gAud.amdbRegistered = false;
+            if (gAud.mapHandle && !gDpAud.feOpen && !gDpAud.beOpen) {
+                uint32_t n = ar_unmap(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, gAud.mapHandle);
+                (void)sendArSync(gTfaS2.pkt, n, "S2_ERR_MEM_UNMAP");
+                gAud.mapHandle = 0u;
+            }
+        }
+    }
+    bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
+    gAud.nextSlot = 0u;
+    gAud.inFlight = 0u;
+    gAud.smartPaActive = false;
+    gTfaS2.rotApplied = false;
+    gTfaS2.appliedSwapped = false;
+    gTfaS2.appliedOrient = 0;
+}
+
+__attribute__((noinline))
+bool tfaRestoreOpenLoopAudio() {
+    if (!gAud.smmuLive && !audioSmmuUp()) return false;
+    audioPinsSet(true);
+    const ArFormat fmt = { 48000u, 16u, 2u };
+    const uint16_t sdLine = static_cast<uint16_t>(__atomic_load_n(&gAudSdLine, __ATOMIC_ACQUIRE));
+    uint32_t n = ar_prm_clock(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, 0x102u, 1536000u);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_CLK(1.536MHz)")) return false;
+    gAud.prmClkOn = true;
+    if (!gAud.mapHandle) {
+        ArAnswer mapAns = {};
+        n = ar_map(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
+        if (!sendArSync(gTfaS2.pkt, n, "OL_MEM_MAP", &mapAns) || !mapAns.handle) return false;
+        gAud.mapHandle = mapAns.handle;
+    }
+    n = ar_open_speaker_device(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_OPEN(spk)")) return false;
+    gAud.spkOpen = true;
+    n = ar_config_speaker_device_sd(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, &fmt, sdLine);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_CFG(spk)")) return false;
+    n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_PREP(spk)")) return false;
+    n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_SPEAKER);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_START(spk)")) return false;
+    gAud.spkStarted = true;
+    n = ar_open_playback_stream(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_OPEN(play)")) return false;
+    gAud.playOpen = true;
+    n = ar_config_playback_stream(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, &fmt);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_CFG(play)")) return false;
+    n = ar_config_playback_shmem(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, &fmt);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_CFG(shmem)")) return false;
+    n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_PLAY);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_PREP(play)")) return false;
+    n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_PLAY);
+    if (!sendArSync(gTfaS2.pkt, n, "OL_START(play)")) return false;
+    gAud.playStarted = true;
+
+    runTfaInit();
+    runTfaPower(true);
+    __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
+    opd2515_audio_set_sink(opd2515AudioSink);
+    audioPumpTick();
+    sm8845_usbcon_printf("[rproc] open-loop 32fs 16-bit audio RESTORED cleanly\r\n");
+    return true;
+}
+
+__attribute__((noinline))
+void runTfaS2Start() {
+    sm8845_usbcon_printf("\r\n[rproc] === SmartPA S2 Closed-Loop Start (64fs + TFA_RX/TX + VI_TX + IMCL + cnt + ACDB + R0) ===\r\n");
+    if (gAud.smartPaActive) {
+        sm8845_usbcon_printf("[rproc] tfa s2 already ACTIVE\r\n");
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!gEdges[OPD_EDGE_ADSP].glinkStarted || !gGprUp) {
+        sm8845_usbcon_printf("[rproc] tfa s2 FAILED: ADSP adsp_apps not UP\r\n");
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+
+    // 1. Load & validate all required runtime firmware BEFORE disturbing live open-loop audio (fail-closed!)
+    if (!tfaVfsFileExists("libtfadsp_sb7_0_rx.so") || !tfaVfsFileExists("libtfadsp_sb7_0_tx.so")) {
+        sm8845_usbcon_printf("[rproc] tfa s2 ABORTED: libtfadsp_sb7_0_{rx,tx}.so missing (staying on open-loop)\r\n");
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    uint8_t *cntBuf = nullptr, *acdbBuf = nullptr, *caliBuf = nullptr;
+    uint32_t cntLen = 0u, acdbLen = 0u, caliLen = 0u;
+    if (!tfaReadVfsFile("tfa98xx.cnt", opd2515_tfa9866_cnt::kCntMaxBytes, &cntBuf, &cntLen)) {
+        sm8845_usbcon_printf("[rproc] tfa s2 ABORTED: tfa98xx.cnt missing (staying on open-loop)\r\n");
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    opd2515_tfa9866_cnt::TfaCntHeader cntHdr{};
+    if (!opd2515_tfa9866_cnt::parseTfaCntHeader(cntBuf, cntLen, &cntHdr)) {
+        sm8845_usbcon_printf("[rproc] tfa s2 ABORTED: tfa98xx.cnt CRC/header invalid (staying on open-loop)\r\n");
+        IOFreeData(cntBuf, cntLen);
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!tfaReadVfsFile("acdb_cal.acdb", opd2515_tfa9866_cnt::kAcdbMaxBytes, &acdbBuf, &acdbLen)) {
+        sm8845_usbcon_printf("[rproc] tfa s2 ABORTED: acdb_cal.acdb missing (staying on open-loop)\r\n");
+        IOFreeData(cntBuf, cntLen);
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    // Optional per-unit R0 calibration file; safe fallback to 6800 mOhm
+    int32_t r0L = opd2515_tfa9866_cnt::kR0DefaultMohm;
+    int32_t r0R = opd2515_tfa9866_cnt::kR0DefaultMohm;
+    bool r0Ok = false;
+    if (tfaReadVfsFile("tfa_cali.bin", 128u, &caliBuf, &caliLen)) {
+        r0Ok = opd2515_tfa9866_cnt::parseTfaCaliBin(caliBuf, caliLen, &r0L, &r0R);
+        IOFreeData(caliBuf, caliLen);
+    }
+    gAud.r0LeftMohm = r0L;
+    gAud.r0RightMohm = r0R;
+    gAud.r0FromFile = r0Ok;
+    sm8845_usbcon_printf("[rproc] tfa s2 inputs: cnt=%uB(crc=0x%08x ndev=%u) acdb=%uB R0=%d/%d mOhm(%s)\r\n",
+                         cntLen, cntHdr.crcStored, cntHdr.ndev, acdbLen, r0L, r0R, r0Ok ? "tfa_cali.bin" : "default");
+
+    // 2. Ensure AudioPD FastRPC reverse tunnel is live
+    int frc = opd2515_sensors_start_audio_pd(1u);
+    int32_t pdErr = 0;
+    if (frc == 0) {
+        (void)waitUntil(4500u, [&] { return opd2515_sensors_audio_pd_state(&pdErr) != 0; });
+    }
+    if (opd2515_sensors_audio_pd_state(&pdErr) != 1) {
+        sm8845_usbcon_printf("[rproc] tfa s2 ABORTED: AudioPD not ready (err=%d; staying on open-loop)\r\n", pdErr);
+        IOFreeData(cntBuf, cntLen);
+        IOFreeData(acdbBuf, acdbLen);
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    (void)waitUntil(250u, [&] { return false; });
+
+    // 3. Mute amps, cleanly tear down open-loop graphs while keeping CB7 SMMU & CoreAudio sink intact
+    runTfaPower(false);
+    tfaTeardownGraphsKeepSmmu();
+
+    if (!gAud.pcmRing) {
+        gAud.pcmRing = static_cast<int16_t *>(IOMallocData(kPcmRingFrames * 4u));
+        if (gAud.pcmRing) bzero(gAud.pcmRing, kPcmRingFrames * 4u);
+    }
+    if (!gAud.smmuLive && !audioSmmuUp()) goto rollback;
+    audioPinsSet(true);
+
+    {
+        uint32_t n = 0u;
+        const ArFormat spkFmt24 = { 48000u, 24u, 2u };
+        const ArFormat shmemFmt16 = { 48000u, 16u, 2u };
+        const uint16_t sdLine = static_cast<uint16_t>(__atomic_load_n(&gAudSdLine, __ATOMIC_ACQUIRE));
+
+        if (!gAud.mapHandle) {
+            ArAnswer mapAns = {};
+            n = ar_map(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, kAudioDspAddr, kAudioBufSize);
+            if (!sendArSync(gTfaS2.pkt, n, "S2_MEM_MAP", &mapAns) || !mapAns.handle) goto rollback;
+            gAud.mapHandle = mapAns.handle;
+        }
+        if (!tfaEnsureAmdbRegistered()) goto rollback;
+
+        // 4. Request 3.072 MHz Secondary MI2S bit clock (64fs: 48kHz * 2ch * 32-bit slots)
+        n = ar_prm_clock(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, 0x102u, 3072000u);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_PRM_CLK(3.072MHz)")) goto rollback;
+        gAud.prmClkOn = true;
+
+        // 5. Open Speaker RX BE (TFA_RX 0x6050 -> I2S_SINK 0x6051) + configure I2S_SINK (24-bit, sd=2)
+        const bool wasAmdbCached = gAud.amdbRegistered;
+        n = ar_open_tfa_speaker_device(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+        if (!sendArSyncMs(gTfaS2.pkt, n, "S2_OPEN(spk+TFA_RX)", 6000u)) {
+            if (!wasAmdbCached) goto rollback;
+            gAud.amdbRegistered = false;
+            if (!tfaEnsureAmdbRegistered()) goto rollback;
+            n = ar_open_tfa_speaker_device(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+            if (!sendArSyncMs(gTfaS2.pkt, n, "S2_OPEN(spk+TFA_RX_RETRY)", 6000u)) goto rollback;
+        }
+        gAud.spkOpen = true;
+        n = ar_config_speaker_device_sd(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, &spkFmt24, sdLine);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_CFG(I2S_SINK_24b)")) goto rollback;
+
+        // 6. Open VI_TX Feedback BE (I2S_SOURCE 0x6060 -> TFA_TX 0x6061 + IMCL <-> TFA_RX 0x6050)
+        n = ar_open_tfa_vi_tx_device(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+        if (!sendArSyncMs(gTfaS2.pkt, n, "S2_OPEN(VI_TX+IMCL)", 6000u)) goto rollback;
+        gAud.viTxOpen = true;
+        n = ar_config_tfa_vi_tx_device(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, 1u); // SD0 = sd_line 1
+        if (!sendArSync(gTfaS2.pkt, n, "S2_CFG(I2S_SRC_32b+TFA_TX)")) goto rollback;
+
+        // 7. Push all 26 TFA_RX ACDB calibration params (selected 0xEF000000 calKey + per-unit R0 in 0x1800B947)
+        const uint32_t reqCalKey = __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE);
+        const uint32_t useCalKey = opd2515_tfa9866_cnt::isValidAcdbTfaCalKey(reqCalKey)
+                                   ? reqCalKey : opd2515_tfa9866_cnt::kAcdbDefaultCalKey;
+        if (!tfaPushAcdbRxParams(acdbBuf, acdbLen, r0L, r0R, useCalKey)) goto rollback;
+        gTfaS2.appliedCalKey = useCalKey;
+
+        // 8. Prepare & Start Speaker RX BE + VI_TX BE -> clocks start toggling at 3.072 MHz!
+        n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_PREP(spk)")) goto rollback;
+        n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_SPEAKER);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_START(spk)")) goto rollback;
+        gAud.spkStarted = true;
+
+        n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_TFA_VI_TX);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_PREP(vi_tx)")) goto rollback;
+        n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_TFA_VI_TX);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_START(vi_tx)")) goto rollback;
+        gAud.viTxStarted = true;
+
+        audioSampleI2sClocks();
+
+        // 9. Program both TFA9866 amps (0x34/0x35) with full tfa98xx.cnt bitfields (64fs, 32-bit, VI TX ON) & power up
+        if (!tfaProgramAmpsFromCnt(cntBuf, cntLen, true)) goto rollback;
+
+        // 10. Open + Config + Prepare + Start Playback FE (WR_SHMEM 16b -> PCM_DEC -> PCM_CNV 24b Q27 -> TFA_RX)
+        n = ar_open_tfa_playback_stream(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_OPEN(play->TFA_RX)")) goto rollback;
+        gAud.playOpen = true;
+        n = ar_config_tfa_playback_stream(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_CFG(play_dec16_cnv24q27)")) goto rollback;
+        n = ar_config_playback_shmem(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, &shmemFmt16);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_CFG(play_shmem16)")) goto rollback;
+        n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_PREPARE, AR_SG_PLAY);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_PREP(play)")) goto rollback;
+        n = ar_graph_command(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, ++gAud.nextTok, AR_OP_GRAPH_START, AR_SG_PLAY);
+        if (!sendArSync(gTfaS2.pkt, n, "S2_START(play)")) goto rollback;
+        gAud.playStarted = true;
+    }
+
+    IOFreeData(cntBuf, cntLen);
+    IOFreeData(acdbBuf, acdbLen);
+
+    bzero(gAud.slotBusy, sizeof(gAud.slotBusy));
+    gAud.nextSlot = 0u;
+    gAud.inFlight = 0u;
+    gAud.smartPaActive = true;
+    if (__atomic_load_n(&gTfaS2.sensorOrientPacked, __ATOMIC_ACQUIRE) == 0u) {
+        int32_t curO = opd2515_sensors_get_orient(nullptr);
+        if (curO >= 0 && curO <= 3) {
+            __atomic_store_n(&gTfaS2.sensorOrientPacked, static_cast<uint32_t>(curO) + 1u, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&gAud.ringRd, __atomic_load_n(&gAud.ringWr, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&gAud.running, 1u, __ATOMIC_RELEASE);
+    opd2515_audio_set_sink(opd2515AudioSink);
+    audioPumpTick();
+    // Apply initial stereo L/R orientation AFTER playback frames begin flowing (matches stock Android).
+    (void)waitUntil(15u, [&] { return false; });
+    (void)tfaApplyRotation(true);
+    sm8845_usbcon_printf(
+        "[rproc] === SmartPA S2 CLOSED-LOOP LIVE! (64fs 3.072MHz, TFA_RX+TFA_TX+IMCL, key=%u, rot=%ddeg/swap=%u, R0=%d/%d mOhm, cb7=0x%x frpc=0x%x) ===\r\n",
+        gTfaS2.appliedCalKey, gTfaS2.appliedOrient * 90, gTfaS2.appliedSwapped ? 1u : 0u,
+        r0L, r0R, opd2515_adsp_get_cb7_fsr(), opd2515_sensors_get_cb_fsr());
+    __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+    return;
+
+rollback:
+    if (cntBuf) IOFreeData(cntBuf, cntLen);
+    if (acdbBuf) IOFreeData(acdbBuf, acdbLen);
+    sm8845_usbcon_printf("[rproc] tfa s2 FAILED; rolling back to stock open-loop audio...\r\n");
+    runTfaPower(false);
+    tfaTeardownGraphsKeepSmmu();
+    (void)tfaRestoreOpenLoopAudio();
+    __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline))
+void runTfaS2Stop() {
+    sm8845_usbcon_printf("\r\n[rproc] === SmartPA S2 Stop -> Restoring Open-Loop Audio ===\r\n");
+    if (!gAud.smartPaActive) {
+        sm8845_usbcon_printf("[rproc] tfa s2 not active\r\n");
+        __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    runTfaPower(false);
+    tfaTeardownGraphsKeepSmmu();
+    (void)tfaRestoreOpenLoopAudio();
+    __atomic_fetch_add(&gTfaS2.ctrlDoneSeq, 1u, __ATOMIC_RELEASE);
+}
+
+__attribute__((noinline))
+void runTfaS2Telemetry() {
+    const bool rotAuto = (__atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE) == 0u);
+    sm8845_usbcon_printf(
+        "\r\n[rproc] === SmartPA Live Telemetry (active=%u calkey=%u rot=%ddeg/%s/swap=%u/upd=%u R0_cfg=%d/%d mOhm) ===\r\n",
+        gAud.smartPaActive ? 1u : 0u,
+        gAud.smartPaActive ? gTfaS2.appliedCalKey : __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE),
+        gTfaS2.appliedOrient * 90, rotAuto ? "auto" : "manual",
+        gTfaS2.appliedSwapped ? 1u : 0u, gTfaS2.rotUpdates,
+        gAud.r0LeftMohm, gAud.r0RightMohm);
+    if (gAud.smartPaActive) {
+        uint32_t got = 0u;
+        // 1. GetApiVersion (stock 4B command 00 80 fe 00 -> 52B GET_CFG, bytes 0..2 = 08 26 08 = v8.38.8)
+        const uint8_t cmdApi[4] = { 0x00u, 0x80u, opd2515_tfa9866_cnt::kTfaCmdApiVersion, 0x00u };
+        if (tfaDspCmdRead(cmdApi, 4u, gTfaS2.respBuf, opd2515_tfa9866_cnt::kTfaRespBufBytes, &got) && got >= 3u) {
+            uint8_t maj = 0, min = 0, sub = 0;
+            if (opd2515_tfa9866_cnt::decodeTfaApiVersionResp(gTfaS2.respBuf, got, &maj, &min, &sub)) {
+                gTfaS2.apiVer[0] = maj; gTfaS2.apiVer[1] = min; gTfaS2.apiVer[2] = sub;
+                gTfaS2.hasApiVer = true;
+                sm8845_usbcon_printf("[rproc]   DSP GetApiVersion: v%u.%u.%u (raw=%02x%02x%02x)\r\n",
+                                     maj, min, sub, gTfaS2.respBuf[0], gTfaS2.respBuf[1], gTfaS2.respBuf[2]);
+            }
+        }
+    }
+    // 2. Read-only I2C20 hardware status on 0x34 & 0x35
+    BbI2c bus;
+    if (bus.begin()) {
+        const uint8_t addrs[2] = { opd2515_tfa9866::kLeftAddr, opd2515_tfa9866::kRightAddr };
+        for (unsigned i = 0u; i < 2u; ++i) {
+            uint8_t a = addrs[i];
+            int32_t r00 = bus.read16(a, 0x00u);
+            int32_t r10 = bus.read16(a, 0x10u);
+            int32_t r11 = bus.read16(a, 0x11u);
+            int32_t r12 = bus.read16(a, 0x12u);
+            int32_t r20 = bus.read16(a, 0x20u);
+            int32_t r21 = bus.read16(a, 0x21u);
+            int32_t r22 = bus.read16(a, 0x22u);
+            sm8845_usbcon_printf(
+                "[rproc]   I2C 0x%02x: CTL0=0x%04x TDM=0x%04x/0x%04x/0x%04x STS=0x%04x/0x%04x/0x%04x(st=%d)\r\n",
+                a, r00 & 0xffff, r20 & 0xffff, r21 & 0xffff, r22 & 0xffff,
+                r10 & 0xffff, r11 & 0xffff, r12 & 0xffff, r12 >= 0 ? (r12 & 0xf) : -1);
+        }
+    }
+    bus.end();
+}
+
+__attribute__((noinline))
+void runTfaS2CmdProbe() {
+    const uint32_t packed = __atomic_load_n(&gTfaS2.probeCmdPacked, __ATOMIC_ACQUIRE);
+    const uint32_t want   = __atomic_load_n(&gTfaS2.probeWantBytes, __ATOMIC_ACQUIRE);
+    const uint8_t cmd[3] = {
+        static_cast<uint8_t>((packed >> 16) & 0xffu),
+        static_cast<uint8_t>((packed >> 8)  & 0xffu),
+        static_cast<uint8_t>(packed & 0xffu),
+    };
+    if (!gAud.smartPaActive || !gAud.dmaVa || !gAud.mapHandle) {
+        sm8845_usbcon_printf("[rproc] tfa cmd %02x%02x%02x want=%u: SmartPA not active\r\n",
+                             cmd[0], cmd[1], cmd[2], want);
+        return;
+    }
+    const uint64_t errs0 = gAud.writeErrs;
+    if (want == 0u) {
+        uint8_t *cmdSlot = gAud.dmaVa + static_cast<size_t>(kAudioAmdbSlot) * kAudioSlotStride;
+        const uint64_t cmdDsp = kAudioDspAddr + static_cast<uint64_t>(kAudioAmdbSlot) * kAudioSlotStride;
+        bzero(cmdSlot, 256u);
+        uint32_t packedCmd = ar_pack_param_oob(cmdSlot, 256u, AR_IID_SPEAKER_TFA_RX,
+                                               opd2515_tfa9866_cnt::kTfaParamCmd, cmd, 3u);
+        cleanDcache(cmdSlot, packedCmd);
+        uint32_t n = ar_set_cfg_oob(gTfaS2.pkt, sizeof(gTfaS2.pkt), kAudioPort, AR_APM_IID,
+                                    ++gAud.nextTok, cmdDsp, gAud.mapHandle, packedCmd);
+        bool ok = sendArSyncMs(gTfaS2.pkt, n, "S2_PROBE_CMD", 1500u);
+        (void)waitUntil(50u, [&] { return false; });
+        int32_t st34 = -1;
+        BbI2c bus;
+        if (bus.begin()) {
+            int32_t r12 = bus.read16(opd2515_tfa9866::kLeftAddr, 0x12u);
+            if (r12 >= 0) st34 = r12 & 0xf;
+        }
+        bus.end();
+        sm8845_usbcon_printf("[rproc] tfa cmd %02x%02x%02x (SET only): ok=%u dErrs=%llu i2c34_st=%d\r\n",
+                             cmd[0], cmd[1], cmd[2], ok ? 1u : 0u,
+                             (unsigned long long)(gAud.writeErrs - errs0), st34);
+        return;
+    }
+    const uint32_t cap = want <= 64u ? want : 64u;
+    uint32_t got = 0u;
+    bool ok = tfaDspCmdRead(cmd, 3u, gTfaS2.respBuf, cap, &got);
+    sm8845_usbcon_printf("[rproc] tfa cmd %02x%02x%02x want=%u: ok=%u got=%u dErrs=%llu raw=",
+                         cmd[0], cmd[1], cmd[2], cap, ok ? 1u : 0u, got,
+                         (unsigned long long)(gAud.writeErrs - errs0));
+    for (uint32_t i = 0u; i < got && i < 16u; ++i) {
+        sm8845_usbcon_printf("%02x", gTfaS2.respBuf[i]);
+    }
+    if (ok && got >= 6u) {
+        int32_t v0 = 0, v1 = 0;
+        (void)opd2515_tfa9866_cnt::decodeTfaPairBe24(gTfaS2.respBuf, got, &v0, &v1);
+        sm8845_usbcon_printf(" (L=%d/%dmQ16 R=%d/%dmQ16)",
+                             v0, opd2515_tfa9866_cnt::q16ToMohm(v0),
+                             v1, opd2515_tfa9866_cnt::q16ToMohm(v1));
+    }
+    sm8845_usbcon_printf("\r\n");
+}
+
+// ---- CTL_KERN sysctl interface for userspace Smart PA toggle & status (L-12 compliant) ----
+int sysctlSmartPaEnable(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+#pragma unused(oidp, arg1, arg2)
+    int val = gAud.smartPaActive ? 1 : 0;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    const bool want = (val != 0);
+    if (want == gAud.smartPaActive) return 0;
+    if (gCmdApiLock) IOLockLock(gCmdApiLock);
+    uint32_t seq0 = __atomic_load_n(&gTfaS2.ctrlDoneSeq, __ATOMIC_ACQUIRE);
+    int rc = 0;
+    if (enqueueCmd(want ? kCmdTfaS2Start : kCmdTfaS2Stop)) {
+        wakeWorker(kEvCmd);
+        for (unsigned i = 0u; i < 400u; ++i) {
+            if (__atomic_load_n(&gTfaS2.ctrlDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
+            IOSleep(20);
+        }
+        if (want && !gAud.smartPaActive) rc = EIO;
+    } else {
+        rc = EBUSY;
+    }
+    if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
+    return rc;
+}
+
+int sysctlSmartPaStatus(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+#pragma unused(oidp, arg1, arg2)
+    if (req->newptr) return EPERM;
+    const bool rotAuto = (__atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE) == 0u);
+    const uint32_t ck = gAud.smartPaActive ? gTfaS2.appliedCalKey : __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE);
+    char buf[192] = {};
+    snprintf(buf, sizeof(buf),
+             "active=%u mode=%s r0=%d/%d(%s) api=%u.%u.%u rot=%d(%s,swap=%u,upd=%u) calkey=%u",
+             gAud.smartPaActive ? 1u : 0u,
+             gAud.smartPaActive ? "closed-loop-64fs" : "open-loop-32fs",
+             gAud.r0LeftMohm, gAud.r0RightMohm, gAud.r0FromFile ? "file" : "default",
+             gTfaS2.hasApiVer ? gTfaS2.apiVer[0] : 0u,
+             gTfaS2.hasApiVer ? gTfaS2.apiVer[1] : 0u,
+             gTfaS2.hasApiVer ? gTfaS2.apiVer[2] : 0u,
+             gTfaS2.appliedOrient * 90, rotAuto ? "auto" : "manual",
+             gTfaS2.appliedSwapped ? 1u : 0u, gTfaS2.rotUpdates, ck);
+    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+}
+
+int sysctlSmartPaRot(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+#pragma unused(oidp, arg1, arg2)
+    const uint32_t ovr = __atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE);
+    int val = (ovr >= 1u && ovr <= 4u) ? static_cast<int>((ovr - 1u) * 90u) : -1;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    uint32_t newPacked = 0u;
+    if (val == -1) {
+        newPacked = 0u; // auto-follow IMU orientation
+    } else if (val == 0 || val == 90 || val == 180 || val == 270) {
+        newPacked = static_cast<uint32_t>(val / 90) + 1u;
+    } else {
+        return EINVAL;
+    }
+    __atomic_store_n(&gTfaS2.overrideOrientPacked, newPacked, __ATOMIC_RELEASE);
+    if (!gAud.smartPaActive) return 0;
+    if (gCmdApiLock) IOLockLock(gCmdApiLock);
+    uint32_t seq0 = __atomic_load_n(&gTfaS2.rotDoneSeq, __ATOMIC_ACQUIRE);
+    int rc = 0;
+    if (enqueueCmd(kCmdTfaS2Rot)) {
+        wakeWorker(kEvCmd);
+        for (unsigned i = 0u; i < 150u; ++i) {
+            if (__atomic_load_n(&gTfaS2.rotDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
+            IOSleep(20);
+        }
+    } else {
+        rc = EBUSY;
+    }
+    if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
+    return rc;
+}
+
+int sysctlSmartPaCalKey(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+#pragma unused(oidp, arg1, arg2)
+    int val = static_cast<int>(__atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE));
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || !opd2515_tfa9866_cnt::isValidAcdbTfaCalKey(static_cast<uint32_t>(val))) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gTfaS2.calKey, static_cast<uint32_t>(val), __ATOMIC_RELEASE);
+    if (!gAud.smartPaActive) return 0;
+    if (gCmdApiLock) IOLockLock(gCmdApiLock);
+    uint32_t seq0 = __atomic_load_n(&gTfaS2.calKeyDoneSeq, __ATOMIC_ACQUIRE);
+    int rc = 0;
+    if (enqueueCmd(kCmdTfaS2CalKey)) {
+        wakeWorker(kEvCmd);
+        for (unsigned i = 0u; i < 300u; ++i) {
+            if (__atomic_load_n(&gTfaS2.calKeyDoneSeq, __ATOMIC_ACQUIRE) != seq0) break;
+            IOSleep(20);
+        }
+        rc = __atomic_load_n(&gTfaS2.lastCalKeyErr, __ATOMIC_ACQUIRE);
+    } else {
+        rc = EBUSY;
+    }
+    if (gCmdApiLock) IOLockUnlock(gCmdApiLock);
+    return rc;
+}
+
+__attribute__((noinline))
+void registerSmartPaSysctls() {
+    if (gTfaS2.sysctlRegistered) return;
+    gTfaS2.sysctlRegistered = true;
+    memset(&gTfaS2.oidEnable, 0, sizeof(gTfaS2.oidEnable));
+    gTfaS2.oidEnable.oid_parent  = &sysctl__kern_children;
+    gTfaS2.oidEnable.oid_number  = OID_AUTO;
+    gTfaS2.oidEnable.oid_kind    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gTfaS2.oidEnable.oid_name    = "opd2515_smartpa";
+    gTfaS2.oidEnable.oid_handler = sysctlSmartPaEnable;
+    gTfaS2.oidEnable.oid_fmt     = "I";
+    gTfaS2.oidEnable.oid_descr   = "Toggle TFA9866 closed-loop SmartPA (0=open-loop, 1=closed-loop)";
+    gTfaS2.oidEnable.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTfaS2.oidEnable);
+
+    memset(&gTfaS2.oidStatus, 0, sizeof(gTfaS2.oidStatus));
+    gTfaS2.oidStatus.oid_parent  = &sysctl__kern_children;
+    gTfaS2.oidStatus.oid_number  = OID_AUTO;
+    gTfaS2.oidStatus.oid_kind    = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gTfaS2.oidStatus.oid_name    = "opd2515_smartpa_status";
+    gTfaS2.oidStatus.oid_handler = sysctlSmartPaStatus;
+    gTfaS2.oidStatus.oid_fmt     = "A";
+    gTfaS2.oidStatus.oid_descr   = "TFA9866 SmartPA closed-loop status summary";
+    gTfaS2.oidStatus.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTfaS2.oidStatus);
+
+    memset(&gTfaS2.oidRot, 0, sizeof(gTfaS2.oidRot));
+    gTfaS2.oidRot.oid_parent  = &sysctl__kern_children;
+    gTfaS2.oidRot.oid_number  = OID_AUTO;
+    gTfaS2.oidRot.oid_kind    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gTfaS2.oidRot.oid_name    = "opd2515_smartpa_rot";
+    gTfaS2.oidRot.oid_handler = sysctlSmartPaRot;
+    gTfaS2.oidRot.oid_fmt     = "I";
+    gTfaS2.oidRot.oid_descr   = "TFA9866 L/R rotation override (-1=auto sensor, 0/90/180/270=macOS deg)";
+    gTfaS2.oidRot.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTfaS2.oidRot);
+
+    memset(&gTfaS2.oidCalKey, 0, sizeof(gTfaS2.oidCalKey));
+    gTfaS2.oidCalKey.oid_parent  = &sysctl__kern_children;
+    gTfaS2.oidCalKey.oid_number  = OID_AUTO;
+    gTfaS2.oidCalKey.oid_kind    = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gTfaS2.oidCalKey.oid_name    = "opd2515_smartpa_calkey";
+    gTfaS2.oidCalKey.oid_handler = sysctlSmartPaCalKey;
+    gTfaS2.oidCalKey.oid_fmt     = "I";
+    gTfaS2.oidCalKey.oid_descr   = "TFA9866 ACDB 0xEF000000 calibration key ({0,2,3,4,5,7}; default 0)";
+    gTfaS2.oidCalKey.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTfaS2.oidCalKey);
+}
+
 void runTfaResetOp() {
     uint32_t lvl = __atomic_load_n(&gTfaArgVal, __ATOMIC_ACQUIRE) ? 1u : 0u;
     static const uint32_t kGpios[2] = { 129u, 164u };
@@ -3580,8 +4774,22 @@ void rprocThread(void *, wait_result_t) {
                 }
             }
             opd2515_wifi_autostart();
+            unsigned smartpaBoot = 0;
+            PE_parse_boot_argn("smartpa", &smartpaBoot, sizeof(smartpaBoot));
+            if (smartpaBoot == 1u && gGprUp) {
+                for (unsigned w = 0u; w < 25u; ++w) {
+                    if (tfaVfsFileExists("tfa98xx.cnt")) break;
+                    serviceStartupDelay(1000u);
+                }
+                if (tfaVfsFileExists("tfa98xx.cnt")) {
+                    runTfaS2Start();
+                } else {
+                    sm8845_usbcon_printf("[rproc] smartpa=1: firmware absent after 25s; staying on open-loop\r\n");
+                }
+            }
         }
     }
+    registerSmartPaSysctls();
 
     for (;;) {
         uint32_t cmd = kCmdNone;
@@ -3641,6 +4849,13 @@ void rprocThread(void *, wait_result_t) {
         case kCmdDpAudioStatus: runDpAudioStatus(); break;
         case kCmdDpAudioStop:   dpAudioCloseGraphs("cmd-stop"); break;
         case kCmdDpAudioBeep:   runDpAudioBeepCmd(); break;
+        case kCmdTfaS1:         runTfaS1Probe(); break;
+        case kCmdTfaS2Start:    runTfaS2Start(); break;
+        case kCmdTfaS2Stop:     runTfaS2Stop(); break;
+        case kCmdTfaS2Telemetry: runTfaS2Telemetry(); break;
+        case kCmdTfaS2Rot:      (void)tfaApplyRotation(true); break;
+        case kCmdTfaS2CalKey:   runTfaS2CalKeyApply(); break;
+        case kCmdTfaS2Cmd:      runTfaS2CmdProbe(); break;
         default: break;
         }
 
@@ -3783,6 +4998,76 @@ int cmdRproc(const char *line) {
         cmd = kCmdTfaUp;
     } else if (strcmp(arg, "tfa down") == 0) {
         cmd = kCmdTfaDown;
+    } else if (strcmp(arg, "tfa start") == 0) {
+        cmd = kCmdTfaS2Start;
+    } else if (strcmp(arg, "tfa stop") == 0) {
+        cmd = kCmdTfaS2Stop;
+    } else if (strcmp(arg, "tfa telemetry") == 0 || strcmp(arg, "tfa status") == 0) {
+        cmd = kCmdTfaS2Telemetry;
+    } else if (strncmp(arg, "tfa cmd ", 8) == 0) {
+        const char *p = arg + 8;
+        uint32_t b0 = 0, b1 = 0, b2 = 0, want = 0;
+        if (!parseHexTok(&p, &b0) || !parseHexTok(&p, &b1) || !parseHexTok(&p, &b2) ||
+            !parseDecTok(&p, &want) || b0 > 0xffu || b1 > 0xffu || b2 > 0xffu || want > 64u) {
+            sm8845_usbcon_printf("\r\n[rproc] usage: rproc tfa cmd <b0_hex> <b1_hex> <b2_hex> <wantBytes 0..64>\r\n");
+            return 1;
+        }
+        __atomic_store_n(&gTfaS2.probeCmdPacked, (b0 << 16) | (b1 << 8) | b2, __ATOMIC_RELEASE);
+        __atomic_store_n(&gTfaS2.probeWantBytes, want, __ATOMIC_RELEASE);
+        cmd = kCmdTfaS2Cmd;
+    } else if (strcmp(arg, "tfa rot") == 0 || strncmp(arg, "tfa rot ", 8) == 0) {
+        if (arg[7] == ' ') {
+            const char *p = arg + 8;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strcmp(p, "auto") == 0) {
+                __atomic_store_n(&gTfaS2.overrideOrientPacked, 0u, __ATOMIC_RELEASE);
+                cmd = kCmdTfaS2Rot;
+            } else {
+                uint32_t deg = 0u;
+                if (parseDecTok(&p, &deg) && (deg == 0u || deg == 90u || deg == 180u || deg == 270u)) {
+                    __atomic_store_n(&gTfaS2.overrideOrientPacked, (deg / 90u) + 1u, __ATOMIC_RELEASE);
+                    cmd = kCmdTfaS2Rot;
+                } else {
+                    sm8845_usbcon_printf("\r\n[rproc] usage: rproc tfa rot [auto|0|90|180|270]\r\n");
+                    return 1;
+                }
+            }
+        } else {
+            const uint32_t ovr = __atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE);
+            const uint32_t sns = __atomic_load_n(&gTfaS2.sensorOrientPacked, __ATOMIC_ACQUIRE);
+            sm8845_usbcon_printf(
+                "\r\n[rproc] tfa rot: active=%u applied=%ddeg(swap=%u,upd=%u) override=%s sensor=%ddeg\r\n",
+                gAud.smartPaActive ? 1u : 0u, gTfaS2.appliedOrient * 90,
+                gTfaS2.appliedSwapped ? 1u : 0u, gTfaS2.rotUpdates,
+                ovr ? "manual" : "auto",
+                (sns >= 1u && sns <= 4u) ? static_cast<int>((sns - 1u) * 90u) : -1);
+            return 1;
+        }
+    } else if (strcmp(arg, "tfa calkey") == 0 || strncmp(arg, "tfa calkey ", 11) == 0) {
+        if (arg[10] == ' ') {
+            const char *p = arg + 11;
+            uint32_t key = 0u;
+            if (!parseDecTok(&p, &key) || !opd2515_tfa9866_cnt::isValidAcdbTfaCalKey(key)) {
+                sm8845_usbcon_printf("\r\n[rproc] usage: rproc tfa calkey <0|2|3|4|5|7>\r\n");
+                return 1;
+            }
+            __atomic_store_n(&gTfaS2.calKey, key, __ATOMIC_RELEASE);
+            cmd = kCmdTfaS2CalKey;
+        } else {
+            sm8845_usbcon_printf("\r\n[rproc] tfa calkey: req=%u applied=%u (valid: 0,2,3,4,5,7)\r\n",
+                                 __atomic_load_n(&gTfaS2.calKey, __ATOMIC_ACQUIRE), gTfaS2.appliedCalKey);
+            return 1;
+        }
+    } else if (strcmp(arg, "tfa s1") == 0 || strncmp(arg, "tfa s1 ", 7) == 0) {
+        uint32_t pd = 1u;
+        if (arg[6] == ' ') {
+            const char *p = arg + 7;
+            if (strncmp(p, "pd", 2) == 0) p += 2;
+            uint32_t v = 1u;
+            if (parseDecTok(&p, &v) && v <= 3u) pd = v;
+        }
+        __atomic_store_n(&gTfaS1Pd, pd, __ATOMIC_RELEASE);
+        cmd = kCmdTfaS1;
     } else if (strncmp(arg, "tfa r ", 6) == 0) {
         const char *p = arg + 6;
         uint32_t a = 0, r = 0;
@@ -3825,7 +5110,7 @@ int cmdRproc(const char *line) {
         sm8845_usbcon_printf(
             "\r\n[rproc] usage: rproc [survey|soccp|adsp|wpss|gpr|smmu|bat|tzlog]\r\n"
             "  audio [status|probe|start|stop|beep [ms]|sd <1..3>|func <1..6>]\r\n"
-            "  tfa   [scan|id|dump <addr>|init|up|down|r <a> <r>|w <a> <r> <v>|rst <0|1>]\r\n");
+            "  tfa   [scan|id|dump <addr>|init|up|down|start|stop|telemetry|rot [auto|0|90|180|270]|calkey [0|2|3|4|5|7]|s1|r <a> <r>|w <a> <r> <v>|rst <0|1>]\r\n");
         return 1;
     }
     if (enqueueCmd(cmd)) wakeWorker(kEvCmd);
@@ -4425,16 +5710,30 @@ extern "C" int opd2515_adsp_trigger_boot(void) {
 extern "C" int opd2515_adsp_send_gpr_sync(const uint8_t *pkt, uint32_t len, const char *label,
                                           uint32_t *out_status, uint32_t *out_op) {
     if (!gGprChan || !gGprUp || !pkt || !len) return -19;
-    uint32_t seq0 = __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE);
+    GprPacket reqHdr = {};
+    const bool hasReq = (gpr_decode(pkt, len, &reqHdr) == GprOk);
+    const uint32_t cursor0 = opd2515_tfa9866_cnt::gprReplyRingCursor(&gArReplyRing);
+    const uint32_t seq0 = __atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE);
     int rc = opd2515_glink_send(gGprChan, pkt, len);
     if (rc != 0) return rc;
+    opd2515_tfa9866_cnt::GprSyncReply rep = {};
     for (unsigned i = 0; i < 150u; ++i) {
-        if (__atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE) != seq0) {
-            if (out_status) *out_status = gArLastAns.status;
-            if (out_op) *out_op = gArLastAns.opcode;
+        bool matched = false;
+        if (hasReq) {
+            matched = opd2515_tfa9866_cnt::gprReplyRingFindSince(&gArReplyRing, cursor0,
+                                                                 reqHdr.src_port, reqHdr.token, &rep);
+        } else if (__atomic_load_n(&gArRxSeq, __ATOMIC_ACQUIRE) != seq0) {
+            rep.opcode = gArLastAns.opcode;
+            rep.resultOpcode = gArLastAns.result_opcode;
+            rep.status = gArLastAns.status;
+            matched = true;
+        }
+        if (matched) {
+            if (out_status) *out_status = rep.status;
+            if (out_op) *out_op = rep.opcode;
             sm8845_usbcon_printf("[s6] ADSP %s: op=0x%x resOp=0x%x st=0x%x\r\n",
-                                 label ? label : "gpr", gArLastAns.opcode, gArLastAns.result_opcode, gArLastAns.status);
-            return (gArLastAns.status == 0u) ? 0 : -5;
+                                 label ? label : "gpr", rep.opcode, rep.resultOpcode, rep.status);
+            return (rep.status == 0u) ? 0 : -5;
         }
         IOSleep(10);
     }
@@ -4457,6 +5756,59 @@ extern "C" int opd2515_adsp_get_audio_dma(uint8_t **out_dma_va, uint64_t *out_ds
 
 extern "C" void opd2515_adsp_set_read_done_cb(void (*cb)(uint64_t addr, uint32_t bytes, uint32_t status)) {
     __atomic_store_n(&gArReadDoneCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" int opd2515_rproc_assign_adsp_heap(uint64_t phys, uint64_t size) {
+    if (gAdspHeapAssigned) return 0;
+    if (phys != 0xc4000000ULL || size != 0x00800000ULL) return -22;
+    if (!verifyRangeInUefiConv(phys, size)) return -22;
+
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        4096u, 0x00000000ffffffffULL);
+    if (!md || md->prepare() != kIOReturnSuccess) {
+        if (md) md->release();
+        return -12;
+    }
+    uint8_t *va = static_cast<uint8_t *>(md->getBytesNoCopy());
+    IOByteCount segLen = 0;
+    uint64_t pa = md->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+    if (!va || !pa || segLen < 4096u) {
+        md->complete();
+        md->release();
+        return -12;
+    }
+    bzero(va, 4096u);
+    // +0x00: src vmids = { QCOM_SCM_VMID_HLOS (3) } (4 B)
+    uint32_t srcVmid = QCOM_SCM_VMID_HLOS;
+    memcpy(va + 0x00u, &srcVmid, sizeof(srcVmid));
+    // +0x40: struct qcom_scm_mem_map_info { u64 mem_addr; u64 mem_size; } (16 B)
+    uint64_t memInfo[2] = { phys, size };
+    memcpy(va + 0x40u, memInfo, sizeof(memInfo));
+    // +0x80: struct qcom_scm_current_perm_info[2] { u32 vmid, perm; u64 ctx; u32 ctx_sz, unused; } (48 B)
+    struct { uint32_t vmid; uint32_t perm; uint64_t ctx; uint32_t ctx_sz; uint32_t unused; } dst[2] = {
+        { QCOM_SCM_VMID_LPASS,     QCOM_SCM_PERM_RWX, 0ULL, 0u, 0u },
+        { QCOM_SCM_VMID_ADSP_HEAP, QCOM_SCM_PERM_RWX, 0ULL, 0u, 0u },
+    };
+    memcpy(va + 0x80u, dst, sizeof(dst));
+    // +0x100: extended SMC64 args[3..6] = { src_sz=4, dest_phys=pa+0x80, dest_sz=48, 0 }
+    uint64_t extArgs[7] = { 4ULL, pa + 0x80ULL, 48ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    memcpy(va + 0x100u, extArgs, sizeof(extArgs));
+    cleanToPoc(va, 4096u);
+
+    // arginfo: 7 args = (RO, VAL, RO, VAL, RO, VAL, VAL) = 0x1117
+    const uint32_t arginfo = 7u | (QCOM_SCM_RO << 4) | (QCOM_SCM_RO << 8) | (QCOM_SCM_RO << 12);
+    ScmResult r = callScmExt(QCOM_SCM_SVC_MP, QCOM_SCM_MP_ASSIGN, arginfo,
+                             pa + 0x40ULL, 16ULL, pa + 0x00ULL, pa + 0x100ULL);
+    md->complete();
+    md->release();
+    sm8845_usbcon_printf("[rproc] SCM MP_ASSIGN(0x%llx, 0x%llx, HLOS->LPASS|ADSP_HEAP): x0=%lld x1=0x%llx\r\n",
+                         (unsigned long long)phys, (unsigned long long)size,
+                         (long long)r.x0, (unsigned long long)r.x1);
+    if (r.x0 != 0 || r.x1 != 0) return -5;
+    gAdspHeapAssigned = true;
+    return 0;
 }
 
 extern "C" uint32_t opd2515_adsp_get_cb7_fsr(void) {
@@ -4508,6 +5860,15 @@ extern "C" void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *
     if (out_sent)  *out_sent  = gDpAud.writesSent;
     if (out_done)  *out_done  = gDpAud.writesDone;
     if (out_errs)  *out_errs  = gDpAud.writeErrs;
+}
+
+extern "C" void opd2515_rproc_notify_orientation(int32_t orient) {
+    if (orient < 0 || orient > 3) return;
+    __atomic_store_n(&gTfaS2.sensorOrientPacked, static_cast<uint32_t>(orient) + 1u, __ATOMIC_RELEASE);
+    if (!gAud.smartPaActive) return;
+    if (__atomic_load_n(&gTfaS2.overrideOrientPacked, __ATOMIC_ACQUIRE) != 0u) return;
+    if (gTfaS2.rotApplied && gTfaS2.appliedOrient == orient) return;
+    if (enqueueCmd(kCmdTfaS2Rot)) wakeWorker(kEvCmd);
 }
 
 extern "C" void opd2515_rproc_init(void) {

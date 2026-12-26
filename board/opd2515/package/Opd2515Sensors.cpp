@@ -43,10 +43,11 @@ static constexpr uint64_t kSmmuPhys      = 0x15000000ULL;
 static constexpr uint64_t kSmmuSize      = 0x00100000ULL;
 static constexpr uint32_t kFrpcCbar      = 0x0001f300u; // Stage-1 + CBAR attrs matching Audio CB7/Iceland
 static constexpr uint64_t kFrpcIova      = 0x10000000ULL;
-static constexpr uint32_t kFrpcBufSize   = 65536u;      // 16 x 4 KiB slots
-static constexpr uint32_t kServlocPort    = 1u;
-static constexpr uint32_t kSnsClientPort  = 0x4201u;
-static constexpr uint32_t kSsctlClientPort = 0x4202u;
+static constexpr uint32_t kFrpcBufSize      = 524288u;     // 128 x 4 KiB slots (0..15 SENSORS_PD, 16..127 AUDIO_PD)
+static constexpr uint32_t kAudioFrpcReadMax = 409600u;     // 400 KiB: covers full 365 KiB TFA .so in single fread if rtld requests it
+static constexpr uint32_t kServlocPort      = 1u;
+static constexpr uint32_t kSnsClientPort    = 0x4201u;
+static constexpr uint32_t kSsctlClientPort  = 0x4202u;
 
 static inline uint32_t mmioRd32(volatile uint8_t *base, uint64_t off) {
     uint32_t v = 0;
@@ -128,6 +129,45 @@ struct FrpcFd {
     bool used;
 };
 
+struct FrpcRspSlot {
+    volatile uint64_t ctx;
+    volatile int32_t  ret;
+    volatile uint32_t seq;
+};
+
+struct AudioFrpcFd {
+    uint8_t *data;
+    uint32_t size;
+    uint32_t pos;
+    bool used;
+};
+
+struct AudioFrpcState {
+    uint32_t pd;
+    volatile uint32_t threadRunning;
+    volatile uint32_t attached;
+    volatile uint32_t ready;
+    volatile uint32_t stopReq;
+    volatile uint32_t outstanding;
+    volatile int32_t  lastErr;
+    uint32_t reqsServed;
+    uint32_t opens;
+    uint32_t openFails;
+    uint32_t reads;
+    uint32_t readBytes;
+    uint32_t stats;
+    uint32_t statMisses;
+    AudioFrpcFd fds[8];
+    uint8_t frpcData[kAudioFrpcReadMax];
+    uint8_t frpcRetEnc[kAudioFrpcReadMax + 512u];
+    uint8_t frpcInBufs[1024u];
+    uint8_t frpcErrBuf[256u];
+    char    tmpName[224u];
+    char    tmpPath[256u];
+    char    tmpEnv[40u];
+    char    tmpMode[16u];
+};
+
 struct SnsSlot {
     uint64_t low;
     uint64_t high;
@@ -179,6 +219,9 @@ struct SensorState {
     uint32_t smmuBank, smmuSmr;
     uint64_t smmuCbOff;
     uint32_t foundSmr[2], foundS2cr[2], ufsBefore[4];
+    uint32_t audSmr;
+    uint32_t audFoundSmr[2], audFoundS2cr[2];
+    bool audSmrLive;
     IOBufferMemoryDescriptor *ptDesc;
     IOBufferMemoryDescriptor *dmaDesc;
     uint8_t *ptVa;
@@ -186,15 +229,14 @@ struct SensorState {
     uint8_t *dmaVa;
     volatile uint32_t smmuLive;
 
-    // FastRPC state
-    volatile uint64_t frpcRspCtx;
-    volatile int32_t  frpcRspRet;
-    volatile uint32_t frpcRspSeq;
-    uint32_t frpcSeq;
+    // FastRPC state (per-PD response slots indexed by ctx & 3)
+    FrpcRspSlot frpcRsp[4];
+    volatile uint32_t frpcSeq;
     volatile uint32_t frpcAttached;
     volatile uint32_t frpcThreadRunning;
     volatile uint32_t frpcStopReq;
     volatile uint32_t frpcOutstanding;
+    AudioFrpcState *audFrpc;
     uint32_t frpcReqsServed;
     uint32_t frpcOpens;
     uint32_t frpcOpenFails;
@@ -330,6 +372,7 @@ static void publishOrient(int32_t orient, const char *srcTag) {
                          orient, (unsigned)(orient * 90), seq, srcTag);
     void (*cb)(int32_t, uint32_t) = __atomic_load_n(&gSns->orientCb, __ATOMIC_ACQUIRE);
     if (cb) cb(orient, seq);
+    opd2515_rproc_notify_orientation(orient);
 }
 
 static void flushAdspQrtrResumeQueue() {
@@ -663,9 +706,14 @@ static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     if (!gSns || len < 12u) return;
     uint64_t ctx = rdLe64(data);
     int32_t  ret = static_cast<int32_t>(rdLe32(data + 8u));
-    gSns->frpcRspCtx = ctx;
-    gSns->frpcRspRet = ret;
-    __atomic_fetch_add(&gSns->frpcRspSeq, 1u, __ATOMIC_ACQ_REL);
+    uint32_t pd  = static_cast<uint32_t>(ctx & 3u);
+    if (pd != kFrpcPdSensors && (ret != 0 || !gSns->audFrpc || gSns->audFrpc->reqsServed < 8u)) {
+        sm8845_usbcon_printf("[aud-frpc] glink rx: ctx=0x%llx pd=%u ret=%d (0x%x) len=%u\r\n",
+                             (unsigned long long)ctx, pd, ret, (unsigned)ret, len);
+    }
+    gSns->frpcRsp[pd].ctx = ctx;
+    gSns->frpcRsp[pd].ret = ret;
+    __atomic_fetch_add(&gSns->frpcRsp[pd].seq, 1u, __ATOMIC_ACQ_REL);
 }
 
 // ---- SMMU compute-cb@1 (CB9+, dma-coherent AttrIndx=1, SID 0x1003/0x80 & 0x1043/0x20) ----
@@ -717,6 +765,13 @@ static void frpcSmmuDown() {
     uint32_t fsr = mmioRd32(base, gSns->smmuCbOff + 0x58u);
     sm8845_usbcon_printf("[sns] frpc smmu teardown: CB%u FSR=0x%08x\r\n", gSns->smmuBank, fsr);
     // SMR VALID off first, then S2CR, then CB SCTLR=0 + TLB + page regs. NEVER write CBAR=0!
+    if (gSns->audSmrLive) {
+        mmioWr32(base, 0x800u + 4u * gSns->audSmr, gSns->audFoundSmr[0]);
+        mmioWr32(base, 0x800u + 4u * (gSns->audSmr + 1u), gSns->audFoundSmr[1]);
+        mmioWr32(base, 0xc00u + 4u * gSns->audSmr, gSns->audFoundS2cr[0]);
+        mmioWr32(base, 0xc00u + 4u * (gSns->audSmr + 1u), gSns->audFoundS2cr[1]);
+        gSns->audSmrLive = false;
+    }
     mmioWr32(base, 0x800u + 4u * gSns->smmuSmr, gSns->foundSmr[0]);
     mmioWr32(base, 0x800u + 4u * (gSns->smmuSmr + 1u), gSns->foundSmr[1]);
     mmioWr32(base, 0xc00u + 4u * gSns->smmuSmr, gSns->foundS2cr[0]);
@@ -877,6 +932,53 @@ static bool frpcSmmuUp() {
     return true;
 }
 
+__attribute__((noinline))
+static bool frpcAudioSmrUp() {
+    if (!gSns || !__atomic_load_n(&gSns->smmuLive, __ATOMIC_ACQUIRE) || !gSns->smmu.va) return false;
+    if (gSns->audSmrLive) return true;
+    volatile uint8_t *base = gSns->smmu.va;
+    uint32_t lim = gSns->smmuNsmr < 128u ? gSns->smmuNsmr : 128u;
+    for (uint32_t i = 0u; i < lim; ++i) {
+        uint32_t smr = mmioRd32(base, 0x800u + 4u * i);
+        if (smr >> 31) {
+            uint32_t id = smr & 0x7fffu, mask = (smr >> 16) & 0x7fffu;
+            if (((0x1004u ^ id) & ~mask & 0x7fffu) == 0u || ((0x1044u ^ id) & ~mask & 0x7fffu) == 0u) {
+                sm8845_usbcon_printf("[aud-frpc] smmu: stream 0x1004/0x1044 already matched by SMR[%u]=0x%08x\r\n", i, smr);
+                return false;
+            }
+        }
+    }
+    // Program free SMR pair >= 14 for compute-cb@4: <0x1004 0x80> and <0x1044 0x20> onto same CB9
+    const uint32_t want[2] = { (1u << 31) | (0x80u << 16) | 0x1004u, (1u << 31) | (0x20u << 16) | 0x1044u };
+    for (uint32_t at = 14u; isValidFastRpcSmrStart(at, lim); ++at) {
+        uint32_t f0 = mmioRd32(base, 0x800u + 4u * at);
+        uint32_t f1 = mmioRd32(base, 0x800u + 4u * (at + 1u));
+        if ((f0 >> 31) || (f1 >> 31)) continue;
+        uint32_t s0 = mmioRd32(base, 0xc00u + 4u * at);
+        uint32_t s1 = mmioRd32(base, 0xc00u + 4u * (at + 1u));
+        mmioWr32(base, 0xc00u + 4u * at, gSns->smmuBank);
+        mmioWr32(base, 0xc00u + 4u * (at + 1u), gSns->smmuBank);
+        mmioWr32(base, 0x800u + 4u * at, want[0]);
+        mmioWr32(base, 0x800u + 4u * (at + 1u), want[1]);
+        if (mmioRd32(base, 0x800u + 4u * at) == want[0] &&
+            mmioRd32(base, 0x800u + 4u * (at + 1u)) == want[1]) {
+            gSns->audSmr = at;
+            gSns->audFoundSmr[0] = f0; gSns->audFoundSmr[1] = f1;
+            gSns->audFoundS2cr[0] = s0; gSns->audFoundS2cr[1] = s1;
+            gSns->audSmrLive = true;
+            sm8845_usbcon_printf("[aud-frpc] smmu SID=4 UP: CB%u SMR[%u/%u]=0x%08x/0x%08x\r\n",
+                                 gSns->smmuBank, at, at + 1u, want[0], want[1]);
+            return true;
+        }
+        mmioWr32(base, 0x800u + 4u * at, f0);
+        mmioWr32(base, 0x800u + 4u * (at + 1u), f1);
+        mmioWr32(base, 0xc00u + 4u * at, s0);
+        mmioWr32(base, 0xc00u + 4u * (at + 1u), s1);
+    }
+    sm8845_usbcon_printf("[aud-frpc] smmu: no free SMR pair accepted 0x1004/0x1044\r\n");
+    return false;
+}
+
 // ---- FastRPC Invoke Engine ----
 struct FrpcBuf {
     void *ptr;
@@ -884,11 +986,12 @@ struct FrpcBuf {
 };
 
 __attribute__((noinline))
-static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
-                          const FrpcBuf *in, uint32_t nin,
-                          const FrpcBuf *out, uint32_t nout,
-                          uint32_t slot, uint32_t spanPages,
-                          uint32_t waitMs, bool keepWaitingOnStop) {
+static int32_t frpcInvokePd(uint32_t pd, uint32_t clientId, uint32_t handle, uint32_t method,
+                            const FrpcBuf *in, uint32_t nin,
+                            const FrpcBuf *out, uint32_t nout,
+                            uint32_t slot, uint32_t spanPages,
+                            uint32_t waitMs, bool keepWaitingOnStop,
+                            volatile uint32_t *stopReqPtr, volatile uint32_t *outstandingPtr) {
     if (!gSns || !gSns->frpcChan || !__atomic_load_n(&gSns->frpcUp, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&gSns->smmuLive, __ATOMIC_ACQUIRE)) {
         return INT32_MIN;
@@ -898,8 +1001,9 @@ static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
 
     uint8_t *b = gSns->dmaVa + static_cast<size_t>(slot) * 0x1000u;
     const uintptr_t va = reinterpret_cast<uintptr_t>(b);
+    const uint32_t sid = (pd == kFrpcPdAudio && gSns->audSmrLive) ? kFrpcAudioSessionSid : kFrpcSessionSid;
     const uint64_t dsp = (kFrpcIova + static_cast<uint64_t>(slot) * 0x1000ULL) |
-                         (static_cast<uint64_t>(kFrpcSessionSid) << kFrpcSidPos);
+                         (static_cast<uint64_t>(sid) << kFrpcSidPos);
     const uint32_t spanBytes = spanPages * 0x1000u;
     const uint32_t meta = 40u * n + 8u * 16u + 4u * 64u + 4u;
     uint32_t off = (meta + 127u) & ~127u;
@@ -926,29 +1030,32 @@ static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
     }
     cleanDcache(b, spanBytes);
 
-    gSns->frpcSeq++;
+    uint32_t seqNum = __atomic_fetch_add(&gSns->frpcSeq, 1u, __ATOMIC_ACQ_REL) + 1u;
+    uint32_t pdSlot = pd & 3u;
     uint64_t ctx = (static_cast<uint64_t>((slot + 1u) & 0xffu) << 8) |
-                   (static_cast<uint64_t>(gSns->frpcSeq) << 16) | kFrpcPdSensors;
+                   (static_cast<uint64_t>(seqNum) << 16) | pdSlot;
     uint32_t sc = ((method & 0x1fu) << 24) | ((nin & 0xffu) << 16) | ((nout & 0xffu) << 8);
+    uint32_t tid = (pdSlot == kFrpcPdSensors) ? 1001u : (1002u + pdSlot);
     uint32_t w[10] = {
-        clientId, 1001u,
+        clientId, tid,
         static_cast<uint32_t>(ctx), static_cast<uint32_t>(ctx >> 32),
         handle, sc,
         static_cast<uint32_t>(dsp), static_cast<uint32_t>(dsp >> 32),
         (off + 0xfffu) & ~0xfffu, 0u
     };
 
-    uint32_t seq = __atomic_load_n(&gSns->frpcRspSeq, __ATOMIC_ACQUIRE);
+    FrpcRspSlot &rsp = gSns->frpcRsp[pdSlot];
+    uint32_t seq = __atomic_load_n(&rsp.seq, __ATOMIC_ACQUIRE);
     if (opd2515_glink_send(gSns->frpcChan, w, sizeof(w)) != 0) return INT32_MIN;
-    __atomic_store_n(&gSns->frpcOutstanding, 1u, __ATOMIC_RELEASE);
+    if (outstandingPtr) __atomic_store_n(outstandingPtr, 1u, __ATOMIC_RELEASE);
 
     uint64_t t0 = nowMs();
     for (;;) {
-        uint32_t cur = __atomic_load_n(&gSns->frpcRspSeq, __ATOMIC_ACQUIRE);
+        uint32_t cur = __atomic_load_n(&rsp.seq, __ATOMIC_ACQUIRE);
         if (cur != seq) {
             seq = cur;
-            if (gSns->frpcRspCtx != ctx) continue;
-            __atomic_store_n(&gSns->frpcOutstanding, 0u, __ATOMIC_RELEASE);
+            if (rsp.ctx != ctx) continue;
+            if (outstandingPtr) __atomic_store_n(outstandingPtr, 0u, __ATOMIC_RELEASE);
             cleanDcache(b, spanBytes);
             off = (meta + 127u) & ~127u;
             for (uint32_t i = 0u; i < n; ++i) {
@@ -959,12 +1066,22 @@ static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
                     off += x.len;
                 }
             }
-            return gSns->frpcRspRet;
+            return rsp.ret;
         }
-        if (__atomic_load_n(&gSns->frpcStopReq, __ATOMIC_ACQUIRE)) return INT32_MIN;
+        if (stopReqPtr && __atomic_load_n(stopReqPtr, __ATOMIC_ACQUIRE)) return INT32_MIN;
         if (!keepWaitingOnStop && (nowMs() - t0) >= waitMs) return INT32_MIN;
         IOSleep(keepWaitingOnStop ? 5 : 2);
     }
+}
+
+static int32_t frpcInvoke(uint32_t clientId, uint32_t handle, uint32_t method,
+                          const FrpcBuf *in, uint32_t nin,
+                          const FrpcBuf *out, uint32_t nout,
+                          uint32_t slot, uint32_t spanPages,
+                          uint32_t waitMs, bool keepWaitingOnStop) {
+    return frpcInvokePd(kFrpcPdSensors, clientId, handle, method,
+                        in, nin, out, nout, slot, spanPages, waitMs, keepWaitingOnStop,
+                        &gSns->frpcStopReq, &gSns->frpcOutstanding);
 }
 
 // ---- Read-Only apps_std Handler ----
@@ -1288,11 +1405,540 @@ static void frpcWorkerThread(void *, wait_result_t) {
     sm8845_usbcon_printf("[sns] frpc worker exiting (reqs=%u opens=%u miss=%u reads=%u bytes=%u outstanding=%u)\r\n",
                          gSns->frpcReqsServed, gSns->frpcOpens, gSns->frpcOpenFails,
                          gSns->frpcReads, gSns->frpcReadBytes, gSns->frpcOutstanding);
-    if (!__atomic_load_n(&gSns->frpcOutstanding, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&gSns->frpcOutstanding, __ATOMIC_ACQUIRE) &&
+        (!gSns->audFrpc || !__atomic_load_n(&gSns->audFrpc->attached, __ATOMIC_ACQUIRE))) {
         frpcSmmuDown();
         __atomic_store_n(&gSns->frpcAttached, 0u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&gSns->frpcThreadRunning, 0u, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+
+// ---- AudioPD (PD=1) FastRPC Reverse-Tunnel (serves RO DSP .so libraries from VFS) ----
+static const char *audioSafeBasename(const char *raw) {
+    if (!raw || raw[0] == '\0') return nullptr;
+    for (const char *c = raw; *c; ++c) {
+        if (c[0] == '.' && c[1] == '.') return nullptr;
+    }
+    const char *base = raw;
+    for (const char *c = raw; *c; ++c) {
+        if (*c == '/') base = c + 1;
+    }
+    if (base[0] == '\0') return nullptr;
+    size_t n = 0u;
+    for (const char *c = base; *c; ++c, ++n) {
+        char ch = *c;
+        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.';
+        if (!ok || n >= 96u) return nullptr;
+    }
+    return base;
+}
+
+static bool audioVfsOpenFile(AudioFrpcState *a, const char *rawName,
+                             uint8_t **outBuf, uint32_t *outSize, bool statOnly) {
+    if (outBuf) *outBuf = nullptr;
+    if (outSize) *outSize = 0u;
+    const char *base = audioSafeBasename(rawName);
+    if (!base) return false;
+    static const char *const kDirs[] = {
+        "/Users/macos/Library/Firmware/",
+        "/private/var/ngpu/firmware/",
+    };
+    for (size_t i = 0u; i < sizeof(kDirs) / sizeof(kDirs[0]); ++i) {
+        if (!cstrJoin(a->tmpPath, sizeof(a->tmpPath), kDirs[i], base)) continue;
+        void *hdl = nullptr;
+        uint64_t sz = 0ULL;
+        int err = opd2515_vfs_fw_open(a->tmpPath, &hdl, &sz);
+        if (err != 0 || !hdl) {
+            if (hdl) opd2515_vfs_fw_close(hdl);
+            continue;
+        }
+        if (sz == 0ULL || sz > 2u * 1024u * 1024u) {
+            opd2515_vfs_fw_close(hdl);
+            return false;
+        }
+        if (statOnly) {
+            opd2515_vfs_fw_close(hdl);
+            if (outSize) *outSize = static_cast<uint32_t>(sz);
+            return true;
+        }
+        uint8_t *buf = static_cast<uint8_t *>(IOMallocData(static_cast<vm_size_t>(sz)));
+        if (!buf) {
+            opd2515_vfs_fw_close(hdl);
+            return false;
+        }
+        err = opd2515_vfs_fw_read(hdl, 0ULL, buf, static_cast<size_t>(sz));
+        opd2515_vfs_fw_close(hdl);
+        if (err != 0) {
+            IOFreeData(buf, static_cast<vm_size_t>(sz));
+            return false;
+        }
+        if (outBuf) *outBuf = buf;
+        if (outSize) *outSize = static_cast<uint32_t>(sz);
+        return true;
+    }
+    return false;
+}
+
+static bool isAudioDspDir(const char *p) {
+    if (!p || p[0] == '\0') return false;
+    static const char *const kDspDirs[] = {
+        "/odm/lib/rfsa/adsp",
+        "/odm/lib/rfsa/adsp/",
+        "/vendor/lib/rfsa/adsp",
+        "/vendor/lib/rfsa/adsp/",
+        "/vendor/dsp/adsp",
+        "/vendor/dsp/adsp/",
+        "/system/lib/rfsa/adsp",
+        "/system/lib/rfsa/adsp/",
+    };
+    for (size_t i = 0u; i < sizeof(kDspDirs) / sizeof(kDspDirs[0]); ++i) {
+        if (cstrEq(p, kDspDirs[i])) return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+static uint32_t handleAudioAppsStd(AudioFrpcState *a, uint32_t method,
+                                   const uint8_t *const *p, const uint32_t *s,
+                                   uint32_t got, uint32_t nout, uint32_t *res) {
+    static const char kAudioDspLibPath[] = "/odm/lib/rfsa/adsp";
+    uint32_t po[24];
+    bzero(po, sizeof(po));
+    const void *pp[4] = { po, a->frpcData, nullptr, nullptr };
+    uint32_t sz[4] = { 0u, 0u, 0u, 0u };
+    *res = kAeeEUnsupported;
+    uint32_t extId = (method == 31u && got >= 1u && s[0] >= 4u) ? rdLe32(p[0]) : 0u;
+
+    if ((method == 19u && got >= 5u) || (method == 0u && got >= 3u)) {
+        const uint32_t ni = (method == 19u) ? 3u : 1u;
+        const uint32_t mi = (method == 19u) ? 4u : 2u;
+        a->tmpEnv[0] = '\0';
+        if (method == 19u) {
+            uint32_t el = s[1] < sizeof(a->tmpEnv) - 1u ? s[1] : (uint32_t)sizeof(a->tmpEnv) - 1u;
+            memcpy(a->tmpEnv, p[1], el); a->tmpEnv[el] = '\0';
+        }
+        uint32_t nl = s[ni] < sizeof(a->tmpName) - 1u ? s[ni] : (uint32_t)sizeof(a->tmpName) - 1u;
+        uint32_t ml = s[mi] < sizeof(a->tmpMode) - 1u ? s[mi] : (uint32_t)sizeof(a->tmpMode) - 1u;
+        memcpy(a->tmpName, p[ni], nl); a->tmpName[nl] = '\0';
+        memcpy(a->tmpMode, p[mi], ml); a->tmpMode[ml] = '\0';
+        sz[0] = 4u;
+
+        bool isWrite = (a->tmpMode[0] == 'w' || a->tmpMode[0] == 'a' || strchr(a->tmpMode, '+') != nullptr);
+        uint8_t *fdata = nullptr;
+        uint32_t fsize = 0u;
+        if (isWrite) {
+            *res = kAeeEUnsupported;
+            a->openFails++;
+            sm8845_usbcon_printf("[aud-frpc] fopen REFUSED write: '%s' mode='%s'\r\n", a->tmpName, a->tmpMode);
+        } else if (!audioVfsOpenFile(a, a->tmpName, &fdata, &fsize, false)) {
+            *res = kAeeEFailed;
+            a->openFails++;
+            sm8845_usbcon_printf("[aud-frpc] fopen MISS(m=%u env='%s'): '%s'\r\n", method, a->tmpEnv, a->tmpName);
+        } else {
+            uint32_t f = 0u;
+            while (f < 8u && a->fds[f].used) ++f;
+            if (f >= 8u) {
+                IOFreeData(fdata, fsize);
+                *res = kAeeEFailed;
+                a->openFails++;
+            } else {
+                a->fds[f] = { fdata, fsize, 0u, true };
+                po[0] = f + 1u;
+                *res = kAeeSuccess;
+                a->opens++;
+                sm8845_usbcon_printf("[aud-frpc] fopen OK #%u(m=%u env='%s'): '%s' -> '%s' (%u B, fd=%u)\r\n",
+                                     a->opens, method, a->tmpEnv, a->tmpName, a->tmpPath, fsize, f + 1u);
+            }
+        }
+    } else if (method == 4u && got >= 1u && s[0] >= 8u) { // fread
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        uint32_t want = rdLe32(p[0] + 4u);
+        sz[0] = 8u;
+        if (want > kAudioFrpcReadMax || fd >= 8u || !a->fds[fd].used) {
+            *res = kAeeEFailed;
+            if (want > kAudioFrpcReadMax) {
+                sm8845_usbcon_printf("[aud-frpc] fread OVERSIZE fd=%u want=%u max=%u\r\n",
+                                     fd + 1u, want, kAudioFrpcReadMax);
+            }
+        } else {
+            bzero(a->frpcData, want);
+            AudioFrpcFd &f = a->fds[fd];
+            uint32_t avail = (f.pos < f.size) ? (f.size - f.pos) : 0u;
+            uint32_t n = (want < avail) ? want : avail;
+            if (n > 0u) memcpy(a->frpcData, f.data + f.pos, n);
+            f.pos += n;
+            po[0] = n;
+            po[1] = (n < want) ? 1u : 0u;
+            sz[1] = want;
+            *res = kAeeSuccess;
+            a->reads++;
+            a->readBytes += n;
+        }
+    } else if (method == 8u && got >= 1u && s[0] >= 4u) { // ftell -> u32 pos
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        sz[0] = 4u;
+        if (fd < 8u && a->fds[fd].used) {
+            po[0] = a->fds[fd].pos;
+            *res = kAeeSuccess;
+        } else {
+            *res = kAeeEFailed;
+        }
+    } else if (method == 9u && got >= 1u && s[0] >= 12u) { // fseek
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        int32_t off = static_cast<int32_t>(rdLe32(p[0] + 4u));
+        uint32_t whence = rdLe32(p[0] + 8u);
+        if (fd >= 8u || !a->fds[fd].used || whence > 2u) {
+            *res = kAeeEFailed;
+        } else {
+            int64_t base = (whence == 0u) ? 0 : (whence == 1u ? (int64_t)a->fds[fd].pos : (int64_t)a->fds[fd].size);
+            int64_t np = base + off;
+            if (np < 0) *res = kAeeEFailed;
+            else { a->fds[fd].pos = (uint32_t)np; *res = kAeeSuccess; }
+        }
+    } else if (method == 10u && got >= 1u && s[0] >= 4u) { // ftell64 / fgetpos -> u64 pos
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        sz[0] = 8u;
+        if (fd < 8u && a->fds[fd].used) {
+            wrLe64(reinterpret_cast<uint8_t *>(po), a->fds[fd].pos);
+            *res = kAeeSuccess;
+        } else {
+            *res = kAeeEFailed;
+        }
+    } else if (method == 12u && got >= 1u && s[0] >= 4u) { // feof -> u32
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        sz[0] = 4u;
+        if (fd < 8u && a->fds[fd].used) {
+            po[0] = (a->fds[fd].pos >= a->fds[fd].size) ? 1u : 0u;
+            *res = kAeeSuccess;
+        } else {
+            *res = kAeeEFailed;
+        }
+    } else if (method == 13u && got >= 1u && s[0] >= 4u) { // ferror -> u32
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        sz[0] = 4u;
+        if (fd < 8u && a->fds[fd].used) {
+            po[0] = 0u;
+            *res = kAeeSuccess;
+        } else {
+            *res = kAeeEFailed;
+        }
+    } else if (method == 3u && got >= 1u && s[0] >= 4u) { // fclose
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        if (fd < 8u && a->fds[fd].used) {
+            if (a->fds[fd].data) IOFreeData(a->fds[fd].data, a->fds[fd].size);
+            a->fds[fd] = { nullptr, 0u, 0u, false };
+            *res = kAeeSuccess;
+        } else {
+            *res = kAeeEFailed;
+        }
+    } else if (method == 2u && got >= 1u && s[0] >= 4u) { // flen
+        uint32_t fd = rdLe32(p[0]) - 1u;
+        sz[0] = 8u;
+        if (fd < 8u && a->fds[fd].used) {
+            wrLe64(reinterpret_cast<uint8_t *>(po), a->fds[fd].size);
+            *res = kAeeSuccess;
+        } else {
+            *res = kAeeEFailed;
+        }
+    } else if (method == 16u && got >= 2u && s[0] >= 8u) { // getenv(name) -> len, val[valCap]
+        uint32_t valCap = rdLe32(p[0] + 4u);
+        uint32_t el = s[1] < sizeof(a->tmpEnv) - 1u ? s[1] : (uint32_t)sizeof(a->tmpEnv) - 1u;
+        memcpy(a->tmpEnv, p[1], el); a->tmpEnv[el] = '\0';
+        sz[0] = 4u;
+        sz[1] = (valCap <= kAudioFrpcReadMax) ? valCap : 0u;
+        if (sz[1]) bzero(a->frpcData, sz[1]);
+        if (cstrEq(a->tmpEnv, "ADSP_LIBRARY_PATH") || cstrEq(a->tmpEnv, "DSP_LIBRARY_PATH")) {
+            uint32_t plen = static_cast<uint32_t>(sizeof(kAudioDspLibPath));
+            po[0] = plen;
+            uint32_t cp = (sz[1] < plen) ? sz[1] : plen;
+            if (cp) memcpy(a->frpcData, kAudioDspLibPath, cp);
+            *res = kAeeSuccess;
+            sm8845_usbcon_printf("[aud-frpc] getenv('%s') -> '%s'\r\n", a->tmpEnv, kAudioDspLibPath);
+        } else {
+            *res = kAeeEFailed;
+            sm8845_usbcon_printf("[aud-frpc] getenv('%s') -> MISS\r\n", a->tmpEnv);
+        }
+    } else if (method == 21u && got >= 4u && s[0] >= 12u) { // get_search_paths_with_env
+        uint32_t el = s[1] < sizeof(a->tmpEnv) - 1u ? s[1] : (uint32_t)sizeof(a->tmpEnv) - 1u;
+        memcpy(a->tmpEnv, p[1], el); a->tmpEnv[el] = '\0';
+        uint32_t numIn = rdLe32(p[0] + 8u);
+        uint8_t *b = reinterpret_cast<uint8_t *>(po);
+        wrLe32(b + 0u, 1u);
+        wrLe16(b + 4u, static_cast<uint16_t>(sizeof(kAudioDspLibPath)));
+        sz[0] = 6u;
+        if (numIn >= 1u && nout >= 2u && s[3] >= 4u) {
+            uint32_t cap0 = rdLe32(p[3]);
+            if (cap0 <= kAudioFrpcReadMax) {
+                bzero(a->frpcData, cap0);
+                uint32_t cp = (cap0 < sizeof(kAudioDspLibPath)) ? cap0 : (uint32_t)sizeof(kAudioDspLibPath);
+                if (cp) memcpy(a->frpcData, kAudioDspLibPath, cp);
+                sz[1] = cap0;
+            }
+        }
+        *res = kAeeSuccess;
+        sm8845_usbcon_printf("[aud-frpc] get_search_paths('%s', nIn=%u nout=%u) -> '%s'\r\n",
+                             a->tmpEnv, numIn, nout, kAudioDspLibPath);
+    } else if (method == 22u && got >= 2u) { // fileExists(path) -> u8 exists
+        uint32_t nl = s[1] < sizeof(a->tmpName) - 1u ? s[1] : (uint32_t)sizeof(a->tmpName) - 1u;
+        memcpy(a->tmpName, p[1], nl); a->tmpName[nl] = '\0';
+        uint32_t fsize = 0u;
+        bool ex = isAudioDspDir(a->tmpName) || audioVfsOpenFile(a, a->tmpName, nullptr, &fsize, true);
+        reinterpret_cast<uint8_t *>(po)[0] = ex ? 1u : 0u;
+        sz[0] = 1u;
+        *res = kAeeSuccess;
+        sm8845_usbcon_printf("[aud-frpc] fileExists('%s') -> %u\r\n", a->tmpName, ex ? 1u : 0u);
+    } else if (method == 31u && extId == 0x1fu && got >= 2u) { // ext 0x1f: apps_std_stat(name) -> 96B
+        uint32_t nl = s[1] < sizeof(a->tmpName) - 1u ? s[1] : (uint32_t)sizeof(a->tmpName) - 1u;
+        memcpy(a->tmpName, p[1], nl); a->tmpName[nl] = '\0';
+        sz[0] = 96u;
+        a->stats++;
+        bool isDir = isAudioDspDir(a->tmpName);
+        uint32_t fsize = 0u;
+        if (isDir || audioVfsOpenFile(a, a->tmpName, nullptr, &fsize, true)) {
+            uint8_t *b = reinterpret_cast<uint8_t *>(po);
+            wrLe64(b + 16u, static_cast<uint64_t>(a->stats + 100u));
+            po[6] = isDir ? 040555u : 0100444u;
+            po[7] = 1u;
+            wrLe64(b + 40u, isDir ? 0ULL : static_cast<uint64_t>(fsize));
+            *res = kAeeSuccess;
+            sm8845_usbcon_printf("[aud-frpc] stat OK #%u: '%s' (%s %u B)\r\n",
+                                 a->stats, a->tmpName, isDir ? "dir" : "file", fsize);
+        } else {
+            *res = kAeeEFailed;
+            a->statMisses++;
+            sm8845_usbcon_printf("[aud-frpc] stat MISS #%u: '%s'\r\n", a->statMisses, a->tmpName);
+        }
+    } else if (method == 31u && (extId == 0x22u || extId == 0x24u)) { // fopen_fd / fopen_with_env_fd -> EUNSUPPORTED fallback
+        uint32_t ni = (extId == 0x24u) ? 3u : 1u;
+        a->tmpName[0] = '\0';
+        if (got > ni && p[ni] && s[ni] > 0u) {
+            uint32_t nl = s[ni] < sizeof(a->tmpName) - 1u ? s[ni] : (uint32_t)sizeof(a->tmpName) - 1u;
+            memcpy(a->tmpName, p[ni], nl); a->tmpName[nl] = '\0';
+        }
+        sz[0] = 8u;
+        *res = kAeeEUnsupported;
+        sm8845_usbcon_printf("[aud-frpc] ext=0x%x fopen_fd('%s') -> EUNSUPPORTED(20) fallback\r\n",
+                             extId, a->tmpName);
+    } else if (method == 31u) {
+        sm8845_usbcon_printf("[aud-frpc] apps_std ext=0x%x unsupported (got=%u nout=%u s0=%u)\r\n",
+                             extId, got, nout, got >= 1u ? s[0] : 0u);
+    } else {
+        sm8845_usbcon_printf("[aud-frpc] apps_std unsupported method=%u (got=%u nout=%u s0=%u)\r\n",
+                             method, got, nout, got >= 1u ? s[0] : 0u);
+    }
+
+    if (*res != kAeeSuccess) {
+        bzero(sz, sizeof(sz));
+        if (method == 31u) {
+            sz[0] = (extId == 0x1fu) ? 96u : (extId == 0x22u || extId == 0x24u) ? 8u : 0u;
+        } else if (method == 16u) {
+            sz[0] = 4u;
+            if (got >= 1u && s[0] >= 8u) {
+                uint32_t valCap = rdLe32(p[0] + 4u);
+                if (valCap <= kAudioFrpcReadMax) {
+                    sz[1] = valCap;
+                    bzero(a->frpcData, valCap);
+                }
+            }
+        } else if (method == 21u) {
+            sz[0] = 6u;
+        } else if (method == 22u) {
+            sz[0] = 1u;
+        } else {
+            sz[0] = (method == 19u || method == 0u || method == 8u || method == 12u || method == 13u) ? 4u :
+                    (method == 4u || method == 2u || method == 10u) ? 8u : 0u;
+            if (method == 4u && got >= 1u && s[0] >= 8u) {
+                uint32_t want = rdLe32(p[0] + 4u);
+                if (want <= kAudioFrpcReadMax) {
+                    sz[1] = want;
+                    bzero(a->frpcData, want);
+                }
+            }
+        }
+    }
+    return frpcEnc(a->frpcRetEnc, sizeof(a->frpcRetEnc), pp, sz, nout < 4u ? nout : 4u);
+}
+
+static void audioFrpcWorkerThread(void *, wait_result_t) {
+    AudioFrpcState *a = gSns ? gSns->audFrpc : nullptr;
+    if (!a) { thread_terminate(current_thread()); return; }
+    const uint32_t pd = a->pd;
+    const uint32_t cid = 2u;
+    sm8845_usbcon_printf("[aud-frpc] attach starting (PD=%u cid=%u)...\r\n", pd, cid);
+    if (!__atomic_load_n(&gSns->frpcUp, __ATOMIC_ACQUIRE)) {
+        sm8845_usbcon_printf("[aud-frpc] FAILED: fastrpcglink-apps-dsp not UP\r\n");
+        __atomic_store_n(&a->lastErr, -19, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    if (!frpcSmmuUp() || !frpcAudioSmrUp()) {
+        __atomic_store_n(&a->lastErr, -12, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+
+    // 1. Attach to static AUDIO_PD ("audiopd") via FASTRPC_RMID_INIT_CREATE_STATIC (method=8)
+    //    with a dedicated 8 MiB no-map adsp_rpc_remote_heap assigned via QCOM_SCM_MP_ASSIGN
+    //    (HLOS -> LPASS|ADSP_HEAP), matching kaanapali.dtsi & mainline drivers/misc/fastrpc.c.
+    static constexpr uint64_t kAudioPdHeapPhys = 0xc4000000ULL;
+    static constexpr uint64_t kAudioPdHeapSize = 0x00800000ULL;
+    static const char kAudioPdName[] = "audiopd";
+    int32_t r = INT32_MIN;
+    if (pd == kFrpcPdAudio) {
+        int hrc = opd2515_rproc_assign_adsp_heap(kAudioPdHeapPhys, kAudioPdHeapSize);
+        if (hrc != 0) {
+            sm8845_usbcon_printf("[aud-frpc] assign_adsp_heap FAILED rc=%d (aborting CREATE_STATIC safely)\r\n", hrc);
+            __atomic_store_n(&a->lastErr, hrc, __ATOMIC_RELEASE);
+            __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+            thread_terminate(current_thread());
+            return;
+        }
+        uint32_t inbuf[3] = { cid, sizeof(kAudioPdName), 1u };
+        uint64_t pages[2] = { kAudioPdHeapPhys, kAudioPdHeapSize };
+        FrpcBuf stIn[3] = {
+            { inbuf, sizeof(inbuf) },
+            { const_cast<char *>(kAudioPdName), sizeof(kAudioPdName) },
+            { pages, sizeof(pages) },
+        };
+        r = frpcInvokePd(pd, 0u, kFrpcHandleInit, kFrpcRmidCreateStatic, stIn, 3u, nullptr, 0u,
+                         16u, 1u, 4000u, false, &a->stopReq, &a->outstanding);
+        sm8845_usbcon_printf("[aud-frpc] CREATE_STATIC('audiopd' cid=%u sid=4 heap=0x%llx+0x%llx) -> rc=%d (0x%x)\r\n",
+                             cid, (unsigned long long)kAudioPdHeapPhys, (unsigned long long)kAudioPdHeapSize,
+                             r, (unsigned)r);
+    } else {
+        uint32_t cidBuf = cid;
+        FrpcBuf attachIn = { &cidBuf, sizeof(cidBuf) };
+        r = frpcInvokePd(pd, 0u, kFrpcHandleInit, kFrpcRmidAttach, &attachIn, 1u, nullptr, 0u,
+                         16u, 1u, 3000u, false, &a->stopReq, &a->outstanding);
+        sm8845_usbcon_printf("[aud-frpc] INIT_ATTACH(PD=%u cid=%u) -> rc=%d (0x%x)\r\n",
+                             pd, cid, r, (unsigned)r);
+    }
+    if (r != 0) {
+        __atomic_store_n(&a->lastErr, r, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    __atomic_store_n(&a->attached, 1u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[aud-frpc] PD=%u ATTACHED (cid=%u) PASS!\r\n", pd, cid);
+
+    // 2. remotectl_open("adsp_default_listener")
+    static const char kLstName[] = "adsp_default_listener";
+    uint32_t openInP[2] = { sizeof(kLstName), 256u };
+    uint32_t openOutP[2] = { 0u, 0u };
+    bzero(a->frpcErrBuf, sizeof(a->frpcErrBuf));
+    FrpcBuf openIn[2]  = { { openInP, sizeof(openInP) }, { const_cast<char *>(kLstName), sizeof(kLstName) } };
+    FrpcBuf openOut[2] = { { openOutP, sizeof(openOutP) }, { a->frpcErrBuf, 256u } };
+    r = frpcInvokePd(pd, cid, 0u, 0u, openIn, 2u, openOut, 2u, 17u, 1u, 3000u, false, &a->stopReq, &a->outstanding);
+    if (r != 0 || openOutP[1] != 0u) {
+        sm8845_usbcon_printf("[aud-frpc] remotectl_open(listener) FAILED rc=%d dlerr=0x%x\r\n", r, openOutP[1]);
+        __atomic_store_n(&a->lastErr, r ? r : static_cast<int32_t>(openOutP[1]), __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    uint32_t lstHdl = openOutP[0];
+
+    // 3. adsp_default_listener_register + adsp_listener_init2
+    r = frpcInvokePd(pd, cid, lstHdl, 0u, nullptr, 0u, nullptr, 0u, 18u, 1u, 3000u, false, &a->stopReq, &a->outstanding);
+    if (r != 0) {
+        sm8845_usbcon_printf("[aud-frpc] listener_register FAILED rc=%d\r\n", r);
+        __atomic_store_n(&a->lastErr, r, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    r = frpcInvokePd(pd, cid, kFrpcHandleListener, 3u, nullptr, 0u, nullptr, 0u, 19u, 1u, 3000u, false, &a->stopReq, &a->outstanding);
+    if (r != 0) {
+        sm8845_usbcon_printf("[aud-frpc] listener_init2 FAILED rc=%d\r\n", r);
+        __atomic_store_n(&a->lastErr, r, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    __atomic_store_n(&a->ready, 1u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[aud-frpc] reverse-tunnel READY (PD=%u serving RO VFS DSP libs)\r\n", pd);
+
+    // 4. Reverse-tunnel next2 loop (slots 20..127 = up to 108 pages = 432 KiB)
+    uint32_t rctx = 0u, res = 0xffffffffu, retLen = 0u;
+    while (!__atomic_load_n(&a->stopReq, __ATOMIC_ACQUIRE)) {
+        uint32_t pin[4] = { rctx, res, retLen, sizeof(a->frpcInBufs) };
+        uint32_t pout[4] = { 0u, 0u, 0u, 0u };
+        bzero(a->frpcInBufs, sizeof(a->frpcInBufs));
+        FrpcBuf nin[2]  = { { pin, sizeof(pin) }, { a->frpcRetEnc, retLen } };
+        FrpcBuf nout[2] = { { pout, sizeof(pout) }, { a->frpcInBufs, sizeof(a->frpcInBufs) } };
+        uint32_t needPages = (retLen + 4096u + 4095u) / 4096u;
+        if (needPages < 10u) needPages = 10u;
+        if (needPages > 108u) needPages = 108u;
+
+        r = frpcInvokePd(pd, cid, kFrpcHandleListener, 4u, nin, 2u, nout, 2u, 20u, needPages, 0u, true,
+                         &a->stopReq, &a->outstanding);
+        if (r != 0) break;
+
+        uint32_t method  = (pout[2] >> 24) & 0x1fu;
+        uint32_t nInArg  = (pout[2] >> 16) & 0xffu;
+        uint32_t nOutArg = (pout[2] >> 8)  & 0xffu;
+        uint32_t inLen   = pout[3] < sizeof(a->frpcInBufs) ? pout[3] : (uint32_t)sizeof(a->frpcInBufs);
+
+        const uint8_t *argP[8] = {};
+        uint32_t argS[8] = {};
+        uint32_t got = frpcDec(a->frpcInBufs, inLen, nInArg, argP, argS);
+
+        rctx   = pout[0];
+        res    = 0xffffffffu;
+        retLen = 0u;
+        a->reqsServed++;
+
+        if (pout[1] == 0u && method == 0u && got >= 2u) { // apps_remotectl open
+            uint32_t po[2] = { 0u, 0u };
+            uint32_t sz[2] = { sizeof(po), 0u };
+            bzero(a->frpcErrBuf, sizeof(a->frpcErrBuf));
+            const void *pp[2] = { po, a->frpcErrBuf };
+            char nm[32];
+            bzero(nm, sizeof(nm));
+            uint32_t nml = argS[1] < sizeof(nm) - 1u ? argS[1] : (uint32_t)sizeof(nm) - 1u;
+            memcpy(nm, argP[1], nml);
+            uint32_t h = cstrEq(nm, "apps_std") ? 1u : (cstrEq(nm, "apps_mem") ? 2u : 0u);
+            po[0] = h;
+            po[1] = h ? 0u : 0xffffffffu;
+            if (argS[0] >= 8u) {
+                uint32_t el = rdLe32(argP[0] + 4u);
+                sz[1] = el < sizeof(a->frpcErrBuf) ? el : (uint32_t)sizeof(a->frpcErrBuf);
+            }
+            retLen = frpcEnc(a->frpcRetEnc, sizeof(a->frpcRetEnc), pp, sz, nOutArg < 2u ? nOutArg : 2u);
+            res = h ? 0u : 0xffffffffu;
+            sm8845_usbcon_printf("[aud-frpc] remotectl open('%s') -> hdl=%u\r\n", nm, h);
+        } else if (pout[1] == 0u && method == 1u) { // apps_remotectl close
+            uint32_t po[1] = { 0u };
+            uint32_t sz[2] = { 4u, 0u };
+            const void *pp[2] = { po, nullptr };
+            retLen = frpcEnc(a->frpcRetEnc, sizeof(a->frpcRetEnc), pp, sz, nOutArg < 2u ? nOutArg : 2u);
+            res = 0u;
+        } else if (pout[1] == 1u) { // apps_std
+            retLen = handleAudioAppsStd(a, method, argP, argS, got, nOutArg, &res);
+        } else {
+            sm8845_usbcon_printf("[aud-frpc] unhandled hdl=%u method=%u got=%u nout=%u\r\n",
+                                 pout[1], method, got, nOutArg);
+            uint32_t sz[4] = { 0u, 0u, 0u, 0u };
+            const void *pp[4] = { nullptr, nullptr, nullptr, nullptr };
+            retLen = frpcEnc(a->frpcRetEnc, sizeof(a->frpcRetEnc), pp, sz, nOutArg < 4u ? nOutArg : 4u);
+        }
+    }
+
+    for (uint32_t f = 0u; f < 8u; ++f) {
+        if (a->fds[f].used && a->fds[f].data) {
+            IOFreeData(a->fds[f].data, a->fds[f].size);
+            a->fds[f] = { nullptr, 0u, 0u, false };
+        }
+    }
+    __atomic_store_n(&a->ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+    sm8845_usbcon_printf("[aud-frpc] worker exiting (reqs=%u opens=%u miss=%u reads=%u bytes=%u)\r\n",
+                         a->reqsServed, a->opens, a->openFails, a->reads, a->readBytes);
     thread_terminate(current_thread());
 }
 
@@ -1692,6 +2338,66 @@ extern "C" void opd2515_sensors_get_health(uint8_t *out_ipcrtr_up, uint8_t *out_
     if (out_accel_samples)  *out_accel_samples  = acc.samples;
     if (out_last_sample_ms) *out_last_sample_ms = acc.lastSampleMs;
     if (out_resume_drops)   *out_resume_drops   = __atomic_load_n(&gSns->qrtrResumeQ.drops, __ATOMIC_RELAXED);
+}
+
+extern "C" int opd2515_sensors_start_audio_pd(uint32_t pd) {
+    if (!gSns) return -19;
+    if (!gSns->audFrpc) {
+        gSns->audFrpc = static_cast<AudioFrpcState *>(IOMallocZero(sizeof(AudioFrpcState)));
+        if (!gSns->audFrpc) return -12;
+    }
+    AudioFrpcState *a = gSns->audFrpc;
+    if (__atomic_load_n(&a->ready, __ATOMIC_ACQUIRE)) return 0;
+    if (!__atomic_load_n(&a->threadRunning, __ATOMIC_ACQUIRE)) {
+        a->pd = pd & 3u;
+        __atomic_store_n(&a->stopReq, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->lastErr, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&a->threadRunning, 1u, __ATOMIC_RELEASE);
+        thread_t th = nullptr;
+        if (kernel_thread_start(audioFrpcWorkerThread, nullptr, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+        } else {
+            __atomic_store_n(&a->threadRunning, 0u, __ATOMIC_RELEASE);
+            return -12;
+        }
+    }
+    // Non-blocking: caller (e.g. rprocThread) MUST pump GLINK events via waitUntil() while waiting!
+    return 0;
+}
+
+extern "C" int opd2515_sensors_audio_pd_ready(void) {
+    if (!gSns || !gSns->audFrpc) return 0;
+    return __atomic_load_n(&gSns->audFrpc->ready, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+extern "C" int opd2515_sensors_audio_pd_state(int32_t *out_err) {
+    if (!gSns || !gSns->audFrpc) {
+        if (out_err) *out_err = -19;
+        return -1;
+    }
+    AudioFrpcState *a = gSns->audFrpc;
+    if (__atomic_load_n(&a->ready, __ATOMIC_ACQUIRE)) {
+        if (out_err) *out_err = 0;
+        return 1;
+    }
+    if (!__atomic_load_n(&a->threadRunning, __ATOMIC_ACQUIRE)) {
+        int32_t e = __atomic_load_n(&a->lastErr, __ATOMIC_ACQUIRE);
+        if (out_err) *out_err = e ? e : -5;
+        return -1;
+    }
+    if (out_err) *out_err = 0;
+    return 0;
+}
+
+extern "C" void opd2515_sensors_audio_pd_stats(uint32_t *out_reqs, uint32_t *out_opens,
+                                               uint32_t *out_miss, uint32_t *out_reads,
+                                               uint32_t *out_bytes) {
+    AudioFrpcState *a = gSns ? gSns->audFrpc : nullptr;
+    if (out_reqs)  *out_reqs  = a ? a->reqsServed : 0u;
+    if (out_opens) *out_opens = a ? a->opens : 0u;
+    if (out_miss)  *out_miss  = a ? a->openFails : 0u;
+    if (out_reads) *out_reads = a ? a->reads : 0u;
+    if (out_bytes) *out_bytes = a ? a->readBytes : 0u;
 }
 
 extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],

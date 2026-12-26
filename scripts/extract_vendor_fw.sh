@@ -9,17 +9,23 @@
 # Usage:
 #   bash scripts/extract_vendor_fw.sh [out_dir]            # runtime blobs only (default: vendor-fw-out/)
 #   bash scripts/extract_vendor_fw.sh --for-build          # also stage build-time GPU/Wi-Fi/video/sensor blobs into inputs/
+#   bash scripts/extract_vendor_fw.sh --smartpa [out_dir]  # also pull optional Smart PA closed-loop runtime blobs (TFA9866 + SB7)
+#   bash scripts/extract_vendor_fw.sh --audiox [out_dir]   # also pull optional OplusAudioX userspace DSP libs & SPK presets
 #
 # Safety guarantee: 100% READ-ONLY on Android. Only copies files out via `adb`.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FOR_BUILD=0
+WITH_SMARTPA=0
+WITH_AUDIOX=0
 OUT_DIR=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --for-build) FOR_BUILD=1; shift ;;
-        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+        --smartpa)   WITH_SMARTPA=1; shift ;;
+        --audiox)    WITH_AUDIOX=1; shift ;;
+        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
         *) OUT_DIR="$1"; shift ;;
     esac
 done
@@ -147,8 +153,71 @@ if [[ "$FOR_BUILD" -eq 1 ]]; then
     done
 fi
 
+if [[ "$WITH_SMARTPA" -eq 1 ]]; then
+    echo "[3c/4] Extracting optional Smart PA closed-loop runtime blobs (TFA9866 + ADSP SB7)..."
+    SMARTPA_REQ=(
+        "/odm/lib/rfsa/adsp/libtfadsp_sb7_0_rx.so:libtfadsp_sb7_0_rx.so"
+        "/odm/lib/rfsa/adsp/libtfadsp_sb7_0_tx.so:libtfadsp_sb7_0_tx.so"
+        "/odm/firmware/tfa98xx.cnt:tfa98xx.cnt"
+        "/odm/etc/acdbdata/acdb_cal.acdb:acdb_cal.acdb"
+    )
+    for spec in "${SMARTPA_REQ[@]}"; do
+        SRC="${spec%%:*}"
+        DST="${OUT_DIR}/${spec#*:}"
+        if ! adb shell "su -c '[ -f \"${SRC}\" ]'" 2>/dev/null; then
+            echo "ERROR: Could not find Smart PA runtime file ${SRC} on device" >&2
+            exit 1
+        fi
+        adb exec-out "su -c 'cat \"${SRC}\"'" > "${DST}"
+        SZ=$(wc -c < "${DST}" | tr -d ' ')
+        echo "  Extracted ${SRC} -> ${DST} (${SZ} B)"
+    done
+    # Optional per-unit factory R0 calibration (driver safely falls back to 6800 mOhm if absent)
+    if adb shell "su -c '[ -f /mnt/vendor/persist/media/tfa_cali.bin ]'" 2>/dev/null; then
+        adb exec-out "su -c 'cat /mnt/vendor/persist/media/tfa_cali.bin'" > "${OUT_DIR}/tfa_cali.bin"
+        SZ=$(wc -c < "${OUT_DIR}/tfa_cali.bin" | tr -d ' ')
+        echo "  Extracted /mnt/vendor/persist/media/tfa_cali.bin -> ${OUT_DIR}/tfa_cali.bin (${SZ} B, per-unit R0)"
+    else
+        echo "  NOTE: /mnt/vendor/persist/media/tfa_cali.bin not found (driver will use safe 6800 mOhm default)"
+    fi
+fi
+
+if [[ "$WITH_AUDIOX" -eq 1 ]]; then
+    echo "[3d/4] Extracting optional OplusAudioX userspace DSP runtime files..."
+    AX_OUT="${OUT_DIR}/audiox"
+    mkdir -p "${AX_OUT}/lib64" "${AX_OUT}/etc/audio/audiox_param" "${AX_OUT}/etc/spatializer"
+    for lib in libMNN.so liboplus_audiox.so; do
+        SRC="/odm/lib64/${lib}"
+        if ! adb shell "su -c '[ -f \"${SRC}\" ]'" 2>/dev/null; then
+            echo "ERROR: Could not find OplusAudioX library ${SRC} on device" >&2
+            exit 1
+        fi
+        adb exec-out "su -c 'cat \"${SRC}\"'" > "${AX_OUT}/lib64/${lib}"
+        SZ=$(wc -c < "${AX_OUT}/lib64/${lib}" | tr -d ' ')
+        echo "  Extracted ${SRC} -> ${AX_OUT}/lib64/${lib} (${SZ} B)"
+    done
+    adb exec-out "su -c 'tar -cf - -C /odm/etc/audio audiox_param 2>/dev/null'" | tar -xf - -C "${AX_OUT}/etc/audio"
+    for rm_bin in SPAT_AUDIOX_ROOMMODEL_MUSIC_SPK.bin SPAT_AUDIOX_ROOMMODEL_MOVIE_SPK.bin; do
+        SRC="/odm/etc/spatializer/${rm_bin}"
+        if adb shell "su -c '[ -f \"${SRC}\" ]'" 2>/dev/null; then
+            adb exec-out "su -c 'cat \"${SRC}\"'" > "${AX_OUT}/etc/spatializer/${rm_bin}"
+            SZ=$(wc -c < "${AX_OUT}/etc/spatializer/${rm_bin}" | tr -d ' ')
+            echo "  Extracted ${SRC} -> ${AX_OUT}/etc/spatializer/${rm_bin} (${SZ} B)"
+        fi
+    done
+fi
+
 echo "[4/4] Done! Output files ready in: ${OUT_DIR}"
 ls -lh "${OUT_DIR}/vpu40_1v.mbn" "${OUT_DIR}/sensors_registry.bin"
+if [[ "$WITH_SMARTPA" -eq 1 ]]; then
+    ls -lh "${OUT_DIR}/libtfadsp_sb7_0_rx.so" "${OUT_DIR}/libtfadsp_sb7_0_tx.so" \
+           "${OUT_DIR}/tfa98xx.cnt" "${OUT_DIR}/acdb_cal.acdb"
+    [[ -f "${OUT_DIR}/tfa_cali.bin" ]] && ls -lh "${OUT_DIR}/tfa_cali.bin"
+fi
+if [[ "$WITH_AUDIOX" -eq 1 ]]; then
+    ls -lh "${OUT_DIR}/audiox/lib64/libMNN.so" "${OUT_DIR}/audiox/lib64/liboplus_audiox.so"
+    echo "  AudioX preset count: $(ls -1 "${OUT_DIR}/audiox/etc/audio/audiox_param/"*.bin 2>/dev/null | wc -l | tr -d ' ') .bin files"
+fi
 cat <<EOF
 
 Next step (once booted into macOS 27.3):

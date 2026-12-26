@@ -13,14 +13,20 @@ extern "C" {
 #endif
 
 #define AR_APM_IID 1u
+#define AR_AMDB_IID 3u
 #define AR_OP_GRAPH_OPEN 0x01001000u
 #define AR_OP_GRAPH_PREPARE 0x01001001u
 #define AR_OP_GRAPH_START 0x01001002u
 #define AR_OP_GRAPH_STOP 0x01001003u
 #define AR_OP_GRAPH_CLOSE 0x01001004u
 #define AR_OP_SET_CFG 0x01001006u
+#define AR_OP_GET_CFG 0x01001007u
 #define AR_OP_MEM_MAP 0x0100100Cu
 #define AR_OP_MEM_UNMAP 0x0100100Du
+#define AR_OP_AMDB_REGISTER 0x0100101Eu
+#define AR_OP_AMDB_DEREGISTER 0x0100101Fu
+#define AR_OP_AMDB_LOAD 0x01001020u
+#define AR_OP_GET_CFG_RSP 0x02001000u           /* APM_CMD_RSP_GET_CFG (in-band/OOB GET_CFG rsp) */
 #define AR_OP_MEM_MAP_DONE 0x02001001u          /* payload {handle} */
 #define AR_OP_WRITE 0x0400100Au                 /* DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2 */
 #define AR_OP_WRITE_DONE 0x05001004u
@@ -35,20 +41,31 @@ extern "C" {
 #define AR_MOD_PCM_ENC 0x07001004u
 #define AR_MOD_PCM_DEC 0x07001005u
 #define AR_MOD_I2S_SINK 0x0700100Au
+#define AR_MOD_I2S_SOURCE 0x0700100Bu
 #define AR_MOD_MFC 0x07001015u
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
 #define AR_MOD_DP_SINK 0x07001069u
+#define AR_MOD_TFA_RX 0x1700B911u
+#define AR_MOD_TFA_TX 0x1700B912u
 
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_SPEAKER 0x4005u
+#define AR_SG_TFA_VI_TX 0x4006u
 #define AR_SG_CAPTURE 0x4003u
 #define AR_SG_MIC 0x4007u
 #define AR_SG_DP_FE 0x400Bu
 #define AR_SG_DP_BE 0x4010u
+#define AR_SG_TFA_PROBE_RX 0x4021u
+#define AR_SG_TFA_PROBE_TX 0x4022u
+#define AR_IID_TFA_PROBE_RX 0x6121u
+#define AR_IID_TFA_PROBE_TX 0x6122u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
+#define AR_IID_SPEAKER_TFA_RX 0x6050u
 #define AR_IID_SPEAKER_I2S 0x6051u
+#define AR_IID_TFA_VI_I2S 0x6060u
+#define AR_IID_TFA_VI_TX 0x6061u
 #define AR_IID_MIC_DMA 0x6070u
 #define AR_IID_CAP_MFC 0x6021u
 #define AR_IID_CAP_CNV 0x6022u
@@ -116,6 +133,26 @@ uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
 uint32_t ar_prm_clock(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz);
 uint32_t ar_prm_clock_attr(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz, uint32_t attribute);
 uint32_t ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t block, int enable);
+
+/* Smart PA (TFA9866 SpeakerBoost 7.0) AMDB registration + S1 probe + S2 closed-loop graph builders. */
+uint32_t ar_build_amdb_tfa_payload(uint8_t *buf, uint32_t capacity);
+uint32_t ar_amdb_register_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                              uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes);
+uint32_t ar_amdb_register_inband(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                 const uint8_t *payload, uint32_t payload_bytes);
+uint32_t ar_open_tfa_probe_rx(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_open_tfa_probe_tx(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_open_tfa_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_open_tfa_vi_tx_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_open_tfa_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_config_tfa_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t ar_config_tfa_vi_tx_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint16_t sd_line);
+uint32_t ar_pack_param_oob(uint8_t *buf, uint32_t capacity, uint32_t iid, uint32_t param_id,
+                           const uint8_t *data, uint32_t data_len);
+uint32_t ar_set_cfg_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t dst_iid, uint32_t token,
+                        uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes);
+uint32_t ar_get_cfg_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t dst_iid, uint32_t token,
+                        uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes);
 
 /* Answers. */
 typedef struct {

@@ -27,6 +27,14 @@ int      opd2515_sensors_ssctl_begin(const char *subsys_name, uint32_t event, ui
                                      uint16_t *out_txn_id);
 int      opd2515_sensors_ssctl_poll(uint16_t txn_id, uint16_t *out_result, uint16_t *out_err);
 
+// AudioPD (PD=1) FastRPC reverse-tunnel for dynamic ADSP CAPIv2 modules (e.g. TFA9866 SpeakerBoost)
+int  opd2515_sensors_start_audio_pd(uint32_t pd);
+int  opd2515_sensors_audio_pd_ready(void);
+int  opd2515_sensors_audio_pd_state(int32_t *out_err); // 0=starting, 1=ready, -1=failed
+void opd2515_sensors_audio_pd_stats(uint32_t *out_reqs, uint32_t *out_opens,
+                                    uint32_t *out_miss, uint32_t *out_reads,
+                                    uint32_t *out_bytes);
+
 #ifdef __cplusplus
 }
 #endif

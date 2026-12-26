@@ -289,6 +289,7 @@ owned_memory_outside_reserved = [
   "0xa7f00000:0x00008000",  # device_info_mem (32 KiB)
   "0xd4800000:0x00900000",  # UEFI DXE/UFS (8 MiB) + hwfence-shmem (0xd4e23000..0xd5100000, no-map)
   "0xd6e00000:0x00c00000",  # wlan_msa_region (12 MiB, no-map)
+  "0xc4000000:0x00800000",  # adsp_rpc_remote_heap (8 MiB, 4 MiB-aligned, no-map for AudioPD FastRPC; inside UEFI efi[13] type=7)
   "0xfc800000:0x02b00000",  # cont_splash_region (43 MiB)
   "0xff800000:0x00800000",  # llcc_lpi_region (6 MiB, ADSP LPI, no-map) + ncc_sam_region (2 MiB, no-map)
 ]

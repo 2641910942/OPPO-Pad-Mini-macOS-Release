@@ -1,0 +1,55 @@
+# Smart PA S2 Closed-Loop Bring-Up, Live L/R Rotation, Audible Beep + IMU Auto-Swap,
+# Rollback/Restart & Telemetry Probe (TFA9866 + ADSP SpeakerBoost 7.0 + VI_TX + IMCL)
+@fail-regex PANIC|panic\(cpu|watchdog timeout|WATCHDOG STALL|EMERGENCY OVERTEMP|CORE SMMU FAULT
+@summary-regex \[rproc\] (=== SmartPA|tfa s2|AR S2_|  DSP |  I2C |open-loop|audio:)|\[aud-frpc\]|\[sys\] snap:
+
+# Wait for APFS Data volume & ADSP SSC sensors to settle before hot-toggling S2
+wait:\[sns\] start\(10 Hz\)::60
+sleep:12.0
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+
+# Phase 1: Hot-start SmartPA S2 closed-loop (or accept auto-started S2) & verify live pumping
+exec:rproc tfa start::(\[rproc\] === SmartPA S2 CLOSED-LOOP LIVE!|\[rproc\] tfa s2 already ACTIVE)::25
+sleep:0.5
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+
+# Phase 2: Manual L/R rotation commands (4B-aligned 00 80 3e, spaced >25ms for 21.3ms crossfade)
+exec:rproc tfa rot 90::\[rproc\] tfa s2 rot:.*swap=1::10
+sleep:0.3
+exec:rproc tfa rot 270::\[rproc\] tfa s2 rot:.*swap=0::10
+sleep:0.3
+exec:rproc tfa rot auto::\[rproc\] tfa s2 rot:.*auto=1::10
+sleep:0.5
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+
+# Phase 3: Audible 440 Hz tone + automatic IMU 4-way orientation swap during playback
+exec:rproc audio beep 2500::\[rproc\] audio beep: injecting 440Hz::8
+exec:s6 sns fake 0::\[sns\]::8
+sleep:0.3
+exec:s6 sns fake 90::\[rproc\] tfa s2 rot:.*swap=1::8
+sleep:0.3
+exec:s6 sns fake 270::\[rproc\] tfa s2 rot:.*swap=0::8
+sleep:0.3
+exec:s6 sns fake 180::\[rproc\] tfa s2 rot:.*swap=1::8
+sleep:0.3
+exec:s6 sns fake off::\[sns\]::8
+sleep:1.5
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+
+# Phase 4: Clean rollback to open-loop & second SmartPA S2 hot-start (leave active=1 for listening!)
+exec:rproc tfa stop::\[rproc\] open-loop 32fs 16-bit audio RESTORED cleanly::15
+sleep:0.5
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+exec:rproc tfa start::\[rproc\] === SmartPA S2 CLOSED-LOOP LIVE!::20
+sleep:0.5
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+
+# Phase 5: Stock 4B-aligned DSP GetApiVersion telemetry + verify pipeline stays alive 1s after!
+exec:rproc tfa telemetry::\[rproc\]   DSP GetApiVersion: v[0-9]+\.[0-9]+\.[0-9]+::12
+sleep:1.0
+exec:rproc audio status::\[rproc\] audio: inFlight=.*errs=0::8
+exec:sys snap::\[sys\] snap:.*smmu_err=0::8
+
+@on-fail
+exec?:rproc audio status::\[rproc\] audio::6
+exec?:rproc tfa telemetry::\[rproc\]::8

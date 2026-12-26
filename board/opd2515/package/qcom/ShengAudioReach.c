@@ -25,6 +25,11 @@
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_MFC_OUTPUT_MF 0x08001024u
+#define PARAM_MODULE_CTRL_LINK 0x08001061u
+#define PROP_CTRL_LINK_INTENT 0x08001062u
+#define PROP_CTRL_LINK_TYPE 0x0800136Fu
+#define IMCL_INTENT_TFA_FB 0x08001231u
+#define IMCL_PORT_CTRL0 0x80000000u
 #define PARAM_CODEC_DMA_INTF 0x08001063u
 #define PARAM_DP_INTF 0x08001154u
 #define PARAM_HW_EP_POWER_MODE 0x08001176u
@@ -56,6 +61,7 @@ static void put8(W *w, uint32_t v) {if (w->n + 1 > w->cap) {w->bad = 1; return;}
 static void put16(W *w, uint32_t v) {put8(w, v); put8(w, v >> 8);}
 static void put32(W *w, uint32_t v) {put16(w, v); put16(w, v >> 16);}
 static void pad_to(W *w, uint32_t end) {while (!w->bad && w->n < end) put8(w, 0);}
+static uint32_t align4(uint32_t v) {return (v + 3u) & ~3u;}
 static uint32_t align8(uint32_t v) {return (v + 7u) & ~7u;}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void set32(W *w, uint32_t at, uint32_t v) {if (at + 4 <= w->n) {w->p[at] = (uint8_t)v; w->p[at + 1] = (uint8_t)(v >> 8); w->p[at + 2] = (uint8_t)(v >> 16); w->p[at + 3] = (uint8_t)(v >> 24);}}
@@ -252,15 +258,21 @@ uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, ui
     return ar_config_mic_device_ex(out, capacity, port, token, f, LPAIF_RXTX, CODEC_TX3, channel_mask);
 }
 
-/* PCM output format of a decoder, converter or encoder. */
-static void pcm_output(W *w, uint32_t iid, const ArFormat *f, uint32_t interleaving)
+/* PCM output format of a decoder, converter or encoder (supports Q27 24-bit in 32-bit container). */
+static void pcm_output_ex(W *w, uint32_t iid, uint16_t bit_width, uint16_t bits_per_sample,
+                          uint16_t q_factor, uint16_t channels, uint32_t interleaving)
 {
     const uint32_t at = param_begin(w, iid, PARAM_PCM_OUTPUT);
-    put32(w, 1); put32(w, MEDIA_PCM); put32(w, (16u + f->channels + 3u) & ~3u);
-    put16(w, f->bits); put16(w, 1); put16(w, f->bits); put16(w, f->bits - 1u); put16(w, 1); put16(w, interleaving); put16(w, 0);
-    put16(w, f->channels);
-    channel_map(w, f->channels);
+    put32(w, 1); put32(w, MEDIA_PCM); put32(w, (16u + channels + 3u) & ~3u);
+    put16(w, bit_width); put16(w, 1); put16(w, bits_per_sample); put16(w, q_factor); put16(w, 1); put16(w, interleaving); put16(w, 0);
+    put16(w, channels);
+    channel_map(w, channels);
     param_end(w, at);
+}
+
+static void pcm_output(W *w, uint32_t iid, const ArFormat *f, uint32_t interleaving)
+{
+    pcm_output_ex(w, iid, f->bits, f->bits, (uint16_t)(f->bits - 1u), f->channels, interleaving);
 }
 
 uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f)
@@ -449,6 +461,263 @@ uint32_t ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t to
     return finish(&w);
 }
 
+static void put_bytes(W *w, const void *src, uint32_t len)
+{
+    const uint8_t *s = (const uint8_t *)src;
+    for (uint32_t i = 0; i < len; ++i) put8(w, s[i]);
+}
+
+static void amdb_mod_entry(W *w, uint32_t mid, const char *fn, uint16_t fn_len, const char *tag, uint16_t tag_len)
+{
+    put16(w, 2u);       /* mtype = CAPI */
+    put16(w, 3u);       /* itype = CAPI_V2 */
+    put32(w, 2u);       /* flags = ON_DEMAND (verified from acdb_cal.acdb MODM) */
+    put32(w, mid);
+    put16(w, fn_len);
+    put16(w, tag_len);
+    put32(w, 0u);
+    put_bytes(w, fn, fn_len);
+    put_bytes(w, tag, tag_len);
+    while (!w->bad && (w->n & 3u) != 0u) put8(w, 0u);
+}
+
+uint32_t ar_build_amdb_tfa_payload(uint8_t *buf, uint32_t capacity)
+{
+    static const char kRxFn[]  = "libtfadsp_sb7_0_rx.so";
+    static const char kRxTag[] = "capi_tfadsp_rx";
+    static const char kTxFn[]  = "libtfadsp_sb7_0_tx.so";
+    static const char kTxTag[] = "capi_tfadsp_tx";
+    W w = { buf, 0u, capacity, 0 };
+    put32(&w, DOMAIN_ADSP); /* proc_id = 2 (ADSP) */
+    put32(&w, 2u);          /* num_modules = 2 */
+    put32(&w, 1u);          /* effect = 1 (verified from libar-acdb.so AcdbGetAmdbProcRegDeregData) */
+    amdb_mod_entry(&w, AR_MOD_TFA_RX, kRxFn, (uint16_t)(sizeof(kRxFn) - 1u), kRxTag, (uint16_t)(sizeof(kRxTag) - 1u));
+    amdb_mod_entry(&w, AR_MOD_TFA_TX, kTxFn, (uint16_t)(sizeof(kTxFn) - 1u), kTxTag, (uint16_t)(sizeof(kTxTag) - 1u));
+    return w.bad ? 0u : w.n;
+}
+
+uint32_t ar_amdb_register_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                              uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_AMDB_IID, token, AR_OP_AMDB_REGISTER);
+    put32(&w, (uint32_t)dsp_addr);
+    put32(&w, (uint32_t)(dsp_addr >> 32));
+    put32(&w, mem_handle);
+    put32(&w, payload_bytes);
+    return finish(&w);
+}
+
+uint32_t ar_amdb_register_inband(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
+                                 const uint8_t *payload, uint32_t payload_bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_AMDB_IID, token, AR_OP_AMDB_REGISTER);
+    cmd_header(&w, payload_bytes);
+    put_bytes(&w, payload, payload_bytes);
+    return finish(&w);
+}
+
+uint32_t ar_open_tfa_probe_rx(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_TFA_PROBE_RX, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+    static const Container c = {AR_SG_TFA_PROBE_RX, POS_GLOBAL_DEV};
+    static const Module m[] = {{AR_MOD_TFA_RX, AR_IID_TFA_PROBE_RX, 1u, 1u}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 1u, 0, 0u);
+}
+
+uint32_t ar_open_tfa_probe_tx(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_GRAPH_OPEN);
+    const uint32_t cmd = cmd_payload_start(&w);
+    uint32_t at = param_begin(&w, AR_APM_IID, PARAM_SG_CONFIG);
+    put32(&w, 1u);
+    put32(&w, AR_SG_TFA_PROBE_TX); put32(&w, 3u);
+    put32(&w, PROP_SG_PERF); put32(&w, 4u); put32(&w, PERF_LOW_LATENCY);
+    put32(&w, PROP_SG_DIRECTION); put32(&w, 4u); put32(&w, DIR_TX);
+    put32(&w, PROP_SG_SCENARIO); put32(&w, 4u); put32(&w, SCENARIO_RECORD);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_CONTAINER_CONFIG);
+    put32(&w, 1u);
+    put32(&w, AR_SG_TFA_PROBE_TX); put32(&w, 4u);
+    put32(&w, PROP_CONT_CAPS); put32(&w, 8u); put32(&w, 1u); put32(&w, CONTAINER_GC);
+    put32(&w, PROP_CONT_POS); put32(&w, 4u); put32(&w, POS_GLOBAL_DEV);
+    put32(&w, PROP_CONT_STACK); put32(&w, 4u); put32(&w, STACK);
+    put32(&w, PROP_CONT_DOMAIN); put32(&w, 4u); put32(&w, DOMAIN_ADSP);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_LIST);
+    put32(&w, 1u);
+    put32(&w, AR_SG_TFA_PROBE_TX); put32(&w, AR_SG_TFA_PROBE_TX); put32(&w, 1u);
+    put32(&w, AR_MOD_TFA_TX); put32(&w, AR_IID_TFA_PROBE_TX);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_PROP);
+    put32(&w, 1u);
+    put32(&w, AR_IID_TFA_PROBE_TX); put32(&w, 1u); put32(&w, PROP_PORT_INFO); put32(&w, 8u); put32(&w, 1u); put32(&w, 0u);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_CONN);
+    put32(&w, 0u);
+    param_end(&w, at);
+    /* Exact IMCL control link verified from acdb_cal.acdb @0x0adf3c..0x0adf7f */
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_CTRL_LINK);
+    put32(&w, 1u);
+    put32(&w, AR_IID_TFA_PROBE_TX); put32(&w, IMCL_PORT_CTRL0);
+    put32(&w, AR_IID_TFA_PROBE_RX); put32(&w, IMCL_PORT_CTRL0);
+    put32(&w, 2u);
+    put32(&w, PROP_CTRL_LINK_INTENT); put32(&w, 8u); put32(&w, 1u); put32(&w, IMCL_INTENT_TFA_FB);
+    put32(&w, PROP_CTRL_LINK_TYPE);   put32(&w, 4u); put32(&w, 1u);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_open_tfa_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_SPEAKER, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+    static const Container c = {AR_SG_SPEAKER, POS_GLOBAL_DEV};
+    static const Module m[] = {{AR_MOD_TFA_RX, AR_IID_SPEAKER_TFA_RX, 1u, 1u},
+                               {AR_MOD_I2S_SINK, AR_IID_SPEAKER_I2S, 1u, 0u}};
+    static const Link l[] = {{AR_IID_SPEAKER_TFA_RX, AR_IID_SPEAKER_I2S}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 2u, l, 1u);
+}
+
+uint32_t ar_open_tfa_vi_tx_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_GRAPH_OPEN);
+    const uint32_t cmd = cmd_payload_start(&w);
+    uint32_t at = param_begin(&w, AR_APM_IID, PARAM_SG_CONFIG);
+    put32(&w, 1u);
+    put32(&w, AR_SG_TFA_VI_TX); put32(&w, 3u);
+    put32(&w, PROP_SG_PERF); put32(&w, 4u); put32(&w, PERF_LOW_LATENCY);
+    put32(&w, PROP_SG_DIRECTION); put32(&w, 4u); put32(&w, DIR_TX);
+    put32(&w, PROP_SG_SCENARIO); put32(&w, 4u); put32(&w, SCENARIO_RECORD);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_CONTAINER_CONFIG);
+    put32(&w, 1u);
+    put32(&w, AR_SG_TFA_VI_TX); put32(&w, 4u);
+    put32(&w, PROP_CONT_CAPS); put32(&w, 8u); put32(&w, 1u); put32(&w, CONTAINER_GC);
+    put32(&w, PROP_CONT_POS); put32(&w, 4u); put32(&w, POS_GLOBAL_DEV);
+    put32(&w, PROP_CONT_STACK); put32(&w, 4u); put32(&w, STACK);
+    put32(&w, PROP_CONT_DOMAIN); put32(&w, 4u); put32(&w, DOMAIN_ADSP);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_LIST);
+    put32(&w, 1u);
+    put32(&w, AR_SG_TFA_VI_TX); put32(&w, AR_SG_TFA_VI_TX); put32(&w, 2u);
+    put32(&w, AR_MOD_I2S_SOURCE); put32(&w, AR_IID_TFA_VI_I2S);
+    put32(&w, AR_MOD_TFA_TX);     put32(&w, AR_IID_TFA_VI_TX);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_PROP);
+    put32(&w, 2u);
+    put32(&w, AR_IID_TFA_VI_I2S); put32(&w, 1u); put32(&w, PROP_PORT_INFO); put32(&w, 8u); put32(&w, 0u); put32(&w, 1u);
+    put32(&w, AR_IID_TFA_VI_TX);  put32(&w, 1u); put32(&w, PROP_PORT_INFO); put32(&w, 8u); put32(&w, 1u); put32(&w, 0u);
+    param_end(&w, at);
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_CONN);
+    put32(&w, 1u);
+    put32(&w, AR_IID_TFA_VI_I2S); put32(&w, OUT_PORT); put32(&w, AR_IID_TFA_VI_TX); put32(&w, IN_PORT);
+    param_end(&w, at);
+    /* Closed-loop IMCL feedback link: TFA_TX(0x6061):0x80000000 <-> TFA_RX(0x6050):0x80000000 */
+    at = param_begin(&w, AR_APM_IID, PARAM_MODULE_CTRL_LINK);
+    put32(&w, 1u);
+    put32(&w, AR_IID_TFA_VI_TX);      put32(&w, IMCL_PORT_CTRL0);
+    put32(&w, AR_IID_SPEAKER_TFA_RX); put32(&w, IMCL_PORT_CTRL0);
+    put32(&w, 2u);
+    put32(&w, PROP_CTRL_LINK_INTENT); put32(&w, 8u); put32(&w, 1u); put32(&w, IMCL_INTENT_TFA_FB);
+    put32(&w, PROP_CTRL_LINK_TYPE);   put32(&w, 4u); put32(&w, 1u);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_open_tfa_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = {AR_SG_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+    static const Container c = {AR_SG_PLAY, POS_STREAM};
+    static const Module m[] = {{AR_MOD_WR_SHMEM, AR_IID_PLAY_SHMEM, 0u, 1u},
+                               {AR_MOD_PCM_DEC, AR_IID_PLAY_DEC, 1u, 1u},
+                               {AR_MOD_PCM_CNV, AR_IID_PLAY_CNV, 1u, 1u}};
+    static const Link l[] = {{AR_IID_PLAY_SHMEM, AR_IID_PLAY_DEC},
+                             {AR_IID_PLAY_DEC, AR_IID_PLAY_CNV},
+                             {AR_IID_PLAY_CNV, AR_IID_SPEAKER_TFA_RX}};
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3u, l, 3u);
+}
+
+uint32_t ar_config_tfa_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    /* WR_SHMEM/PCM_DEC receive 16-bit stereo interleaved from macOS CoreAudio ring;
+     * PCM_CNV converts to 24-bit Q27 in 32-bit deinterleaved unpacked for TFA_RX -> I2S_SINK(24b). */
+    pcm_output_ex(&w, AR_IID_PLAY_DEC, 16u, 16u, 15u, 2u, INTERLEAVED);
+    pcm_output_ex(&w, AR_IID_PLAY_CNV, 24u, 32u, 27u, 2u, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_config_tfa_vi_tx_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint16_t sd_line)
+{
+    static const ArFormat viFmt = {48000u, 32u, 2u};
+    W w;
+    begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    uint32_t at = param_begin(&w, AR_IID_TFA_VI_I2S, PARAM_I2S_INTF);
+    put32(&w, LPAIF); put32(&w, I2S_SECONDARY); put16(&w, sd_line); put16(&w, WS_INTERNAL);
+    param_end(&w, at);
+    hw_ep_mf(&w, AR_IID_TFA_VI_I2S, &viFmt);
+    frame_size_factor(&w, AR_IID_TFA_VI_I2S);
+    /* Enable TFA_TX (0x1800B920 = 1, verified from acdb_cal.acdb P00732) */
+    at = param_begin(&w, AR_IID_TFA_VI_TX, 0x1800B920u);
+    put32(&w, 1u);
+    set32(&w, at + 8u, 4u);
+    pad_to(&w, at + align8(w.n - at));
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t ar_pack_param_oob(uint8_t *buf, uint32_t capacity, uint32_t iid, uint32_t param_id,
+                           const uint8_t *data, uint32_t data_len)
+{
+    /* Match stock libopluspal.so::payloadDspCmd (@0x11ac04..0x11ac94):
+     * APM param_size is always 4-byte aligned (zero-padded), total OOB block is 8-byte aligned. */
+    const uint32_t padded_len = align4(data_len);
+    const uint32_t total = PARAM_HEADER + align8(padded_len);
+    if (!buf || total > capacity) return 0u;
+    W w = { buf, 0u, capacity, 0 };
+    put32(&w, iid);
+    put32(&w, param_id);
+    put32(&w, padded_len);
+    put32(&w, 0u);
+    if (data && data_len) put_bytes(&w, data, data_len);
+    else pad_to(&w, PARAM_HEADER + data_len);
+    pad_to(&w, total);
+    return w.bad ? 0u : w.n;
+}
+
+uint32_t ar_set_cfg_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t dst_iid, uint32_t token,
+                        uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, dst_iid, token, AR_OP_SET_CFG);
+    put32(&w, (uint32_t)dsp_addr);
+    put32(&w, (uint32_t)(dsp_addr >> 32));
+    put32(&w, mem_handle);
+    put32(&w, payload_bytes);
+    return finish(&w);
+}
+
+uint32_t ar_get_cfg_oob(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t dst_iid, uint32_t token,
+                        uint64_t dsp_addr, uint32_t mem_handle, uint32_t payload_bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, dst_iid, token, AR_OP_GET_CFG);
+    put32(&w, (uint32_t)dsp_addr);
+    put32(&w, (uint32_t)(dsp_addr >> 32));
+    put32(&w, mem_handle);
+    put32(&w, payload_bytes);
+    return finish(&w);
+}
+
 int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
 {
     GprPacket p;
@@ -460,6 +729,10 @@ int ar_parse(const uint8_t *in, uint32_t length, ArAnswer *a)
     case GPR_OP_BASIC_RESULT:
         if (p.payload_bytes < 8) return ArBad;
         a->result_opcode = le32(d); a->status = le32(d + 4);
+        return ArBasicResult;
+    case AR_OP_GET_CFG_RSP:
+        if (p.payload_bytes < 4) return ArBad;
+        a->result_opcode = AR_OP_GET_CFG; a->status = le32(d);
         return ArBasicResult;
     case AR_OP_PRM_REQUEST_DONE:
     case AR_OP_PRM_RELEASE_DONE:

@@ -8,6 +8,12 @@
 #include <stdint.h>
 
 #define QCOM_SCM_SVC_PIL 0x02u
+#define QCOM_SCM_SVC_MP  0x0cu
+#define QCOM_SCM_MP_ASSIGN 0x16u
+#define QCOM_SCM_VMID_HLOS 0x03u
+#define QCOM_SCM_VMID_LPASS 0x16u
+#define QCOM_SCM_VMID_ADSP_HEAP 0x25u
+#define QCOM_SCM_PERM_RWX 0x07u
 #define QCOM_SCM_PAS_INIT_IMAGE 0x01u
 #define QCOM_SCM_PAS_MEM_SETUP 0x02u
 #define QCOM_SCM_PAS_AUTH_AND_RESET 0x05u

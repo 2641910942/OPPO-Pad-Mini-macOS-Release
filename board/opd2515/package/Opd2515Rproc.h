@@ -92,10 +92,14 @@ void opd2515_adsp_get_health(uint8_t *out_glink_up, uint8_t *out_glink_broken,
                              uint8_t *out_aud_running, uint32_t *out_aud_inflight,
                              uint64_t *out_aud_done, uint64_t *out_aud_last_done_ms,
                              uint64_t *out_aud_overruns, uint32_t *out_glink_dropped);
+int  opd2515_rproc_assign_adsp_heap(uint64_t phys, uint64_t size);
 
 // A6.2 DisplayPort Audio (DISPLAY_PORT-RX-0) bridge on ADSP AudioReach
 void opd2515_rproc_dp_audio_allow(int allow);
 void opd2515_rproc_dp_audio_get_stats(uint32_t *out_state, uint64_t *out_sent, uint64_t *out_done, uint64_t *out_errs);
+
+// Smart PA live orientation hook (called by Opd2515Sensors publishOrient with macOS 0..3 orient)
+void opd2515_rproc_notify_orientation(int32_t orient);
 
 #ifdef __cplusplus
 }
