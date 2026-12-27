@@ -40,6 +40,7 @@ int opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *size);
 int opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void opd2515_vfs_fw_close(void *handle);
 extern volatile uint32_t vt_paravirt_late;
+extern volatile uint32_t vt_paravirt_again;
 int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
@@ -296,6 +297,9 @@ struct VideoPlatform {
     uint64_t suspendAt;
     uint64_t recoveryAt;
     uint32_t workPending;
+    volatile uint32_t restWanted, resting;   // opd2515_video_sleep()
+    volatile uint32_t slept;                 // since the clock controller was set up
+    volatile uint32_t on;                    // from before its first supply until all are off again: for the last core
 };
 
 static VideoPlatform gV = {};
@@ -361,6 +365,25 @@ static bool pllLock(uint32_t base, uint32_t lVal, uint32_t alphaVal) {
     return true;
 }
 
+// Off until pllLock: out of reset it takes the values written meanwhile.
+static void pllOff(uint32_t base) {
+    mmioRmw32(gV.vcc.va, base + kPllMode, 1u, 0u);
+    mmioWr32(gV.vcc.va, base + kPllOpmode, 0u);
+    mmioRmw32(gV.vcc.va, base + kPllMode, 1u << 2, 0u);
+}
+static void pllsOff(void) {
+    pllOff(kVccPll0);
+    pllOff(kVccPll1);
+    pllOff(kVccPll2);
+}
+
+// PLL0 = 800 MHz (L=41, alpha=0xaaab -> mvs0c 800 MHz)
+// PLL1 = 1066 MHz (L=55, alpha=0x8555 -> mvs0/vpp0 div2 = 533 MHz)
+// PLL2 = 1066 MHz (L=55, alpha=0x8555 -> mvs0b div2 = 533 MHz)
+static bool pllsLock(void) {
+    return pllLock(kVccPll0, 41u, 0xaaabu) && pllLock(kVccPll1, 55u, 0x8555u) && pllLock(kVccPll2, 55u, 0x8555u);
+}
+
 static bool rcgConfig(uint32_t cmdOff, uint32_t srcCfg, uint32_t hidDiv, bool hwCtrl) {
     mmioWr32(gV.vcc.va, cmdOff + 4u, (srcCfg << 8) | (hidDiv & 0x1fu) | (hwCtrl ? (1u << 20) : 0u));
     mmioRmw32(gV.vcc.va, cmdOff, 1u, 1u);
@@ -390,8 +413,7 @@ static void gdscDisable(uint32_t gdscrOff) {
     (void)pollReg(gV.vcc.va, gdscrOff + 4u, 1u << 15, 1u << 15, 20u, 5000u);
 }
 
-__attribute__((noinline))
-static int opPowerOnController(void *) {
+static int controllerVotes(void) {
     if (!gV.rpmhVoted) {
         uint32_t a1 = 0, i1 = 0, a2 = 0, i2 = 0;
         int r1 = opd2515_rpmh_arc_vote("mxc.lvl",  256u, &a1, &i1);
@@ -406,11 +428,21 @@ static int opPowerOnController(void *) {
         }
         gV.rpmhVoted = true;
     }
+    return 0;
+}
 
+__attribute__((noinline))
+static int controllerClocks(void) {
     mmioRmw32(gV.gcc.va, kGccVideoAhbCbcr, 1u, 1u);
     mmioRmw32(gV.gcc.va, kGccVideoXoCbcr,  1u, 1u);
     IODelay(10);
 
+    // A sleep undoes the setup of the clocks, and their registers do not tell: without a new one a picture takes about eight times as long. Most
+    // likely the selectors are back at the crystal.
+    if (__atomic_exchange_n(&gV.slept, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        gV.ccInited = false;
+        pllsOff();   // one that was left on reads as locked after the sleep, whatever it does
+    }
     if (!gV.ccInited) {
         mmioRmw32(gV.vcc.va, kVccMiscKeepOn, 1u, 1u);
         mmioRmw32(gV.vcc.va, kVccMvs0Gdscr  + 0xcu, kGdscCfg3AccuMask, kGdscCfg3AccuMask);
@@ -422,12 +454,7 @@ static int opPowerOnController(void *) {
         mmioRmw32(gV.vcc.va, kVccTsXoCbcr,  1u, 1u);
         mmioRmw32(gV.vcc.va, kVccXoCbcr,    1u, 1u);
         // High performance nominal rates for 4K60/120 HEVC decode:
-        // PLL0 = 800 MHz (L=41, alpha=0xaaab -> mvs0c 800 MHz)
-        // PLL1 = 1066 MHz (L=55, alpha=0x8555 -> mvs0/vpp0 div2 = 533 MHz)
-        // PLL2 = 1066 MHz (L=55, alpha=0x8555 -> mvs0b div2 = 533 MHz)
-        if (!pllLock(kVccPll0, 41u, 0xaaabu) ||
-            !pllLock(kVccPll1, 55u, 0x8555u) ||
-            !pllLock(kVccPll2, 55u, 0x8555u)) {
+        if (!pllsLock()) {
             native_video_stats[11] = 1;
             return -EIO;
         }
@@ -440,6 +467,9 @@ static int opPowerOnController(void *) {
             return -EIO;
         }
         gV.ccInited = true;
+    } else if (!pllsLock()) {
+        native_video_stats[11] = 1;
+        return -EIO;
     }
 
     const uint32_t w226 = (2u << 20) | (2u << 16) | (6u << 12);
@@ -450,8 +480,27 @@ static int opPowerOnController(void *) {
     return 0;
 }
 
+// The stock driver undoes a start that failed half way. The core's own registers are not touched: its domain may be the part that failed.
+static void controllerUndo(void) {
+    gdscDisable(kVccMvs0cGdscr);
+    mmioRmw32(gV.gcc.va, kGccVideoAxi1Cbcr,    1u, 0u);
+    mmioRmw32(gV.vcc.va, kVccMvs0cFreerunCbcr, 1u, 0u);
+    mmioRmw32(gV.vcc.va, kVccMvs0cCbcr,        1u, 0u);
+    pllsOff();
+}
+
+static int opPowerOnController(void *) {
+    __atomic_store_n(&gV.on, 1u, __ATOMIC_SEQ_CST);   // first: the last core must not take one that is on its way for one that is off
+    int rc = controllerVotes();
+    if (rc == 0 && (rc = controllerClocks()) != 0) controllerUndo();
+    if (rc != 0) {
+        __atomic_store_n(&gV.on, 0u, __ATOMIC_SEQ_CST);
+    }
+    return rc;
+}
+
 __attribute__((noinline))
-static int opPowerOnHardware(void *) {
+static int hardwareOn(void) {
     const uint32_t w226 = (2u << 20) | (2u << 16) | (6u << 12);
     const uint32_t w22f = (2u << 20) | (2u << 16) | (0xfu << 12);
     if (!gdscEnable(kVccMvs0Gdscr, w226)) { native_video_stats[11] = 4; return -EIO; }
@@ -476,6 +525,17 @@ static int opSetHwMode(void *) {
     mmioRmw32(gV.vcc.va, kVccVpp0Gdscr, 1u << 1, 1u << 1);
     return 0;
 }
+// Back to software control. The domain may go through one more off and on just then (gdsc_set_hwmode in Linux waits 1 us for that), so its state counts
+// only afterwards; with software control and no collapse asked for, it is on.
+static void opClearHwMode(void *) {
+    static constexpr uint32_t kDomains[2] = { kVccMvs0Gdscr, kVccVpp0Gdscr };
+    for (const uint32_t off : kDomains) {
+        if ((mmioRd32(gV.vcc.va, off) & (1u << 1)) == 0u) continue;
+        mmioRmw32(gV.vcc.va, off, 1u << 1, 0u);
+        IODelay(1);
+        if (!pollReg(gV.vcc.va, off + 4u, 1u << 16, 1u << 16, 20u, 5000u)) native_video_stats[11] = 7;
+    }
+}
 
 static void opPowerOffHardware(void *) {
     mmioRmw32(gV.vcc.va, kVccMvs0Vpp0Cbcr, 1u, 0u);
@@ -483,6 +543,11 @@ static void opPowerOffHardware(void *) {
     mmioRmw32(gV.vcc.va, kVccMvs0Cbcr,     1u, 0u);
     gdscDisable(kVccVpp0Gdscr);
     gdscDisable(kVccMvs0Gdscr);
+}
+static int opPowerOnHardware(void *) {
+    const int rc = hardwareOn();
+    if (rc != 0) opPowerOffHardware(nullptr);   // half on otherwise; the controller follows (IrisCore.c, power_on)
+    return rc;
 }
 
 static void opPowerOffController(void *) {
@@ -503,6 +568,8 @@ static void opPowerOffController(void *) {
     mmioRmw32(gV.gcc.va, kGccVideoAxi0Cbcr,    1u << 2, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0cFreerunCbcr, 1u << 2, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0FreerunCbcr,  1u << 2, 0u);
+    pllsOff();   // nothing runs from them now
+    __atomic_store_n(&gV.on, 0u, __ATOMIC_SEQ_CST);
 }
 
 __attribute__((noinline))
@@ -619,7 +686,10 @@ static void opUnloadFirmware(void *) {
 
 static int opSetRemoteState(void *, bool resume) {
     ScmRes r = doScm(kScmSvcBoot, kScmBootSetRemoteState, 2u, resume ? 1ULL : 0ULL, 0, 0, 0);
-    return (r.x0 == 0 && r.x1 == 0) ? 0 : -EIO;
+    if (r.x0 == 0 && r.x1 == 0) return 0;
+    sm8845_usbcon_printf("\r\n[video] the secure firmware refuses to %s the core: %lld, 0x%llx\r\n", resume ? "resume" : "suspend",
+                         static_cast<long long>(r.x0), static_cast<unsigned long long>(r.x1));
+    return -EIO;
 }
 
 // ============================================================================
@@ -684,7 +754,7 @@ static void opLog(void *, const char *text) {
 
 static const struct qcom_iris_core_ops kCoreOps = {
     nullptr,
-    opPowerOnController, opPowerOnHardware, opSetHwMode,
+    opPowerOnController, opPowerOnHardware, opSetHwMode, opClearHwMode,
     opPowerOffHardware, opPowerOffController,
     opLoadFirmware, opUnloadFirmware, opSetRemoteState,
     opEnableIrq, opDisableIrq,
@@ -724,10 +794,47 @@ static void irqThread(void *, wait_result_t) {
     }
 }
 
+// The whole tablet goes to sleep and takes the core's supply away. Decoding with it on (the moving wallpaper of the lock screen) left a firmware that
+// answered nothing afterwards. As in the stock driver (msm_vidc_pm_suspend) the core is powered off first, with its sessions kept; the lock stays taken
+// until the wake, so whoever has work for the core waits for it here. While the firmware is at work the core is never switched off: that stopped the
+// whole tablet. The last core looks at it once more then (opd2515_video_powered), and while it is on no rail is taken away: a lighter sleep.
+constexpr uint32_t kRestMs = 1000u;   // at most for the pictures it has: up to 30 ms each at the lowest clock
+constexpr uint32_t kResting = 1u, kRestRefused = 2u;
+static volatile uint32_t gRests, gRestsRefused, gRestMostMs;
+static void restAnswer(uint32_t what) {
+    __atomic_store_n(&gV.resting, what, __ATOMIC_SEQ_CST);
+    thread_wakeup(const_cast<uint32_t *>(&gV.resting));
+}
+static void restHere(void) {
+    const uint64_t from = nowMs();
+    int rc;
+    while ((rc = qcom_iris_core_rest(&gV.core)) == -EAGAIN && nowMs() - from < kRestMs) IOSleep(2);
+    const uint32_t took = static_cast<uint32_t>(nowMs() - from);
+    if (took > gRestMostMs) gRestMostMs = took;
+    if (rc != 0) {
+        gRestsRefused = gRestsRefused + 1u;
+        __atomic_store_n(&gV.restWanted, 0u, __ATOMIC_SEQ_CST);
+        restAnswer(kRestRefused);
+        return;
+    }
+    gRests = gRests + 1u;
+    restAnswer(kResting);
+    for (;;) {
+        assert_wait(const_cast<uint32_t *>(&gV.restWanted), THREAD_UNINT);
+        if (__atomic_load_n(&gV.restWanted, __ATOMIC_SEQ_CST) == 0u) { clear_wait(current_thread(), THREAD_AWAKENED); break; }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    restAnswer(0u);
+    // A core in its error state is started anew right here: the recovery that was asked for before the sleep would do it once more, under new sessions.
+    if (gV.core.state == QcomIrisCoreError) gV.recoveryAt = 0;
+    qcom_iris_core_rest_over(&gV.core);
+}
+
 static void workThread(void *, wait_result_t) {
     for (;;) {
         uint64_t nextAt = 0;
         IOLockLock(gV.lock);
+        if (__atomic_load_n(&gV.restWanted, __ATOMIC_SEQ_CST) != 0u) restHere();
         const uint64_t now = nowMs();
         if (gV.recoveryAt && now >= gV.recoveryAt) {
             gV.recoveryAt = 0;
@@ -998,6 +1105,7 @@ static void doVideoStatus() {
         gV.ready ? 1u : 0u, native_video_stats[0], gV.bank, fsr,
         static_cast<unsigned>(gV.core.state), gV.core.powered ? 1u : 0u, gV.core.suspended ? 1u : 0u,
         native_video_stats[3], native_video_stats[17], native_video_alloc[0], native_video_text);
+    if (vt_paravirt_again) sm8845_usbcon_printf("[video] vt: unread messages announced again %u times\r\n", vt_paravirt_again);
     if (vt_paravirt_late) sm8845_usbcon_printf("[video] vt: %u calls on a connection that was closed already\r\n", vt_paravirt_late);
     sm8845_usbcon_printf(
         "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u lastAlone=%u "
@@ -1008,6 +1116,7 @@ static void doVideoStatus() {
         iris_media_stats[4], iris_media_stats[5],
         vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
         vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+    sm8845_usbcon_printf("[video] before the tablet's sleeps: off %u times, still at work %u, %u ms at most\r\n", gRests, gRestsRefused, gRestMostMs);
     sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u | to decode, refused as too large=%u\r\n",
                          vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large);
     const uint32_t tc = vt_host_trace_count;
@@ -1120,6 +1229,41 @@ static void videoBootInitThread(void *, wait_result_t) {
 }
 
 } // namespace
+
+// Until gV.resting is (`is`) or is no longer (!`is`) kResting, or a refusal: false when that takes longer than `ms`.
+static bool restWait(bool is, uint32_t ms) {
+    uint64_t until = 0;
+    clock_interval_to_deadline(ms, kMillisecondScale, &until);
+    for (;;) {
+        assert_wait_deadline(const_cast<uint32_t *>(&gV.resting), THREAD_UNINT, until);
+        const uint32_t now = __atomic_load_n(&gV.resting, __ATOMIC_SEQ_CST);
+        const bool there = is ? now != 0u : now != kResting, late = mach_absolute_time() >= until;
+        if (there || late) { clear_wait(current_thread(), THREAD_AWAKENED); return there; }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+// From the tablet's sleep (Opd2515Sleep.cpp): 1 = off with the core and hold back its work, 0 = awake again. Returns 0 when it is off, 1 when there
+// is no video driver, -1 when it is still at work and stays on.
+extern "C" int opd2515_video_sleep(int rest) {
+    if (!__atomic_load_n(&gV.ready, __ATOMIC_ACQUIRE)) return 1;
+    if (rest == 0) {
+        __atomic_store_n(&gV.restWanted, 0u, __ATOMIC_SEQ_CST);
+        thread_wakeup(const_cast<uint32_t *>(&gV.restWanted));
+        (void)restWait(false, 1000u);   // or the next sleep would take this rest for its own
+        return 0;
+    }
+    if (__atomic_load_n(&gV.restWanted, __ATOMIC_SEQ_CST) == 0u) {   // or the first try is still wanted: its answer may come, or be there already
+        __atomic_store_n(&gV.resting, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gV.restWanted, 1u, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&gV.workPending, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(&gV.workPending);
+    return restWait(true, 3000u) && __atomic_load_n(&gV.resting, __ATOMIC_SEQ_CST) == kResting ? 0 : -1;   // it may be loading its firmware just now
+}
+// For the last core, with all the others off: no lock. The second one is told after every sleep, whether the supplies went or not.
+extern "C" void opd2515_video_slept(void) { __atomic_store_n(&gV.slept, 1u, __ATOMIC_RELEASE); }
+extern "C" int opd2515_video_powered(void) { return __atomic_load_n(&gV.ready, __ATOMIC_ACQUIRE) && (__atomic_load_n(&gV.on, __ATOMIC_SEQ_CST) != 0u || gV.core.powered) ? 1 : 0; }
 
 // ============================================================================
 // QcomIrisDevice Interface (called by IrisMedia.cpp under QcomIrisDeviceLock)

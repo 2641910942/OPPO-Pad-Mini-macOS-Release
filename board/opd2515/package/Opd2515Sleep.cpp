@@ -68,6 +68,9 @@ int opd2515_pcie_idle(void);
 void opd2515_wifi_net_sleep(int sleeping);
 int opd2515_audio_sleep(int sleeping);
 int opd2515_bt_sleep(int sleeping);
+int opd2515_video_sleep(int rest);            // Opd2515VideoProbe.cpp
+int opd2515_video_powered(void);
+void opd2515_video_slept(void);
 void opd2515_bt_get_hwmon(uint8_t *up, uint8_t *open, uint8_t *failed, uint8_t *ibsOn, uint32_t *ibsPct, uint32_t *cmds, uint32_t *evts, uint32_t *drops,
                           uint32_t *scoTx, uint32_t *scoRx);
 int opd2515_usb_console_sleep(int rest);
@@ -153,6 +156,8 @@ int gPcieRc = 1;
 volatile uint32_t gUfsLink;
 volatile uint32_t gUfsGroups = kUfsParkAll & ~kUfsParkPhyAux;   // slp ufs: what is stopped in the storage controller
 uint32_t gDispOff = 1u, gGpuPark = 1u, gUsbRest = 1u;           // slp disp, slp gpu, slp usb
+uint32_t gVideoRest = 1u;             // slp video: 0 = left alone, and the supplies go whatever it does; 2 = not asked to rest, but looked at (a test: as if it were at work)
+int gVideoRc = 1;
 uint32_t gCoverWake = 0u;              // slp cover, boot-arg opd-sleep-cover=1: off until somebody has tried it with a real cover
 
 // ---- How deep the boot core waits ----
@@ -368,7 +373,8 @@ void prepare(void) {
     }
     gOsiOurs = gOsiRc == 0;
     // Never under a storage controller that still works: with the main rail gone it lost its link, and the disk with it.
-    if (gOsiOurs && gDepthNow == 3u && rest && gUfsRc[0] == 0) gVotesRc = opd2515_rpmh_sleep_votes_write();
+    // Nor under a video core that is on: goDown() could not switch it off, or somebody has switched it on since.
+    if (opd2515_sleep::votesMayGo(gOsiOurs, gDepthNow, rest, gUfsRc[0], gVideoRest != 0u && opd2515_video_powered() != 0)) gVotesRc = opd2515_rpmh_sleep_votes_write();
     if (gDepthNow == 3u && (gVotesRc <= 0 || gParkRc < 0 || gDispRc[0] < 0)) gCut = opd2515_sleep::kPartRefused;
 }
 // The next wake for the power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
@@ -392,6 +398,7 @@ bool diskLost(void) { return opd2515_ufs_park_proto::lost(gUfsRc[1], gUfsLink); 
 void restore(void) {
     if (gAlarmRc != 1) (void)opd2515_pmic_alarm(0u);
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
+    opd2515_video_slept();   // here, with the other cores off: afterwards somebody may switch it on at any time
     if (gOsiOurs) { (void)psci(kPsciSetMode, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
     gUfsRc[1] = opd2515_ufs_unpark();
     const uint64_t t0 = nowTicks();
@@ -503,6 +510,7 @@ void goDown(void) {
     gCut = 0u;
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
+    gVideoRc = gVideoRest == 0u ? 1 : gVideoRest == 2u ? -1 : opd2515_video_sleep(1);
     gDispRc[0] = gDispOff && gDepthNow == 3u ? opd2515_dpu_power_save() : 1;
     if (opd2515_buttons_is_screen_off() == 0) __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);   // a key press lit it just before this
     // Charging while everything still works: nobody follows a fast charging session in the sleep. With a charger the sleep is short, so that
@@ -514,6 +522,7 @@ void goDown(void) {
     const uint32_t was = armcpu_sleep_wake_after(0, 0u), after = opd2515_sleep::secondsOf(was, gLongestS, charger);
     if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
     if (gCharging != 0u) IOLog("opd2515 sleep: a charging session did not end, a shallow sleep only\n");
+    if (gVideoRest == 1u && gVideoRc < 0) gVideoRc = opd2515_video_sleep(1);   // the display and the charger took a while: it may be done by now
     fillVotes();
     gPollMs = gPollFixed ? gPollFixed : (opd2515_pmic_irq_armed() ? kPollLazyMs : kPollMs);
     if (gScreenWanted != 0u) gPollMs = kPollMs;
@@ -603,6 +612,7 @@ void comeUp(const char *how) {
     // Whoever woke it is a person at the tablet (or a test): ask for a full wake, or the system goes back to sleep in the dark.
     if (wake.active && root) root->requestUserActive(root, who == Reason::kKey ? personName() : "opd2515 wake timer");
     if (wake.screen) opd2515_buttons_wake_by_power();   // the timer wake exists for tests: the panel stays off then
+    (void)opd2515_video_sleep(0);   // before the radios: whoever has pictures for it waits until here, and Wi-Fi may take seconds
     (void)opd2515_bt_sleep(0);
     (void)opd2515_audio_sleep(0);
     opd2515_wifi_net_sleep(0);
@@ -773,6 +783,9 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
         if (set) gUfsGroups = num & kUfsParkAll;
         sm8845_usbcon_printf("\r\n[slp] ufs groups=0x%x last park=%d unpark=%d link=0x%x now=0x%x\r\n", gUfsGroups, gUfsRc[0], gUfsRc[1], gUfsLink,
                              opd2515_ufs_link());
+    } else if (strcmp(what, "video") == 0) {   // the video core is powered off before a sleep
+        if (set) gVideoRest = num <= 2u ? num : 1u;
+        sm8845_usbcon_printf("\r\n[slp] video: off before a sleep=%u last rc=%d\r\n", gVideoRest, gVideoRc);
     } else if (strcmp(what, "usb") == 0) {
         if (set) gUsbRest = num & 1u;
         sm8845_usbcon_printf("\r\n[slp] usb console rests in sleep: %u, last stop=%d start=%d\r\n", gUsbRest, gUsbRc[0], gUsbRc[1]);
@@ -829,7 +842,7 @@ void runCmd(thread_call_param_t, thread_call_param_t) {
                              gHang == 2u && gGuardArmed != 0u ? "the tablet restarts within 30 s, slp hang 0 stops it" :
                              gHang == 1u && gGuard != 0u ? "a sleep that is awake for 30 s in all ends in a restart; the deep part does not count" : "normal");
     } else {
-        sm8845_usbcon_printf("\r\n[slp] usage: slp [disp|gpu|usb|cover [0|1] | ufs [groups] | longest|alarm [s] | poll [ms] | drain | "
+        sm8845_usbcon_printf("\r\n[slp] usage: slp [disp|gpu|usb|video|cover [0|1] | ufs [groups] | longest|alarm [s] | poll [ms] | drain | "
                              "votes | mon cxpc|aoss|off | vx | wdt | hang [0|1|2]]\r\n");
     }
     __atomic_store_n(&gCmdBusy, 0u, __ATOMIC_RELEASE);
@@ -944,8 +957,8 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     if (n < 0 || static_cast<size_t>(n) >= cap) return;
     snprintf(buf + n, cap - static_cast<size_t>(n),
         "depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d/%d ufs=%d/%d disp=%d/%d audio=%d bt=%d pcie=%d guard=%u/%d "
-        "caps=0x%x cut=%u/%u aosd=+%u cxsd=+%u ddr=+%u ibat=%d,%d,%d/100x%u",
+        "caps=0x%x cut=%u/%u aosd=+%u cxsd=+%u ddr=+%u ibat=%d,%d,%d/100x%u video=%d",
         gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDispRc[0],
         gDispRc[1], gAudioRc, gBtRc, gPcieRc, gGuard, gGuardRc, gCaps, gCut, gCutRow, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
-        gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n);
+        gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n, gVideoRc);
 }

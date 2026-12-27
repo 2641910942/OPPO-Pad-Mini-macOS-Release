@@ -5,6 +5,7 @@
 // 20 s): somebody presses the power key, an external screen ends late, a part refuses. So the last core looks once more, and only a plan that
 // still holds is carried out. A display that is lit must keep its rail (mmcx.lvl) and the memory's bandwidth (MC0, SH0, MM0): without them the
 // tablet restarts, or the first access to the display after the wake never ends.
+// The same goes for a video core that is still on: its rails, its bus and the memory.
 #ifndef OPD2515_SLEEP_PLAN_H
 #define OPD2515_SLEEP_PLAN_H
 #include <stdint.h>
@@ -28,6 +29,10 @@ constexpr Cut cutOf(bool down, bool wanted, uint32_t display, int stored, bool c
     if (stored == kDisplayStored && (display & kDisplayOff) == 0u) return kDisplayRestless;
     return charging ? kPartRefused : kAsPlanned;
 }
+
+// Whether the votes that take the rails and the memory's bandwidth away may be written: only for the deepest state, with every other core off (osi, rest),
+// the storage controller at rest, and the video core off. Asked by the last core, so nothing can change after the answer.
+constexpr bool votesMayGo(bool osi, uint32_t depth, bool rest, int storage, bool videoOn) { return osi && depth == 3u && rest && storage == 0 && !videoOn; }
 
 // A sleep that saves little ends by itself and is tried again; one that is refused every time soon costs no more than the wakes: 1, 2, 4 .. 64 min.
 constexpr uint32_t limitMs(uint32_t row) { return 60000u << (row < 6u ? row : 6u); }

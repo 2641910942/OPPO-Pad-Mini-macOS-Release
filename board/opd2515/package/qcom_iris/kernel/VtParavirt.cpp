@@ -12,7 +12,7 @@
 //               larger message, page rounded, before it is written).
 //   selector 1  structure in: a guest UUID (16 bytes) a session registers; selector 2 deregisters it.
 //   selector 3  scalars {length, IOSurface IDs (up to 5)} -> {status}: the message of `length` bytes now in the send buffer.
-//   selector 4  no arguments: the queue was drained (after the notification's dequeue loop).
+//   selector 4  no arguments: the queue was drained (after the notification's dequeue loop). What came since is announced again.
 //   notification port type 0: the queue's (IODataQueueAllocateNotificationPort; each dequeue takes at most 16 KiB).
 // A message (VTParavirtualizationCreateMessageAndByteStream) is a FigAtom 'vtpv' of 48 bytes, big endian: its size and type,
 // the message type (a FourCC), flags, the guest UUID, a request ID and 8 reserved bytes; atoms of serialized CF types and
@@ -32,6 +32,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSharedDataQueue.h>
+#include <IOKit/IODataQueueShared.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
@@ -81,6 +82,7 @@ volatile uint32_t vt_paravirt_selectors[8];
 volatile uint32_t vt_paravirt_notify_calls, vt_paravirt_notify_type, vt_paravirt_notify_result, vt_paravirt_buffer_fail;
 volatile uint32_t vt_paravirt_closes;
 volatile uint32_t vt_paravirt_late;   // calls on a connection that was closed already
+volatile uint32_t vt_paravirt_again;   // announced again: what was unread at the end of the guest's loop (not all of it was missed)
 struct vt_paravirt_record vt_paravirt_log[LogEntries];
 volatile uint64_t vt_paravirt_capture_pa;
 int vt_paravirt_attach(void);
@@ -124,6 +126,22 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
 
+// The queue to the guest. It announces a message only when it was empty before, and the guest's port holds one announcement. One that the guest
+// misses is the last: the queue is never empty again, and every later message lies there unread (seen after a sleep: 430 of them, both sides
+// waiting for each other). So what is unread can be asked for, and announced again; one announcement too many finds an empty queue.
+class VtGuestQueue : public IOSharedDataQueue {
+    OSDeclareDefaultStructors(VtGuestQueue)
+public:
+    static VtGuestQueue *make(UInt32 size) {
+        VtGuestQueue *q = OSTypeAlloc(VtGuestQueue);
+        if (q && !q->initWithCapacity(size)) OSSafeReleaseNULL(q);
+        return q;
+    }
+    bool unread() const { return __atomic_load_n(&dataQueue->head, __ATOMIC_ACQUIRE) != __atomic_load_n(&dataQueue->tail, __ATOMIC_ACQUIRE); }
+    void announce() { sendDataAvailableNotification(); }
+};
+OSDefineMetaClassAndStructors(VtGuestQueue, IOSharedDataQueue)
+
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
     typedef IOUserClient super;
@@ -131,7 +149,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOLock *lock;         // the calls, one at a time (but selector 4), and `host`
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
-    IOSharedDataQueue *queue;
+    VtGuestQueue *queue;
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
@@ -209,12 +227,19 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes) { vt_paravirt_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!queue) { vt_paravirt_buffer_fail = 1; return kIOReturnNoMemory; }
-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
+        VtGuestQueue *fresh = VtGuestQueue::make(QueueBytes);
+        if (!fresh) { vt_paravirt_buffer_fail = 1; return kIOReturnNoMemory; }
+        IOMemoryDescriptor *memory = fresh->getMemoryDescriptor();
         queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
-        if (!queueMap) { vt_paravirt_buffer_fail = 2; return kIOReturnNoMemory; }
+        if (!queueMap) {
+            vt_paravirt_buffer_fail = 2;
+            OSSafeReleaseNULL(fresh);
+            return kIOReturnNoMemory;
+        }
+        IOLockLock(sendLock);
+        queue = fresh;
+        IOLockUnlock(sendLock);
     }
     if (!send || size > capacity) {
         IOBufferMemoryDescriptor *buffer =
@@ -304,6 +329,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
     if (selector == 4) {
         IOLockLock(sendLock);
         IOLockWakeup(sendLock, &queue, false);
+        if (queue && !closing && queue->unread()) {
+            vt_paravirt_again = vt_paravirt_again + 1;
+            queue->announce();
+        }
         IOLockUnlock(sendLock);
         return kIOReturnSuccess;
     }
@@ -358,7 +387,9 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
         result = buffers(FirstSendBytes, out);
     }
     if (queue) {
+        IOLockLock(sendLock);   // no announcement goes out meanwhile
         queue->setNotificationPort(port);
+        IOLockUnlock(sendLock);
         result = kIOReturnSuccess;
     }
     IOLockUnlock(lock);

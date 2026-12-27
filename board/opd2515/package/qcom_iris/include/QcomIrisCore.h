@@ -31,6 +31,9 @@ struct qcom_iris_core_ops {
     int (*power_on_controller)(void *context);
     int (*power_on_hardware)(void *context);
     int (*set_hwmode)(void *context);
+    /* Before any register of the hardware is touched to switch it off (gdsc_sw_ctrl first in the stock __power_off): its domain is ours again and
+     * on. Under the hardware's own control it can go off between the look at its state and the next access, which then never ends. */
+    void (*clear_hwmode)(void *context);
     void (*power_off_hardware)(void *context);
     void (*power_off_controller)(void *context);
     /* iris_fw_load (the image into its carveout, authentication and reset, content protection), iris_fw_unload, iris_set_hw_state */
@@ -85,6 +88,14 @@ int qcom_iris_core_get(struct qcom_iris_core *);
 void qcom_iris_core_put(struct qcom_iris_core *);
 /* The autosuspend timer: suspends when unused and idle for QCOM_IRIS_AUTOSUSPEND_MS, else schedules itself again. */
 void qcom_iris_core_autosuspend(struct qcom_iris_core *);
+/* The system's own sleep (msm_vidc_pm_suspend in the stock driver). It takes the core's supply away, so an idle time is not waited for: open
+ * sessions stay, the firmware keeps them. 0: without power now. -EAGAIN: at work, ask again; a core at work is never switched off.
+ * -EIO: the secure firmware refused, and it stays on. The caller
+ * keeps the lock from the first call until after qcom_iris_core_rest_over; when it gives up on -EAGAIN, nothing more is called. */
+int qcom_iris_core_rest(struct qcom_iris_core *);
+/* Awake again: power for whoever holds the core (qcom_iris_core_get), the answers that came just before, and a new start for a firmware that was in
+ * its error state. */
+void qcom_iris_core_rest_over(struct qcom_iris_core *);
 /* iris_hfi_queue_cmd_write (the session's send). */
 int qcom_iris_core_send(struct qcom_iris_core *, const void *message, uint32_t size);
 /* Session registry: a session id unique among the open ones, assigned before qcom_iris_session_init uses it. */

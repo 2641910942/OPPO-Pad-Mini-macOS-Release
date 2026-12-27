@@ -134,7 +134,18 @@ static void testHowLong() {
     for (uint32_t planned : {0u, 1000u}) for (uint32_t longest : {0u, 7200u}) EXPECT_EQ(secondsOf(planned, longest, true), 5 * 60);
 }
 
+void testVotesOnlyWithEverythingAtRest() {
+    EXPECT_EQ(votesMayGo(true, 3u, true, 0, false), true);
+    EXPECT_EQ(votesMayGo(true, 3u, true, 0, true), false);     // the video core works, or somebody has switched it on since
+    EXPECT_EQ(votesMayGo(false, 3u, true, 0, false), false);
+    EXPECT_EQ(votesMayGo(true, 2u, true, 0, false), false);
+    EXPECT_EQ(votesMayGo(true, 3u, false, 0, false), false);   // another core is still up
+    EXPECT_EQ(votesMayGo(true, 3u, true, 1, false), false);    // the storage was not asked
+    EXPECT_EQ(votesMayGo(true, 3u, true, -1, false), false);   // or did not come to rest
+}
+
 int main() {
+    testVotesOnlyWithEverythingAtRest();
     testHowLong();
     testPlanIsLookedAtAgain();
     testChargingDoesNotEnd();

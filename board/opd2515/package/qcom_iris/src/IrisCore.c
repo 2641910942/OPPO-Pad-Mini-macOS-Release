@@ -47,6 +47,7 @@ static int power_on(struct qcom_iris_core *c)
 static void power_off(struct qcom_iris_core *c)
 {
     if (!c->powered) return;
+    c->ops->clear_hwmode(c->ops->context);
     qcom_iris_vpu3_power_off_hardware(&c->vpu, c->num_vpp_pipe);
     c->ops->power_off_hardware(c->ops->context);
     qcom_iris_vpu_power_off_controller(&c->vpu);
@@ -129,25 +130,30 @@ void qcom_iris_core_deinit(struct qcom_iris_core *c)
     c->suspended = false;
 }
 
-/* iris_hfi_pm_suspend */
-static int suspend(struct qcom_iris_core *c)
+/* iris_hfi_pm_suspend, silent about a core that is busy */
+static int try_suspend(struct qcom_iris_core *c)
 {
     switch (qcom_iris_vpu_pc_state(&c->vpu)) {
     case QcomIrisPcReady: break;
-    case QcomIrisPcBusy: goto skip;
+    case QcomIrisPcBusy: return -EAGAIN;
     case QcomIrisPcPrepare: {
         const uint32_t n = qcom_iris_system_pc_prep(c->command, sizeof c->command, &c->header_id, &c->packet_id);
-        if (!n || write_locked(c, c->command, n) || !qcom_iris_vpu_pc_wait(&c->vpu)) goto skip;
+        if (!n || write_locked(c, c->command, n) || !qcom_iris_vpu_pc_wait(&c->vpu)) return -EAGAIN;
         break;
     }
     }
     if (c->ops->set_remote_state(c->ops->context, false)) return -EIO;
     power_off(c);
     return 0;
-skip:
+}
+
+static int suspend(struct qcom_iris_core *c)
+{
+    const int ret = try_suspend(c);
+    if (ret != -EAGAIN) return ret;
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
     note(c, "iris: skip power collapse");
-    return -EAGAIN;
+    return ret;
 }
 
 /* iris_hfi_pm_resume */
@@ -278,6 +284,14 @@ static void flush_debug(struct qcom_iris_core *c)
     }
 }
 
+static void read_messages(struct qcom_iris_core *c)
+{
+    int n;
+    /* iris_hfi_queue_msg_read until it fails: empty, or a packet it dropped */
+    while ((n = qcom_iris_queue_read(&c->queues, QcomIrisMsgQ, c->message, sizeof c->message)) > 0) handle(c, (uint32_t)n);
+    flush_debug(c);
+}
+
 bool qcom_iris_core_thread(struct qcom_iris_core *c)
 {
     c->last_busy_ms = c->ops->now_ms(c->ops->context);
@@ -288,11 +302,33 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
         system_error(c, HFI_SYS_ERROR_WD_TIMEOUT);
         return false;
     }
-    int n;
-    /* iris_hfi_queue_msg_read until it fails: empty, or a packet it dropped */
-    while ((n = qcom_iris_queue_read(&c->queues, QcomIrisMsgQ, c->message, sizeof c->message)) > 0) handle(c, (uint32_t)n);
-    flush_debug(c);
+    read_messages(c);
     return true;
+}
+
+int qcom_iris_core_rest(struct qcom_iris_core *c)
+{
+    if (!c->powered) return 0;
+    if (c->state != QcomIrisCoreInit) {   /* its firmware is of no use any more: held in reset, and started anew by rest_over */
+        c->ops->unload_firmware(c->ops->context);
+        power_off(c);
+        return 0;
+    }
+    const int ret = try_suspend(c);
+    if (!ret) c->suspended = true;
+    else if (ret == -EAGAIN) read_messages(c);   /* the caller keeps the lock while it tries, and somebody may be waiting for an answer */
+    return ret;
+}
+void qcom_iris_core_rest_over(struct qcom_iris_core *c)
+{
+    if (c->state == QcomIrisCoreError) {qcom_iris_core_recover(c); return;}
+    if (c->state != QcomIrisCoreInit || !c->suspended) return;
+    if (c->usage) {
+        if (resume(c)) {system_error(c, 0); return;}
+        c->suspended = false;
+    }
+    /* An answer that came just before the rest: its interrupt found the core without power and left it. */
+    read_messages(c);
 }
 
 void qcom_iris_core_recover(struct qcom_iris_core *c)
@@ -300,4 +336,6 @@ void qcom_iris_core_recover(struct qcom_iris_core *c)
     c->recoveries++;
     qcom_iris_core_deinit(c);
     qcom_iris_core_init(c);
+    /* Nobody may want it now: without a first use its idle time would never begin. */
+    if (c->state == QcomIrisCoreInit && !c->usage) c->ops->schedule_suspend(c->ops->context, QCOM_IRIS_AUTOSUSPEND_MS);
 }
