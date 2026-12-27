@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Zero-XNU-dependency shared helpers for OPD2515 Wi-Fi / RPMh diagnostics & concurrency.
-// Included directly by kernel drivers (Opd2515Rproc, Opd2515Stage6, Opd2515Wifi, Opd2515WifiNet)
+// Included directly by kernel drivers (Opd2515Rproc, Opd2515Stage6, Opd2515Wifi, Opd2515WifiNet, Opd2515WifiAwdl)
 // and Gate C Mac host unit tests (tests/wifi_host_test.cpp).
 #pragma once
 
@@ -394,6 +394,44 @@ typedef struct {
     uint8_t  fwReadyInd;
     uint8_t  dlBound;
 } OpdStage6WifiDiag;
+
+// ---- 6. en0 / awdl0 ifnet output and input counters (WifiNet, WifiAwdl) ----
+// What the driver adds with ifnet_stat_increment_out() for one frame. Both interfaces use IONetworkInterface's
+// push output model, and if_output() runs before outputPacket() for every frame. if_output() adds the frame's
+// length to the byte count, and its packet and error counts are the deltas of the controller's IONetworkStats
+// outputPackets and outputErrors, which these drivers never write, so they are 0
+// (IONetworkingFamily IONetworkInterface.cpp: if_output() lines 1523-1526, fetchDriverOutputStats() lines
+// 2608-2623). So the driver adds the packet, or the error, and no bytes.
+typedef struct {
+    uint32_t packets;
+    uint32_t bytes;
+    uint32_t errors;
+} OpdIfOutputStat;
+
+static inline OpdIfOutputStat opd_if_output_stat(bool sent) {
+    OpdIfOutputStat s = { sent ? 1u : 0u, 0u, sent ? 0u : 1u };
+    return s;
+}
+
+// What the driver passes to ifnet_input() for a chain of received frames. The driver strips the 14-byte
+// Ethernet header before ifnet_input(). Without stats, ifnet_input() counts each packet's remaining m_length(),
+// so the header is left out (xnu bsd/net/dlil.c lines 2117-2118, 2178-2179). With stats, the caller's
+// packets_in and bytes_in are what reach ifi_ipackets and ifi_ibytes (dlil.c line 2190, dlil_input.c lines 473
+// and 573, dlil_ctl.c lines 268 and 272), and the driver adds nothing afterwards. IONetworkInterface's
+// inputPacket() counts the frame length with its header (IONetworkInterface.cpp lines 960 and 983-988), so
+// frameBytes is the sum of the whole Ethernet frames. frames must be the number of packets in the chain (see
+// onFlushRx()). With the debug sysctl net.link.generic.system.dlil_input_sanity_check=1 (default 0), dlil
+// compares bytes_in with the post-header m_length() sum and panics on the difference (dlil_input.c lines
+// 454-462); IONetworkInterface passes the whole frames the same way (IONetworkInterface.cpp line 776).
+typedef struct {
+    uint32_t packets;
+    uint32_t bytes;
+} OpdIfInputStat;
+
+static inline OpdIfInputStat opd_if_input_stat(uint32_t frames, uint32_t frameBytes) {
+    OpdIfInputStat s = { frames, frameBytes };
+    return s;
+}
 
 #ifdef __cplusplus
 }

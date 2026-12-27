@@ -27,6 +27,7 @@ extern "C" {
 #include "Opd2515Wifi.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiAwdlCore.h"
+#include "Opd2515WifiDiagProto.h"
 #include "Opd2515AwdlProto.h"
 
 #define OPD_AWDL_SIOCSA80211 0x802869c8UL
@@ -287,11 +288,14 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
     mbuf_pkthdr_setheader(m, mbuf_data(m));
     mbuf_adj(m, 14);
-    if (ifnet_input(ifp, m, nullptr) != 0) {
+    const OpdIfInputStat in = opd_if_input_stat(1u, static_cast<uint32_t>(len));
+    struct ifnet_stat_increment_param stats = {};
+    stats.packets_in = in.packets;
+    stats.bytes_in = in.bytes;
+    if (ifnet_input(ifp, m, &stats) != 0) {
         gAwdlRxDrop++;
         return;
     }
-    ifnet_stat_increment_in(ifp, 1, static_cast<uint32_t>(len), 0);
     gAwdlRxCount++;
 }
 
@@ -383,7 +387,6 @@ int awdlOutput(void *mbufPtr) {
                 int rc = opd2515_wifi_awdl_tx_eth(flat, len);
                 if (rc == 0) {
                     gAwdlTxCount++;
-                    if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
                     err = 0;
                 } else {
                     err = (rc == -22) ? EINVAL : ENOBUFS;
@@ -393,10 +396,9 @@ int awdlOutput(void *mbufPtr) {
         }
     }
     mbuf_freem(m);
-    if (err != 0) {
-        gAwdlTxDrop++;
-        if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
-    }
+    if (err != 0) gAwdlTxDrop++;
+    const OpdIfOutputStat stat = opd_if_output_stat(err == 0);
+    if (ifp) ifnet_stat_increment_out(ifp, stat.packets, stat.bytes, stat.errors);
     return err;
 }
 

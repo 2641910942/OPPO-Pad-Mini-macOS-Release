@@ -365,15 +365,21 @@ void onFlushRx() {
     if (!gNet.ifp) gNet.ifp = static_cast<ifnet_t>(opd2515_ethernet_ifnet());
     if (!gNet.ifp || !gNet.rxHead) return;
     mbuf_t pkts = gNet.rxHead;
-    uint32_t cnt = gNet.rxPendingPkts;
+    // packets_in must be the chain's length: dlil queues the chain with this count, and trimming an
+    // overcommitted input queue VERIFYs the queue length (xnu bsd/net/dlil_input.c lines 422 and 1853).
+    uint32_t cnt = 0u;
+    for (mbuf_t n = pkts; n; n = mbuf_nextpkt(n)) cnt++;
     uint32_t bytes = gNet.rxPendingBytes;
     gNet.rxHead = gNet.rxTail = nullptr;
     gNet.rxPendingPkts = gNet.rxPendingBytes = 0u;
-    errno_t err = ifnet_input(gNet.ifp, pkts, nullptr);
+    const OpdIfInputStat in = opd_if_input_stat(cnt, bytes);
+    struct ifnet_stat_increment_param stats = {};
+    stats.packets_in = in.packets;
+    stats.bytes_in = in.bytes;
+    errno_t err = ifnet_input(gNet.ifp, pkts, &stats);
     if (err) {
         gNet.rxErrors += cnt;
     } else {
-        ifnet_stat_increment_in(gNet.ifp, cnt, bytes, 0u);
         gNet.rxDelivered += cnt;
     }
 }
@@ -433,7 +439,8 @@ int wifiNetOutput(void *mbufPtr) {
     size_t len = mbuf_pkthdr_len(m);
     if (len < 14u || len > sizeof(gNet.txBuf)) {
         mbuf_freem(m);
-        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, 0u, 0u, 1u);
+        const OpdIfOutputStat stat = opd_if_output_stat(false);
+        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, stat.packets, stat.bytes, stat.errors);
         return EINVAL;
     }
     ensureLocks();
@@ -445,13 +452,10 @@ int wifiNetOutput(void *mbufPtr) {
     }
     IOLockUnlock(gNet.txLock);
     mbuf_freem(m);
-    if (rc == 0) {
-        gNet.txDelivered++;
-        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, 1u, static_cast<uint32_t>(len), 0u);
-    } else {
-        gNet.txErrors++;
-        if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, 0u, 0u, 1u);
-    }
+    if (rc == 0) gNet.txDelivered++;
+    else gNet.txErrors++;
+    const OpdIfOutputStat stat = opd_if_output_stat(rc == 0);
+    if (gNet.ifp) ifnet_stat_increment_out(gNet.ifp, stat.packets, stat.bytes, stat.errors);
     return rc;
 }
 
