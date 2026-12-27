@@ -32,7 +32,10 @@ case "$*" in
     *BOOTENTRIES*) echo UniXNU.efi ;;
     *"ls -l /dev/block/by-name/unixnu "*) echo unixnu ;;
     *"blockdev --getsize64 /dev/block/by-name/unixnu "*) echo "$P16_BYTES" ;;
-    *"dd if=/dev/block/by-name/unixnu bs=8 count=1"*) echo SHNGROOT ;;
+    *"dd if=/dev/block/by-name/unixnu bs=8 count=1"*)
+        head -c 8 root | tr -cd 'A-Za-z0-9'; exit "$ROOT_RC" ;;
+    *"dd if=/dev/block/by-name/unixnu bs=4096 count=1"*)
+        cat root; exit "$ROOT_RC" ;;
     *"dd if=/dev/block/by-name/unixnu bs=4096 skip=5242880 count=1"*)
         case "$*" in
             *"head -c 8"*) head -c 8 header | tr -cd 'A-Za-z0-9' ;;
@@ -130,11 +133,21 @@ class DataProbeTests(unittest.TestCase):
         self.assertNotEqual(locked.returncode, 0)
         self.assertNotIn("前置条件已满足", locked.stdout)
 
-    def run_check(self, header, *, status=0, p16=328, args=()):
+    @staticmethod
+    def root_header(version=2, count=6, magic=b"SHNGROOT"):
+        # Opd2515RootWindows.cpp checks the envelope before parsing entries.
+        block = bytearray(4096)
+        struct.pack_into("<8sII", block, 0, magic, version, count)
+        block[4064:] = hashlib.sha256(block[:4064]).digest()
+        return bytes(block)
+
+    def run_check(self, header, *, status=0, p16=328, args=(), root=None, root_rc=0):
+        (self.root / "root").write_bytes(self.root_header() if root is None else root)
         (self.root / "header").write_bytes(header)
         return subprocess.run(
             [shutil.which("bash"), "scripts/check_prereqs.sh", *args], cwd=self.root,
-            env=dict(PATH=str(self.root / "bin"), P16_BYTES=str(p16 << 30), ADB_STATUS=str(status)),
+            env=dict(PATH=str(self.root / "bin"), P16_BYTES=str(p16 << 30),
+                     ADB_STATUS=str(status), ROOT_RC=str(root_rc)),
             text=True, encoding="utf-8", capture_output=True, timeout=15,
         )
 
@@ -271,6 +284,32 @@ class DataProbeTests(unittest.TestCase):
         with mock.patch.object(seed_tools, "MAX_DBR_INPUT", len(seed)):
             plain = seed_tools.materialize_seed(path, self.root)
         self.assertEqual(plain.read_bytes(), seed)
+
+    def test_root_probe_accepts_kernel_header_versions_only_as_header(self):
+        for version, count in ((1, 1), (2, 6), (2, 8)):
+            with self.subTest(version=version, count=count):
+                result = self.check(PRESENT, root=self.root_header(version, count))
+                self.assertEqual(result.returncode, 0)
+                self.assertRegex(result.stdout, rf"\[PASS\].*SHNGROOT v{version}.*未校验完整镜像")
+                self.assertNotIn("镜像校验正常", result.stdout)
+
+    def test_root_probe_rejects_failed_transfer_or_bad_header(self):
+        good = self.root_header()
+        for name, data, rc in (
+            ("only magic", good[:8], 0), ("short", good[:-1], 0), ("extra", good + b"x", 0),
+            ("failed", good, 1), ("timeout", good, 124), ("empty", b"", 0),
+            ("other", self.root_header(magic=b"PRIVATE!"), 0), ("version", self.root_header(3), 0),
+            ("empty list", self.root_header(count=0), 0), ("too many", self.root_header(count=9), 0),
+            ("damaged entry", good[:24] + b"x" + good[25:], 0),
+            ("damaged digest", good[:-1] + bytes([good[-1] ^ 1]), 0),
+        ):
+            with self.subTest(case=name):
+                result = self.check(PRESENT, root=data, root_rc=rc)
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stdout, r"\[FAIL\].*SHNGROOT")
+                self.assertNotRegex(result.stdout, r"\[PASS\].*SHNGROOT")
+                self.assertNotIn("PRIVATE", result.stdout)
+                self.assertNotIn("boot_macos.sh", result.stdout.split("结论：")[-1])
 
     def test_read_errors_do_not_suggest_initialization(self):
         for header, status in ((b"", 1), (b"", 124), (PRESENT, 1), (b"", 0),

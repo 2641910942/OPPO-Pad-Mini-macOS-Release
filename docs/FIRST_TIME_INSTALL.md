@@ -350,7 +350,7 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 预期看到：
 - `[PASS]` 机型 `OPD2515`、Bootloader 已解锁、GBL `BOOTENTRIES` 就绪；
-- `[PASS]` `unixnu` 容量达标、前端 `SHNGROOT` 魔数命中；
+- `[PASS]` `unixnu` 容量达标、前端 `SHNGROOT` 头部魔数、版本、条目数范围和摘要通过（未校验完整镜像）；
 - `[WARN]` 全新机器可能没有 `SHNGDATA` 标记。缺少标记不能证明 Data 卷为空。
 
 若读取头块失败（`[FAIL]`），请先检查 ADB、Root 权限和存储状态。若已检测到 `SHNGDATA`、曾安装过 macOS 或不确定是否有旧数据，请停止并核实备份，**不要执行第 6.2 节的初始化命令**。

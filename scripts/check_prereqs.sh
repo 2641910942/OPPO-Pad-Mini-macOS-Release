@@ -257,11 +257,25 @@ PY
                         fail "unixnu 容量仅 ${P16_GIB} GiB（${DATA_GIB} GiB 种子要求 >= ${MIN_GIB} GiB / 建议 $((DATA_GIB + 22)) GiB；详见 docs/FIRST_TIME_INSTALL.md）"
                     fi
                 fi
-                ROOT_MAGIC=$(adb shell su -c "dd if=/dev/block/by-name/unixnu bs=8 count=1 2>/dev/null | tr -cd 'A-Za-z0-9'" 2>/dev/null | tr -d '\r' || true)
-                if [[ "$ROOT_MAGIC" == "SHNGROOT" ]]; then
-                    ok "unixnu 前端已写入 SHNGROOT v2 macOS 27.3 根系统镜像"
+                # Match the direct SHNGROOT header checks in Opd2515RootWindows.cpp.
+                # Keep dd as the only remote command so pipefail also catches late errors.
+                if ! ROOT_VERSION=$(run_with_timeout 6 adb shell -T \
+                    "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null'" \
+                    2>/dev/null | python3 -c '
+import hashlib, struct, sys
+block = sys.stdin.buffer.read(4097)
+if len(block) != 4096:
+    sys.exit(1)
+magic, version, count = struct.unpack_from("<8sII", block)
+if (magic == b"SHNGROOT" and version in (1, 2) and 1 <= count <= 8
+        and hashlib.sha256(block[:4064]).digest() == block[4064:]):
+    print(version)
+'); then
+                    fail "无法完整读取 unixnu 前端 SHNGROOT 头块。请检查 ADB、Root 权限和存储状态。"
+                elif [[ -n "$ROOT_VERSION" ]]; then
+                    ok "unixnu 前端 SHNGROOT v${ROOT_VERSION} 头部魔数、条目数范围与摘要检查通过（未校验完整镜像）"
                 else
-                    fail "unixnu 前端未检测到 SHNGROOT 镜像（当前魔数: '${ROOT_MAGIC:-empty}'）！请先按 docs/FIRST_TIME_INSTALL.md 第 4 步用 scripts/build_shngroot.py 构建并写入 16.4 GiB macOS 根镜像"
+                    fail "无法确认 unixnu 前端的 SHNGROOT 直置头。请核对分区布局、镜像版本与头块摘要。"
                 fi
                 # Read one block at 20 GiB. Keep dd as the only remote command so
                 # pipefail sees its exit status. Never put raw bytes in a shell variable.
@@ -339,6 +353,6 @@ elif [[ "$DETECTED_MODE" == "macos" ]]; then
     echo "  结论：平板已在运行 macOS 27.3，无需重复引导。"
     exit 0
 else
-    echo "  结论：宿主机环境与镜像校验正常。请按上述提示连接设备或进入 GBL Fastboot 后执行 bash scripts/boot_macos.sh。"
+    echo "  结论：宿主机工具与 releases/ 文件校验正常。请按上述提示连接设备或进入 GBL Fastboot 后执行 bash scripts/boot_macos.sh。"
     exit 0
 fi
