@@ -48,6 +48,17 @@ class LicenseComplianceTests(unittest.TestCase):
         ):
             self.assertIn(required, notices, f"Missing required notice in THIRD_PARTY_NOTICES.md: {required}")
 
+    def test_notices_list_every_videotoolbox_transport_file(self):
+        row = next((line for line in (ROOT / "NOTICE").read_text(encoding="utf-8").splitlines()
+                    if line.startswith("| `board/opd2515/package/qcom_iris/kernel/Vt")), "")
+        listed = re.search(r"qcom_iris/kernel/\{([^}]*)\}", (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8"))
+        self.assertIsNotNone(listed, "THIRD_PARTY_NOTICES.md lists no qcom_iris/kernel/{...} files")
+        files = sorted(p.name for p in (ROOT / "board/opd2515/package/qcom_iris/kernel").glob("Vt*") if p.suffix in (".cpp", ".h"))
+        self.assertTrue(files)
+        for name in files:
+            self.assertRegex(row, rf"[`/]{re.escape(name)}`", f"NOTICE does not list {name}")
+            self.assertIn(name, listed.group(1).split(","), f"THIRD_PARTY_NOTICES.md does not list {name}")
+
     def test_licenses_directory_complete(self):
         licenses_dir = ROOT / "LICENSES"
         for name in (
