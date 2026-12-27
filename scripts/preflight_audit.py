@@ -1591,6 +1591,17 @@ def gate_c_host_unit_test(
             ],
         ),
         ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
+        (
+            "test_panel_mask_rebuild",
+            "tests/test_panel_mask_rebuild.py",
+            [
+                "board/opd2515/package/Opd2515DpuProbe.cpp",
+                "board/opd2515/package/Opd2515DispGate.h",
+                "board/opd2515/package/Opd2515Colour.h",
+                "board/opd2515/package/panel_mask.py",
+                "tests/panel_mask_rebuild_host_test.cpp",
+            ],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():

@@ -262,11 +262,16 @@ constexpr uint32_t kRcRegisters[] = {0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c, 0
 constexpr uint32_t kRcRegisterCount = sizeof(kRcRegisters) / sizeof(kRcRegisters[0]);
 static uint32_t gRcSaved[2][kRcRegisterCount];
 static bool gRcOwned = false;
+// CTL0 DSPP_0_FLUSH and DSPP_1_FLUSH, one word per block. They are written and never read back: a write replaces the
+// sub-blocks the next frame takes over, so each write names every block in use. An unchanged block taken over again stays as it is.
+constexpr uint32_t kCtl0DsppFlushOff = 0x2013cu;
+constexpr uint32_t kDsppFlushPcc     = 1u << 4;
+constexpr uint32_t kDsppFlushRc      = 1u << 10;
+static bool colourOn(void);   // further down
 
 void stagePanelMaskFlush() {
-    // CTL0 DSPP_0_FLUSH and DSPP_1_FLUSH: only the RC sub-block.
-    mmioWr32(gDir.mdss, 0x2013cu, 1u << 10);
-    mmioWr32(gDir.mdss, 0x20140u, 1u << 10);
+    const uint32_t bits = kDsppFlushRc | (colourOn() ? kDsppFlushPcc : 0u);
+    for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, bits);
 }
 
 void restorePanelMask() {
@@ -276,6 +281,46 @@ void restorePanelMask() {
     }
     stagePanelMaskFlush();
     gRcOwned = false;
+}
+
+constexpr uint32_t kMaskWords = sizeof(kMaskData) / sizeof(kMaskData[0]);
+static_assert(kMaskWords <= 2720 && kMaskSliceWidth * 4 == kPanelWidth, "RC geometry or capacity");
+
+// Loads the shape and switches both units on. Taken over with the first frame after the CTL0 flush, which is the caller's.
+void writePanelMask() {
+    volatile uint8_t *mdss = gDir.mdss;
+    // The data port consumes the low and high 18 bits in sequence. The
+    // initial strobe selects SRAM address zero, then the port auto-increments.
+    for (uint32_t i = 0; i < kMaskWords; ++i) {
+        uint32_t low = static_cast<uint32_t>(kMaskData[i] & 0x3ffffu);
+        if (i == 0) low |= 1u << 30;
+        mmioWr32(mdss, kRcBase[0] + 0x28, low);
+        mmioWr32(mdss, kRcBase[0] + 0x28, static_cast<uint32_t>(kMaskData[i] >> 18));
+    }
+    for (uint32_t base : kRcBase) {
+        mmioWr32(mdss, base + 0x34, 0); // Full-frame update, Y origin zero.
+        mmioWr32(mdss, base + 0x24, 1); // Dual-pipe merge.
+        mmioWr32(mdss, base + 0x08, kMaskTopEnd | (kMaskBottomStart << 16));
+        constexpr uint32_t widths = kMaskSliceWidth | (kMaskSliceWidth << 16);
+        mmioWr32(mdss, base + 0x0c, widths);
+        mmioWr32(mdss, base + 0x10, widths);
+        for (uint32_t j = 0; j < 4; ++j) {
+            uint32_t pair = kMaskOffsets[2 * j] | (kMaskOffsets[2 * j + 1] << 16);
+            mmioWr32(mdss, base + 0x14 + j * 4, pair);
+        }
+        mmioWr32(mdss, base + 4, kRcEnable);
+    }
+    stagePanelMaskFlush();
+}
+
+// The RC units and their SRAM lose the mask with the display's power, and opd2515_dispcold keeps no RC words. After a
+// rebuild, while the panel still sleeps: the flush is taken over with the first frame after its wake.
+// opd2515_dpu_direct_undo() does not take gDsiLock: if direct scan-out ended during the write, its configuration goes back.
+void panelMaskBack() {
+    if (!gRcOwned || !gDir.live || !gDir.mdss) return;
+    writePanelMask();
+    if (!__atomic_load_n(&gDir.live, __ATOMIC_ACQUIRE)) restorePanelMask();
+    mmioWr32(gDir.mdss, kCtl0FlushOff, kRcFlush);
 }
 
 void initPanelMask() {
@@ -301,30 +346,7 @@ void initPanelMask() {
             gRcSaved[i][j] = mmioRd32(mdss, kRcBase[i] + kRcRegisters[j]);
     }
 
-    constexpr uint32_t words = sizeof(kMaskData) / sizeof(kMaskData[0]);
-    static_assert(words <= 2720 && kMaskSliceWidth * 4 == kPanelWidth, "RC geometry or capacity");
-    // The data port consumes the low and high 18 bits in sequence. The
-    // initial strobe selects SRAM address zero, then the port auto-increments.
-    for (uint32_t i = 0; i < words; ++i) {
-        uint32_t low = static_cast<uint32_t>(kMaskData[i] & 0x3ffffu);
-        if (i == 0) low |= 1u << 30;
-        mmioWr32(mdss, kRcBase[0] + 0x28, low);
-        mmioWr32(mdss, kRcBase[0] + 0x28, static_cast<uint32_t>(kMaskData[i] >> 18));
-    }
-    for (uint32_t base : kRcBase) {
-        mmioWr32(mdss, base + 0x34, 0); // Full-frame update, Y origin zero.
-        mmioWr32(mdss, base + 0x24, 1); // Dual-pipe merge.
-        mmioWr32(mdss, base + 0x08, kMaskTopEnd | (kMaskBottomStart << 16));
-        constexpr uint32_t widths = kMaskSliceWidth | (kMaskSliceWidth << 16);
-        mmioWr32(mdss, base + 0x0c, widths);
-        mmioWr32(mdss, base + 0x10, widths);
-        for (uint32_t j = 0; j < 4; ++j) {
-            uint32_t pair = kMaskOffsets[2 * j] | (kMaskOffsets[2 * j + 1] << 16);
-            mmioWr32(mdss, base + 0x14 + j * 4, pair);
-        }
-        mmioWr32(mdss, base + 4, kRcEnable);
-    }
-    stagePanelMaskFlush();
+    writePanelMask();
     const uint32_t frame = mmioRd32(mdss, kIntf1Frame);
     mmioWr32(mdss, kCtl0FlushOff, kRcFlush);
     for (unsigned i = 0; i < 45; ++i) {
@@ -333,7 +355,7 @@ void initPanelMask() {
             continue;
         if (mmioRd32(mdss, kRcBase[0] + 4) == kRcEnable && mmioRd32(mdss, kRcBase[1] + 4) == kRcEnable) {
             gRcOwned = true;
-            sm8845_usbcon_printf("[dpu] RC panel mask active (%u words)\r\n", words);
+            sm8845_usbcon_printf("[dpu] RC panel mask active (%u words)\r\n", kMaskWords);
             return;
         }
     }
@@ -419,10 +441,9 @@ constexpr uint32_t kPcc0Off          = 0x107700u;
 constexpr uint32_t kPccStep          = 0x8000u;
 constexpr uint32_t kPccCoeffFirst    = 0x04u, kPccCoeffLast = 0x7cu;
 constexpr uint32_t kPccRed           = 0x10u, kPccGreen = 0x20u, kPccBlue = 0x30u;
-constexpr uint32_t kCtl0DsppFlushOff = 0x2013cu;   // one word per block
-constexpr uint32_t kDsppFlushPcc     = 1u << 4;
 constexpr uint32_t kFlushDspp        = 1u << 29;
 static volatile uint32_t gColourKelvin = 0u;       // 0 = off, the blocks stay bypassed
+static bool colourOn(void) { return gColourKelvin != 0u; }
 
 // The new values are taken over with the next frame. After a deep sleep powerBackLocked() writes them again.
 static bool colourWrite(uint32_t kelvin) {
@@ -435,11 +456,12 @@ static bool colourWrite(uint32_t kelvin) {
         for (uint32_t o = kPccCoeffFirst; o <= kPccCoeffLast; o += 4u)
             mmioWr32(gDir.mdss, pcc + o, o == kPccRed ? g.r : o == kPccGreen ? g.g : o == kPccBlue ? g.b : 0u);
         mmioWr32(gDir.mdss, pcc, on);
-        mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc);
     }
+    // Serial `dpu colour` comes here without gDsiLock. Set before the flush, so a mask flush written meanwhile names PCC as well.
+    gColourKelvin = on ? kelvin : 0u;
+    for (uint32_t d = 0u; d < 2u; ++d) mmioWr32(gDir.mdss, kCtl0DsppFlushOff + 4u * d, kDsppFlushPcc | (gRcOwned ? kDsppFlushRc : 0u));
     __asm__ volatile("dsb sy" ::: "memory");
     mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushDspp);
-    gColourKelvin = on ? kelvin : 0u;
     return true;
 }
 
@@ -1735,7 +1757,7 @@ void opd2515_dpu_direct_undo(void) {
     (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
     dpoEmergencyKill(true);
     if (!gDir.live) return;
-    gDir.live = false;
+    __atomic_store_n(&gDir.live, false, __ATOMIC_SEQ_CST);   // before the RC words go back: panelMaskBack() looks at it after its write
     __atomic_store_n(&native_ufs_dpu_state, 0u, __ATOMIC_RELEASE);
     // Also called just before every restart: a store to a display without power would keep it from happening.
     const MdssUse use;
@@ -1844,6 +1866,10 @@ int opd2515_dpu_power_save(void) {
         if (rc != 0) {
             opd2515_dispgate::open(gMdss);
             __atomic_store_n(&gFlipHold, hold, __ATOMIC_RELEASE);
+            if (rc == -3) {   // switched off part of the way and rebuilt at once: the colour blocks came back bypassed, the RC units empty
+                if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);
+                panelMaskBack();
+            }
         }
     }
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -1892,6 +1918,7 @@ static int powerBackLocked(uint32_t *bankWords) {
     if (rc >= 0) {
         __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
         if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);   // the blocks came back bypassed
+        if (rc > 0) panelMaskBack();
         if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
     }
     return rc;
