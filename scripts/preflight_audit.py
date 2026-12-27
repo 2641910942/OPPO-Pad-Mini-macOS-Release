@@ -671,6 +671,10 @@ def _compute_cache_key(label: str, files: list[Path], extra_tokens: list[str]) -
         h.update(b"\0")
         h.update(fp.read_bytes())
         h.update(b"\0")
+    for dp in sorted({p.resolve() for p in files if p.is_dir()}):
+        h.update(b"DIR:")
+        h.update(str(dp).encode("utf-8", "replace"))
+        h.update(b"\0")
     return h.hexdigest()
 
 
@@ -775,6 +779,69 @@ sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
     if use_cache:
         _write_gate_c_cache(label, key, out)
     return label, "PASS", out, False
+
+
+def _kpatch_watched_files(root: Path = ROOT) -> list[Path]:
+    """Return every workspace/submodule file read by tests/test_unixnu_kernel_patches.py for Gate C cache invalidation."""
+    watched = [
+        root / "board/opd2515/board.toml",
+        root / "board/opd2515/patches/xnu/series",
+        root / "scripts/setup_build.sh",
+        root / "scripts/build_and_audit.sh",
+        root / "scripts/prepare_esp_upgrade.py",
+        root / "board/opd2515/scripts/build-opd2515-drivers.py",
+        root / "board/opd2515/scripts/legacy-display-26C5035r.json",
+        root / "board/opd2515/package/Opd2515DisplayProto.h",
+        root / "board/opd2515/package/KeyStoreProbe.cpp",
+        root / "board/opd2515/package/Opd2515VideoProbe.cpp",
+        root / "board/opd2515/package/Opd2515Ethernet.cpp",
+        root / "board/opd2515/package/Opd2515BtService.cpp",
+        root / "board/opd2515/package/Opd2515HwMon.cpp",
+        root / "board/opd2515/package/qcom_iris/kernel/VtWire.h",
+        root / "board/opd2515/package/qcom_iris/kernel/VtHost.cpp",
+        root / "board/opd2515/package/panel_mask.py",
+        root / "board/opd2515/configs/unixnu.toml.template",
+        root / "releases/efi/unixnu.toml.template",
+        root / "tools/tablet/DisplayVendorID-610/DisplayProductID-2515",
+        root / "work/UniXNU/.gitmodules",
+        root / "work/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml",
+        root / "work/UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp",
+        root / "work/UniXNU/drivers/RamBlock/NativeRamBlock.cpp",
+    ]
+    xnu_patch_dir = root / "board/opd2515/patches/xnu"
+    if xnu_patch_dir.is_dir():
+        watched.extend(sorted(xnu_patch_dir.glob("*.patch")))
+    for sub in ("unixnu", "darwinboot", "xnuprelink", "ramblock", "armsmmu4k", "adrenometal", "efisp"):
+        sub_dir = root / "board/opd2515/patches" / sub
+        if sub_dir.exists():
+            watched.append(sub_dir)
+            if sub_dir.is_dir():
+                watched.extend(sorted(sub_dir.rglob("*")))
+    xp_dir = root / "work/UniXNU/kits/XnuPrelink"
+    if xp_dir.is_dir():
+        watched.extend(
+            sorted(
+                p
+                for p in xp_dir.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and ".git" not in p.parts and p.suffix != ".pyc"
+            )
+        )
+    gbl_cands = [root / "work/gbl_root_canoe"]
+    if root.resolve() == ROOT.resolve():
+        gbl_cands.append(ROOT.parent / "work/gbl_root_canoe")
+    for cand in gbl_cands:
+        qcom_pkg = cand / "submodules/uefi/edk2/QcomModulePkg"
+        if qcom_pkg.is_dir():
+            for rel in (
+                "Application/LinuxLoader/LinuxLoader.c",
+                "Application/LinuxLoader/SuperFbEntries.c",
+                "Application/LinuxLoader/SuperFbMenu.h",
+                "Library/FastbootLib/FastbootCmds.c",
+                "Library/FastbootLib/FastbootMain.c",
+            ):
+                watched.append(qcom_pkg / rel)
+            break
+    return watched
 
 
 def gate_c_host_unit_test(
@@ -1425,21 +1492,7 @@ def gate_c_host_unit_test(
 
     kpatch_test = ROOT / "tests/test_unixnu_kernel_patches.py"
     if run_portable and kpatch_test.is_file():
-        kpatch_watched = [
-            ROOT / "board/opd2515/patches/xnu/series",
-            ROOT / "scripts/setup_build.sh",
-            ROOT / "scripts/prepare_esp_upgrade.py",
-            ROOT / "board/opd2515/scripts/build-opd2515-drivers.py",
-            ROOT / "board/opd2515/package/panel_mask.py",
-            ROOT / "board/opd2515/configs/unixnu.toml.template",
-            ROOT / "releases/efi/unixnu.toml.template",
-            ROOT / "tools/tablet/DisplayVendorID-610/DisplayProductID-2515",
-            *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch")),
-        ]
-        for sub in ("xnuprelink", "ramblock", "armsmmu4k"):
-            sub_dir = ROOT / "board/opd2515/patches" / sub
-            if sub_dir.is_dir():
-                kpatch_watched.extend(sorted(sub_dir.glob("*.patch")))
+        kpatch_watched = _kpatch_watched_files(ROOT)
         jobs.append(
             lambda: _run_workspace_unittest(
                 "test_unixnu_kernel_patches",

@@ -20,6 +20,8 @@ Validates:
 """
 from __future__ import annotations
 
+import ast
+import json
 import os
 import plistlib
 import re
@@ -857,6 +859,105 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             self.assertGreater(h, 0)
             self.assertLessEqual(w, 1680, f"backing width {w} exceeds native 1680 px")
             self.assertLessEqual(h, 2520, f"backing height {h} exceeds native 2520 px")
+
+    def test_legacy_display_content_protection_abi_and_overrides(self) -> None:
+        """Verify IOMobileFramebufferLegacy slots 301 & 367 ptrauth ABI and NativeLegacyDisplay zero-protection overrides."""
+        abi_path = BOARD_DIR / "scripts" / "legacy-display-26C5035r.json"
+        drv_script = BOARD_DIR / "scripts" / "build-opd2515-drivers.py"
+        abi = json.loads(abi_path.read_text(encoding="utf-8"))
+        drv_src = drv_script.read_text(encoding="utf-8")
+
+        def ptrauth_string_discriminator(name: str) -> int:
+            """Independent LLVM CGPointerAuth SipHash-2-4 string discriminator (key b5d4c9eb...428781d4)."""
+            mask = (1 << 64) - 1
+            rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask  # noqa: E731
+            k0, k1 = struct.unpack(
+                "<2Q",
+                bytes([0xB5, 0xD4, 0xC9, 0xEB, 0x79, 0x10, 0x4A, 0x79, 0x6F, 0xEC, 0x8B, 0x1B, 0x42, 0x87, 0x81, 0xD4]),
+            )
+            v = [
+                0x736F6D6570736575 ^ k0,
+                0x646F72616E646F6D ^ k1,
+                0x6C7967656E657261 ^ k0,
+                0x7465646279746573 ^ k1,
+            ]
+
+            def rounds(n: int) -> None:
+                for _ in range(n):
+                    v[0] = (v[0] + v[1]) & mask; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32)
+                    v[2] = (v[2] + v[3]) & mask; v[3] = rotl(v[3], 16) ^ v[2]
+                    v[0] = (v[0] + v[3]) & mask; v[3] = rotl(v[3], 21) ^ v[0]
+                    v[2] = (v[2] + v[1]) & mask; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32)
+
+            raw = name.encode("ascii")
+            full = len(raw) & ~7
+            for off in range(0, full, 8):
+                m = struct.unpack_from("<Q", raw, off)[0]
+                v[3] ^= m; rounds(2); v[0] ^= m
+            b = (len(raw) << 56) & mask
+            for idx, byte in enumerate(raw[full:]):
+                b |= byte << (8 * idx)
+            v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xFF; rounds(4)
+            return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xFFFF + 1
+
+        # Ground-truth 26C5035r kernelcache IOMobileFramebuffer base-class virtual method discriminators
+        slot_301_target, slot_301_div = (int(x, 16) for x in abi["slots"][301])
+        slot_367_target, slot_367_div = (int(x, 16) for x in abi["slots"][367])
+        self.assertEqual(slot_301_target, 0xFFFFFE000AC2F2B8)
+        self.assertEqual(slot_301_div, 0xD85A)
+        self.assertEqual(slot_367_target, 0xFFFFFE000AC337E8)
+        self.assertEqual(slot_367_div, 0x3EDE)
+        self.assertEqual(ptrauth_string_discriminator("_ZN19IOMobileFramebuffer22get_protection_optionsEPy"), 0xD85A)
+        self.assertEqual(ptrauth_string_discriminator("_ZN19IOMobileFramebuffer15protection_bitsEv"), 0x3EDE)
+
+        # Both slots must be classified (no leftover opaque301 / opaque367 entries) with matching collision aliases
+        self.assertNotIn("opaque301", abi["names"])
+        self.assertNotIn("opaque367", abi["names"])
+        self.assertEqual(abi["methods"].get("getProtectionOptions"), 301)
+        self.assertEqual(abi["methods"].get("protectionBits"), 367)
+        self.assertEqual(abi["prototypes"].get("getProtectionOptions"), "IOReturn getProtectionOptions(uint64_t *)")
+        self.assertEqual(abi["prototypes"].get("protectionBits"), "uint64_t protectionBits()")
+
+        alias_301, sig_301 = abi["names"]["getProtectionOptions"]
+        alias_367, sig_367 = abi["names"]["protectionBits"]
+        self.assertEqual(sig_301, "EPy")
+        self.assertEqual(sig_367, "Ev")
+        self.assertEqual(
+            ptrauth_string_discriminator(f"_ZN25IOMobileFramebufferLegacy{len(alias_301)}{alias_301}{sig_301}"),
+            slot_301_div,
+        )
+        self.assertEqual(
+            ptrauth_string_discriminator(f"_ZN25IOMobileFramebufferLegacy{len(alias_367)}{alias_367}{sig_367}"),
+            slot_367_div,
+        )
+
+        # NativeLegacyDisplay must override both slots via zero-kernel-dependency opd2515_disp helpers
+        self.assertIn("uint64_t protectionBits() override", drv_src)
+        self.assertIn("opd2515_disp::displayProtectionBits(primary,dpout)", drv_src)
+        self.assertIn("IOReturn getProtectionOptions(uint64_t *options) override", drv_src)
+        self.assertIn("opd2515_disp::fillDisplayProtectionOptions(primary,dpout,options)", drv_src)
+
+        # Parse `nld_patches` AST from build-opd2515-drivers.py and verify all anchors apply cleanly to NativeLegacyDisplay.cpp
+        drv_tree = ast.parse(drv_src)
+        nld_patches_list: list[tuple[str, str]] | None = None
+        for node in drv_tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "nld_patches" for t in node.targets
+            ):
+                nld_patches_list = ast.literal_eval(node.value)
+                break
+        self.assertIsNotNone(nld_patches_list, "Failed to locate literal nld_patches list in build-opd2515-drivers.py")
+        assert nld_patches_list is not None
+        self.assertGreater(len(nld_patches_list), 0)
+
+        nld_cpp = UNIXNU_DIR / "drivers" / "GopFramebuffer" / "NativeLegacyDisplay.cpp"
+        if nld_cpp.is_file():
+            nld_text = nld_cpp.read_text(encoding="utf-8")
+            for idx, (old_s, new_s) in enumerate(nld_patches_list):
+                self.assertIn(old_s, nld_text, f"NativeLegacyDisplay.cpp missing nld_patches anchor #{idx}")
+                nld_text = nld_text.replace(old_s, new_s, 1)
+            self.assertIn("uint64_t protectionBits() override {", nld_text)
+            self.assertIn("IOReturn getProtectionOptions(uint64_t *options) override {", nld_text)
 
     def test_build_identity_without_release_tags(self) -> None:
         import ast

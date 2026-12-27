@@ -506,6 +506,43 @@ static void test_hidpi_scaling_and_product_id() {
     encodeDefaultResolutionBe(kDefaultHiDpiLogicalW, kDefaultHiDpiLogicalH, 0u, nullptr);
 }
 
+static void test_content_protection_contract() {
+    using namespace opd2515_disp;
+
+    // Ground truth from 26C5035r kernelcache.decompressed:
+    //   - IOMobileFramebuffer::protection_bits() (0xfffffe000ac337e8, vtable slot 367, diversity 0x3ede)
+    //     defaults to `mov w0, #7; ret` (0x7ULL), falsely advertising HDCP / FairPlay scanout protection.
+    //   - SM8845P / OPD2515 has no Apple SEP / DCP protected scanout or AdrenoMetal protected queue, and
+    //     IOSurfaceClient::init skips userspace VA mapping (`IOSurfaceGetBaseAddress == NULL`) whenever
+    //     protectionOptions != 0, causing WindowServer display freeze + Transition::PopulateCapture SIGABRT.
+    static_assert(kLegacyIomfbDefaultProtectionBits == 0x7ULL,
+                  "Apple IOMobileFramebuffer::protection_bits() default must be 0x7");
+    static_assert(kOpd2515ProtectionBits == 0x0ULL,
+                  "OPD2515 displays must report zero hardware content-protection bits");
+    static_assert(displayProtectionBits(true, false) == 0x0ULL,
+                  "Primary BOE XN254 DSI0 panel must report 0 protection bits");
+    static_assert(displayProtectionBits(false, true) == 0x0ULL,
+                  "External USB-C DP-out display must report 0 protection bits");
+    static_assert(displayProtectionBits(false, false) == 0x0ULL,
+                  "Secondary/fallback display must report 0 protection bits");
+    static_assert(displayProtectionBits(true, true) == 0x0ULL,
+                  "Combined primary+dpout flags must still report 0 protection bits");
+
+    // Null-pointer safety for IOMobileFramebufferLegacy::get_protection_options(uint64_t *out) (slot 301)
+    assert(!fillDisplayProtectionOptions(true, false, nullptr));
+    assert(!fillDisplayProtectionOptions(false, true, nullptr));
+
+    // Full 64-bit output write (`str x8, [x19]` in s_get_protection_options / get_protection_options_gated):
+    // must clear all 64 bits including high 32 bits and legacy 0x7 bits.
+    uint64_t outOpts = 0xffffffffffffffffULL;
+    assert(fillDisplayProtectionOptions(true, false, &outOpts));
+    assert(outOpts == 0x0ULL);
+
+    outOpts = kLegacyIomfbDefaultProtectionBits;
+    assert(fillDisplayProtectionOptions(false, true, &outOpts));
+    assert(outOpts == 0x0ULL);
+}
+
 int main() {
     testNativeBrightness();
     test_fps_modes_and_batches();
@@ -514,7 +551,8 @@ int main() {
     test_dci_p3_edid_chromaticity();
     test_dpu_vblank_irq_state_machine();
     test_hidpi_scaling_and_product_id();
+    test_content_protection_contract();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x, content protection 0x0)\n");
     return 0;
 }

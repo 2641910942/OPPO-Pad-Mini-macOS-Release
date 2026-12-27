@@ -1969,7 +1969,9 @@
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
-  "finfoSupportIOSharedQueue": 461
+  "finfoSupportIOSharedQueue": 461,
+  "getProtectionOptions": 301,
+  "protectionBits": 367
  },
  "leaves": [],
  "prototypes": {
@@ -1998,7 +2000,9 @@
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
-  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()"
+  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
+  "getProtectionOptions": "IOReturn getProtectionOptions(uint64_t *)",
+  "protectionBits": "uint64_t protectionBits()"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2187,9 +2191,9 @@
    "opaque300_168695",
    "Ev"
   ],
-  "opaque301": [
-   "opaque301_140141",
-   "Ev"
+  "getProtectionOptions": [
+   "opaque301_133116",
+   "EPy"
   ],
   "opaque302": [
    "opaque302_209388",
@@ -2435,7 +2439,7 @@
    "opaque366_170640",
    "Ev"
   ],
-  "opaque367": [
+  "protectionBits": [
    "opaque367_159458",
    "Ev"
   ],

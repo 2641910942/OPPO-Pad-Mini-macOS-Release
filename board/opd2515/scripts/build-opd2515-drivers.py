@@ -1982,6 +1982,12 @@ nld_patches = [
         '            IOLog("OPD2515-DISP: setDigitalOutMode timingID=%u -> %u Hz\\n",timingID,spec->hz);\n'
         '        }\n'
         '        return kIOReturnSuccess;\n'
+        '    }\n'
+        '    uint64_t protectionBits() override {\n'
+        '        return opd2515_disp::displayProtectionBits(primary,dpout);\n'
+        '    }\n'
+        '    IOReturn getProtectionOptions(uint64_t *options) override {\n'
+        '        return opd2515_disp::fillDisplayProtectionOptions(primary,dpout,options)?kIOReturnSuccess:kIOReturnBadArgument;\n'
         '    }',
     ),
 ]

@@ -724,4 +724,34 @@ inline constexpr void encodeDefaultResolutionBe(uint32_t w, uint32_t h, uint32_t
     out[11] = static_cast<uint8_t>( flags        & 0xffu);
 }
 
+// ============================================================================
+// 8. Content Protection / HDCP Scanout Capability Contract
+// ============================================================================
+// Verified against 26C5035r kernelcache.decompressed & SkyLight/QuartzCore:
+//   - Base IOMobileFramebuffer::protection_bits() (vtable slot 367, diversity 0x3ede,
+//     0xfffffe000ac337e8) returns 0x7ULL (`mov w0, #7; ret`), and
+//     IOMobileFramebufferLegacy::get_protection_options(uint64_t *) (vtable slot 301,
+//     diversity 0xd85a, 0xfffffe000ac2f2b8) forwards that 64-bit mask to userspace
+//     IOMobileFramebufferGetProtectionOptions.
+//   - OPD2515 / SM8845P has no Apple SEP / DCP protected scanout pipe or AdrenoMetal
+//     protected command queue, and IOSurfaceClient::init (0xfffffe000aeec0e8) skips
+//     userspace VA mapping (`IOSurfaceGetBaseAddress == NULL`) whenever
+//     kIOSurfaceProtectionOptions != 0, causing AdrenoMetal texture import to return
+//     nil (WindowServer display freeze + lock-screen Transition::PopulateCapture SIGABRT).
+//   - Both primary BOE XN254 DSI0 and external USB-C DP-out report 0ULL protection bits.
+constexpr uint64_t kLegacyIomfbDefaultProtectionBits = 0x7ULL;
+constexpr uint64_t kOpd2515ProtectionBits            = 0x0ULL;
+
+constexpr uint64_t displayProtectionBits(bool primary, bool dpout) {
+    (void)primary;
+    (void)dpout;
+    return kOpd2515ProtectionBits;
+}
+
+inline bool fillDisplayProtectionOptions(bool primary, bool dpout, uint64_t *outOptions) {
+    if (!outOptions) return false;
+    *outOptions = displayProtectionBits(primary, dpout);
+    return true;
+}
+
 } // namespace opd2515_disp
