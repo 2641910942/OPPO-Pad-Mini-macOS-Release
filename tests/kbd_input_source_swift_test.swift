@@ -63,15 +63,39 @@ private func testGlobeNext() {
     check(OPDInputSourcePolicy.nextSourceID(after: abc, in: []) == nil, "no sources, no target")
 }
 
+private func testDeduplicateByID() {
+    let abcItem = OPDInputSourceItem(id: abc, localizedName: "ABC",
+                                     shortName: "ABC", isChinese: false, isSelected: false)
+    let pinyinItem = OPDInputSourceItem(id: opdPinyin, localizedName: "OPD Pinyin",
+                                        shortName: "OPD", isChinese: true, isSelected: true)
+    // Observed on OPD2515: the Globe picker showed ABC followed by six checked OPD Pinyin rows.
+    let repeated = [abcItem] + Array(repeating: pinyinItem, count: 6)
+    check(OPDInputSourceItem.uniqueByID(repeated) == [abcItem, pinyinItem],
+          "uniqueByID must offer selected Pinyin once")
+    check(OPDInputSourcePolicy.offeredSources(repeated) == [abcItem, pinyinItem],
+          "offeredSources must offer selected Pinyin once")
+
+    let other = OPDInputSourceItem(id: "example.other", localizedName: pinyinItem.localizedName,
+                                   shortName: "Other", isChinese: true, isSelected: false)
+    let renamed = OPDInputSourceItem(id: abcItem.id, localizedName: "Later name",
+                                     shortName: "ABC", isChinese: false, isSelected: false)
+    check(OPDInputSourceItem.uniqueByID([pinyinItem, abcItem, pinyinItem, other, renamed]) == [pinyinItem, abcItem, other],
+          "Keep first occurrence and system order, even when distinct IDs share a name")
+    check(OPDInputSourcePolicy.offeredSources([pinyinItem, abcItem, pinyinItem, other, renamed]) == [pinyinItem, abcItem, other],
+          "offeredSources keeps first occurrence and system order")
+    check(OPDInputSourceItem.uniqueByID([]).isEmpty, "An empty refresh must clear prior sources")
+}
+
 @main
 struct KbdInputSourceSwiftTest {
     static func main() {
         testOfferedSources()
         testGlobeNext()
+        testDeduplicateByID()
         if failures > 0 {
             fputs("kbd_input_source_swift_test: \(failures) failure(s)\n", stderr)
             exit(1)
         }
-        print("PASS: kbd_input_source_swift_test (offered sources, Globe next)")
+        print("PASS: kbd_input_source_swift_test (offered sources, Globe next, uniqueByID)")
     }
 }
