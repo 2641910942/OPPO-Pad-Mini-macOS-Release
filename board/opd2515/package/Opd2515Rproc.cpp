@@ -319,6 +319,7 @@ volatile int32_t  gQmpArgRc      = 0;
 volatile uint32_t gQmpDoneSeq    = 0;
 
 OpdWpssTickets gWpssTickets;
+opd2515_rproc::WpssVotes gWpssVotes;
 
 bool enqueueCmd(uint32_t cmd, uint32_t *ticket = nullptr) {
     if (!gCmdLock || cmd == kCmdNone) return false;
@@ -763,6 +764,12 @@ int voteWpssRails(uint32_t cxIdx, uint32_t mxIdx) {
     return rpmhVoteN(addrs, vals, 2u, tag);
 }
 
+void dropWpssVotes() {
+    if (!gWpssVotes.drop()) return;
+    voteWpssRails(0, 0);
+    voteBcm("CE0", gCe0.address, false);
+}
+
 // ---- SCM PAS calls ----
 struct ScmResult { int64_t x0; uint64_t x1; };
 ScmResult callScmSvc(uint32_t service, uint32_t command, uint32_t arginfo, uint64_t a, uint64_t b, uint64_t c) {
@@ -1067,6 +1074,16 @@ void resetEdgeGlinkSmem(EdgeState &e) {
     __asm__ volatile("dsb sy" : : : "memory");
 }
 
+void dumpEdgeFatal(const EdgeState &e) {
+    const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
+                        (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
+    dumpCrashReason(e.label, ci, e.partValid ? &e.part : nullptr);
+    if (e.id == OPD_EDGE_WPSS && e.partValid) {
+        dumpSmemPartitionScan("wpss-fatal", e.part);
+        dumpSmemTextItem("wpss-fatal", 611u, &e.part);
+    }
+}
+
 void serviceEdgeSmp2p(EdgeState &e) {
     if (!e.partValid) return;
     if (!e.p2p.in) {
@@ -1089,13 +1106,7 @@ void serviceEdgeSmp2p(EdgeState &e) {
         }
     }
     if (opd2515_rproc::shouldLogFatalDump(changed, val, e.booting, e.sawResetClear)) {
-        const uint16_t ci = (e.id == OPD_EDGE_ADSP) ? kAdspCrashItem :
-                            (e.id == OPD_EDGE_WPSS) ? kWpssCrashItem : kSoccpCrashItem;
-        dumpCrashReason(e.label, ci, e.partValid ? &e.part : nullptr);
-        if (e.id == OPD_EDGE_WPSS && e.partValid) {
-            dumpSmemPartitionScan("wpss-fatal", e.part);
-            dumpSmemTextItem("wpss-fatal", 611u, &e.part);
-        }
+        dumpEdgeFatal(e);
     }
     if (e.id == OPD_EDGE_WPSS && e.p2p.in) {
         const int wIdx = qcom_smp2p_find_in(&e.p2p, "wlan");
@@ -1129,8 +1140,7 @@ void serviceEdgeSmp2p(EdgeState &e) {
     if (e.id == OPD_EDGE_WPSS &&
         opd2515_rproc::shouldReleaseHandover(val, e.handedOver, e.booting, e.sawResetClear)) {
         e.handedOver = true;
-        voteWpssRails(0, 0);
-        voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
     }
 }
 
@@ -1671,7 +1681,11 @@ bool startWpssFirmware() {
         }
         gWpssRailsResolved = true;
     }
-    voteBcm("CE0", gCe0.address, true);
+    // From the first vote until the snapshot below, the waits service SMP2P while the slave-kernel word may still hold
+    // the previous firmware's bits (0x107 after a crash, 0x10e after a clean stop, or a firmware that was never
+    // stopped). handedOver keeps any handover bit in that window from releasing the votes just taken.
+    e.handedOver = true;
+    if (gWpssVotes.take()) voteBcm("CE0", gCe0.address, true);
     uint32_t cxIdx = 0, mxIdx = 0;
     qcom_rpmh_level_index(&gCx, 0x180u, &cxIdx);
     qcom_rpmh_level_index(&gMx, 0x180u, &mxIdx);
@@ -1679,7 +1693,7 @@ bool startWpssFirmware() {
 
     // 3. AOSS QMP load_state wpss=on
     if (!ensureAossOpen()) {
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
@@ -1687,7 +1701,7 @@ bool startWpssFirmware() {
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
         qcom_qmp_abandon(&gQmp);
         sm8845_usbcon_printf("[rproc] AOSS QMP load_state wpss timeout\r\n");
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
@@ -1697,7 +1711,7 @@ bool startWpssFirmware() {
     if ((rc = authFwHeader(gWpssImg, kPasWpss, kWpssBase)) ||
         (rc = loadFwSegments(gWpssImg, kWpssBase, kWpssSize))) {
         sm8845_usbcon_printf("[rproc] wpss auth/load failed rc=%d\r\n", rc);
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
@@ -1730,14 +1744,21 @@ bool startWpssFirmware() {
         e.booting = false;
         sm8845_usbcon_printf("[rproc] wpss PAS 6 AUTH_AND_RESET failed x0=%lld x1=0x%llx\r\n",
                              (long long)r.x0, (unsigned long long)r.x1);
-        voteWpssRails(0, 0); voteBcm("CE0", gCe0.address, false);
+        dropWpssVotes();
         releaseFwImg(gWpssImg);
         return false;
     }
     sm8845_usbcon_printf("[rproc] wpss PAS 6 started, waiting for SMP2P ready...\r\n");
     const bool ready = waitUntil(8000, [&] {
         serviceEdgeSmp2p(e);
-        if (!e.sawResetClear) return false;
+        if (!e.sawResetClear) {
+            if (!opd2515_rproc::isNewWpssSlave(e.slaveBits, preResetSlave)) return false;
+            // The zero was missed and serviceEdgeSmp2p() already consumed this value's change while the guard held.
+            e.sawResetClear = true;
+            opd_wifi_fault_note((e.slaveBits & kSmp2pFatal) ? WF_FATAL : WF_SLAVE, e.slaveBits, gWpssInWlanLast);
+            if (e.slaveBits & kSmp2pFatal) dumpEdgeFatal(e);
+            serviceEdgeSmp2p(e); // a handover bit that came with the first new value releases the votes now
+        }
         return (e.slaveBits & (kSmp2pReady | kSmp2pFatal)) != 0;
     });
     e.booting = false;
@@ -1751,6 +1772,7 @@ bool startWpssFirmware() {
         sm8845_usbcon_printf("[rproc] WPSS boot FAILED ready=%u slave=0x%x (%llu ms) smpIn=%uB ipccIrqs=%u wpssP2p=%u unk=0x%x\r\n",
                              ready ? 1u : 0u, e.slaveBits, (unsigned long long)(ns / 1000000ULL),
                              inSz, gIpccIrqCount, e.smp2pIrqs, gIpccUnknownId);
+        dropWpssVotes();
         return false;
     }
     sm8845_usbcon_printf("[rproc] WPSS READY in %llu ms! slave=0x%x handover=%u\r\n",
@@ -3180,6 +3202,7 @@ void runWpssStop() {
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
         qcom_qmp_abandon(&gQmp);
     }
+    dropWpssVotes(); // a firmware stopped before its handover still had them
     e.glinkStarted = false;
     e.handedOver = false;
     e.booting = false;
@@ -3256,7 +3279,6 @@ void serviceBackgroundPeers() {
 
 void runWpssRestart() {
     runWpssStop();
-    voteWpssRails(0, 0);
     // Cooperative 250 ms cooldown: keeps ADSP audio/sensors & SOCCP GLINK active instead of raw IOSleep(250)!
     (void)waitUntil(250u, [] { return false; });
     gWpssForceColdBoot = true;

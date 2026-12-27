@@ -2522,6 +2522,28 @@ static void testBssPrimaryChannelAndBleed() {
     assert(c6g233.primaryFreqMhz == 7115u && c6g233.primaryChan == 233u && !c6g233.fromIe && !c6g233.offChannelBleed);
 }
 
+static void testAwdlQuiesceDuringRestart() {
+    // The configure slot as opd2515_wifi_awdl_configure() fills it and the worker consumes it after recovery.
+    struct Slot { bool pending; int enable; uint32_t mode; };
+    auto quiesce = [](Slot &s, bool up) {
+        return opdAwdlQuiesce(up, [&](int enable, uint32_t mode) { s = {true, enable, mode}; });
+    };
+    auto resume = [](Slot &s, bool up) {
+        bool hasMac = false;
+        s.pending = opdWifiResumeAwdl(up, s.pending, s.enable, s.mode, hasMac);
+    };
+    auto starts = [](const Slot &s) { return s.pending && s.enable && s.mode; };
+
+    Slot s{false, 1, 1}; // AWDL runs, WPSS faults, then Wi-Fi goes off or the system sleeps while no interface is up
+    resume(s, true);
+    assert(starts(s));
+    assert(!quiesce(s, false) && s.pending && !starts(s));
+    s = {false, 1, 1}; // the stop comes before recoverWifi() looks at the slot
+    assert(quiesce(s, true));
+    resume(s, true);
+    assert(s.pending && !starts(s));
+}
+
 static void testWifiRecovery() {
     using Recovery = OpdWifiRecovery;
     bool suppressed = true;
@@ -2752,6 +2774,7 @@ int main() {
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();
+    testAwdlQuiesceDuringRestart();
     testScanCacheRefresh();
     testScanCoverage();
     testKickoutFailover();

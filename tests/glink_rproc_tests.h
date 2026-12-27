@@ -301,6 +301,43 @@ static int run_all() {
         check(!shouldReleaseHandover(0x006u, true, true, true),   "never release handover twice");
         check(shouldLogFatalDump(0x001u, 0x107u, false, true),    "log fatal dump on real runtime crash");
 
+        // New firmware after PAS_AUTH_AND_RESET: the cleared word, or any value other than the stopped firmware's
+        // when the poll missed the zero in between.
+        const uint32_t staleWords[] = {0x107u, 0x10eu, 0x004u}; // crash, clean stop, handover alone
+        const uint32_t nextWords[] = {0x004u, 0x006u, 0x001u};
+        for (uint32_t stale : staleWords) {
+            check(!isNewWpssSlave(stale, stale), "stale pre-reset word is not the new firmware");
+            check(isNewWpssSlave(stale & ~kSmp2pBootMask, stale), "cleared boot bits come from the new firmware");
+            for (uint32_t next : nextWords) {
+                if (next != stale) check(isNewWpssSlave(next, stale), "missed zero: changed word is the new firmware");
+            }
+        }
+        // Known limit: a missed zero and the same final value (stop-ack timed out at 0x106) is not recognised.
+        check(!isNewWpssSlave(0x106u, 0x106u), "missed zero with an unchanged word is not detected");
+
+        // WPSS cx/mx/CE0 votes: CE0 as voteBcm() counts it, with the ADSP holding one vote throughout.
+        {
+            unsigned ce0 = 1u;
+            WpssVotes v;
+            auto take = [&] { if (v.take()) ++ce0; };
+            auto drop = [&] { if (v.drop()) --ce0; };
+            drop(); // handover bit seen without votes (firmware already running at attach)
+            check(ce0 == 1u, "a handover without WPSS votes keeps the ADSP's CE0 vote");
+            for (unsigned attempt = 0; attempt < 2u; ++attempt) { // opdWifiRetry() restarts twice
+                take();
+                check(ce0 == 2u && v.held, "start takes one CE0 vote");
+                drop(); // boot FAILED (timeout or fatal before handover)
+                drop(); // a late handover bit
+                drop(); // runWpssRestart()
+                check(ce0 == 1u && !v.held, "failed start returns its CE0 vote exactly once");
+            }
+            take();
+            take(); // started again without a drop in between
+            check(ce0 == 2u, "WPSS never holds two CE0 votes");
+            drop();
+            check(ce0 == 1u, "handover returns the only WPSS CE0 vote");
+        }
+
         // Cold boot SMEM GLINK reset check
         check(shouldResetGlinkSmemOnBringup(true, 0x006u),  "force cold boot resets SMEM GLINK");
         check(shouldResetGlinkSmemOnBringup(false, 0x107u), "fatal pre-state resets SMEM GLINK");

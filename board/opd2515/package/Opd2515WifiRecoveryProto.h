@@ -83,6 +83,15 @@ inline bool opdWifiResumeAwdl(bool up, bool pending, int enable, uint32_t mode, 
     return true;
 }
 
+// AWDL has to stop: Wi-Fi goes off or the system goes to sleep. During a WPSS restart no AWDL interface is up, but
+// opdWifiResumeAwdl() may have queued its start, so the stop always goes to the configure slot, where the latest request
+// wins. Returns whether there is an interface to wait for.
+template <typename Configure>
+bool opdAwdlQuiesce(bool up, Configure configure) {
+    configure(0, 0u);
+    return up;
+}
+
 inline bool opdWifiReady(bool mission, bool wmi, bool htt, bool dp, bool vdev, bool ringFault, bool fatal) {
     return mission && wmi && htt && dp && vdev && !ringFault && !fatal;
 }

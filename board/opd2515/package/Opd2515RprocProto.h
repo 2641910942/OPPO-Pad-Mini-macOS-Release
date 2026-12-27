@@ -38,6 +38,28 @@ static inline bool shouldReleaseHandover(uint32_t slaveBits,
     return true;
 }
 
+// The new firmware clears `slave-kernel` and sets ready and handover soon after, and a poll can miss the zero in between.
+// Any value other than the stopped firmware's therefore also comes from the new firmware.
+// Known limit: when the zero is missed and the new firmware ends at exactly the old value (e.g. 0x106 kept by a stop
+// whose stop-ack timed out), this stays false and the boot wait times out.
+static inline bool isNewWpssSlave(uint32_t slaveBits, uint32_t preResetSlave) {
+    return (slaveBits & kSmp2pBootMask) == 0u || slaveBits != preResetSlave;
+}
+
+// Whether WPSS holds its cx, mx and CE0 votes. voteBcm() counts CE0 together with the ADSP's vote, so WPSS adds one at
+// most and takes back only its own: every failure path, the handover and a restart can all drop, and only the first does.
+// Used by the rproc thread only.
+struct WpssVotes {
+    bool held = false;
+
+    bool take() { return !held && (held = true); }
+    bool drop() {
+        const bool was = held;
+        held = false;
+        return was;
+    }
+};
+
 // Guard fatal crash-reason / SMEM-611 dump so pre-reset stale `kSmp2pFatal` bits
 // read during cold restart setup do not re-dump 4 KiB over serial and starve ADSP.
 static inline bool shouldLogFatalDump(uint32_t changed,
