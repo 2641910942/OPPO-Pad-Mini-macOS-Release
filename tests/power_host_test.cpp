@@ -1512,10 +1512,11 @@ static void testBatteryTimeEstimate() {
     assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk);
     assert(!est.hasAvg && est.avgMa == 0);
 
-    // 10. ext && full -> (0, 65535, 0); ext && !charging && !full (80% limit pause) -> all 65535
+    // 10. On a charger and not charging: full, held at a charge limit (80%), or paused -> all 65535, as AppleSmartBattery
+    //     on a MacBook (macOS 27.3); pmset still shows "charged" for the full case from FullyCharged.
     (void)est.update(true, true, true, false, true, 99, true, 8001, true, 8059, true, 563);
     r = est.update(true, true, false, true, true, 100, true, 8059, true, 8059, true, 0);
-    assert(r.timeRemaining == 0 && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == 0 && !r.atWarnLevel);
+    assert(r.timeRemaining == kUnk && r.avgTimeToEmpty == kUnk && r.avgTimeToFull == kUnk && !r.atWarnLevel);
     assert(est.mode == 3u && !est.hasAvg && est.avgMa == 0);
 
     (void)est.update(true, true, true, false, true, 79, true, 6366, true, 8059, true, 2000);
@@ -2025,6 +2026,11 @@ static void testTimePublish() {
 
     // Unknown / AC-paused publishes literal 65535 across all three time keys
     (void)b.updateAndPublishTimeTelemetry(true, true, false, false, 0);
+    checkCounts();
+    assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
+
+    // Full on the charger publishes the same
+    (void)b.updateAndPublishTimeTelemetry(true, true, false, true, 0);
     checkCounts();
     assert(!b.warnLevel && b.timeRemaining == 65535 && b.avgTimeToEmpty == 65535 && b.avgTimeToFull == 65535);
 
