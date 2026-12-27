@@ -689,6 +689,36 @@ class DailyWorkloadTests(unittest.TestCase):
         self.assertAlmostEqual(ts["active_flips_fps"]["max"], 120.0)
         self.assertAlmostEqual(ts["ddr_mb_s"]["mean"], 10650.0)
 
+    def test_phase_memory_gate_requires_its_own_sample(self) -> None:
+        key = "min_mem_free_pct"
+        prior = summarize_phase("prior", [{"host_ts": 0, "mem_free_pct": 12}])
+        for kind in ("sustain", "interactive_loop", "idle"):
+            with self.subTest(kind=kind):
+                phase = summarize_phase("target", [{"host_ts": 1}], {"type": kind, "slo": {key: 5}})
+                result = evaluate_slo_gates({"meta": {"slo": {key: 1}}, "phases": [prior, phase]})
+                self.assertFalse(result["passed"])
+                failures = [c for c in result["checks"] if c["name"] == key and not c["passed"]]
+                self.assertEqual([(c["phase"], c["actual"], c["severity"]) for c in failures], [("target", "MISSING", "P0")])
+
+    def test_memory_gate_scope_and_boundaries(self) -> None:
+        key = "min_mem_free_pct"
+        for scenario, local, value, expected in (
+            ({}, {key: 0}, None, [("target", "MISSING", False)]),
+            ({key: 5}, {}, None, [("overall", "MISSING", False)]),
+            ({key: 5}, {key: 0}, 0, [("target", 0, True)]),
+            ({}, {key: 5}, 5, [("target", 5, True)]),
+            ({}, {key: 5}, 0, [("target", 0, False)]),
+            ({}, {key: None}, None, []),
+            ({key: 5}, {key: None}, 0, [("overall", "MISSING", False)]),
+        ):
+            with self.subTest(scenario=scenario, local=local, value=value):
+                ticks = [] if value is None else [{"host_ts": 1, "mem_free_pct": value}]
+                phase = summarize_phase("target", ticks, {"slo": local})
+                result = evaluate_slo_gates({"meta": {"slo": scenario}, "phases": [phase]})
+                checks = [(c["phase"], c["actual"], c["passed"]) for c in result["checks"] if c["name"] == key]
+                self.assertEqual(checks, expected)
+                self.assertEqual(result["passed"], all(passed for _, _, passed in expected))
+
     def test_profile_aware_diagnosis_and_slo_gates(self) -> None:
         # Build stress-profile ticks with high app CPU, 82C die, low perf clock, and swapins
         ticks = []

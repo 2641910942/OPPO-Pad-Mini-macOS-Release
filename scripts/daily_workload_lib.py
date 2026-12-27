@@ -2021,6 +2021,8 @@ def evaluate_slo_gates(report: dict[str, Any]) -> dict[str, Any]:
                 seen_metrics.add("min_mem_free_pct")
                 thr = float(p_slo["min_mem_free_pct"])
                 check("min_mem_free_pct", pname, mf_min, f">= {thr}%", mf_min >= thr, "P1")
+            elif mf_min is None and ph_slo.get("min_mem_free_pct") is not None:
+                check("min_mem_free_pct", pname, "MISSING", f"required ({ph_slo['min_mem_free_pct']})", False, "P0")
 
         # Soak trend gates
         if soak:
