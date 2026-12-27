@@ -1902,6 +1902,16 @@ def _print_tick_line(tick: dict[str, Any], t0: float) -> None:
     )
 
 
+def _claim_report_dir(path: Path) -> bool:
+    # Claim the whole run (or ABBA batch) before any setup can touch previous results.
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        print(f"ERROR: {path} already exists. Choose a new --tag or --out-dir.", file=sys.stderr)
+        return False
+    return True
+
+
 def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
     stop_ev = threading.Event()
     def _sig(_signum: int, _frame: Any) -> None:
@@ -1912,7 +1922,16 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
     prev_sighup = None
     if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
         prev_sighup = signal.signal(signal.SIGHUP, _sig)
+    try:
+        return _run_or_watch(args, mode, stop_ev)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, prev_sighup)
 
+
+def _run_or_watch(args: argparse.Namespace, mode: str, stop_ev: threading.Event) -> int:
     scenario: dict[str, Any] = {}
     scenario_name = "watch"
     profile = "idle_power"
@@ -1931,7 +1950,8 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
 
     tag = args.tag or f"{scenario_name}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     out_dir = Path(args.out_dir) / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not _claim_report_dir(out_dir):
+        return 2
     if mode == "run":
         (out_dir / "scenario_resolved.json").write_text(json.dumps(scenario, ensure_ascii=False, indent=2) + "\n")
 
@@ -2449,11 +2469,6 @@ def cmd_run_or_watch(args: argparse.Namespace, mode: str) -> int:
     except PadUIError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return exc.exit_code
-    finally:
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        if prev_sighup is not None and hasattr(signal, "SIGHUP"):
-            signal.signal(signal.SIGHUP, prev_sighup)
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
@@ -2568,7 +2583,8 @@ def cmd_abba(args: argparse.Namespace) -> int:
 
     base_tag = args.tag or f"abba-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
     abba_dir = Path(args.out_dir) / base_tag
-    abba_dir.mkdir(parents=True, exist_ok=True)
+    if not _claim_report_dir(abba_dir):
+        return 2
     allow_keys = {k.strip() for k in (args.allow_diff_key or []) if k.strip()}
 
     runs_meta: list[dict[str, Any]] = []
@@ -2600,8 +2616,6 @@ def cmd_abba(args: argparse.Namespace) -> int:
                 )
                 time.sleep(1.0)
             rep_path = abba_dir / run_tag / "report.json"
-            if rep_path.is_file():
-                rep_path.unlink()
             run_ns = argparse.Namespace(**vars(args))
             run_ns.tag = run_tag
             run_ns.out_dir = str(abba_dir)
@@ -2936,7 +2950,7 @@ def cmd_list_scenarios(_args: argparse.Namespace) -> int:
 
 
 def _add_common_monitor_args(ap: argparse.ArgumentParser) -> None:
-    ap.add_argument("--tag", help="Run tag (default: <scenario>-YYYYMMDD-HHMMSS)")
+    ap.add_argument("--tag", help="New directory under --out-dir, must not exist (default: <scenario>-YYYYMMDD-HHMMSS)")
     ap.add_argument("--out-dir", default=str(ROOT / "out" / "daily-workload"), help="Parent output directory")
     ap.add_argument("--host", help="Override SSH target (e.g. macos@<pad-ip>)")
     ap.add_argument("--interval", type=int, default=2, help="Sampling interval in seconds (default 2)")
