@@ -63,6 +63,7 @@ enum UsbCmdMask : uint32_t {
     kCmdHostStatus = 1u << 11,
     kCmdVbusStatus = 1u << 12,
     kCmdVbusDisarm = 1u << 13,
+    kCmdUcsiForceInit = 1u << 14, // serial `usb ucsi init`: restart whatever state the session is in
 };
 
 struct UsbState {
@@ -871,6 +872,7 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
     bool wakeOtg  = false;
 
     IOLockLock(gUsb.lock);
+    const uint64_t now = nowMs(); // under the lock, so ucsiTrackStable never sees time go back
     gUsb.ucsiRxCnt++;
     if (op == kUcsiOpNotify) {
         uint32_t cci = 0u;
@@ -882,13 +884,18 @@ void onUcsiRx(void *, const uint8_t *data, uint32_t len) {
         UcsiReadReply rep = {};
         if (parseUcsiReadReply(data, len, &rep)) { gUsb.lastRead = rep; gUsb.hasLastRead = true; }
     }
-    if (gUsb.ucsi.state != kUcsiIdle && gUsb.ucsi.state != kUcsiFailed) {
+    if (gUsb.ucsi.state != kUcsiIdle) {
         const uint32_t prevRaw = gUsb.ucsi.conn.rawStatus;
         const bool prevValid   = gUsb.ucsi.statusValid;
         const UcsiState prev = gUsb.ucsi.state;
+        ucsiTrackStable(&gUsb.ucsi, now);
         const bool wasPolling = ucsiNeedsTick(gUsb.ucsi);
+        const bool wasSilentInit = ucsiInitSilent(gUsb.ucsi);
         const uint32_t outLen  = ucsiReceive(&gUsb.ucsi, data, len, gUsb.txBuf);
-        sendAndArmUcsi(outLen, wasPolling && prev == gUsb.ucsi.state);
+        ucsiTrackStable(&gUsb.ucsi, now);
+        // An incomplete init answer moves the 250 ms silence timer up to the 20 ms reread.
+        const bool keepTimer = wasPolling && prev == gUsb.ucsi.state && !(wasSilentInit && gUsb.ucsi.polling);
+        sendAndArmUcsi(outLen, keepTimer);
         if (prevValid != gUsb.ucsi.statusValid || (gUsb.ucsi.statusValid && gUsb.ucsi.conn.rawStatus != prevRaw)) {
             sm8845_usbcon_printf("[usb] conn-chg: gen=%u present=%u partner=%s src=%u opmode=%u raw=0x%08x\r\n",
                                  gUsb.ucsi.generation, gUsb.ucsi.conn.connected ? 1u : 0u,
@@ -949,11 +956,18 @@ void onAltmodeRx(void *, const uint8_t *data, uint32_t len) {
 void onTick(thread_call_param_t, thread_call_param_t) {
     if (!gUsb.lock) return;
     IOLockLock(gUsb.lock);
+    const uint64_t now = nowMs();
+    ucsiTrackStable(&gUsb.ucsi, now);
     const bool wasValid = gUsb.ucsi.statusValid;
+    const bool wasFailed = gUsb.ucsi.state == kUcsiFailed;
     const uint32_t outLen = ucsiTick(&gUsb.ucsi, gUsb.txBuf);
+    ucsiTrackStable(&gUsb.ucsi, now);
     const bool lostPartner = wasValid && !gUsb.ucsi.statusValid;
     sendAndArmUcsi(outLen, false);
+    const bool restarted = wasFailed && gUsb.ucsi.state != kUcsiFailed;
+    const unsigned restarts = gUsb.ucsi.restarts;
     IOLockUnlock(gUsb.lock);
+    if (restarted) sm8845_usbcon_printf("[usb] ucsi: restarted after a timeout (backoff step %u)\r\n", restarts);
     if (lostPartner) armCallMs(gUsb.otgCall, 0u);
 }
 
@@ -1307,11 +1321,14 @@ void onWork(thread_call_param_t, thread_call_param_t) {
             IOLockUnlock(gUsb.lock);
             sm8845_usbcon_printf("[usb] ucsi: sent RO READ_REQ (12 B)\r\n");
         }
-        if (mask & kCmdUcsiInit) {
+        if (mask & (kCmdUcsiInit | kCmdUcsiForceInit)) {
             IOLockLock(gUsb.lock);
-            sendAndArmUcsi(ucsiStart(&gUsb.ucsi, gUsb.txBuf), false);
+            // A notification can restart a failed session between queueCmd and here.
+            const bool start = (mask & kCmdUcsiForceInit) ||
+                               gUsb.ucsi.state == kUcsiIdle || gUsb.ucsi.state == kUcsiFailed;
+            if (start) sendAndArmUcsi(ucsiStart(&gUsb.ucsi, gUsb.txBuf), false);
             IOLockUnlock(gUsb.lock);
-            sm8845_usbcon_printf("[usb] ucsi: started OPM state machine (READ_REQ 12 B)\r\n");
+            if (start) sm8845_usbcon_printf("[usb] ucsi: started OPM state machine (READ_REQ 12 B)\r\n");
         }
         if (mask & kCmdAltEn) {
             IOLockLock(gUsb.lock);
@@ -1428,7 +1445,7 @@ int cmdUsb(const char *line) {
     else if (strcmp(arg, "rptr") == 0) queueCmd(kCmdRptr);
     else if (strcmp(arg, "phy") == 0) queueCmd(kCmdPhy);
     else if (strcmp(arg, "ucsi") == 0 || strcmp(arg, "ucsi read") == 0) queueCmd(kCmdUcsiRead);
-    else if (strcmp(arg, "ucsi init") == 0) queueCmd(kCmdUcsiInit);
+    else if (strcmp(arg, "ucsi init") == 0) queueCmd(kCmdUcsiForceInit);
     else if (strcmp(arg, "altmode") == 0) queueCmd(kCmdAltStatus);
     else if (strcmp(arg, "altmode en") == 0) queueCmd(kCmdAltEn);
     else if (strcmp(arg, "all") == 0) queueCmd(kCmdStatus | kCmdRegs | kCmdSmmu | kCmdRptr | kCmdPhy | kCmdUcsiRead);

@@ -167,10 +167,69 @@ static void testTruncatedUnplug(const UcsiSm &connected, const uint8_t *unplug) 
         CHECK(ucsiReceive(&s, bad, 544u, tx) == 0u && s.polling);
         CHECK(s.state == kUcsiAskStatus && s.generation == connected.generation);
     }
-    UcsiSm failed = connected;
-    makeReadResp(bad, kCciError);
-    CHECK(ucsiReceive(&failed, bad, 544u, tx) == 544u && failed.state == kUcsiAckStatus);
-    CHECK(!open(failed) && !failed.statusValid && !failed.conn.connected);
+    for (const uint32_t failure : {kCciError, kCciNotSupported, kCciCancelComp}) {
+        // A failed read is acknowledged and repeated with the partner kept.
+        UcsiSm failed = connected;
+        uint8_t ack[kPmicGlinkMaxMsg];
+        makeReadResp(ack, kCciAckComp);
+        makeReadResp(bad, failure);
+        for (uint32_t i = 0; i < 2u; ++i) {
+            CHECK(ucsiReceive(&failed, bad, 544u, tx) == 544u && failed.state == kUcsiAckStatus);
+            CHECK(getLe32(tx + 0x14) == static_cast<uint32_t>(kUcsiCmdAckCommand));
+            CHECK(open(failed) && failed.generation == connected.generation);
+            // The kept partner still expires if the acknowledgement goes unanswered.
+            UcsiSm mute = failed;
+            uint32_t ms = 0;
+            while (ucsiNeedsTick(mute)) {
+                ms += ucsiPollDelayMs(mute);
+                CHECK(ms <= 5250u);
+                ucsiTick(&mute, tx);
+            }
+            CHECK(ms == 5050u && mute.state == kUcsiFailed && !open(mute));
+            CHECK(ucsiReceive(&failed, ack, 544u, tx) == 544u && failed.state == kUcsiAskStatus);
+            CHECK(getLe32(tx + 0x14) == static_cast<uint32_t>(kUcsiCmdGetConnStat));
+        }
+        // A good reread carries on and gives the next read a full budget.
+        UcsiSm good = failed;
+        CHECK(ucsiReceive(&good, unplug, 544u, tx) == 544u && good.statusValid && !good.conn.connected);
+        CHECK(good.statusRetries == 0u && !good.statusRetry);
+        CHECK(ucsiReceive(&good, ack, 544u, tx) == 544u && good.state == kUcsiAckChange);
+        // The third failure in a row drops the partner and ends the sequence.
+        CHECK(ucsiReceive(&failed, bad, 544u, tx) == 544u && failed.state == kUcsiAckStatus);
+        CHECK(!open(failed) && !failed.statusValid && !failed.conn.connected);
+        CHECK(failed.generation == connected.generation + 1u && failed.errors == connected.errors + 3u);
+        CHECK(ucsiReceive(&failed, ack, 544u, tx) == 544u && failed.state == kUcsiAckChange);
+        CHECK(ucsiReceive(&failed, ack, 544u, tx) == 0u && failed.state == kUcsiReady);
+        CHECK(!ucsiNeedsTick(failed));
+    }
+    {
+        // The rereads share one deadline from the first failure, however the silence is split.
+        UcsiSm s = connected;
+        uint8_t ack[kPmicGlinkMaxMsg];
+        makeReadResp(ack, kCciAckComp);
+        makeReadResp(bad, kCciError);
+        uint32_t ms = 0;
+        auto quiet = [&](uint32_t ticks) {
+            for (uint32_t i = 0; i < ticks; ++i) {
+                CHECK(ucsiNeedsTick(s));
+                ms += ucsiPollDelayMs(s);
+                CHECK(ucsiTick(&s, tx) == 12u);
+            }
+        };
+        CHECK(ucsiReceive(&s, bad, 544u, tx) == 544u && s.state == kUcsiAckStatus);
+        quiet(6);
+        CHECK(ucsiReceive(&s, ack, 544u, tx) == 544u && s.state == kUcsiAskStatus);
+        quiet(6);
+        CHECK(ucsiReceive(&s, bad, 544u, tx) == 544u && s.state == kUcsiAckStatus && open(s));
+        quiet(6);
+        CHECK(ucsiReceive(&s, ack, 544u, tx) == 544u && s.state == kUcsiAskStatus && open(s));
+        while (s.state != kUcsiFailed) {
+            ms += ucsiPollDelayMs(s);
+            CHECK(ms <= 5250u);
+            ucsiTick(&s, tx);
+        }
+        CHECK(ms == 5050u && !open(s) && s.generation == connected.generation + 1u);
+    }
 
     for (bool silence : {false, true}) {
         UcsiSm s = pending;
@@ -193,6 +252,192 @@ static void testTruncatedUnplug(const UcsiSm &connected, const uint8_t *unplug) 
 
 constexpr uint32_t kSm8845pStatusCci = 0x80001200u; // SOCCP GET_CONNECTOR_STATUS, 18 B
 constexpr uint32_t kFullStatusCci = kCciCmdComp | (19u << 8);
+
+static void testFailedRestart(const UcsiSm &connected, const uint8_t *notif) {
+    uint8_t tx[kPmicGlinkMaxMsg], rx[kPmicGlinkMaxMsg];
+    // Runs the timer with the firmware silent and returns the time until the session fails.
+    auto silentUntilFailed = [&tx](UcsiSm *s) {
+        uint32_t ms = 0;
+        while (s->state != kUcsiFailed) {
+            CHECK(ucsiNeedsTick(*s));
+            ms += ucsiPollDelayMs(*s);
+            CHECK(ms <= 6000u);
+            ucsiTick(s, tx);
+        }
+        return ms;
+    };
+    auto reply = [&](UcsiSm *s, uint32_t cci) {
+        makeReadResp(rx, cci);
+        return ucsiReceive(s, rx, 544u, tx);
+    };
+    const uint32_t initCci[] = {kCciResetComp, kCciCmdComp, kCciResetComp, kCciCmdComp, kCciAckComp, kCciCmdComp,
+                                kCciAckComp};
+    auto readStatus = [&](UcsiSm *s) {
+        makeReadResp(rx, kFullStatusCci, (static_cast<uint32_t>(kPartnerUfp) << 29) | (1u << 19));
+        CHECK(ucsiReceive(s, rx, 544u, tx) == 544u && s->statusValid && s->conn.connected);
+        for (uint32_t i = 0; i < 3u && s->state != kUcsiReady; ++i) reply(s, kCciAckComp);
+        CHECK(s->state == kUcsiReady && !ucsiNeedsTick(*s));
+    };
+    // A notification and a connector change answer start a status read in Ready.
+    auto askStatus = [&](UcsiSm *s) {
+        CHECK(ucsiReceive(s, notif, 24u, tx) == 12u);
+        CHECK(reply(s, 1u << 1) == 544u && s->state == kUcsiAskStatus);
+    };
+
+    // Expire with a rejected write outstanding.
+    UcsiSm s = connected;
+    for (uint32_t i = 0; i < kUcsiStatusMaxPolls; ++i) CHECK(ucsiTick(&s, tx) == 12u);
+    ucsiSendRejected(s, 544u);
+    CHECK(ucsiTick(&s, tx) == 0u && s.state == kUcsiFailed && !s.retryWrite && !ucsiNeedsTick(s));
+    const uint32_t gen = s.generation;
+
+    // Only a well-formed notification restarts; a late reply does not.
+    makeReadResp(rx, kFullStatusCci);
+    CHECK(ucsiReceive(&s, rx, 544u, tx) == 0u && !ucsiNeedsTick(s));
+    CHECK(ucsiReceive(&s, notif, 12u, tx) == 0u && !ucsiNeedsTick(s));
+    for (uint32_t i = 0; i < 3u; ++i) {
+        // Repeated notifications share one delayed restart.
+        CHECK(ucsiReceive(&s, notif, 24u, tx) == 0u && s.state == kUcsiFailed);
+        CHECK(ucsiNeedsTick(s) && ucsiPollDelayMs(s) == 1000u);
+    }
+
+    // A restart against silent firmware fails again after 20 quiet ticks and backs off up to 32 s with
+    // no further notification. Every wait is spent in kUcsiFailed, where pmic-glink UP and OTG/VBUS
+    // operations still start a new session.
+    for (const uint32_t next : {2000u, 4000u, 8000u, 16000u, 32000u}) {
+        CHECK(ucsiTick(&s, tx) == 12u && getLe32(tx + 8) == kUcsiOpRead);
+        CHECK(s.state == kUcsiFirstRead && s.generation == gen && s.restarts != 0u);
+        CHECK(ucsiNeedsTick(s) && ucsiPollDelayMs(s) == 250u);
+        CHECK(silentUntilFailed(&s) == 5000u);
+        CHECK(s.state == kUcsiFailed && s.restartPending && ucsiPollDelayMs(s) == next);
+        CHECK(ucsiReceive(&s, notif, 24u, tx) == 0u && ucsiPollDelayMs(s) == next);
+    }
+    // The restart after the 32 s step fails too; from here only a notification starts one.
+    CHECK(ucsiTick(&s, tx) == 12u && silentUntilFailed(&s) == 5000u);
+    CHECK(s.state == kUcsiFailed && !s.restartPending && !ucsiNeedsTick(s));
+    CHECK(ucsiReceive(&s, notif, 24u, tx) == 0u && ucsiPollDelayMs(s) == 32000u);
+    CHECK(ucsiTick(&s, tx) == 12u && silentUntilFailed(&s) == 5000u && !ucsiNeedsTick(s));
+
+    // Progress through the init does not renew the 20 quiet ticks.
+    CHECK(ucsiReceive(&s, notif, 24u, tx) == 0u && ucsiTick(&s, tx) == 12u);
+    uint32_t ms = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        ms += ucsiPollDelayMs(s);
+        CHECK(ucsiTick(&s, tx) == 12u);
+        CHECK(reply(&s, initCci[i]) == 544u);
+    }
+    CHECK(s.state == kUcsiEnabling);
+    CHECK(ms + silentUntilFailed(&s) == 5000u);
+
+    // A restart that reaches a valid status keeps the backoff until the status has held for 5 s.
+    CHECK(ucsiReceive(&s, notif, 24u, tx) == 0u && ucsiTick(&s, tx) == 12u);
+    for (const uint32_t cci : initCci) CHECK(reply(&s, cci) == 544u);
+    CHECK(s.state == kUcsiAskStatus);
+    readStatus(&s);
+    const uint8_t top = kUcsiRestartMaxShift + 1u;
+    CHECK(s.generation == gen + 1u && s.restarts == top && !s.restartPending);
+    ucsiTrackStable(&s, 1000u);
+    {
+        // Losing it within 5 s keeps the backoff where it was.
+        UcsiSm flap = s;
+        ucsiTrackStable(&flap, 5999u);
+        askStatus(&flap);
+        ucsiTrackStable(&flap, 7000u);
+        CHECK(flap.restarts == top);
+        CHECK(silentUntilFailed(&flap) == 5050u && !flap.restartPending);
+        CHECK(ucsiReceive(&flap, notif, 24u, tx) == 0u && ucsiPollDelayMs(flap) == 32000u);
+    }
+    // A time read before an earlier one is ignored instead of wrapping around.
+    ucsiTrackStable(&s, 995u);
+    CHECK(s.restarts == top && s.validSinceMs == 1000u);
+    ucsiTrackStable(&s, 5999u);
+    CHECK(s.restarts == top);
+    ucsiTrackStable(&s, 6000u);
+    CHECK(s.restarts == 0u);
+
+    // A later timeout of a settled session waits for a notification and restarts after 1 s.
+    askStatus(&s);
+    CHECK(silentUntilFailed(&s) == 5050u && !s.restartPending && !ucsiNeedsTick(s));
+    ucsiTrackStable(&s, 7000u);
+    CHECK(s.validSinceMs == 0u);
+    CHECK(ucsiReceive(&s, notif, 24u, tx) == 0u && ucsiPollDelayMs(s) == 1000u);
+}
+
+static void testInitDeadline() {
+    uint8_t tx[kPmicGlinkMaxMsg], rx[kPmicGlinkMaxMsg];
+    auto silentUntilFailed = [&tx](UcsiSm *s) {
+        uint32_t ms = 0;
+        while (s->state != kUcsiFailed) {
+            CHECK(ucsiNeedsTick(*s));
+            ms += ucsiPollDelayMs(*s);
+            CHECK(ms <= 6000u);
+            CHECK(ucsiTick(s, tx) == (s->state == kUcsiFailed ? 0u : 12u));
+        }
+        return ms;
+    };
+    // A session started from onWork (boot, pmic-glink UP, OTG/VBUS) is bounded the same way. The
+    // firmware notifies only after an init has enabled notifications, so a failed init restarts by
+    // itself after 1/2/4/8/16/32 s, and the one after the 32 s step waits for a notification.
+    UcsiSm s = {};
+    CHECK(ucsiStart(&s, tx) == 12u && s.restarts == 0u);
+    CHECK(ucsiNeedsTick(s) && ucsiPollDelayMs(s) == 250u);
+    CHECK(silentUntilFailed(&s) == 5000u);
+    for (const uint32_t delay : {1000u, 2000u, 4000u, 8000u, 16000u, 32000u}) {
+        CHECK(s.state == kUcsiFailed && s.restartPending && ucsiPollDelayMs(s) == delay);
+        CHECK(ucsiTick(&s, tx) == 12u && s.state == kUcsiFirstRead);
+        CHECK(silentUntilFailed(&s) == 5000u);
+    }
+    CHECK(!s.restartPending && !ucsiNeedsTick(s));
+
+    // Rejected sends share the same bound with silence.
+    UcsiSm r = {};
+    uint32_t n = ucsiStart(&r, tx);
+    uint32_t ms = 0;
+    while (r.state != kUcsiFailed) {
+        if (n) ucsiSendRejected(r, n);
+        CHECK(ucsiNeedsTick(r));
+        ms += ucsiPollDelayMs(r);
+        CHECK(ms <= 6000u);
+        n = ucsiTick(&r, tx);
+    }
+    CHECK(ms == 5000u && r.restartPending && !r.retryWrite);
+    {
+        // Mixed with answers that move the init on, rejected writes still count against it.
+        UcsiSm m = {};
+        CHECK(ucsiStart(&m, tx) == 12u);
+        ms = 0;
+        for (uint32_t i = 0; i < 2u; ++i) {
+            makeReadResp(rx, i == 0u ? kCciResetComp : kCciCmdComp);
+            const uint32_t w = ucsiReceive(&m, rx, 544u, tx);
+            CHECK(w == 544u);
+            ucsiSendRejected(m, w);
+            CHECK(ucsiPollDelayMs(m) == 250u);
+            ms += ucsiPollDelayMs(m);
+            CHECK(ucsiTick(&m, tx) == 544u && getLe32(tx + 8) == kUcsiOpWrite);
+        }
+        CHECK(m.state == kUcsiResetting && m.budgetPolls == 2u);
+        while (m.state != kUcsiFailed) {
+            ms += ucsiPollDelayMs(m);
+            ucsiTick(&m, tx);
+        }
+        CHECK(ms == 5000u);
+    }
+
+    // An incomplete answer is reread every 20 ms within the step's own kUcsiMaxPolls, as before.
+    UcsiSm b = {};
+    CHECK(ucsiStart(&b, tx) == 12u);
+    makeReadResp(rx, kCciResetComp);
+    CHECK(ucsiReceive(&b, rx, 544u, tx) == 544u && b.state == kUcsiClearing);
+    makeReadResp(rx, kCciCmdComp);
+    CHECK(ucsiReceive(&b, rx, 544u, tx) == 544u && b.state == kUcsiResetting);
+    makeReadResp(rx, kCciCmdComp); // reset not complete yet
+    for (uint32_t i = 0; i < kUcsiMaxPolls; ++i) {
+        CHECK(ucsiReceive(&b, rx, 544u, tx) == 0u && b.polling && b.state == kUcsiResetting);
+        CHECK(ucsiPollDelayMs(b) == 20u && ucsiTick(&b, tx) == 12u);
+    }
+    CHECK(ucsiReceive(&b, rx, 544u, tx) == 0u && ucsiTick(&b, tx) == 0u && b.state == kUcsiFailed);
+    CHECK(b.budgetPolls == 0u);
+}
 
 static void testUcsiStateMachine(uint32_t statusCci) {
     UcsiSm sm = {};
@@ -254,6 +499,7 @@ static void testUcsiStateMachine(uint32_t statusCci) {
     CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 544u && sm.state == kUcsiAskStatus);
     makeReadResp(rx, statusCci, 0u, 0u); // unplugged
     testTruncatedUnplug(sm, rx);
+    testFailedRestart(sm, notif);
     UcsiReadReply r{};
     CHECK(parseUcsiReadReply(rx, kUcsiV2MsgBytes, &r));
     CHECK(completeConnectorSample(sm.version, r));
@@ -598,10 +844,11 @@ int main() {
     testUcsiStateMachine(kFullStatusCci);
     testAltmode();
     testHostGateAndInterlocks();
+    testInitDeadline();
     testSmmuPlanAndTable();
     testBatterySleepPoll();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (10/10 suites)\n");
+    std::printf("usb_host_test: ALL PASS (11/11 suites)\n");
     return 0;
 }
