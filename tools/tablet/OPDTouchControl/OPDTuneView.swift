@@ -46,18 +46,7 @@ final class OPDTuneStore: ObservableObject {
     }
 
     /// What the settings file may hold, with the value the driver starts with.
-    enum Key: String, CaseIterable {
-        case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
-        case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid", cpuDark = "cpu.dark"
-        case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
-
-        var stock: Int {
-            switch self {
-            case .memoryAuto, .cpuAhead, .cpuDark: return 1
-            default: return 0
-            }
-        }
-    }
+    typealias Key = OPDTuneKey
 
     @Published private(set) var values: [Key: Int] = [:]
     @Published private(set) var energyBattery: EnergyMode = .stock
@@ -120,13 +109,7 @@ final class OPDTuneStore: ObservableObject {
         onAdapter = bridge.readOnAdapter()
         energyBattery = EnergyMode(rawValue: Int(bridge.readEnergyMode(forAdapter: false))) ?? .stock
         energyAdapter = EnergyMode(rawValue: Int(bridge.readEnergyMode(forAdapter: true))) ?? .stock
-        var read: [Key: Int] = [:]
-        if let text = try? String(contentsOfFile: Self.dir + "/settings", encoding: .utf8) {
-            for line in text.split(separator: "\n") {
-                let word = line.split(separator: " ")
-                if word.count == 2, let key = Key(rawValue: String(word[0])), let value = Int(word[1]) { read[key] = value }
-            }
-        }
+        let read = OPDTunePolicy.readSettingsFile(at: Self.dir + "/settings")
         if read != values { values = read }
     }
 
@@ -233,8 +216,13 @@ final class OPDTuneStore: ObservableObject {
     }
 
     func set(_ key: Key, _ value: Int) {
-        guard self[key] != value else { return }
-        values[key] = value == key.stock ? nil : value
+        set([key: value])
+    }
+
+    func set(_ updates: [Key: Int]) {
+        let next = OPDTunePolicy.applyUpdates(updates, to: values)
+        guard next != values else { return }
+        values = next
         write()
     }
 
@@ -264,7 +252,7 @@ final class OPDTuneStore: ObservableObject {
     }
 
     private func write() {
-        let text = Key.allCases.compactMap { key in values[key].map { "\(key.rawValue) \($0)\n" } }.joined()
+        let text = OPDTunePolicy.serializeSettings(values)
         do {
             try text.write(toFile: Self.dir + "/settings", atomically: true, encoding: .utf8)
             notify_post("org.unixnu.opd.tune")
@@ -284,18 +272,12 @@ struct OPDTuneSettingsView: View {
 
     /// Hotter than the stock system ever gets: only after the question.
     private func isHot(_ key: OPDTuneStore.Key, _ value: Int) -> Bool {
-        switch key {
-        case .cpuWall: return value > 95
-        case .cpuTemp: return value > 93
-        case .gpuTemp: return value > 90   // where Android's GPU slows itself down
-        case .cpuOff:  return value > 120
-        case .caseMore: return value > 0
-        default: return false
-        }
+        OPDTunePolicy.isHot(key, value)
     }
     private func number(_ key: OPDTuneStore.Key) -> Binding<Int> {
-        Binding(get: { tune[key] }, set: {
-            guard $0 != tune[key] else { return }
+        let current: () -> Int = { key == .cpuTemp ? OPDTunePolicy.effectiveCpuTemp(from: tune.values) : tune[key] }
+        return Binding(get: current, set: {
+            guard $0 != current() else { return }
             if isHot(key, $0) { hotValue = $0; hotKey = key } else { tune.set(key, $0) }
         })
     }
@@ -311,8 +293,6 @@ struct OPDTuneSettingsView: View {
     private func ghz(_ v: Int) -> String { String(format: "%.1f GHz", Double(v) / 1000) }
     private func mhz(_ v: Int) -> String { "\(v) MHz" }
     private func celsius(_ v: Int) -> String { "\(v) °C" }
-    /// The driver takes no higher value: the last step down comes before the limiter in hardware.
-    private func dieLimit(_ wall: Int) -> Int { wall >= 97 ? wall - 4 : 93 }
     private func note(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary)
     }
@@ -399,9 +379,21 @@ struct OPDTuneSettingsView: View {
             .disabled(!tune.serviceInstalled || !tune.modesAvailable)
 
             Section(OPDL10n.s(en: "Thermal Protection", zh: "温度保护")) {
-                choice(OPDL10n.s(en: "Die throttle start temperature", zh: "开始降频的芯片温度"), .cpuTemp, zero: OPDL10n.s(en: "Follow mode (86 / Full Speed 93 °C)", zh: "跟随模式（86 / 满血 93 °C）"), [65, 70, 75, 80, 86, 90, 93, 96, 101].filter { $0 <= dieLimit(tune[.cpuWall]) }, celsius)
+                choice(OPDL10n.s(en: "Die throttle start temperature", zh: "开始降频的芯片温度"), .cpuTemp, zero: OPDL10n.s(en: "Follow mode (86 / Full Speed 93 °C)", zh: "跟随模式（86 / 满血 93 °C）"), OPDTunePolicy.cpuTempChoices(wall: tune[.cpuWall]), celsius)
                 choice(OPDL10n.s(en: "Hardware die thermal wall", zh: "芯片硬件温度墙"), .cpuWall, zero: OPDL10n.s(en: "Stock (95 °C)", zh: "原厂（95 °C）"), [80, 85, 90, 100, 105], celsius)
                 choice(OPDL10n.s(en: "Emergency shutdown temperature", zh: "过热关机温度"), .cpuOff, zero: OPDL10n.s(en: "Default (120 °C)", zh: "默认（120 °C）"), [110, 115, 125], celsius)
+                if let stale = OPDTunePolicy.staleCpuTemp(from: tune.values) {
+                    HStack(spacing: 8) {
+                        note(OPDL10n.s(
+                            en: "Saved cpu.temp = \(stale) °C is outside the kernel's allowed range (60–\(OPDTunePolicy.dieLimitMaxC(wall: tune[.cpuWall])) °C for the current wall) and is rejected or ignored.",
+                            zh: "已保存的降频温度 \(stale) °C 超出内核允许范围（当前温度墙下为 60–\(OPDTunePolicy.dieLimitMaxC(wall: tune[.cpuWall])) °C），内核不会采纳。"
+                        ))
+                        Button(OPDL10n.s(en: "Clear", zh: "清除")) {
+                            tune.set(.cpuTemp, 0)
+                        }
+                        .controlSize(.small)
+                    }
+                }
                 note(OPDL10n.s(
                     en: "Stock: Android uses a 95 °C wall, and SoC firmware accepts at most 105 °C. Raise the hardware wall first to set throttle temperature above 93 °C.",
                     zh: "原厂：安卓用 95 °C 温度墙，芯片固件最高只接受 105 °C。先调高温度墙，降频温度才能超过 93 °C。"
@@ -409,7 +401,7 @@ struct OPDTuneSettingsView: View {
                 choice(OPDL10n.s(en: "Chassis thermal throttle delay", zh: "机身多热才降频"), .caseMore, zero: OPDL10n.s(en: "Follow mode (~39 / Full Speed 45 °C)", zh: "跟随模式（约 39 / 满血 45 °C 起）"), [1, 2, 3, 4, 5]) {
                     OPDL10n.s(en: "+\($0) °C later", zh: "再晚 \($0) °C")
                 }
-                if isHot(.cpuWall, tune[.cpuWall]) || isHot(.cpuTemp, tune[.cpuTemp]) || isHot(.gpuTemp, tune[.gpuTemp]) || isHot(.cpuOff, tune[.cpuOff]) || isHot(.caseMore, tune[.caseMore]) {
+                if OPDTunePolicy.isEffectiveAboveStock(tune.values) {
                     Label(OPDL10n.s(en: "Running above stock thermal limits.", zh: "正在使用高于原厂的温度。"), systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
                 }
                 note(OPDL10n.s(
@@ -425,11 +417,25 @@ struct OPDTuneSettingsView: View {
             .alert(OPDL10n.s(en: "Above Stock Thermal Limit", zh: "温度会高于原厂"), isPresented: Binding(get: { hotKey != nil }, set: { if !$0 { hotKey = nil } }), presenting: hotKey) { key in
                 Button(OPDL10n.s(en: "I Understand, Continue", zh: "我了解风险，继续"), role: .destructive) { tune.set(key, hotValue) }
                 Button(OPDL10n.s(en: "Cancel", zh: "取消"), role: .cancel) {}
-            } message: { _ in
-                Text(OPDL10n.s(
+            } message: { key in
+                let base = OPDL10n.s(
                     en: "Recommended only with external cooling.\n\n· Chassis may become too hot to hold comfortably\n· Accelerated silicon & battery wear, risk of battery swelling\n· Sudden thermal shutdown can lose unsaved work\n\nAvoid sustained load while charging, covered, or unattended. You can reset to stock anytime here.",
                     zh: "只建议在有额外散热时使用。\n\n· 机身会烫到不能久握\n· 芯片和电池老化更快，电池可能鼓包\n· 突然关机会丢失没保存的内容\n\n不要在充电、盖着或无人看管时满载。随时可以在这里改回原厂值。"
-                ))
+                )
+                guard key == .cpuWall else { return Text(base) }
+                if let stale = OPDTunePolicy.staleCpuTemp(from: tune.values) {
+                    return Text(base + OPDL10n.s(
+                        en: "\n\nNote: your previously saved die throttle temperature (\(stale) °C) is currently inactive and will be cleared to Follow mode to prevent unexpected activation.",
+                        zh: "\n\n说明：之前保存的降频温度（\(stale) °C）当前未生效，确认后会清除为跟随模式以免意外重新激活。"
+                    ))
+                }
+                if tune[.cpuTemp] > OPDTunePolicy.dieLimitMaxC(wall: hotValue) {
+                    return Text(base + OPDL10n.s(
+                        en: "\n\nNote: your current die throttle temperature (\(tune[.cpuTemp]) °C) exceeds the new wall limit and will be reset to Follow mode.",
+                        zh: "\n\n说明：当前的降频温度（\(tune[.cpuTemp]) °C）超过新温度墙上限，确认后会同时恢复为跟随模式。"
+                    ))
+                }
+                return Text(base)
             }
 
             Section(OPDL10n.s(en: "Graphics & Memory", zh: "图形与内存")) {
@@ -442,8 +448,7 @@ struct OPDTuneSettingsView: View {
                         : OPDL10n.s(en: "Same as Android", zh: "和安卓一样")
                 }
                 Picker(OPDL10n.s(en: "Memory clock", zh: "内存频率"), selection: Binding(get: { tune[.memoryAuto] == 0 ? 2 : tune[.memoryHigh] }, set: {
-                    tune.set(.memoryAuto, $0 == 2 ? 0 : 1)
-                    tune.set(.memoryHigh, $0 == 1 ? 1 : 0)
+                    tune.set([.memoryAuto: $0 == 2 ? 0 : 1, .memoryHigh: $0 == 1 ? 1 : 0])
                 })) {
                     Text(OPDL10n.s(en: "Scale with load", zh: "随负载升降")).tag(0)
                     Text(OPDL10n.s(en: "Lock max while screen on", zh: "亮屏时锁最高")).tag(1)

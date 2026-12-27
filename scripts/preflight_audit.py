@@ -1262,6 +1262,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_tune_core = ROOT / "tools/tablet/OPDTouchControl/OPDTuneCore.swift"
+    swift_tune_test = ROOT / "tests/tune_core_swift_test.swift"
+    if run_macos and swift_tune_core.is_file() and swift_tune_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "tune_core_swift_test",
+                [swift_tune_core, swift_tune_test],
+                frameworks=["Foundation"],
+            )
+        )
+
     ota_manifest_test = ROOT / "tests/test_build_ota_manifest.py"
     if run_portable and ota_manifest_test.is_file():
         jobs.append(

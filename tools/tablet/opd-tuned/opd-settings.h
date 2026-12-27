@@ -26,13 +26,20 @@ static inline void opdSettingsRead(char *text, size_t size) {
     close(fd);
 }
 
+static inline int opdIsSameLineSpace(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r';
+}
+
 static inline long opdSetting(const char *text, const char *key, long lo, long hi, long otherwise) {
     const size_t len = strlen(key);
     for (const char *p = text; p && *p; p = strchr(p, '\n'), p = p ? p + 1 : NULL) {
         if (strncmp(p, key, len) != 0 || p[len] != ' ') continue;
+        const char *s = p + len + 1;
+        while (opdIsSameLineSpace((unsigned char)*s)) ++s;
+        if (*s != '+' && *s != '-' && (*s < '0' || *s > '9')) return otherwise;
         char *end = NULL;
-        const long v = strtol(p + len + 1, &end, 10);
-        return end != p + len + 1 && (*end == '\n' || *end == 0) && v >= lo && v <= hi ? v : otherwise;
+        const long v = strtol(s, &end, 10);
+        return end != s && (*end == '\n' || *end == 0) && v >= lo && v <= hi ? v : otherwise;
     }
     return otherwise;
 }
@@ -50,10 +57,61 @@ typedef struct { const char *key; long lo, hi, stock; const char *set; } OpdKnob
 typedef struct { long now; int taken; } OpdKept;
 
 // One look at the file: sends the value if it must be sent. 0 = nothing sent, 1 = the driver took it, -1 = the driver refused it.
+// On refusal, kept->now retains the last value accepted by the driver (or initial stock) so retry/ordering guards keep real state.
 static inline int opdLook(const OpdKnob *k, OpdKept *kept, const char *text, int settled, int (*set)(const char *how, long value)) {
     const long want = opdSetting(text, k->key, k->lo, k->hi, k->stock);
     if (!opdMustSend(want, kept->now, kept->taken, settled, k->stock)) return 0;
-    kept->now = want;
-    kept->taken = set(k->set, want) == 0;   // a refused value is tried again at the next change of any setting
-    return kept->taken ? 1 : -1;
+    if (set(k->set, want) == 0) {
+        kept->now = want;
+        kept->taken = 1;
+        return 1;
+    }
+    kept->taken = 0;   // tried again at the next change of any setting
+    return -1;
+}
+
+// Applies all knobs in table order, except that whenever cpu.wall would raise dieLimitMaxC() (>= 98 and above kept->now)
+// while cpu.temp is being lowered/cleared (or has not yet been accepted by this run with wantTemp < hi), cpu.temp is sent
+// first and raising cpu.wall is deferred if cpu.temp is refused. This prevents a stale high gTuneDieC in the driver from
+// reactivating behind cpu.wall, without ever blocking cooler/stock walls (0, 80..97).
+static inline void opdApplyAll(
+    const OpdKnob *knobs,
+    OpdKept *kept,
+    int count,
+    const char *text,
+    int settled,
+    int (*set)(const char *how, long value),
+    void (*onResult)(const OpdKnob *k, long had, long want, long now, int r),
+    void (*onDeferWall)(long wantWall)
+) {
+    int wallIdx = -1, tempIdx = -1;
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(knobs[i].key, "cpu.wall") == 0) wallIdx = i;
+        else if (strcmp(knobs[i].key, "cpu.temp") == 0) tempIdx = i;
+    }
+    int tempDone = 0, deferWall = 0;
+    if (wallIdx >= 0 && tempIdx >= 0) {
+        const long wantTemp = opdSetting(text, knobs[tempIdx].key, knobs[tempIdx].lo, knobs[tempIdx].hi, knobs[tempIdx].stock);
+        const long wantWall = opdSetting(text, knobs[wallIdx].key, knobs[wallIdx].lo, knobs[wallIdx].hi, knobs[wallIdx].stock);
+        const int raisesDieLimit = wantWall >= 98 && wantWall > kept[wallIdx].now;
+        const int tempNeedsFirst = wantTemp < kept[tempIdx].now || (!kept[tempIdx].taken && wantTemp < knobs[tempIdx].hi);
+        if (raisesDieLimit && tempNeedsFirst) {
+            const long had = kept[tempIdx].now;
+            const int r = opdLook(&knobs[tempIdx], &kept[tempIdx], text, 1, set);
+            if (onResult) onResult(&knobs[tempIdx], had, wantTemp, kept[tempIdx].now, r);
+            tempDone = 1;
+            if (!kept[tempIdx].taken) {
+                deferWall = 1;
+                if (onDeferWall) onDeferWall(wantWall);
+            }
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        if (tempDone && i == tempIdx) continue;
+        if (deferWall && i == wallIdx) continue;
+        const long had = kept[i].now;
+        const long want = opdSetting(text, knobs[i].key, knobs[i].lo, knobs[i].hi, knobs[i].stock);
+        const int r = opdLook(&knobs[i], &kept[i], text, settled, set);
+        if (onResult) onResult(&knobs[i], had, want, kept[i].now, r);
+    }
 }

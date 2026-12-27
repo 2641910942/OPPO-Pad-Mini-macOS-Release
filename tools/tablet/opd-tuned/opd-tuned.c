@@ -81,15 +81,19 @@ static int setOne(const char *what, long value) {
     return sysctlbyname(line, NULL, NULL, &v, sizeof(v));
 }
 
+static void logResult(const OpdKnob *k, long had, long want, long now, int r) {
+    if (r < 0) say(k->key, want, ": REFUSED, not in force");
+    else if (r > 0 && (now != had || had != k->stock)) say(k->key, now, "");
+}
+
+static void logDeferWall(long wantWall) {
+    say("cpu.wall", wantWall, ": deferred until cpu.temp is accepted");
+}
+
 static void settings(void) {
     static char text[4096];
     opdSettingsRead(text, sizeof(text));
-    const bool settled = settlesIn() == 0;
-    for (int i = 0; i < kKnobs; ++i) {
-        const long had = kept[i].now;
-        const int r = opdLook(&knobs[i], &kept[i], text, settled, setOne);
-        if (r < 0 || (r > 0 && (kept[i].now != had || had != knobs[i].stock))) say(knobs[i].key, kept[i].now, r > 0 ? "" : ": REFUSED, not in force");
-    }
+    opdApplyAll(knobs, kept, kKnobs, text, settlesIn() == 0, setOne, logResult, logDeferWall);
 }
 
 extern CFDictionaryRef IOPMCopyActivePMPreferences(void);
