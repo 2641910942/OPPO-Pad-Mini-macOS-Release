@@ -44,6 +44,7 @@ void opd2515_audio_set_dp_sink(void (*fn)(const int16_t *frames, uint32_t count)
 void opd2515_audio_dp_set_present(int present, const char *name);
 int  opd2515_audio_dp_is_running(void);
 void opd2515_audio_push_mic(const int16_t *samples, uint32_t count);
+void opd2515_audio_set_mic_block(uint32_t samples);
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -92,6 +93,7 @@ AudioSinkFn volatile gDpAudioSink = nullptr;
 
 // Lock-free SPSC ring feeding captured WCD9378 mono 16-bit samples into built-in "Mic" IOAudio2Device
 iceaud::MicRing<kMicRingCap> gMicRing;
+volatile uint32_t gMicBlock = 0;   // mono samples one capture read pushes (Stage6 sets it as the capture starts)
 volatile uint64_t gMicPeriods = 0;
 
 volatile int      gStage      = 0;
@@ -175,6 +177,13 @@ uint64_t framesToAbs(uint64_t frames) {
     uint64_t t = 0;
     nanoseconds_to_absolutetime(frames * 1000000000ULL / kRate, &t);
     return t;
+}
+
+// Whole frames in a span of absolute time; a span of a second or more counts as kRate (more than any capture read).
+uint64_t absToFrames(uint64_t span) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(span, &ns);
+    return ns >= 1000000000ULL ? static_cast<uint64_t>(kRate) : ns * static_cast<uint64_t>(kRate) / 1000000000ULL;
 }
 
 OSDictionary *makeControl(bool mute, uint32_t value) {
@@ -268,6 +277,7 @@ public:
     uint32_t dpPlug = 0;
     char dpName[32] = {};
     uint64_t startTime = 0;
+    uint32_t micLead = 0;   // frames of silence the input IO outputs at the start of a session (iceaud::micStartLead)
     uint32_t seed = 0;
     int32_t hogOwner = -1;
     iceaud::Owners owners = {};
@@ -465,13 +475,17 @@ IOReturn Opd2515AudioDevice::startIO() {
     if (!running) {
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         bzero(ring->getBytesNoCopy(), ring->getLength());
+        startTime = mach_absolute_time();
+        micLead = 0u;
         if (isInput) {
-            // Discard stale background-captured samples accumulated while idle, keeping one period
-            // (~5 ms) so the first HAL read gets fresh audio instead of 341 ms old backlog.
-            (void)gMicRing.flushForStart(kPeriodFrames);
+            // The ring holds only audio from before this start (once full while idle, the samples captured right after the
+            // previous session stopped): all of it goes, and so does what the next reads captured before startTime.
+            // The IO outputs silence for one capture read plus one period first, so the session's own samples arrive in
+            // time: the reads land 40 ms (dual mic) or 80 ms (single mic) apart.
+            (void)gMicRing.beginSession(startTime);
+            micLead = iceaud::micStartLead(__atomic_load_n(&gMicBlock, __ATOMIC_ACQUIRE), kPeriodFrames);
         }
         EngineStatus *s = status();
-        startTime = mach_absolute_time();
         s->sampleTime = 0;
         s->hostTime = startTime;
         s->seed = ++seed;
@@ -545,7 +559,9 @@ void Opd2515AudioDevice::run() {
 
         int16_t *at = buffer + static_cast<uint32_t>(done % kRingFrames) * channels();
         if (isInput) {
-            (void)gMicRing.pop(at, kPeriodFrames);
+            (void)gMicRing.dropPreSession();
+            if (done >= micLead) (void)gMicRing.pop(at, kPeriodFrames);
+            else bzero(at, kPeriodFrames * 2u * kMicChannels);
             gMicPeriods = gMicPeriods + 1u;
         } else if (isDp) {
             iceaud::apply(at, kPeriodFrames, slew, volWant, done);
@@ -949,8 +965,13 @@ extern "C" int opd2515_audio_dp_is_running(void) {
     return __atomic_load_n(&gDpRunning, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 
+// One capture read (or part of one) that has just completed: its last sample was captured about now.
 extern "C" void opd2515_audio_push_mic(const int16_t *samples, uint32_t count) {
-    (void)gMicRing.push(samples, count);
+    (void)gMicRing.pushSince(samples, count, mach_absolute_time(), absToFrames);
+}
+
+extern "C" void opd2515_audio_set_mic_block(uint32_t samples) {
+    __atomic_store_n(&gMicBlock, samples, __ATOMIC_RELEASE);
 }
 
 extern "C" void opd2515_audio_get_hwmon(uint32_t *outClients, uint32_t *outRunning,
