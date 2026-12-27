@@ -228,6 +228,13 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 "if (IS_ROOT_DOMAIN && fNotifyClientArray) {",
                 "fResponseArray->getObject(i) != kOSBooleanTrue && client != NULL",
                 "getPMRootDomain()->getNotificationClientName(client)",
+                # Every line names the service, its power state change and the notification phase.
+                '[pm] late (%s %u->%lu, %s): %s',
+                "getName(), getPowerState(), fHeadNotePowerState, getNotificationPhaseString(fOutOfBandParameter),",
+                # logAppTimeouts and logClientTimeouts: programs by pid, root domain drivers by name
+                '[pm] no answer (%s %u->%lu, %s): pid %d %s',
+                '[pm] no answer (%s %u->%lu, %s): %s',
+                "getNotificationPhaseString(context->notifyType), clientName);",
             ],
         }
         for name, needles in required.items():

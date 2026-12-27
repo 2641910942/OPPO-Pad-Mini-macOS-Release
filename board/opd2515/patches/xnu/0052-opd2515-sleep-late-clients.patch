@@ -1,19 +1,51 @@
-Say on the console which client let a sleep wait until the time (30 s) ran out.
+Say on the console which client let a power change wait until the time ran out.
+
+Every line names the service, its power state change (current -> new) and the notification phase, so a sleep, a wake
+and the power change of another service can be told apart. The message itself is not known any more when the time
+runs out. cleanClientResponses names every root domain client that did not answer, programs and drivers. The two
+places that write a timeout to the system log also write one line to the console: logAppTimeouts names programs with
+their pid and process name, logClientTimeouts names the drivers of the root domain. Nothing is printed when every
+client answers.
 
 diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
-index f1e13ba..0921f1b 100644
+index f1e13ba..2c6057d 100644
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
 @@ -6216,6 +6216,8 @@ IOService::tellChangeDown( unsigned long stateNum )
  	return tellClientsWithResponse( kIOMessageDeviceWillPowerOff );
  }
  
-+extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
++extern "C" void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 +
  //*********************************************************************************
  // cleanClientResponses
  //
-@@ -6309,6 +6311,15 @@ void
+@@ -6250,6 +6252,9 @@ logAppTimeouts( OSObject * object, void * arg )
+ 			}
+ 
+ 			PM_ERROR("PM notification timeout (pid %d, %s)\n", pid, name);
++			sm8845_usbcon_printf("\r\n[pm] no answer (%s %u->%lu, %s): pid %d %s\r\n",
++			    context->us->getName(), context->us->getPowerState(), context->stateNumber,
++			    getNotificationPhaseString(context->notifyType), pid, name);
+ 
+ 			// TODO: record message type if possible
+ 			IOService::getPMRootDomain()->pmStatsRecordApplicationResponse(
+@@ -6277,9 +6282,12 @@ logClientTimeouts( OSObject * object, void * arg )
+ 		if (timeout) {
+ 			if (context->us == IOService::getPMRootDomain()) {
+ 				// Root domain clients
++				const char * clientName = IOService::getPMRootDomain()->getNotificationClientName(object);
+ 				PM_ERROR("PM %snotification timeout (%s)\n",
+-				    isPriorityClient ? "priority " : "",
+-				    IOService::getPMRootDomain()->getNotificationClientName(object));
++				    isPriorityClient ? "priority " : "", clientName);
++				sm8845_usbcon_printf("\r\n[pm] no answer (%s %u->%lu, %s): %s\r\n",
++				    context->us->getName(), context->us->getPowerState(), context->stateNumber,
++				    getNotificationPhaseString(context->notifyType), clientName);
+ 			} else {
+ 				// Non root domain clients
+ 				char id[30];
+@@ -6309,6 +6317,16 @@ void
  IOService::cleanClientResponses( bool logErrors )
  {
  	if (logErrors && fResponseArray) {
@@ -21,7 +53,8 @@ index f1e13ba..0921f1b 100644
 +			for (unsigned int i = 0; i < fResponseArray->getCount(); i++) {
 +				OSObject * client = fNotifyClientArray->getObject(i);
 +				if (fResponseArray->getObject(i) != kOSBooleanTrue && client != NULL) {
-+					sm8845_usbcon_printf("\r\n[pm] sleep: no answer in 30 s from %s\r\n",
++					sm8845_usbcon_printf("\r\n[pm] late (%s %u->%lu, %s): %s\r\n",
++					    getName(), getPowerState(), fHeadNotePowerState, getNotificationPhaseString(fOutOfBandParameter),
 +					    getPMRootDomain()->getNotificationClientName(client));
 +				}
 +			}
