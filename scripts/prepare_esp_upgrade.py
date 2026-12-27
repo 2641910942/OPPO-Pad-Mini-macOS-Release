@@ -372,6 +372,29 @@ def format_args_diff(old_args: str, new_args: str) -> str:
     return "\n".join(parts)
 
 
+def _prepare_menu(args: argparse.Namespace, new_args: str) -> tuple[str | None, str | None]:
+    """Render the slot menu or reference template before publishing any payloads."""
+    if args.existing_toml is None:
+        template = Path(__file__).resolve().parent.parent / "releases" / "efi" / "unixnu.toml.template"
+        if not template.is_file():
+            return None, None
+        return template.read_text(encoding="utf-8").replace("@KERNEL_ARGS@", new_args), None
+
+    if not args.existing_toml.is_file():
+        raise ValueError(f"--existing-toml not found: {args.existing_toml}")
+    existing_text = args.existing_toml.read_bytes().decode("utf-8")
+    patched_text, old_args = patch_slot_toml(existing_text, f"macos-{args.slot}", new_args)
+    if args.set_ui_scale is not None:
+        patched_text, ui_changed = ensure_ui_scale(patched_text, args.set_ui_scale)
+        print(f"  Applied `[ui] scale = {args.set_ui_scale}` ({'updated' if ui_changed else 'already set'})")
+    elif "[ui]" not in patched_text:
+        print("  Tip: your existing unixnu.toml has no `[ui]` section; pass `--set-ui-scale 4` so all menu entries fit on portrait 1680x2520.")
+    if args.enable_boot_guard:
+        patched_text, bg_changed = ensure_boot_guard(patched_text)
+        print(f"  Applied `[boot]` Boot Guard (`fallback = \"macos-stable\"`, `max_failures = 2`, {'updated' if bg_changed else 'already set'})")
+    return patched_text, old_args
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Stage dual-slot kernel payloads and patched unixnu.toml for OPD2515 ESP upgrade (host-side only)."
@@ -434,6 +457,16 @@ def main() -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
 
+        # Reject invalid configuration before new payloads can be paired with a stale menu.
+        if args.existing_toml is not None and args.set_ui_scale is not None and not 1 <= args.set_ui_scale <= 12:
+            print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
+            return 2
+        try:
+            menu_text, old_args = _prepare_menu(args, new_args)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: cannot prepare unixnu.toml: {exc}", file=sys.stderr)
+            return 1
+
         payloads_out = args.out / "Payloads"
         payloads_out.mkdir(parents=True, exist_ok=True)
 
@@ -457,37 +490,18 @@ def main() -> int:
         print(f"  Total staged ({args.slot}): {total_bytes / 1048576.0:.2f} MiB -> {payloads_out}")
         print(f"  Checksums written to: {sums_path}")
 
-    print("[3/3] Preparing unixnu.toml...")
-    repo_root = Path(__file__).resolve().parent.parent
-    tmpl_path = repo_root / "releases" / "efi" / "unixnu.toml.template"
-    if args.existing_toml is not None:
-        if not args.existing_toml.is_file():
-            print(f"ERROR: --existing-toml not found: {args.existing_toml}", file=sys.stderr)
-            return 1
-        existing_text = args.existing_toml.read_bytes().decode("utf-8")
+    print("[3/3] Writing unixnu.toml...")
+    if menu_text is not None and args.existing_toml is not None:
         entry_id = f"macos-{args.slot}"
-        patched_text, old_args = patch_slot_toml(existing_text, entry_id, new_args)
-        if args.set_ui_scale is not None:
-            if args.set_ui_scale < 1 or args.set_ui_scale > 12:
-                print(f"ERROR: --set-ui-scale must be 1..12 (got {args.set_ui_scale})", file=sys.stderr)
-                return 2
-            patched_text, ui_changed = ensure_ui_scale(patched_text, args.set_ui_scale)
-            print(f"  Applied `[ui] scale = {args.set_ui_scale}` ({'updated' if ui_changed else 'already set'})")
-        elif "[ui]" not in patched_text:
-            print("  Tip: your existing unixnu.toml has no `[ui]` section; pass `--set-ui-scale 4` so all menu entries fit on portrait 1680x2520.")
-        if args.enable_boot_guard:
-            patched_text, bg_changed = ensure_boot_guard(patched_text)
-            print(f"  Applied `[boot]` Boot Guard (`fallback = \"macos-stable\"`, `max_failures = 2`, {'updated' if bg_changed else 'already set'})")
         out_toml = args.out / "unixnu.toml"
-        out_toml.write_bytes(patched_text.encode("utf-8"))
+        out_toml.write_bytes(menu_text.encode("utf-8"))
         print(f"  Updated ONLY `id = \"{entry_id}\"` -> {out_toml}")
         if old_args is not None:
             print(f"  Boot-args diff for `{entry_id}`:")
             print(format_args_diff(old_args, new_args))
-    elif tmpl_path.is_file():
-        tmpl = tmpl_path.read_text(encoding="utf-8")
+    elif menu_text is not None:
         out_toml = args.out / "unixnu.toml.template-filled"
-        out_toml.write_text(tmpl.replace("@KERNEL_ARGS@", new_args), encoding="utf-8")
+        out_toml.write_text(menu_text, encoding="utf-8")
         print(f"  No --existing-toml supplied; wrote reference template (both slots set to new args) -> {out_toml}")
         print("  For safe dual-slot upgrades, prefer passing `--existing-toml` pulled from your tablet's unixnu_esp.")
 

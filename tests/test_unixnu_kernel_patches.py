@@ -550,6 +550,71 @@ class UniXnuKernelPatchTests(unittest.TestCase):
             self.assertIn("data-reset", err.getvalue())
             self.assertFalse(out.exists())
 
+    def test_esp_restage_checks_menu_before_replacing_outputs(self) -> None:
+        import io
+        import tempfile
+
+        with mock.patch.object(sys, "path", [str(RELEASE_ROOT / "scripts"), *sys.path]):
+            import prepare_esp_upgrade as peu
+
+        def extract(_image: Path, dest: Path) -> str:
+            for name in peu.PAYLOAD_FILES:
+                (dest / name).write_bytes(b"new " + name.encode())
+            return '[[entry]]\ntype = "xnu"\nargs = "-v generation=B"\n'
+
+        def snapshot(folder: Path) -> dict[Path, bytes]:
+            return {p.relative_to(folder): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "new.img"
+            image.touch()
+            prior = root / "previous.toml"
+            prior.write_bytes(b'[[entry]]\r\nid = "macos-stable"\r\nargs = "stable"\r\n'
+                              b'[[entry]]\r\nid = "macos-next"\r\nargs = "old"\r\n')
+            bad = root / "bad.toml"
+            bad.write_bytes(b"\xff")
+            other = root / "other.toml"
+            other.write_text('[[entry]]\nid = "other"\nargs = "old"\n', encoding="utf-8")
+
+            def stage(out: Path, menu: Path, scale: int) -> tuple[int, str]:
+                argv = ["prepare_esp_upgrade.py", str(image), "--out", str(out), "--slot", "next",
+                        "--existing-toml", str(menu), "--set-ui-scale", str(scale), "--enable-boot-guard"]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    mock.patch.object(sys, "stdout", io.StringIO()),
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err,
+                    mock.patch.object(peu, "extract_ramdisk_bytes", return_value=b""),
+                    mock.patch.object(peu, "extract_from_fat32", side_effect=extract),
+                ):
+                    return peu.main(), err.getvalue()
+
+            missing = root / "missing.toml"
+            for menu, scale, expected in ((missing, 4, 1), (other, 4, 1), (bad, 4, 1),
+                                          (prior, 0, 2), (prior, 13, 2)):
+                with self.subTest(menu=menu.name, scale=scale):
+                    out = root / f"stage-{menu.name}-{scale}"
+                    (out / "Payloads").mkdir(parents=True)
+                    (out / "Payloads/kernel-next.macho").write_bytes(b"old kernel")
+                    (out / "Payloads/SHA256SUMS-next.txt").write_bytes(b"old checksums")
+                    (out / "kernel-args.txt").write_bytes(b"old args")
+                    (out / "unixnu.toml").write_bytes(prior.read_bytes())
+                    before = snapshot(out)
+                    rc, error = stage(out, menu, scale)
+                    self.assertEqual(rc, expected)
+                    self.assertIn("ERROR:", error)
+                    self.assertEqual(snapshot(out), before)
+
+            fresh = root / "fresh"
+            self.assertEqual(stage(fresh, missing, 4)[0], 1)
+            self.assertFalse(fresh.exists())
+            self.assertEqual(stage(fresh, prior, 4), (0, ""))
+            doc = tomllib.loads((fresh / "unixnu.toml").read_text(encoding="utf-8"))
+            self.assertEqual([e["args"] for e in doc["entry"]], ["stable", "-v generation=B"])
+            self.assertEqual(doc["ui"]["scale"], 4)
+            self.assertEqual(doc["boot"]["fallback"], "macos-stable")
+            self.assertEqual((fresh / "Payloads/kernel-next.macho").read_bytes(), b"new kernel.macho")
+
     def test_esp_ui_scale_with_inline_comment(self) -> None:
         sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
         import prepare_esp_upgrade as peu
