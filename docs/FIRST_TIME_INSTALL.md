@@ -286,9 +286,16 @@ adb shell su -c 'ls -l /dev/block/by-name/unixnu && blockdev --getsize64 /dev/bl
 # 2. 流式写入 unixnu 分区（offset 0，USB 3.x 约 1–3 分钟，不占 Android 空间）
 adb exec-in "su -c 'dd of=/dev/block/by-name/unixnu bs=4194304 conv=fsync'" < ./shngroot-opd2515-26C5035r.img
 
-# 3. 回读前 4096 字节 manifest，核对与 shngroot-opd2515-26C5035r.json 中 manifest_sha256 完全一致
+# 3. 回读前 4096 字节 manifest，核对与 shngroot-opd2515-26C5035r.json 中 manifest_sha256 完全一致（确认写的是对的镜像）
 adb exec-out "su -c 'dd if=/dev/block/by-name/unixnu bs=4096 count=1 2>/dev/null'" | shasum -a 256
+
+# 4. 整盘回读校验（约 16.4 GiB，需几分钟）：两行 SHA-256 必须完全一致（确认写全了）
+MIB=$(( $(wc -c < ./shngroot-opd2515-26C5035r.img) / 1048576 ))   # 镜像按 1 MiB 对齐
+shasum -a 256 ./shngroot-opd2515-26C5035r.img
+adb shell "su -c 'dd if=/dev/block/by-name/unixnu bs=1048576 count=$MIB 2>/dev/null | sha256sum'"
 ```
+
+> 只核对开头 4096 字节不够：后面写坏或没写全时，开头仍然正确，启动会停在 `[gpu] dcvs ON` 附近，`launchd` 不启动，也没有 panic。这时看串口日志：有 `[root] … refused:` 或 `[root] no system disk:`，就是系统盘没有被接受，原因写在后面，按本步重新写入即可。启动时只检查校验表，不检查全部数据，所以 `[boot-ms] vroot_done … windows=3` 只说明表是好的；数据有没有写坏，以第 4 步为准。
 
 （若旧版 `adb` 不支持 `exec-in`，可先 `adb push` 到 `/data/local/tmp/` 再 `dd` 写入并删除临时文件。）
 

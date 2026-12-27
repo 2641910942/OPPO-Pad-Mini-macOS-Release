@@ -392,6 +392,7 @@ public:
                    const uint8_t imageSha[32], uint64_t tableOffset, uint64_t tableBytes);
     bool authenticatesVolume(const char *uuid, uint8_t *manifestDigest = nullptr) const;
     bool tableCached() const { return table.pageHashes != nullptr; }
+    const char *refusal = "no memory";   // why configure() or start() said no
     void free() override;
 
     IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
@@ -538,6 +539,7 @@ bool Opd2515RootWindow::configureCachedTable(const uint8_t *manifest, uint64_t h
 bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *name, uint64_t at, uint64_t bytes,
                                   const uint8_t imageSha[32], uint64_t tableOffset, uint64_t tableBytes)
 {
+    refusal = "bad size or place";
     if (!source || !bytes || (at & (kBlock - 1)) || (bytes & (kBlock - 1))) return false;
     src = source;
     strlcpy(label, name, sizeof(label));
@@ -545,6 +547,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
     offset = at;
     capacity = bytes / 512;
 
+    refusal = "not the system disk this boot image was built for";
     if (!verified_root_policy_count || verified_root_policy_count > 16) return false;
     const uint8_t *manifest = nullptr;
     uint64_t manifestBytes = 0;
@@ -561,6 +564,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
     }
     if (!manifest) return false;
 
+    refusal = "checksum table of another size";
     const uint64_t blocks = le64(manifest + 32);
     const uint64_t head = VR_HEADER_BYTES + VR_SIGNATURE_BYTES;
     if (blocks > (UINT64_MAX - head) / 32) return false;
@@ -571,6 +575,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
     shared = gVrootShared;
     if (!(headerOnly && shared && configureCachedTable(manifest, blocks * 32, tableOffset))) {
         shared = nullptr;
+        refusal = "no memory for the checksum table";
         const vm_size_t storageBytes = round_page(static_cast<vm_size_t>(envelope));
         if (storageBytes < envelope) return false;
         verifiedStorageBytes = storageBytes + round_page(kBlock);
@@ -582,6 +587,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
         }
         auto *storage = reinterpret_cast<uint8_t *>(verifiedStorage);
         memcpy(storage, manifest, headerOnly ? head : envelope);
+        refusal = "checksum table unreadable";
         if (headerOnly) {
             const uint64_t whole = tableBytes & ~(kBlock - 1);
             const uint64_t tail = tableBytes - whole;
@@ -594,6 +600,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
                 if (!ok) return false;
             }
         }
+        refusal = "checksum table damaged, write the system disk again";
         auto *key = storage + storageBytes;
         memcpy(key, verified_root_key, VR_KEY_BYTES);
         if (mach_vm_protect(kernel_map, verifiedStorage, verifiedStorageBytes,
@@ -602,6 +609,7 @@ bool Opd2515RootWindow::configure(const UfsPartitionSource *source, const char *
             verified.image_bytes != bytes) return false;
     }
 
+    refusal = "no memory, or did not start";
     // Identify as internal virtual SSD so Disk Arbitration does not defer mounts or unmount App cryptex.
     if (OSDictionary *proto = OSDictionary::withCapacity(2)) {
         OSString *loc = OSString::withCString(kIOPropertyInternalKey);
@@ -1001,6 +1009,7 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
     if (!provider || !lunBlocks || blkSize != kBlock) return 0;
     if (!verified_root_policy_count) {
         IOLog("OPD2515-RootWindows: skipped (no authenticated root policies)\n");
+        sm8845_usbcon_printf("[root] no system disk: this boot image has no checksums for one\r\n");
         return 0;
     }
 
@@ -1010,6 +1019,7 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
     PartitionSpan part = {};
     if (!findLun0Partition(lunBlocks, partName, &part)) {
         IOLog("OPD2515-RootWindows: GPT partition '%s' not found on LUN 0 (waiting for dual-boot setup)\n", partName);
+        sm8845_usbcon_printf("[root] no system disk: no partition '%s'\r\n", partName);
         return 0;
     }
 
@@ -1172,6 +1182,7 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
             if ((list[i].offset & (kBlock - 1)) || (list[i].size & (kBlock - 1)) ||
                 !list[i].size || list[i].offset + list[i].size > gUfsRootSource.partBytes) {
                 IOLog("OPD2515-RootWindows: window %s refused (bounds)\n", list[i].name);
+                sm8845_usbcon_printf("[root] %s refused: outside of the partition, is that one smaller than the system disk?\r\n", list[i].name);
                 continue;
             }
             if (innerGpt) {
@@ -1180,6 +1191,7 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
                                          !strcmp(list[i].name, "App") ? &appPart : nullptr;
                 if (!p || !insideSpan(*p, list[i].offset, list[i].size)) {
                     IOLog("OPD2515-RootWindows: window %s refused (outside inner partition)\n", list[i].name);
+                    sm8845_usbcon_printf("[root] %s refused: outside of its place in the system disk's own table\r\n", list[i].name);
                     continue;
                 }
             }
@@ -1211,7 +1223,9 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
                 ok = false;
             }
             if (!ok) {
-                IOLog("OPD2515-RootWindows: window %s FAILED policy/table verification\n", list[i].name);
+                const char *refusal = window ? window->refusal : "no memory";
+                IOLog("OPD2515-RootWindows: window %s FAILED policy/table verification (%s)\n", list[i].name, refusal);
+                sm8845_usbcon_printf("[root] %s refused: %s\r\n", list[i].name, refusal);
                 OSSafeReleaseNULL(window);
                 continue;
             }
@@ -1256,6 +1270,7 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
                              (unsigned long long)rootNowMs(), published);
     } else {
         IOLog("OPD2515-RootWindows: skipped (%s)\n", why);
+        sm8845_usbcon_printf("[root] no system disk: %s\r\n", why);
     }
 
     if (manifest) IOFree(manifest, kBlock);
