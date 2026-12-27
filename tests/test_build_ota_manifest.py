@@ -4,6 +4,9 @@
 """Host-only tests for compliant source-build OTA release snapshots."""
 from __future__ import annotations
 
+import gzip
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -11,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -120,6 +123,143 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertEqual(source["source_tarball_size"], archive.stat().st_size)
         self.assertEqual(source["source_tarball_sha256"], bom.sha256_file(archive))
         self.assertEqual(sign.call_args.args[0], manifest_path.read_bytes())
+
+    def write_checksums(self) -> None:
+        kits = (self.repo / "releases/companion").glob("*.tar.zst")
+        self.write("releases/SHA256SUMS.txt", "".join(
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  companion/{p.name}\n" for p in kits))
+
+    def run_manifest(self, out: str, *args: str, mode: str = "source-build") -> str | None:
+        key = self.root / "test.key"
+        key.write_bytes(b"t" * 32)
+        dest = self.root / out
+        argv = ["build_ota_manifest.py", "--mode", mode, "--release", "v1.2.3",
+                "--key", str(key), "--out", str(dest), *args]
+        with patch.object(bom, "__file__", str(self.repo / "scripts" / argv[0])), \
+             patch.object(sys, "argv", argv), \
+             patch.object(bom, "ed25519_sign_and_pubkey", return_value=(b"s" * 64, b"p" * 32)) as sign:
+            rc = bom.main()
+        if rc:
+            self.assertEqual(rc, 2)
+            sign.assert_not_called()
+            self.assertFalse((dest / "manifest.json").exists())
+            self.assertFalse((dest / "manifest.json.sig").exists())
+            return None
+        sign.assert_called_once()
+        manifest = json.loads((dest / "manifest.json").read_text())
+        item = next(c for c in manifest["companions"] if c["id"] == "opd-hw-check")
+        asset = dest / item["asset_name"]
+        self.assertEqual(item["sha256"], bom.sha256_file(asset))
+        return hashlib.sha256(gzip.decompress(asset.read_bytes())).hexdigest()
+
+    def test_source_gate_checks_the_kit_that_will_be_signed(self) -> None:
+        kit = self.repo / "releases/companion/opd-hw-check.tar.zst"
+        old = subprocess.check_output(["zstd", "-dc", str(kit)])
+        self.write_checksums()
+        self.git("add", "releases")
+        self.git("commit", "-qm", "Record checksums for the fresh snapshot")
+        self.assertEqual(self.run_manifest("fresh"), hashlib.sha256(old).hexdigest())
+        # Keep source history fresh: only the differing archive digest should reject this release.
+        # An extra tar padding block distinguishes the rebuilt archive without changing its layout.
+        rebuilt = old + bytes(512)
+        rebuilt_sha = hashlib.sha256(rebuilt).hexdigest()
+        kit.write_bytes(subprocess.check_output(["zstd", "-c"], input=rebuilt))
+        self.write_checksums()
+        self.assertFalse(any(s.stale for s in bom.comp_fresh.check_companions(self.repo)))
+        self.assertIsNone(self.run_manifest("default"))
+        self.git("add", "releases")
+        self.assertIsNone(self.run_manifest("staged", "--companion", str(kit)))
+        self.assertEqual(self.run_manifest("auto", "--auto-repack-companions"), rebuilt_sha)
+        self.assertEqual(self.run_manifest("override", "--allow-stale-companions"), hashlib.sha256(old).hexdigest())
+        self.assertEqual(self.run_manifest("bridge", "--companion", str(kit), mode="oss-only"), rebuilt_sha)
+        self.git("commit", "-qm", "Publish rebuilt kit and checksums")
+        self.assertEqual(self.run_manifest("committed"), rebuilt_sha)
+
+    def test_same_named_path_cannot_skip_the_committed_kit_check(self) -> None:
+        kit = self.repo / "releases/companion/opd-hw-check.tar.zst"
+        self.write_checksums()
+        self.write("tools/tablet/opd-hw-check.c", "// updated\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Change kit source without repacking")
+        other = self.root / kit.name
+        other.write_bytes(kit.read_bytes())
+        self.assertIsNone(self.run_manifest("external", "--companion", str(other)))
+
+    def test_staged_repack_with_old_worktree_bytes_does_not_skip_history(self) -> None:
+        kit = self.repo / "releases/companion/opd-hw-check.tar.zst"
+        old = kit.read_bytes()
+        self.write("tools/tablet/opd-hw-check.c", "// updated\n")
+        self.write_checksums()
+        self.git("add", ".")
+        self.git("commit", "-qm", "Change source without repacking")
+        kit.write_bytes(subprocess.check_output(["zstd", "-c"], input=b"staged"))
+        self.write_checksums()
+        self.git("add", "releases")
+        kit.write_bytes(old)
+        self.write_checksums()
+        self.assertTrue(self.git("status", "--porcelain", "--", str(kit)).startswith("MM "))
+        self.assertIsNone(self.run_manifest("mixed-index"))
+
+    def test_source_history_uses_the_selected_commit_if_head_moves(self) -> None:
+        self.write_checksums()
+        self.git("add", ".")
+        self.git("commit", "-qm", "Fresh snapshot")
+        fresh = self.git("rev-parse", "HEAD").strip()
+        self.write("tools/tablet/opd-hw-check.c", "// updated\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Change source without repacking")
+
+        def select_then_switch(repo: Path) -> str:
+            selected = self.git("rev-parse", "HEAD").strip()
+            self.git("checkout", "-q", "--detach", fresh)
+            return selected
+
+        with patch.object(bom, "_resolve_head", side_effect=select_then_switch):
+            self.assertIsNone(self.run_manifest("moved-head"))
+
+    def test_source_history_failure_does_not_count_as_fresh(self) -> None:
+        self.write_checksums()
+        run_git = bom.comp_fresh._run_git
+        for command in ("rev-parse", "log", "rev-list"):
+            def unavailable(repo, args):
+                return None if args[0] == command else run_git(repo, args)
+
+            with self.subTest(command=command), patch.object(bom.comp_fresh, "_run_git", side_effect=unavailable):
+                self.assertIsNone(self.run_manifest(f"missing-{command}"))
+
+    def test_shallow_boundary_is_not_proof_that_a_kit_was_repacked(self) -> None:
+        self.write_checksums()
+        self.git("add", ".")
+        self.git("commit", "-qm", "Record checksums")
+        self.write("tools/tablet/opd-hw-check.c", "// updated\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Change source without repacking")
+        upstream = self.repo
+        self.repo = self.root / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth=1", upstream.as_uri(), str(self.repo)], check=True)
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository").strip(), "true")
+        with redirect_stderr(io.StringIO()) as error:
+            self.assertIsNone(self.run_manifest("truncated"))
+        self.assertIn("fetch full history", error.getvalue())
+        self.assertNotIn("--auto-repack-companions", error.getvalue())
+        self.assertNotIn("--allow-stale-companions", error.getvalue())
+        self.assertIsNotNone(self.run_manifest("explicit", "--allow-stale-companions"))
+        self.git("fetch", "-q", "--unshallow")
+        self.assertIsNone(self.run_manifest("stale-after-fetch"))
+        for kit in (self.repo / "releases/companion").glob("*.tar.zst"):
+            raw = subprocess.check_output(["zstd", "-dc", str(kit)]) + bytes(512)
+            kit.write_bytes(subprocess.check_output(["zstd", "-c"], input=raw))
+        self.write_checksums()
+        self.git("add", "releases")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Repack")
+        complete = self.run_manifest("complete")
+        self.assertIsNotNone(complete)
+        # With the repack and its parent both visible, a shallow checkout is sufficient.
+        repacked = self.repo
+        self.repo = self.root / "depth-two"
+        subprocess.run(["git", "clone", "-q", "--depth=2", repacked.as_uri(), str(self.repo)], check=True)
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository").strip(), "true")
+        self.assertEqual(self.run_manifest("enough-history"), complete)
 
     def test_touch_only_bridge_accepts_the_v052_updater(self) -> None:
         key = self.root / "test.key"
