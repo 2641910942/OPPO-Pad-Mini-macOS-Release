@@ -51,19 +51,24 @@ if ! command -v zstd >/dev/null 2>&1; then
   exit 1
 fi
 
-resolve_sign_id() {
-  local sid="${OPD_CODESIGN_ID:-}"
-  if [[ -z "$sid" ]]; then
-    sid="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-  fi
-  if [[ -z "$sid" ]]; then
-    sid="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-  fi
-  if [[ -z "$sid" ]]; then
-    sid="-"
-  fi
-  printf '%s' "$sid"
-}
+# Every kit is signed with one identity, chosen once by scripts/codesign_identity.sh and handed to the kit builds as
+# OPD_CODESIGN_ID: the Developer ID Application of the team opd-updater accepts, or OPD_CODESIGN_ID as given ("-" for
+# ad-hoc). opd-updater refuses kits signed by another team or ad-hoc, so the helper's fallbacks (another Developer ID,
+# an Apple Development identity, ad-hoc) stop the packaging instead.
+# shellcheck source=codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT"
+case "$SIGN_KIND" in
+  team|explicit) ;;
+  *)
+    echo "ERROR: not signing release kits with $SIGN_DESC: the keychain has no Developer ID Application of the team" \
+         "opd-updater accepts (expectedTeamID in tools/tablet/OPDUpdater/OPDUpdaterCore.swift), and opd-updater" \
+         "refuses kits signed by another team or ad-hoc. Set OPD_CODESIGN_ID to the identity to sign with (\"-\" for ad-hoc)." >&2
+    exit 1
+    ;;
+esac
+export OPD_CODESIGN_ID="$SIGN_ID"
+echo "==> Signing kits with: $SIGN_ID ($SIGN_DESC)"
 
 # Keep the staged release on the output filesystem so publishing each verified
 # file is a rename. A later build or checksum failure leaves the old set intact.
@@ -85,7 +90,6 @@ fi
 # 2. OPDCamera-kit (OPDCamera.systemextension + LaunchAgent plist + install.sh)
 if want_kit "camera"; then
   echo "==> [2/5] Building & packaging OPDCamera-kit.tar.zst..."
-  SIGN_ID="$(resolve_sign_id)"
   OPD_SIGN_ID="$SIGN_ID" bash "$REPO_ROOT/tools/tablet/OPDCamera/build_and_install.sh" --build-only
   CAM_STAGE="$STAGE_ROOT/OPDCamera-kit"
   mkdir -p "$CAM_STAGE"
@@ -140,7 +144,6 @@ if want_kit "hwcheck"; then
     -I"$REPO_ROOT/board/opd2515/package" \
     "$REPO_ROOT/tools/tablet/opd-hw-check.c" \
     -o "$HW_OUT/opd-hw-check"
-  SIGN_ID="$(resolve_sign_id)"
   codesign --force --sign "$SIGN_ID" "$HW_OUT/opd-hw-check"
   tar -C "$HW_OUT" -cf - opd-hw-check | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/opd-hw-check.tar.zst"
 fi

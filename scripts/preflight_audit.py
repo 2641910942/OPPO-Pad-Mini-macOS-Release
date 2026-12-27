@@ -1540,8 +1540,21 @@ def gate_c_host_unit_test(
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",
+            "scripts/codesign_identity.sh",
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
+        ]),
+        ("test_codesign_identity", "tests/test_codesign_identity.py", [
+            "scripts/codesign_identity.sh",
+            "tools/tablet/OPDTouchControl/build_and_install.sh",
+            "tools/tablet/OPDPenBridge/build_and_install.sh",
+            "tools/tablet/OPDUnlock/build_and_install.sh",
+            "tools/tablet/OPDInputMethod/build_and_install.sh",
+            "tools/tablet/OPDUpdater/build_and_install.sh",
+            "tools/tablet/OPDMark/build.sh",
+            "scripts/package_companions.sh",
+            "scripts/companion_freshness.py",
+            "tools/tablet/OPDUpdater/OPDUpdaterCore.swift",
         ]),
         ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
@@ -1694,7 +1707,8 @@ def gate_c_host_unit_test(
     if run_portable and package_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_package_companions", package_test, [ROOT / "scripts/package_companions.sh"],
+                "test_package_companions", package_test,
+                [ROOT / "scripts/package_companions.sh", ROOT / "scripts/codesign_identity.sh"],
             )
         )
 

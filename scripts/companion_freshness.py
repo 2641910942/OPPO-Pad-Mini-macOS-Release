@@ -360,24 +360,27 @@ def check_companions(
     return results
 
 
-def has_developer_id_identity() -> bool:
-    """Return True when this macOS host has a Developer ID Application signing identity."""
+def has_developer_id_identity(repo_root: Path) -> bool:
+    """Return True when scripts/package_companions.sh would sign the kits with an identity opd-updater can accept: an
+    explicit OPD_CODESIGN_ID other than "-" (ad-hoc), or the Developer ID Application of the team opd-updater accepts
+    (scripts/codesign_identity.sh chooses it). Another team's Developer ID does not count."""
     env_id = os.environ.get("OPD_CODESIGN_ID", "").strip()
-    if env_id.startswith("Developer ID Application:"):
-        return True
+    if env_id:
+        return env_id != "-"
     if sys.platform != "darwin":
         return False
     try:
         r = subprocess.run(
-            ["security", "find-identity", "-v", "-p", "codesigning"],
+            ["bash", "-c", 'source "$1" && opd_codesign_identity "$2" && printf "%s" "$SIGN_KIND"', "bash",
+             str(repo_root / "scripts/codesign_identity.sh"), str(repo_root)],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=20,
             check=False,
         )
-        return r.returncode == 0 and "Developer ID Application:" in r.stdout
+        return r.returncode == 0 and r.stdout == "team"
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -404,9 +407,9 @@ def sync_companions(
         print(f"    - {s.kit}: {s.reason}")
 
     if if_developer_id and os.environ.get("OPD_AUTO_SYNC_COMPANIONS", "0") != "1":
-        if not has_developer_id_identity():
+        if not has_developer_id_identity(repo_root):
             print(
-                "    NOTE: No Developer ID Application certificate in local keychain; "
+                "    NOTE: No Developer ID Application certificate of the team opd-updater accepts in local keychain; "
                 "skipping automatic repack of tracked releases/companion/ archives "
                 "(set OPD_AUTO_SYNC_COMPANIONS=1 to force local repack)."
             )

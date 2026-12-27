@@ -281,16 +281,10 @@ printf '"org.unixnu.inputmethod.OPDRime.Pinyin" = "OPD 拼音（雾凇）";\n"CF
 printf '"org.unixnu.inputmethod.OPDRime.Pinyin" = "OPD Pinyin";\n"CFBundleName" = "OPD Pinyin";\n' > "$APP/Contents/Resources/Base.lproj/InfoPlist.strings"
 
 echo "==> [5/5] Signing Frameworks & OPDInputMethod.app..."
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="-"
-fi
+# OPD_CODESIGN_ID overrides the choice ("-" is ad-hoc); scripts/codesign_identity.sh lists the order otherwise.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT"
 for dylib in "$APP/Contents/Frameworks/"*.dylib "$APP/Contents/Frameworks/rime-plugins/"*.dylib; do
   [ -f "$dylib" ] && codesign --force --sign "$SIGN_ID" "$dylib"
 done

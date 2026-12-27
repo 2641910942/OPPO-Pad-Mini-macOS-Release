@@ -262,21 +262,11 @@ chmod 755 "$APP/Contents/Resources/opd-tuned/install.sh"
 echo "==> [5/5] Signing appex, opd-updater & opd-tuned helpers & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
-# Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-SIGN_DESC="explicit"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-  [ -n "$SIGN_ID" ] && SIGN_DESC="Developer ID Application (stable TCC identity)"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-  [ -n "$SIGN_ID" ] && SIGN_DESC="Apple Development (stable TCC identity)"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="-"
-  SIGN_DESC="ad-hoc (fallback)"
-fi
+# Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name; scripts/codesign_identity.sh
+# lists the order the identity is otherwise chosen in.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT"
 echo "    Signing mode: $SIGN_DESC"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-tuned"

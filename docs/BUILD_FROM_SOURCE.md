@@ -270,7 +270,7 @@ clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreF
 # 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
 ```
 
-> 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。
+> 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。这些脚本和 `scripts/package_companions.sh`（OPDCamera-kit、opd-hw-check）在钥匙串里有多个团队的 `Developer ID Application` 时，优先用 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift` 中 `expectedTeamID` 那个团队的证书（顺序见 `scripts/codesign_identity.sh`）。`scripts/package_companions.sh` 打发布包时只用这个团队的证书或显式设置的 `OPD_CODESIGN_ID`（`"-"` 为 ad-hoc），找不到就报错停下，因为 opd-updater 拒收别的团队签名或 ad-hoc 签名的包。
 
 ---
 

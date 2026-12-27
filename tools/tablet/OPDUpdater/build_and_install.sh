@@ -29,16 +29,10 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
 cp "$SCRIPT_DIR/org.unixnu.opd-updaterd.plist" "$PLIST_OUT"
 
 echo "==> [2/2] Signing opd-updater..."
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="-"
-fi
+# OPD_CODESIGN_ID overrides the choice ("-" is ad-hoc); scripts/codesign_identity.sh lists the order otherwise.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT"
 codesign --force --sign "$SIGN_ID" "$BIN"
 
 echo "PASS: Built $BIN ($(du -sh "$BIN" | awk '{print $1}'))"

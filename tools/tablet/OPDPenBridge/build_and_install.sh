@@ -38,16 +38,15 @@ clang -arch arm64 -fobjc-arc -O2 -Wall -Wextra \
   -framework Foundation -framework Cocoa -framework QuartzCore -framework CoreBluetooth \
   "$DIR/PenHUD.m" "$DIR/main.m" -o "$OUT/Contents/MacOS/OPDPenBridge"
 
-SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-if [[ -z "$SIGN_ID" ]]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-if [[ -n "$SIGN_ID" ]]; then
-  codesign --force --sign "$SIGN_ID" "$OUT"
-  echo "Signed $OUT with: $SIGN_ID"
+# OPD_CODESIGN_ID overrides the choice ("-" is ad-hoc); scripts/codesign_identity.sh lists the order otherwise.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$ROOT"
+codesign --force --sign "$SIGN_ID" "$OUT"
+if [[ "$SIGN_ID" == "-" ]]; then
+  echo "Ad-hoc signed $OUT ($SIGN_DESC)"
 else
-  codesign --force --sign - "$OUT"
-  echo "Ad-hoc signed $OUT"
+  echo "Signed $OUT with: $SIGN_ID ($SIGN_DESC)"
 fi
 
 if [[ "${1:-}" == "--deploy" || "${1:-}" == "--install" ]]; then

@@ -105,15 +105,11 @@ cat > "$BUNDLE/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "==> [4/4] Signing binaries & AuthorizationPlugin bundle..."
-SIGN_ID="${OPD_CODESIGN_ID:-}"
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ { print $2; exit }')"
-fi
-if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ { print $2; exit }')"
-fi
-[ -z "$SIGN_ID" ] && SIGN_ID="-"
-echo "    Signing identity: $SIGN_ID"
+# OPD_CODESIGN_ID overrides the choice ("-" is ad-hoc); scripts/codesign_identity.sh lists the order otherwise.
+# shellcheck source=../../../scripts/codesign_identity.sh
+source "$REPO_ROOT/scripts/codesign_identity.sh"
+opd_codesign_identity "$REPO_ROOT"
+echo "    Signing identity: $SIGN_ID ($SIGN_DESC)"
 
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlock-ctl"
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlockd"
