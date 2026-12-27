@@ -1,0 +1,101 @@
+# The bandwidth floor for storage transfers holds for writes too.
+#
+# Patch 0034 raises MC0/SH0 (and ACV) before a read and keeps them up while it runs, because at the low vote (4.8 GB/s, ACV 0) single bits of
+# UFS transfers flip from 1 to 0 on a fixed lane. Writes neither raised the vote nor counted as active before they were sent: a write after an
+# idle phase began at the low vote, until the governor saw it at its next tick (12 ms).
+# On a Data disk with a damaged APFS file system tree, three of six bad nodes differ from their checksum in exactly one bit, each time bit 48 of
+# a 64-bit word, 1 to 0; the damage is on the disk.
+# Data window (from an address and from pages, with the proof of patch 0078) and ESP window. g_ufs_read_active is g_ufs_io_active now.
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -182,7 +182,7 @@
+ static uint64_t g_sync_ops;
+ static uint64_t g_read_ops;
+ static uint64_t g_read_blocks;
+-static volatile uint32_t g_ufs_read_active;
++static volatile uint32_t g_ufs_io_active;
+ static void (*g_ufs_io_boost_hook)(void);
+ int opd_ufs_wb;                     /* kern.opd_ufs_wb: 1 on, 0 off, < 0 refused; 2: lost in a reset, the next write sets it again */
+ int opd_ufs_coherent;               /* kern.opd_ufs_coherent: 1 = through the processors' caches, < 0 = where switching it on failed */
+@@ -993,14 +993,14 @@
+ static const char *
+ run_cmd_slot(const struct ufs_cmd *c, void *dst, const void *src, uint8_t *resp, uint64_t timeout_us)
+ {
+-	if (c->read) {
+-		__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	if (c->read || c->write) {
++		__atomic_fetch_add(&g_ufs_io_active, 1u, __ATOMIC_SEQ_CST);
+ 		void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
+ 		if (hook != NULL) {
+ 			hook();
+ 		}
+ 		const char *err = run_cmd_slot_inner(c, dst, src, resp, timeout_us);
+-		__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++		__atomic_fetch_sub(&g_ufs_io_active, 1u, __ATOMIC_SEQ_CST);
+ 		return err;
+ 	}
+ 	return run_cmd_slot_inner(c, dst, src, resp, timeout_us);
+@@ -1533,7 +1533,7 @@
+ 	if (depth < 1u) depth = 1u;
+ 	if (depth > READ_PIPE_MAX) depth = READ_PIPE_MAX;
+ 
+-	__atomic_fetch_add(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	__atomic_fetch_add(&g_ufs_io_active, 1u, __ATOMIC_SEQ_CST);
+ 	void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
+ 	if (hook != NULL) {
+ 		hook();
+@@ -1594,7 +1594,7 @@
+ 		}
+ 		++head;
+ 	}
+-	__atomic_fetch_sub(&g_ufs_read_active, 1u, __ATOMIC_SEQ_CST);
++	__atomic_fetch_sub(&g_ufs_io_active, 1u, __ATOMIC_SEQ_CST);
+ 	return rc;
+ }
+ 
+@@ -2411,20 +2411,34 @@
+ 			__atomic_fetch_add(&g_write_blocks, q->blocks, __ATOMIC_RELAXED);
+ 		}
+ 		++head;
++	}
++	return rc;
++}
++
++/* The controller fetches the data of a write from memory: the same bandwidth floor as for a read, or bits flip on the way to the disk. */
++static int
++ufs_write_run_guarded(uint64_t lba, uint32_t count, const void *src, const uint64_t *pages, int fua)
++{
++	__atomic_fetch_add(&g_ufs_io_active, 1u, __ATOMIC_SEQ_CST);
++	void (*hook)(void) = __atomic_load_n(&g_ufs_io_boost_hook, __ATOMIC_ACQUIRE);
++	if (hook != NULL) {
++		hook();
+ 	}
++	const int rc = ufs_write_run(lba, count, src, pages, fua);
++	__atomic_fetch_sub(&g_ufs_io_active, 1u, __ATOMIC_SEQ_CST);
+ 	return rc;
+ }
+ 
+ int
+ sm8845_ufs_write_blocks(uint64_t lba, uint32_t count, const void *src, int fua)
+ {
+-	return ufs_write_run(lba, count, src, NULL, fua);
++	return ufs_write_run_guarded(lba, count, src, NULL, fua);
+ }
+ 
+ int
+ sm8845_ufs_write_pages(uint64_t lba, uint32_t count, const uint64_t *pages, int fua)
+ {
+-	return ufs_write_run(lba, count, NULL, pages, fua);
++	return ufs_write_run_guarded(lba, count, NULL, pages, fua);
+ }
+ 
+ int
+@@ -2682,7 +2696,7 @@
+ sm8845_ufs_get_inflight(void)
+ {
+ 	return __atomic_load_n(&g_q.in_flight_mask, __ATOMIC_RELAXED) |
+-	    __atomic_load_n(&g_ufs_read_active, __ATOMIC_SEQ_CST);
++	    __atomic_load_n(&g_ufs_io_active, __ATOMIC_SEQ_CST);
+ }
+ 
+ void

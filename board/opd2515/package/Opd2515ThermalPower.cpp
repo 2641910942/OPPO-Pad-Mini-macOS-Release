@@ -679,7 +679,7 @@ static int ddrVoteAcv(uint32_t mask, bool quiet) {
 }
 
 // Synchronous UFS 4.0 Gear 5 pre-read interconnect guard (Wave 4B P0 data integrity fix):
-// Called from sm8845_ufs.c run_cmd_slot() AFTER incrementing g_ufs_read_active (SEQ_CST).
+// Called from sm8845_ufs.c run_cmd_slot() AFTER incrementing g_ufs_io_active (SEQ_CST).
 // Zero-lock fast path when DDR >= 9.6 GB/s and not mid-downshift; slow path raises
 // MC0/SH0=16.5G (+ ACV if configured) under gDdr.voteLock before UFS DMA submission.
 __attribute__((noinline))
@@ -837,7 +837,7 @@ static void govTickDdrAuto(uint32_t busiestPerf, uint32_t busiestPrime, uint32_t
                 __atomic_store_n(&gDdr.state, stVal, __ATOMIC_RELEASE);
             }
         } else if (ddrEnsureProbed() && gDdr.voteLock) {
-            // Dekker SEQ_CST downshift guard: never drop DDR below 9.6 GB/s while a UFS read is active.
+            // Dekker SEQ_CST downshift guard: never drop DDR below 9.6 GB/s while a UFS transfer is active.
             IOLockLock(gDdr.voteLock);
             __atomic_store_n(&gDdr.downshifting, 1u, __ATOMIC_SEQ_CST);
             const bool ufsBusyNow = (sm8845_ufs_get_inflight() != 0u) ||

@@ -445,6 +445,20 @@ static uint64_t from_now(uint32_t seconds) { return mach_absolute_time() + secon
 static uint8_t *buffer(uint8_t fill) { uint8_t *p = (uint8_t *)take(256u * 4096u); memset(p, fill, 256u * 4096u); return p; }
 
 // ---- scenarios
+static uint32_t g_boosts, g_boost_inflight;     // the bandwidth vote: calls of the hook, and whether the governor would have seen the transfer then
+static void boost_hook(void) { ++g_boosts; g_boost_inflight = sm8845_ufs_get_inflight(); CHECK(pending() == 0u, "sent before the bandwidth was raised"); }
+static void s_boost(void) {     // every transfer of data raises the memory bandwidth before its first command, and is active for the governor by then
+    uint8_t *p = buffer(1); sm8845_ufs_set_io_boost_hook(boost_hook);
+    #define RAISES(what, call) do { g_boosts = g_boost_inflight = 0u; CHECK((call) == 0, what); CHECK(g_boosts != 0u, "%s: not raised", what); CHECK(g_boost_inflight != 0u, "%s: may be lowered meanwhile", what); CHECK(sm8845_ufs_get_inflight() == 0u, "%s: stays active", what); } while (0)
+    RAISES("read", sm8845_ufs_read_blocks(WIN_FIRST, 4u, p)); RAISES("write", sm8845_ufs_write_blocks(WIN_FIRST, 4u, p, 0)); RAISES("long write", sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 1));
+#ifdef HAVE_PAGES
+    uint64_t pages[4]; for (unsigned i = 0; i < 4u; ++i) pages[i] = kvtophys((vm_offset_t)p + i * 4096u);
+    RAISES("write from pages", sm8845_ufs_write_pages(WIN_FIRST, 4u, pages, 0));
+#endif
+    g_esp_win_first = WIN_FIRST; g_esp_win_last = WIN_FIRST + 256u; g_esp_win_rw = g_esp_win_set = true; g_esp_lease_deadline_us = ~0ull;     // the simulated disk has no ESP: a window onto blocks it has
+    RAISES("ESP write", sm8845_ufs_esp_write_blocks(0u, 4u, p, 1)); g_esp_win_set = g_esp_win_rw = false;
+    CHECK(sm8845_ufs_write_blocks(1u, 1u, p, 0) != 0 && sm8845_ufs_get_inflight() == 0u, "a refused write stays active");
+}
 static void s_plain(void) { load(false); CHECK(!g_errors, "%d", g_errors); }
 static void s_pages(void) { g_scattered = true; load(false); CHECK(!g_errors, "%d", g_errors); }
 static void s_errors(void) { f_rate = 20u; load(false); CHECK(!g_errors, "%d requests were not sent again", g_errors); }
@@ -617,7 +631,7 @@ static const struct { const char *name; void (*fn)(void); int want; } g_all[] = 
     { "keeps", s_keeps, 0 }, { "busy", s_busy, 0 }, { "slow_start", s_slow_start, 0 }, { "real_errors", s_real_errors, 0 }, { "waits_for_all", s_waits_for_all, 0 }, { "fua", s_fua, 0 }, { "one_reset", s_one_reset, 0 },
     { "silent_many", s_silent_many, 0 }, { "silent_pages", s_silent_pages, 0 }, { "silent_more", s_silent_more, 0 }, { "silent_write", s_silent_write, 0 }, { "no_clear", s_no_clear, 42 }, { "few_slots", s_few_slots, 0 },
     { "no_stop_many", s_no_stop_many, 42 }, { "preconditions", s_preconditions, 0 }, { "proof_reset", s_proof_reset, 0 }, { "switch_load", s_switch_load, 0 },
-    { "plain", s_plain, 0 }, { "sync", s_sync, 0 }, { "errors", s_errors, 0 }, { "silent", s_silent, 0 }, { "silent_sync", s_silent_sync, 0 }, { "resets", s_resets, 0 },
+    { "boost", s_boost, 0 }, { "plain", s_plain, 0 }, { "sync", s_sync, 0 }, { "errors", s_errors, 0 }, { "silent", s_silent, 0 }, { "silent_sync", s_silent_sync, 0 }, { "resets", s_resets, 0 },
     { "no_link", s_no_link, 0 }, { "old_ways", s_old_ways, 0 }, { "parallel", s_parallel, 0 }, { "parallel_write", s_parallel_write, 0 }, { "no_stop", s_no_stop, 42 },
     { "bystander", s_bystander, 0 }, { "coherent", s_coherent, 0 }, { "switches", s_switches, 0 }, { "booster", s_booster, 0 }, { "pages", s_pages, 0 }, { "errors_pages", s_errors_pages, 0 }, { "resets_pages", s_resets_pages, 0 } };
 

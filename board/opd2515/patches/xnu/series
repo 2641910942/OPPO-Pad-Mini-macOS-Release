@@ -63,3 +63,4 @@
 0080-opd2515-ufs-page-lists.patch
 0081-opd2515-ufs-coherent-after-sleep.patch
 0082-upstream-owner-compat-inject.patch
+0083-opd2515-ufs-write-ddr-guard.patch
