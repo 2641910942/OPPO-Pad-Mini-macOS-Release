@@ -9,14 +9,6 @@ import Combine
 import Foundation
 import IOKit.hidsystem
 
-struct OPDInputSourceItem: Identifiable, Equatable {
-    let id: String
-    let localizedName: String
-    let shortName: String
-    let isChinese: Bool
-    let isSelected: Bool
-}
-
 @MainActor
 final class OPDInputSourceManager: ObservableObject {
     @Published private(set) var sources: [OPDInputSourceItem] = []
@@ -175,8 +167,6 @@ final class OPDInputSourceManager: ObservableObject {
         if let rawList = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] {
             for src in rawList {
                 guard let sid = stringProperty(src, key: kTISPropertyInputSourceID) else { continue }
-                // Skip non-typing utility modes if any appear
-                if sid.contains("PressAndHold") || sid.contains("CharacterPalette") { continue }
                 let fullName = stringProperty(src, key: kTISPropertyLocalizedName) ?? sid
                 let isZh = isChineseSource(id: sid, src: src)
                 let item = OPDInputSourceItem(
@@ -190,12 +180,7 @@ final class OPDInputSourceManager: ObservableObject {
             }
         }
 
-        // Apple input modes publish their own candidate lists, even with OPD Rime installed.
-        if list.contains(where: { $0.id.lowercased().contains("opdrime") }) {
-            list.removeAll { $0.isChinese && !Self.isSystemIME($0.id) && !$0.id.lowercased().contains("opdrime") }
-        }
-
-        sources = list
+        sources = OPDInputSourcePolicy.offeredSources(list)
         let sourceChanged = currentSourceID != curID
         currentSourceID = curID
         language = curRef.flatMap { source in
@@ -206,7 +191,7 @@ final class OPDInputSourceManager: ObservableObject {
         if sourceChanged || keymap == nil {
             keymap = curRef.flatMap(resolveKeymap)
         }
-        if let active = list.first(where: { $0.isSelected }) {
+        if let active = sources.first(where: { $0.isSelected }) {
             currentSourceName = active.shortName
             isChineseActive = active.isChinese
         } else if let curRef {
@@ -228,16 +213,9 @@ final class OPDInputSourceManager: ObservableObject {
             hidFallback()
             return
         }
-        let targetID: String
-        if let idx = sources.firstIndex(where: { $0.id == currentSourceID }) {
-            let nextIdx = (idx + 1) % sources.count
-            targetID = sources[nextIdx].id
-        } else if isChineseActive, let opd = sources.first(where: { $0.id.lowercased().contains("opdrime") }) {
-            // User was on a filtered-out Chinese IME (e.g. picked from the macOS menu bar):
-            // jump straight to OPD 拼音 on the first Globe tap.
-            targetID = opd.id
-        } else {
-            targetID = sources[0].id
+        guard let targetID = OPDInputSourcePolicy.nextSourceID(after: currentSourceID, in: sources) else {
+            hidFallback()
+            return
         }
         let targetIsChinese = sources.first(where: { $0.id == targetID })?.isChinese ?? false
         if targetIsChinese || Self.isSystemIME(targetID) {
@@ -253,31 +231,16 @@ final class OPDInputSourceManager: ObservableObject {
         }
     }
 
-    var isForeignChineseActive: Bool {
-        isChineseActive && !Self.isSystemIME(currentSourceID)
-            && !currentSourceID.lowercased().contains("opdrime")
-            && sources.contains(where: { $0.id.lowercased().contains("opdrime") })
-    }
-
-    private(set) var isSwitchingViaGlobe: Bool = false
-
-    func selectOPDPinyin(hidFallback: @escaping () -> Void) {
-        guard let opd = sources.first(where: { $0.id.lowercased().contains("opdrime") }) else { return }
-        switchViaGlobeTo(targetID: opd.id, remainingHops: 3, hidGlobe: hidFallback)
-    }
-
     func switchViaGlobeTo(targetID: String, remainingHops: Int, hidGlobe: @escaping () -> Void) {
         guard targetID != currentSourceID else { return }
         globeHopGeneration &+= 1
         let gen = globeHopGeneration
-        isSwitchingViaGlobe = true
         stepGlobeHop(targetID: targetID, remainingHops: max(remainingHops, sources.count), gen: gen, hidGlobe: hidGlobe)
     }
 
     private func stepGlobeHop(targetID: String, remainingHops: Int, gen: UInt64, hidGlobe: @escaping () -> Void) {
         guard globeHopGeneration == gen else { return }
         if remainingHops <= 0 {
-            isSwitchingViaGlobe = false
             _ = selectInputSource(id: targetID)
             return
         }
@@ -287,7 +250,6 @@ final class OPDInputSourceManager: ObservableObject {
             let curRef = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
             let curID = curRef.flatMap { self.stringProperty($0, key: kTISPropertyInputSourceID) } ?? ""
             if curID == targetID {
-                self.isSwitchingViaGlobe = false
                 self.refresh()
                 return
             }

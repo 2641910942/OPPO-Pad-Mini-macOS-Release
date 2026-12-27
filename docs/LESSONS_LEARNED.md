@@ -84,7 +84,7 @@
 
 ### L-15：macOS 27 `kModeTouch` 直触、`SCIM` 缺失与 `Secure Event Input` 虚拟键盘硬约束
 - **根因**：① macOS 27.3 缺少原生 `SCIM` 后端，且后台 `LSUIElement` 直接调 `TISSelectInputSource` 不激活前台 `IMKInputController`；② `kModeTouch` 直触下 `leftMouseUp` 的 `NSEvent.mouseLocation` 滞后；③ `Secure Event Input` 期间 AX 短暂返回非可编辑会误触发自动隐藏丢字。
-- **硬规矩**：切入中文输入源走原生 HID Consumer Globe（`0x029D`）并过滤重定向 `SCIM`/`TCIM`；全局触控结合零 TCC `IOHIDManager` 与 `lastFocusedPID` 保护非激活浮层；`OPDFocusMonitor` 严禁在 `IsSecureEventInputEnabled()` 或正在打字窗口自动隐藏键盘。
+- **硬规矩**：切入中文输入源走原生 HID Consumer Globe（`0x029D`）；地球键列出已启用、可选中的键盘输入源（除 PressAndHold 和 CharacterPalette），含微信输入法等第三方中文输入法，规则见 `OPDInputSourcePolicy.swift`；键盘只在焦点进入密码框且当前是中文输入源时自行切到第一个非中文输入源，其余切换都来自按键（地球键、日文模式键）或在列表里选择；全局触控结合零 TCC `IOHIDManager` 与 `lastFocusedPID` 保护非激活浮层；`OPDFocusMonitor` 严禁在 `IsSecureEventInputEnabled()` 或正在打字窗口自动隐藏键盘。
 
 ### L-17：根因排查严禁未核源码误读派生指标、混比前置状态或对 `kernel_task` 盲猜
 - **根因**：按名称直觉解读派生指标（如 `distinct_fps` 仅抽样 208 字节、`gpu_busy_pct` 在 `gpu_dcvs=0` 时恒为 `0%`、`gpuMhz` 在 IFPC `gx_on==0` 时输出 `0`）或忽略并发进程改写的前置开关，极易得出完全错误的根因。

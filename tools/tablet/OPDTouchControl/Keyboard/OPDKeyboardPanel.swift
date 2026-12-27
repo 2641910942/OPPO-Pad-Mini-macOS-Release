@@ -1245,8 +1245,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     private var visibilityGeneration: UInt64 = 0
     private var observers: [NSObjectProtocol] = []
     private var dncObservers: [NSObjectProtocol] = []
-    private var lastForeignRedirectTime: CFTimeInterval = 0
-    private var foreignRedirectWork: DispatchWorkItem?
 
     var isTypingRecently: Bool { keyView.isTypingRecently }
     var isComposing: Bool { topBarView.candidateState.isComposing }
@@ -1464,26 +1462,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
                 }
             } else if !self.inputSources.usesComposition {
                 self.handleCandidateSnapshot(.empty)
-            }
-            // Only redirect filtered third-party sources. Apple IMEs own their composition.
-            self.foreignRedirectWork?.cancel()
-            self.foreignRedirectWork = nil
-            if self.inputSources.isForeignChineseActive && !self.inputSources.isSwitchingViaGlobe {
-                let now = CACurrentMediaTime()
-                if now - self.lastForeignRedirectTime > 1.5 {
-                    let badID = self.inputSources.currentSourceID
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, self.inputSources.isForeignChineseActive,
-                              !self.inputSources.isSwitchingViaGlobe else { return }
-                        self.lastForeignRedirectTime = CACurrentMediaTime()
-                        opdKbdPerfLog(OPDL10n.s(en: "[kbd-ime] foreign CJK IME (\(badID)) selected; redirecting to OPD Pinyin", zh: "[kbd-ime] foreign CJK IME (\(badID)) selected; redirecting to OPD 拼音"))
-                        self.inputSources.selectOPDPinyin { [weak self] in
-                            _ = self?.bridge?.sendConsumerTap(0x029D)
-                        }
-                    }
-                    self.foreignRedirectWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
-                }
             }
         }
         inputSources.start()
@@ -2467,6 +2445,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             clearSystemCandidates()
             imeIPC?.send(.clearComposition)
             handleCandidateSnapshot(.empty)
+            // The only input source change the keyboard makes by itself: a password field gets the
+            // first non-Chinese source. Every other change follows a key press (Globe, Japanese
+            // mode) or a picker choice, so a third-party Chinese input method stays selected.
             if inputSources.isChineseActive, !inputSources.isSecureEventInputEnabled,
                let ascii = inputSources.sources.first(where: { !$0.isChinese }) {
                 _ = inputSources.selectInputSource(id: ascii.id)
