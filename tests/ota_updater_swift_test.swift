@@ -171,7 +171,17 @@ private func testDifferentialPlanner() {
     }
     target.gitSha = local.git
     expect(offered(upToDate, build: OPDBuildInfo(release: "v0.5.1", git: local.git)), "known newer version")
-    expect(!offered(installedApps, build: OPDBuildInfo(release: "v0.5.3", git: local.git)), "known older version")
+    for git in [local.git, "0badc0de"] {
+        expect(!offered(installedApps, build: OPDBuildInfo(release: "v0.5.3", git: git)), "older release offered over git=\(git)")
+    }
+    expect(offered(upToDate, build: OPDBuildInfo(release: "v0.5.2", git: "0badc0de")), "same release from another revision")
+    target.gitSha = "unknown"   // what build_ota_manifest.py writes without git
+    expect(!offered(upToDate, build: OPDBuildInfo(release: "v0.5.2", git: local.git)), "same release with an unknown revision offered")
+    target.gitSha = local.git
+    for raw in ["", " ", "v", "-"] {
+        expect(OPDSemVer.parse(raw) == nil, "version \"\(raw)\" parsed")
+    }
+    expect(OPDSemVer.compare("", "0.5.2") < 0, "an empty version sorts before a release")
     target.otaMode = "source_build"
     target.sourceBuild = OPDOtaSourceBuild(commit: "64989a4ea8e8cab63a01ccf6b0073077da7ee955",
         sourceTarballAsset: "src.tar.gz", sourceTarballSha256: "src", sourceTarballSize: 42)
@@ -725,6 +735,36 @@ private func testGitHubRateLimitAndDirectReleaseFallback() {
     expect(directUrls["opd2515-source-v0.5.2.tar.gz"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.2/opd2515-source-v0.5.2.tar.gz", "source tarball direct URL")
 }
 
+private func physicalFootprint() -> UInt64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+    let rc = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return rc == KERN_SUCCESS ? info.phys_footprint : 0
+}
+
+/// Hashing a boot image must not leave the image's bytes in the memory of a daemon that runs for weeks.
+/// This thread, like the daemon's, has no autorelease pool that is drained while it works.
+private func testFileHashReleasesChunks() {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("ota-hash-\(getpid()).bin")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let size = 128 << 20
+    expect(FileManager.default.createFile(atPath: url.path, contents: nil), "create the hash test file")
+    do {
+        let fh = try FileHandle(forWritingTo: url)
+        try fh.truncate(atOffset: UInt64(size))
+        try fh.close()
+    } catch { expect(false, "write the hash test file: \(error)") }
+    let before = physicalFootprint()
+    let digest = try? OPDOtaCrypto.sha256Hex(fileURL: url)
+    let after = physicalFootprint()
+    expect(digest == OPDOtaCrypto.sha256Hex(data: Data(count: size)), "file and data digests must match")
+    expect(before > 0 && after < before + (32 << 20), "hashing 128 MB kept \((after &- before) >> 20) MB")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -737,6 +777,7 @@ struct OtaUpdaterSwiftTestMain {
         testCompliantSchemaV2SourceBuildAndOssOnly()
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
-        print("PASS: ota_updater_swift_test (9/9 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback 100% GREEN)")
+        testFileHashReleasesChunks()
+        print("PASS: ota_updater_swift_test (10/10 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
     }
 }
