@@ -1007,9 +1007,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 
         CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
         if (devs) {
-            if (CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4];
-                CFSetGetValues(devs, (const void **)arr);
+            std::vector<IOHIDDeviceRef> arr((size_t)CFSetGetCount(devs), NULL);
+            if (!arr.empty()) {
+                CFSetGetValues(devs, (const void **)arr.data());
                 [self attachControlDevice:arr[0]];
             }
             CFRelease(devs);
@@ -1085,9 +1085,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     if (_hidMgr && !_ctrlDev) {
         CFSetRef devs = IOHIDManagerCopyDevices(_hidMgr);
         if (devs) {
-            if (CFSetGetCount(devs) > 0) {
-                IOHIDDeviceRef arr[4];
-                CFSetGetValues(devs, (const void **)arr);
+            std::vector<IOHIDDeviceRef> arr((size_t)CFSetGetCount(devs), NULL);
+            if (!arr.empty()) {
+                CFSetGetValues(devs, (const void **)arr.data());
                 [self attachControlDevice:arr[0]];
             }
             CFRelease(devs);
