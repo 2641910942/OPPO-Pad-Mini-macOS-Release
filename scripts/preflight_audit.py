@@ -46,6 +46,7 @@ GPU_FW_PINS = ROOT / "board/opd2515/configs/gpu-firmware.pins"
 VIDEO_FW_PINS = ROOT / "board/opd2515/configs/video-firmware.pins"
 SENSORS_REG_PINS = ROOT / "board/opd2515/configs/sensors-registry.pins"
 HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
+WIFI_TXPOWER_HOST_TEST_CPP = ROOT / "tests/wifi_txpower_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
@@ -781,6 +782,7 @@ def gate_c_host_unit_test(
         return ["Gate C: --suite-filter macos-only requires macOS (darwin)"]
     cpp_suites = [
         ("wifi_host_test", HOST_TEST_CPP),
+        ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
@@ -1513,6 +1515,7 @@ def gate_c_host_unit_test(
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
+        ("test_wifi_body_limits", "tests/test_wifi_body_limits.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",

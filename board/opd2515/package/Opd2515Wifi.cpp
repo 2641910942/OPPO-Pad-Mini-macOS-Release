@@ -15,6 +15,7 @@
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
+#include "Opd2515WifiTxPower.h"
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
@@ -338,6 +339,7 @@ struct WifiCtrlState {
     opd2515_awdl::AwdlTclPeerFailTracker awdlTclPeerFail = {};
     opd2515_awdl::AwdlTclPeerFailCand    awdlRcCandScratch[opd2515_awdl::AwdlTclPeerFailTracker::kMaxTracked] = {};
     uint32_t txNextSlot = 0u;
+    opd2515_txpower::State power;                // `s6 wifi sar`
     uint64_t dpTxOk = 0u;
     uint64_t dpTxComp = 0u;
     uint64_t dpTxDrop = 0u;
@@ -504,6 +506,7 @@ struct WifiCtrlState {
     volatile bool     pendDbglogOff = false;
     volatile bool     staPsEnabled = false;
     volatile bool     staPsAutoEnable = true;
+    volatile bool     pendChanList = false;    // the country has other rules: the worker sends the list of channels again
     volatile uint8_t  pendStaPsOp = 0u; // 0=none, 1=off, 2=on (serialized on wifiWorkerLoop)
     uint32_t          connScanLogCnt = 0u;
     volatile uint32_t scanDoneSeq = 0u;
@@ -1697,6 +1700,7 @@ bool wmiSendCmd(uint32_t cmdId, const uint8_t *tlvBuf, uint32_t tlvLen) {
     if (4u + tlvLen > sizeof(gWifi.wmiTxBuf)) return false;
     wrLe32(pkt, cmdId);
     if (tlvLen > 0u) memcpy(pkt + 4u, tlvBuf, tlvLen);
+    if (opd2515_txpower::hasChannels(cmdId)) gWifi.power.rules.lower(pkt + 4u, tlvLen);   // here, so that no caller can forget it
     if (!gWifi.disableCreditFlow) {
         if (gWifi.wmiTxCredits > 0u) gWifi.wmiTxCredits--;
         else gWifi.wmiCreditStallCnt++;
@@ -2365,6 +2369,21 @@ void wifiDumpUpdateStats(const uint8_t *tlvs, uint32_t tlvLen) {
     __atomic_fetch_add(&gWifi.statsEvtSeq, 1u, __ATOMIC_RELEASE);
 }
 
+__attribute__((noinline))
+void wifiSarEvent(uint32_t evtId, const uint8_t *tlvs, uint32_t tlvLen) {
+    auto &p = gWifi.power;
+    if (evtId == opd2515_txpower::kEvtSarNow) {
+        p.now = opd2515_txpower::sarNow(tlvs, tlvLen);
+        for (uint32_t i = 0u; i < 16u; ++i) p.raw[i] = i * 4u + 4u <= tlvLen ? opd2515_wmi::rdLe32(tlvs + i * 4u) : 0u;
+        p.rawLen = tlvLen;
+        __atomic_fetch_add(&p.nowSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
+    p.result = opd2515_txpower::sarResult(tlvs, tlvLen);
+    ++(p.result == 0u ? p.taken : p.refused);
+    if (p.result != 0u) sm8845_usbcon_printf("[wifi] WARNING: the firmware refused the limits for the body: %u, len=%u\r\n", p.result, tlvLen);
+}
+
 void wmiProcessOneEvent(bool verboseEvents) {
     uint8_t ep = 0xffu;
     uint8_t *buf = gWifi.wmiEvtBuf;
@@ -2382,6 +2401,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         wifiLogServiceAvailable(tlvs, tlvLen);
     } else if (evtId == kWmiEvtServiceReadyExt) {
         wifiDumpServiceReadyExt(tlvs, tlvLen);
+        gWifi.power.table = opd2515_txpower::tableKind(tlvs, tlvLen);
     } else if (evtId == kWmiEvtServiceReadyExt2) {
         uint32_t t0 = (tlvLen >= 4u) ? rdLe32(tlvs + 0x00u) : 0u;
         uint32_t w1 = (tlvLen >= 8u) ? rdLe32(tlvs + 0x04u) : 0u;
@@ -2396,6 +2416,8 @@ void wmiProcessOneEvent(bool verboseEvents) {
         sm8845_usbcon_printf("[wifi] WMI PDEV_TEMP: %d C (raw=0x%08x len=%u)\r\n",
                              degC, (tlvLen >= 8u) ? rdLe32(tlvs + 4u) : 0u, tlvLen);
         __atomic_fetch_add(&gWifi.tempEvtSeq, 1u, __ATOMIC_RELEASE);
+    } else if (evtId == opd2515_txpower::kEvtSarResult || evtId == opd2515_txpower::kEvtSarNow) {
+        wifiSarEvent(evtId, tlvs, tlvLen);
     } else if (evtId == kWmiEvtUpdateStats) {
         wifiDumpUpdateStats(tlvs, tlvLen);
     } else if (evtId == kWmiEvtRegChanListCc || evtId == kWmiEvtRegChanListCcExt) {
@@ -2403,6 +2425,10 @@ void wmiProcessOneEvent(bool verboseEvents) {
         gWifi.lastRegCc = parseRegChanListCcEvent(tlvs, tlvLen, isExt);
         gWifi.lastRegCcLen = tlvLen < sizeof(gWifi.lastRegCcRaw) ? tlvLen : sizeof(gWifi.lastRegCcRaw);
         memcpy(gWifi.lastRegCcRaw, tlvs, gWifi.lastRegCcLen);
+        // An answer that says "no" to a country has no rules: the ones from before stay.
+        if (gWifi.lastRegCc.valid && gWifi.lastRegCc.statusCode == 0u &&
+            gWifi.power.rules.take(tlvs, tlvLen, gWifi.lastRegCc.num2gRules + gWifi.lastRegCc.num5gRules))
+            __atomic_store_n(&gWifi.pendChanList, true, __ATOMIC_RELEASE);
         wifiDumpRegChanListCc(isExt ? "evt_ext" : "evt");
         if (isExt && gWifi.lastRegCc.valid) {
             const auto &r = gWifi.lastRegCc;
@@ -3700,6 +3726,52 @@ void wifiApplyPostConnectParams() {
                          autoPs ? 1u : 0u, psOk ? 1u : 0u);
 }
 
+// The limits for the body are in the board file; the firmware uses none of them until it is told which (Opd2515WifiTxPower.h). Every start of
+// the firmware forgets it. Another kind of table has other rows: then nothing is sent, as before.
+__attribute__((noinline))
+bool wifiSendSar(bool lastFirst = false) {
+    auto &p = gWifi.power;
+    if (p.table != opd2515_txpower::kTableDbs) {
+        ++p.noTable;
+        sm8845_usbcon_printf("[wifi] WARNING: no limits for the body: the board file has table %u, not %u\r\n", p.table, opd2515_txpower::kTableDbs);
+        return false;
+    }
+    uint8_t cmd[opd2515_txpower::kSarSetLen];
+    const bool ok = wmiSendCmd(opd2515_txpower::kCmdSarSet, cmd, opd2515_txpower::buildSarSet(cmd, p.rows, lastFirst));
+    ++(ok ? p.sent : p.notSent);
+    if (!ok) sm8845_usbcon_printf("[wifi] WARNING: the limits for the body could not be sent\r\n");
+    return ok;
+}
+
+// `s6 wifi sar`: what was ordered, and what the firmware says it uses
+__attribute__((noinline))
+void wifiSarPrint() {
+    auto &p = gWifi.power;
+    uint8_t cmd[opd2515_txpower::kSarGetLen];
+    const uint32_t seq = __atomic_load_n(&p.nowSeq, __ATOMIC_ACQUIRE);
+    const bool ok = wmiSendCmd(opd2515_txpower::kCmdSarGet, cmd, opd2515_txpower::buildSarGet(cmd));
+    for (uint32_t ms = 0u; ok && ms < 300u && __atomic_load_n(&p.nowSeq, __ATOMIC_ACQUIRE) == seq; ms += 10u) IOSleep(10);
+    const bool answered = __atomic_load_n(&p.nowSeq, __ATOMIC_ACQUIRE) != seq && p.now.valid;
+    sm8845_usbcon_printf("[wifi] body limits: ordered rows %u/%u, table %u; sent=%u failed=%u no table=%u; taken=%u refused=%u last answer=0x%x\r\n",
+                         p.rows.antenna[0], p.rows.antenna[1], p.table, p.sent, p.notSent, p.noTable, p.taken, p.refused, p.result);
+    if (answered) {
+        sm8845_usbcon_printf("[wifi] the firmware uses: mode=%u (8 = rows, 0 = no limit), %u entries: antenna 0x%x row 0x%x, antenna 0x%x row 0x%x | answer of %u bytes:", p.now.mode, p.now.count,
+                             p.now.entry[0].antenna, p.now.entry[0].row, p.now.entry[1].antenna, p.now.entry[1].row, p.rawLen);
+        for (uint32_t i = 0u; i < 16u && i * 4u < p.rawLen; ++i) sm8845_usbcon_printf(" %08x", p.raw[i]);
+        sm8845_usbcon_printf("\r\n");
+    }
+    else sm8845_usbcon_printf("[wifi] the firmware did not say what it uses (sent=%u)\r\n", ok ? 1u : 0u);
+    sm8845_usbcon_printf("[wifi] country '%s': rules=%u lost=%u cut=%u, channels sent with less than 20 dBm=%u\r\n",
+                         gWifi.lastRegCc.alpha2, p.rules.count, p.rules.lost, p.rules.cut, p.rules.lowered);
+}
+
+// The channels with the power each may have. Returns the command's length, 0 = not sent.
+__attribute__((noinline))
+uint32_t wifiSendChanList() {
+    const uint32_t len = buildWmiScanChanListCmd(gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf), kDefaultScanFreqs, kDefaultScanFreqCount, gWifi.vdevPdevId, false);
+    return len && wmiSendCmd(kWmiCmdScanChanList, gWifi.wmiTlvBuf, len) ? len : 0u;
+}
+
 __attribute__((noinline))
 void wifiSendPostReadyRfConfig() {
     // Wait briefly for Opd2515Ethernet to publish en0's MAC so BASE_MACADDR and VDEV 0 match BSD en0.
@@ -3742,6 +3814,9 @@ void wifiSendPostReadyRfConfig() {
         uint32_t plen = buildWmiPdevSetParamCmd(buf, pdev, kRfParams[i].id, kRfParams[i].val);
         (void)wmiSendCmd(kWmiCmdPdevSetParam, buf, plen);
     }
+    wifiPaceWmiBootBurst();
+    gWifi.power.rows = opd2515_txpower::kBody;    // whatever `s6 wifi sar` tried before
+    (void)wifiSendSar();
 
     // 3. Antenna mode (2x2) + Host Wakeup ind + SMP2P wlan_soc_wake (post-WMI_READY per stock ipc-logging-initial.txt:752)
     wifiPaceWmiBootBurst();
@@ -3836,11 +3911,9 @@ bool wifiRunWmiInitAndVdev() {
     // Send WMI_SCAN_CHAN_LIST_CMDID (0x3003) + stock RF/chainmask/TX-power/ANI/base-MAC config BEFORE first scan
     if (!gWifi.chanListSent) {
         wifiSendPostReadyRfConfig();
-        uint32_t clLen = buildWmiScanChanListCmd(
-            gWifi.wmiTlvBuf, sizeof(gWifi.wmiTlvBuf),
-            kDefaultScanFreqs, kDefaultScanFreqCount, gWifi.vdevPdevId, false);
         wifiPaceWmiBootBurst();
-        if (clLen && wmiSendCmd(kWmiCmdScanChanList, gWifi.wmiTlvBuf, clLen)) {
+        __atomic_store_n(&gWifi.pendChanList, false, __ATOMIC_RELEASE);
+        if (const uint32_t clLen = wifiSendChanList()) {
             gWifi.chanListSent = true;
             sm8845_usbcon_printf("[wifi] WMI SCAN_CHAN_LIST sent (%u freqs, pdev=%u, %u B)\r\n",
                                  kDefaultScanFreqCount, gWifi.vdevPdevId, clLen);
@@ -6381,6 +6454,9 @@ static void runQueueStep() {
         if (__atomic_exchange_n(&gWifi.pendDbglogOff, false, __ATOMIC_ACQ_REL)) {
             (void)wifiSetDbglogEnable(false);
         }
+        // Other rules since the firmware got its list of channels: that one has the power for the country before. A link that is up keeps its power
+        // until it joins again.
+        if (gWifi.chanListSent && __atomic_exchange_n(&gWifi.pendChanList, false, __ATOMIC_ACQ_REL)) (void)wifiSendChanList();
         const uint8_t psOp = __atomic_exchange_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_ACQ_REL);
         if (psOp != 0u) {
             const bool wantOn = (psOp == 2u);
@@ -6914,6 +6990,21 @@ static bool parseHexOrDecU32(const char **pp, uint32_t *out) {
 
 __attribute__((noinline))
 static bool wifiHandleHotDebugCmd(const char *subcmd) {
+    if (strcmp(subcmd, "sar") == 0 || strncmp(subcmd, "sar ", 4) == 0) {   // only what ColorOS uses itself: there is no "off"
+        const char *want = subcmd[3] == ' ' ? subcmd + 4 : "";
+        const opd2515_txpower::Rows *rows = strcmp(want, "body") == 0 ? &opd2515_txpower::kBody : strcmp(want, "nobt") == 0 ? &opd2515_txpower::kNoBt
+                                          : strcmp(want, "idle") == 0 ? &opd2515_txpower::kIdle : nullptr;
+        const bool turned = strcmp(want, "turned") == 0;     // the same rows, the second antenna first
+        if (rows || turned) {
+            if (rows) gWifi.power.rows = *rows;
+            (void)wifiSendSar(turned);
+            IOSleep(50);
+        } else if (want[0] != '\0') {
+            sm8845_usbcon_printf("[wifi] usage: s6 wifi sar [body|nobt|idle|turned] (nobt: only while Bluetooth is off)\r\n");
+        }
+        wifiSarPrint();
+        return true;
+    }
     if (strcmp(subcmd, "qstats") == 0 || strncmp(subcmd, "qstats ", 7) == 0) {
         uint32_t tid = 0u;
         if (subcmd[6] == ' ') {
