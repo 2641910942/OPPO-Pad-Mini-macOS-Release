@@ -1326,12 +1326,14 @@ public:
         if (fresh) {
             AppleSmartBatteryPack *p = new AppleSmartBatteryPack;
             AppleSmartBatteryBank *b = new AppleSmartBatteryBank;
-            if (p && b && p->init() && b->init() &&
+            const bool attached = p && b && p->init() && b->init() &&
                 p->setProperty("ID", 0ULL, 32) && p->setProperty("BankCount", 1ULL, 32) &&
-                b->setProperty("ID", 0ULL, 32) && p->attach(this) && b->attach(p)) {
+                b->setProperty("ID", 0ULL, 32) && p->attach(this);
+            if (attached && b->attach(p)) {
                 pack = p;
                 bank = b;
             } else {
+                if (attached) p->detach(this); // the registry holds a reference while it is attached
                 OSSafeReleaseNULL(b);
                 OSSafeReleaseNULL(p);
             }
@@ -1390,7 +1392,7 @@ public:
         if (mv > 0) setVoltage(static_cast<unsigned>(mv));
         setAmperage(ma);
         setNum("InstantAmperage", ma);
-        if (has(5) && temp > -2000 && temp < 8000) setNum("Temperature", temp);
+        if (has(5) && opd2515_battery::temperatureValid(temp)) setNum("Temperature", temp);
         if (has(6) && vals[6] > 0) setNum("AppleRawCurrentCapacity", vals[6] / 1000);
         if (has(7) && vals[7] >= 0) setCycleCount(static_cast<unsigned>(vals[7]));
         if (has(9) && vals[9] > 0) {

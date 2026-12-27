@@ -26,12 +26,18 @@ struct PackReading {
     bool    full;
 };
 
-// `put` takes (key, int64_t) and (key, const char *).
+// A firmware temperature in 0.01 C that the power source's Temperature and the pack's BatteryData both take: -20 to 80 C.
+constexpr bool temperatureValid(int64_t centiC) { return centiC > -2000 && centiC < 8000; }
+
+// `put` takes (key, int64_t) and (key, const char *). A temperature out of range leaves out the two temperature keys and nothing
+// else: Temperature is not among the keys powerd needs for its health record, and every other value stays current.
 template <class Put>
 void describePack(const PackReading &r, Put &&put) {
     put("Serial", static_cast<const char *>(kPackSerial));
-    put("Temperature", r.centiC);
-    put("VirtualTemperature", r.centiC);
+    if (temperatureValid(r.centiC)) {
+        put("Temperature", r.centiC);
+        put("VirtualTemperature", r.centiC);
+    }
     put("Voltage", r.mv);
     put("AverageCurrent", r.ma);
     put("InstantAmperage", r.ma);

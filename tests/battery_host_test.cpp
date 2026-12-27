@@ -5,6 +5,7 @@
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 #include <map>
 #include <string>
 
@@ -51,9 +52,28 @@ void testWhatPowerdNeeds() {
     assert(a.numbers.at("PermanentFailureStatus") == 0);
 }
 
+// A temperature outside -20..80 C (the power source's own range) leaves out Temperature and VirtualTemperature, and only those.
+void testTemperatureOutOfRange() {
+    for (const int64_t bad : {int64_t{-2000}, int64_t{8000}, int64_t{-27315}, int64_t{65535}}) {
+        PackReading r = kOnBattery;
+        r.centiC = bad;
+        const Dict d = describe(r), all = describe(kOnBattery);
+        assert(d.numbers.count("Temperature") == 0 && d.numbers.count("VirtualTemperature") == 0);
+        assert(d.numbers.size() == all.numbers.size() - 2u && d.strings == all.strings);
+        assert(d.numbers.at("StateOfCharge") == 72 && d.numbers.at("CycleCount") == 3 && d.numbers.at("FullyCharged") == 0);
+    }
+    for (const int64_t good : {int64_t{3300}, int64_t{-1999}, int64_t{7999}}) {
+        PackReading r = kOnBattery;
+        r.centiC = good;
+        const Dict d = describe(r);
+        assert(d.numbers.at("Temperature") == good && d.numbers.at("VirtualTemperature") == good);
+    }
+}
+
 } // namespace
 
 int main() {
+    testTemperatureOutOfRange();
     testWhatPowerdNeeds();
     testHealthRecordHasASerialNumber();
     std::printf("  PASS: battery_host_test\n");
