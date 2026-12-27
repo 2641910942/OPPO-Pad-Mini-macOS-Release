@@ -113,6 +113,15 @@ sleep:1
 
         # check_pr_hygiene.py runs only on Ubuntu and its unit tests are portable
         self.assertFalse(cph._needs_gate_c_macos([("M", "scripts/check_pr_hygiene.py")]))
+        for mb_path in (
+            "board/opd2515/tools/music-bridge/MusicFairPlayController.hpp",
+            "board/opd2515/tools/music-bridge/MusicFairPlayController.mm",
+            "board/opd2515/tools/music-bridge/MusicBridge.mm",
+            "board/opd2515/tools/music-bridge/build.py",
+            "tests/music_bridge_fairplay_host_test.mm",
+        ):
+            self.assertTrue(cph._needs_gate_c([("M", mb_path)]), mb_path)
+            self.assertTrue(cph._needs_gate_c_macos([("M", mb_path)]), mb_path)
 
     def test_preflight_audit_diff_macos_routing(self) -> None:
         changed = [

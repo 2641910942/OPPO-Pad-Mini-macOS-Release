@@ -397,6 +397,10 @@ bool shouldResendLoad(bool authorized, bool idMatch, bool sidecarLoading, bool w
     return authorized && !idMatch && !sidecarLoading && wantPlaying && secondsSinceLastLoad >= kLoadResendInterval;
 }
 
+bool shouldSuppressFairPlayErrorResend(bool backendError, int backendMode, const std::string &error) {
+    return backendError && backendMode == 1 && unixnu::music::isFairPlayFallbackWorthyError(error);
+}
+
 double monotonicSeconds() {
     struct timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -439,8 +443,38 @@ BackendPolicy resolveBackendPolicy() {
     return BackendPolicy::Auto;
 }
 
+bool isWidevineHostAvailableForEnv(const char *externalCdpHttp, const char *chromeBinOverride) {
+    if (externalCdpHttp && externalCdpHttp[0] != '\0') {
+        return true;
+    }
+    const char *bin = (chromeBinOverride && chromeBinOverride[0] != '\0')
+                          ? chromeBinOverride
+                          : "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    struct stat st {};
+    return stat(bin, &st) == 0 && S_ISREG(st.st_mode) && access(bin, X_OK) == 0;
+}
+
+bool isWidevineHostAvailable() {
+    return isWidevineHostAvailableForEnv(getenv("UNIXNU_MUSIC_EXTERNAL_CDP_HTTP"),
+                                         getenv("UNIXNU_MUSIC_CHROME_BIN"));
+}
+
 bool canAutoFallbackFairPlayToWidevine() {
-    return g_backendPolicy.load(std::memory_order_acquire) == static_cast<int>(BackendPolicy::Auto);
+    return g_backendPolicy.load(std::memory_order_acquire) == static_cast<int>(BackendPolicy::Auto) &&
+           isWidevineHostAvailable();
+}
+
+bool shouldSelectFairPlayBackend(BackendPolicy policy, bool coreFpReady, bool widevineAvailable) {
+    if (policy == BackendPolicy::FairPlayStrict) {
+        return true;
+    }
+    if (policy == BackendPolicy::WidevineOnly) {
+        return false;
+    }
+    // BackendPolicy::Auto: prefer native FairPlay when ready, and never latch onto Widevine EME
+    // when no Chrome/CDP host exists on this machine so cold-boot helper startup races remain
+    // recoverable via FairPlay track reload.
+    return coreFpReady || !widevineAvailable;
 }
 
 unixnu::music::MusicEmeController *createEmeController() {
@@ -485,14 +519,12 @@ int ensureBackendInitialized() {
     }
     BackendPolicy policy = resolveBackendPolicy();
     g_backendPolicy.store(static_cast<int>(policy), std::memory_order_release);
-    bool useFairPlay = false;
-    if (policy == BackendPolicy::FairPlayStrict) {
-        useFairPlay = true;
-    } else if (policy == BackendPolicy::Auto) {
-        // Default to native Phase B FairPlay when unixnu-corefp-helper reports kd_fps_decrypt ready;
-        // gracefully fall back to Widevine EME when proprietary CoreFP blobs are not staged.
-        useFairPlay = unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpSocketPath(), 0.5);
-    }
+    const bool widevineAvail = isWidevineHostAvailable();
+    const bool coreFpReady =
+        (policy == BackendPolicy::Auto && widevineAvail)
+            ? unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpSocketPath(), 0.8)
+            : false;
+    bool useFairPlay = shouldSelectFairPlayBackend(policy, coreFpReady, widevineAvail);
     if (useFairPlay) {
         unixnu::music::FairPlayConfig cfg;
         cfg.corefpSocketPath = resolveCoreFpSocketPath();
@@ -1594,8 +1626,10 @@ void pollSidecarAndSyncClock() {
     }
 
     // The playback backend lost the track (relaunch or failed load) while Music is playing it:
-    // ask again from the current local position.
-    if (stateOk) {
+    // ask again from the current local position. Do not retry a non-transient FairPlay DRM/KSM
+    // rejection on the same track when Widevine fallback is disabled or unavailable, or we would
+    // spam Apple's KSM every kLoadResendInterval seconds.
+    if (stateOk && !shouldSuppressFairPlayErrorResend(backendError, polledMode, st.error)) {
         bool wantPlaying = false;
         double sinceLoad = 0.0;
         {
@@ -2070,6 +2104,27 @@ extern "C" __attribute__((visibility("default"))) const char *unixnu_music_bridg
 extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
     const char *err) {
     return unixnu::music::isFairPlayFallbackWorthyError(err ? std::string(err) : std::string()) ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_is_widevine_host_available_for_testing(
+    const char *externalCdpHttp, const char *chromeBin) {
+    return isWidevineHostAvailableForEnv(externalCdpHttp, chromeBin) ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_should_suppress_fairplay_resend_for_testing(
+    int backendError, int backendMode, const char *err) {
+    return shouldSuppressFairPlayErrorResend(backendError != 0, backendMode,
+                                             err ? std::string(err) : std::string())
+               ? 1
+               : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_should_select_fairplay_for_testing(
+    int policy, int coreFpReady, int widevineAvailable) {
+    BackendPolicy bp = BackendPolicy::Auto;
+    if (policy == 1) bp = BackendPolicy::FairPlayStrict;
+    else if (policy == 2) bp = BackendPolicy::WidevineOnly;
+    return shouldSelectFairPlayBackend(bp, coreFpReady != 0, widevineAvailable != 0) ? 1 : 0;
 }
 
 extern "C" __attribute__((visibility("default"))) uint64_t unixnu_music_bridge_fairplay_enqueued_samples_for_testing(void) {

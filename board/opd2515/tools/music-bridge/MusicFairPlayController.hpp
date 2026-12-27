@@ -31,6 +31,7 @@ struct FairPlayConfig {
     std::string testKsmHttpUrl;
     double bufferAheadSec = 24.0;
     double httpTimeoutSec = 15.0;
+    double ipcTimeoutSec = 10.0;
     bool disableAudioOutputForTesting = false;
     // Optional testing knob: when > 0 with disableAudioOutputForTesting=true, simulate an
     // AVSampleBufferAudioRenderer whose readyForMoreMediaData drops to NO once this many

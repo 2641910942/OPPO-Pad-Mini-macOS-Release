@@ -55,7 +55,9 @@ constexpr uint32_t kStatusNoSession = 7u;
 
 constexpr uint32_t kKdFlagsAudioSampleAes = 1u;
 constexpr size_t kKdMaxBatchBytes = 2u * 1024u * 1024u;
-constexpr size_t kKdMaxBatchSamples = 512u;
+// Keep each KD_DECRYPT_BATCH IPC round-trip bounded (~30 ms steady-state, well below SO_RCVTIMEO
+// even during cold-boot login CPU/page-in contention) and responsive to track-switch cancellation.
+constexpr size_t kKdMaxBatchSamples = 64u;
 constexpr size_t kMaxHttpBytes = 32u * 1024u * 1024u;
 constexpr size_t kLogMaxBytes = 256u * 1024u;
 
@@ -363,9 +365,13 @@ CoreFpResp coreFpCall(const std::string &socketPath, uint16_t opcode, uint32_t s
     }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    if (!isfinite(timeoutSec) || timeoutSec <= 0.0) {
+        timeoutSec = 10.0;
+    }
     struct timeval tv {};
     tv.tv_sec = static_cast<time_t>(timeoutSec);
-    tv.tv_usec = static_cast<suseconds_t>((timeoutSec - static_cast<double>(tv.tv_sec)) * 1e6);
+    suseconds_t usec = static_cast<suseconds_t>((timeoutSec - static_cast<double>(tv.tv_sec)) * 1e6);
+    tv.tv_usec = std::min<suseconds_t>(999999, std::max<suseconds_t>(0, usec));
     if (tv.tv_sec == 0 && tv.tv_usec < 50000) {
         tv.tv_usec = 50000;
     }
@@ -415,6 +421,25 @@ CoreFpResp coreFpCall(const std::string &socketPath, uint16_t opcode, uint32_t s
     }
     close(fd);
     return res;
+}
+
+std::string formatCoreFpError(const char *opName, const CoreFpResp &r) {
+    if (!r.transportOk) {
+        return std::string("corefp_ipc_err:") + opName;
+    }
+    if (r.status == kStatusNoSession) {
+        return std::string("corefp_no_session:") + opName;
+    }
+    if (r.status != kStatusOk && r.body.size() >= 4) {
+        int32_t rc = readLE32S(r.body.data());
+        if (rc != 0) {
+            return std::string(opName) + "_failed:" + std::to_string(rc);
+        }
+    }
+    if (r.status != kStatusOk) {
+        return std::string(opName) + "_failed:status_" + std::to_string(r.status);
+    }
+    return std::string(opName) + "_failed:invalid_reply";
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,6 +1311,12 @@ bool recordAutoFlushAndCheckLoop(std::deque<AutoFlushEvent> &history, double now
 
 bool probeCoreFpFairPlayAvailable(const std::string &socketPath, double timeoutSec) {
     CoreFpResp r = coreFpCall(socketPath, kOpStatus, 0, nullptr, 0, timeoutSec);
+    if (!r.transportOk) {
+        // Retry once on transient cold-boot socket refusal/timeout while launchd starts
+        // unixnu-corefp-helper; do not retry when the helper replied authoritatively.
+        usleep(150000);
+        r = coreFpCall(socketPath, kOpStatus, 0, nullptr, 0, timeoutSec);
+    }
     if (!r.transportOk || r.status != kStatusOk || r.body.empty()) {
         return false;
     }
@@ -1381,6 +1412,17 @@ bool isFairPlayFallbackWorthyError(const std::string &err) {
         return false;
     }
     if (err.rfind("http_err:", 0) == 0 || err.rfind("ksm_http_err:", 0) == 0) {
+        return false;
+    }
+    // Transient CoreFP Unix-socket timeouts/disconnects (e.g. cold-boot login load or launchd
+    // helper restart) and stale session IDs after a helper restart must NOT permanently abandon
+    // native FairPlay for the entire Music.app session.
+    if (err.rfind("corefp_ipc_err:", 0) == 0 ||
+        err.rfind("corefp_no_session:", 0) == 0 ||
+        err == "kd_gen_movie_id_failed:0" ||
+        err == "kd_gen_spc_failed:0" ||
+        err == "kd_process_ckc_failed:0" ||
+        err == "kd_decrypt_batch_failed:0") {
         return false;
     }
     // Purely transient NSURL transport/offline failures (e.g. Wi-Fi down) should not permanently
@@ -1539,7 +1581,7 @@ struct MusicFairPlayController::Impl {
         logFilePath = config.logPath.empty() ? defaultLogPath() : config.logPath;
         snapshot.ok = true;
         snapshot.chromeReady = false;
-        snapshot.authorized = false;
+        snapshot.authorized = true;
         snapshot.playbackState = "none";
         snapshot.volume = 1.0;
 
@@ -1725,6 +1767,24 @@ struct MusicFairPlayController::Impl {
     bool isCancelled(uint64_t myGen) const noexcept {
         return stopEvent.load(std::memory_order_acquire) ||
                generation.load(std::memory_order_acquire) != myGen;
+    }
+
+    double ipcTimeoutSec() const noexcept {
+        return (isfinite(config.ipcTimeoutSec) && config.ipcTimeoutSec > 0.0) ? config.ipcTimeoutSec : 10.0;
+    }
+
+    bool sleepCancelableMs(uint32_t totalMs, uint64_t myGen) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(totalMs);
+        std::unique_lock<std::mutex> lk(cmdMu);
+        while (!isCancelled(myGen)) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return true;
+            }
+            auto slice = std::min<std::chrono::nanoseconds>(deadline - now, std::chrono::milliseconds(25));
+            cmdCv.wait_for(lk, slice, [&] { return isCancelled(myGen); });
+        }
+        return false;
     }
 
     double currentPlaybackTime() {
@@ -2259,10 +2319,16 @@ struct MusicFairPlayController::Impl {
         appendLE32(payload, 1u); // version count = 1
         appendLE32(payload, 1u); // version = 1
         CoreFpResp r = coreFpCall(config.corefpSocketPath, kOpKdGenMovieId, 0,
-                                  payload.data(), static_cast<uint32_t>(payload.size()));
+                                  payload.data(), static_cast<uint32_t>(payload.size()), ipcTimeoutSec());
+        if (!r.transportOk && !isCancelled(myGen)) {
+            logLine("KD_GEN_MOVIE_ID transient IPC failure; retrying once");
+            if (sleepCancelableMs(150, myGen)) {
+                r = coreFpCall(config.corefpSocketPath, kOpKdGenMovieId, 0,
+                               payload.data(), static_cast<uint32_t>(payload.size()), ipcTimeoutSec());
+            }
+        }
         if (!r.transportOk || r.status != kStatusOk || r.sessionId == 0) {
-            int32_t rc = (r.body.size() == 4) ? readLE32S(r.body.data()) : static_cast<int32_t>(r.status);
-            if (outErr) *outErr = "kd_gen_movie_id_failed:" + std::to_string(rc);
+            if (outErr) *outErr = isCancelled(myGen) ? "cancelled" : formatCoreFpError("kd_gen_movie_id", r);
             return false;
         }
         cachedMovieSid = r.sessionId;
@@ -2657,7 +2723,14 @@ struct MusicFairPlayController::Impl {
         spcReq.insert(spcReq.end(), key.uri.begin(), key.uri.end());
 
         CoreFpResp spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
-                                        spcReq.data(), static_cast<uint32_t>(spcReq.size()));
+                                        spcReq.data(), static_cast<uint32_t>(spcReq.size()), ipcTimeoutSec());
+        if (!spcResp.transportOk && !isCancelled(myGen)) {
+            logLine("KD_GEN_SPC transient IPC failure; retrying once");
+            if (sleepCancelableMs(150, myGen)) {
+                spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
+                                     spcReq.data(), static_cast<uint32_t>(spcReq.size()), ipcTimeoutSec());
+            }
+        }
         if (spcResp.transportOk && spcResp.status == kStatusNoSession) {
             // Helper daemon restarted; discard stale cached sessions and recreate MovieId once.
             destroyTrackCryptoSessions();
@@ -2666,11 +2739,13 @@ struct MusicFairPlayController::Impl {
                 return false;
             }
             spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
-                                 spcReq.data(), static_cast<uint32_t>(spcReq.size()));
+                                 spcReq.data(), static_cast<uint32_t>(spcReq.size()), ipcTimeoutSec());
         }
         if (!spcResp.transportOk || spcResp.status != kStatusOk || spcResp.sessionId == 0 || spcResp.body.empty()) {
-            int32_t rc = (spcResp.body.size() == 4) ? readLE32S(spcResp.body.data()) : static_cast<int32_t>(spcResp.status);
-            if (outErr) *outErr = "kd_gen_spc_failed:" + std::to_string(rc);
+            if (spcResp.transportOk && spcResp.status == kStatusOk && spcResp.sessionId != 0) {
+                destroyKeySession(spcResp.sessionId, 0);
+            }
+            if (outErr) *outErr = isCancelled(myGen) ? "cancelled" : formatCoreFpError("kd_gen_spc", spcResp);
             return false;
         }
         uint32_t newExchangeSid = spcResp.sessionId;
@@ -2682,11 +2757,22 @@ struct MusicFairPlayController::Impl {
         }
 
         CoreFpResp ckcResp = coreFpCall(config.corefpSocketPath, kOpKdProcessCkc, newExchangeSid,
-                                        ckc.data(), static_cast<uint32_t>(ckc.size()));
+                                        ckc.data(), static_cast<uint32_t>(ckc.size()), ipcTimeoutSec());
+        if (!ckcResp.transportOk && !isCancelled(myGen)) {
+            logLine("KD_PROCESS_CKC transient IPC failure; retrying once");
+            if (sleepCancelableMs(150, myGen)) {
+                ckcResp = coreFpCall(config.corefpSocketPath, kOpKdProcessCkc, newExchangeSid,
+                                     ckc.data(), static_cast<uint32_t>(ckc.size()), ipcTimeoutSec());
+            }
+        }
         if (!ckcResp.transportOk || ckcResp.status != kStatusOk || ckcResp.sessionId == 0) {
-            int32_t rc = (ckcResp.body.size() == 4) ? readLE32S(ckcResp.body.data()) : static_cast<int32_t>(ckcResp.status);
-            destroyKeySession(newExchangeSid, 0);
-            if (outErr) *outErr = "kd_process_ckc_failed:" + std::to_string(rc);
+            if (ckcResp.transportOk && ckcResp.status == kStatusNoSession) {
+                destroyTrackCryptoSessions();
+                cachedMovieSid = 0;
+            } else {
+                destroyKeySession(newExchangeSid, 0);
+            }
+            if (outErr) *outErr = isCancelled(myGen) ? "cancelled" : formatCoreFpError("kd_process_ckc", ckcResp);
             return false;
         }
         uint32_t newDecryptSid = ckcResp.sessionId;
@@ -2703,7 +2789,8 @@ struct MusicFairPlayController::Impl {
     }
 
     bool decryptSegmentSamples(const std::vector<uint8_t> &segBytes, const Fmp4SegmentInfo &segInfo,
-                               std::vector<std::vector<uint8_t>> *outClear, std::string *outErr) {
+                               uint64_t myGen, std::vector<std::vector<uint8_t>> *outClear,
+                               std::string *outErr) {
         outClear->resize(segInfo.samples.size());
         const bool encrypted = (initInfo.schemeType != 0 && activeDecryptSid != 0);
         if (!encrypted) {
@@ -2723,6 +2810,10 @@ struct MusicFairPlayController::Impl {
 
         auto flushBatch = [&]() -> bool {
             if (batchIndices.empty()) return true;
+            if (isCancelled(myGen)) {
+                if (outErr) *outErr = "cancelled";
+                return false;
+            }
             std::vector<uint8_t> req;
             req.reserve(batchBytes);
             appendLE32(req, kKdFlagsAudioSampleAes);
@@ -2734,14 +2825,20 @@ struct MusicFairPlayController::Impl {
                 req.insert(req.end(), segBytes.data() + s.offset, segBytes.data() + s.offset + s.size);
             }
             CoreFpResp r = coreFpCall(config.corefpSocketPath, kOpKdDecryptBatch, activeDecryptSid,
-                                      req.data(), static_cast<uint32_t>(req.size()));
+                                      req.data(), static_cast<uint32_t>(req.size()), ipcTimeoutSec());
+            if (!r.transportOk && !isCancelled(myGen)) {
+                logLine("KD_DECRYPT_BATCH transient IPC failure; retrying batch once");
+                if (sleepCancelableMs(150, myGen)) {
+                    r = coreFpCall(config.corefpSocketPath, kOpKdDecryptBatch, activeDecryptSid,
+                                   req.data(), static_cast<uint32_t>(req.size()), ipcTimeoutSec());
+                }
+            }
             if (!r.transportOk || r.status != kStatusOk) {
                 if (r.transportOk && r.status == kStatusNoSession) {
                     destroyTrackCryptoSessions();
                     cachedMovieSid = 0;
                 }
-                int32_t rc = (r.body.size() >= 4) ? readLE32S(r.body.data()) : static_cast<int32_t>(r.status);
-                if (outErr) *outErr = "kd_decrypt_batch_failed:" + std::to_string(rc);
+                if (outErr) *outErr = isCancelled(myGen) ? "cancelled" : formatCoreFpError("kd_decrypt_batch", r);
                 return false;
             }
             size_t off = 0;
@@ -3016,7 +3113,7 @@ struct MusicFairPlayController::Impl {
             return false;
         }
         std::vector<std::vector<uint8_t>> clearSamples;
-        if (!decryptSegmentSamples(segBytes, segInfo, &clearSamples, outErr)) {
+        if (!decryptSegmentSamples(segBytes, segInfo, myGen, &clearSamples, outErr)) {
             return false;
         }
         if (!enqueueClearSamples(seg, segInfo, std::move(clearSamples), myGen, outErr)) {
@@ -3177,8 +3274,11 @@ struct MusicFairPlayController::Impl {
                 bool avail = probeCoreFpFairPlayAvailable(config.corefpSocketPath, 1.0);
                 logLine(std::string("warmup corefp kd_fps_decrypt=") + (avail ? "ready" : "unavailable"));
                 std::lock_guard<std::mutex> lk(stateMu);
-                snapshot.chromeReady = avail;
-                snapshot.authorized = avail;
+                snapshot.chromeReady = avail || snapshot.chromeReady || trackLoaded;
+                // Native FairPlay uses Music.app's in-process ICStoreRequestContext; never clear
+                // snapshot.authorized = false on a transient CoreFP socket outage or MusicBridge's
+                // 10s shouldResendLoad recovery would remain permanently disabled.
+                snapshot.authorized = true;
                 snapshot.updatedAt = wallNow();
                 break;
             }
@@ -3318,11 +3418,14 @@ struct MusicFairPlayController::Impl {
 
     void shutdown() {
         std::lock_guard<std::mutex> shutdownLk(shutdownMu);
-        bool expected = false;
-        if (!stopEvent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            return;
+        {
+            std::lock_guard<std::mutex> lk(cmdMu);
+            bool expected = false;
+            if (!stopEvent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                return;
+            }
+            generation.fetch_add(1, std::memory_order_acq_rel);
         }
-        generation.fetch_add(1, std::memory_order_acq_rel);
         cancelActiveHttpTask();
         cmdCv.notify_all();
         if (worker.joinable()) {

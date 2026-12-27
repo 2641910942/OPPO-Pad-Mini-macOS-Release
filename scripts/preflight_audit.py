@@ -95,6 +95,8 @@ TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
 AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
+MUSIC_BRIDGE_DIR = ROOT / "board/opd2515/tools/music-bridge"
+MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM = ROOT / "tests/music_bridge_fairplay_host_test.mm"
 AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
@@ -1124,6 +1126,60 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_music_bridge_fairplay():
+        label = "music_bridge_fairplay_host_test"
+        if sys.platform != "darwin":
+            return label, "SKIP", "SKIP: music_bridge_fairplay_host_test (macOS host only)", False
+        srcs = [
+            MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM,
+            MUSIC_BRIDGE_DIR / "MusicFairPlayController.mm",
+            MUSIC_BRIDGE_DIR / "MusicBridge.mm",
+            MUSIC_BRIDGE_DIR / "MusicEmeController.mm",
+        ]
+        cc = _host_cc(cxx=True)
+        flags = [
+            "-std=c++17",
+            "-ObjC++",
+            "-fobjc-arc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "AVFoundation",
+            "-framework",
+            "CoreMedia",
+        ]
+        deps = _collect_local_includes(srcs, [MUSIC_BRIDGE_DIR])
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run(
+                [cc, *flags, "-I", str(MUSIC_BRIDGE_DIR), *(str(s) for s in srcs), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+            )
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
         key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
@@ -1237,6 +1293,8 @@ def gate_c_host_unit_test(
 
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
+    if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():
+        jobs.append(_run_music_bridge_fairplay)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
