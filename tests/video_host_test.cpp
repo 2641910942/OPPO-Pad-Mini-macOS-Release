@@ -835,19 +835,28 @@ static void testVtWireBplistAndEncoderProps() {
             DpbState st = {};
             st.maxEntries = 3;
 
-            // Frame 0: IDR without SetDPB -> 1 entry, NumberOfReferenceFrames == 0, frameNumber == 0
+            // First IDR without SetDPB -> 1 entry, NumberOfReferenceFrames == 0, frameNumber == 1 (0 means no frame)
             advanceDpb(st, nullptr, true, false, 0, 30);
             assert(st.count == 1);
             assert(st.numberOfReferenceFrames() == 0);
             assert(st.frameNumberFromIdr == 0);
             assert(st.howManyShortTermFromIdr == 0);
-            assert(st.entries[0].frameNumber == 0 && st.entries[0].referenceType == 0);
+            assert(st.entries[0].frameNumber == 1 && st.entries[0].referenceType == 0);
+
+            // A zeroed state (startEncoder memsets it) numbers its first IDR 1 as well
+            {
+                DpbState zeroed;
+                memset(&zeroed, 0, sizeof zeroed);
+                zeroed.maxEntries = 3;
+                advanceDpb(zeroed, nullptr, true, false, 0, 30);
+                assert(zeroed.count == 1 && zeroed.entries[0].frameNumber == 1);
+            }
 
             // Default P-frame without SetDPB -> matches macOS 27.3 VCPRealtimeEncoder single-entry schema
             advanceDpb(st, nullptr, false, false, 1, 30);
             assert(st.count == 1 && st.numberOfReferenceFrames() == 0);
             assert(st.frameNumberFromIdr == 1 && st.howManyShortTermFromIdr == 1);
-            assert(st.entries[0].frameNumber == 1 && st.entries[0].frameNumberFromIdr == 1);
+            assert(st.entries[0].frameNumber == 2 && st.entries[0].frameNumberFromIdr == 1);
             assert(st.entries[0].referenceType == 0 && st.entries[0].ptsValue == 1 && st.entries[0].ptsTimescale == 30);
 
             // Serialize DecodedPictureBuffer into real FigAtom + single-object bplist00 and verify every key/value!
@@ -961,7 +970,8 @@ static void testVtWireBplistAndEncoderProps() {
             assert(sawSwrcAck && sawSwrcRes && sawSwrcCadIdx && sawSwrcCadAnc && sawSwrcRefFn);
             assert(sawOrigW && sawOrigH && sawOrigSid && sawRvraW && sawRvraH && sawRvraSid);
 
-            // Explicit SetDPB roundtrip via real bplist00 + LTR preservation on eviction
+            // Explicit SetDPB roundtrip via real bplist00 + LTR preservation on eviction: the entry echoes the first IDR
+            // (FrameNumber 1) as a short-term reference, and it survives both the parse and the advance
             Plist pl;
             int e0k[5] = {pl.string("FrameNumber"), pl.string("FrameNumberFromIDR"), pl.string("ReferenceType"),
                           pl.string("PresentationTimestamp"), pl.string("PTSTimescale")};
@@ -984,7 +994,7 @@ static void testVtWireBplistAndEncoderProps() {
 
             advanceDpb(st, &parsed, false, false, 2, 30);
             assert(st.count == 2 && st.numberOfReferenceFrames() == 1);
-            assert(st.entries[0].frameNumber == 1 && st.entries[1].frameNumber == 2);
+            assert(st.entries[0].frameNumber == 1 && st.entries[1].frameNumber == 3);
 
             // SetDPB promotes Frame 2 to LTR (type 2), eviction respects maxEntries=3 and keeps LTR
             DpbState ltrIn = {};

@@ -805,7 +805,7 @@ struct DpbState {
     // and reads indices [0 .. NumberOfReferenceFrames] inclusive (count = NumberOfReferenceFrames + 1).
     static constexpr uint32_t MaxEntries = 16;
     uint32_t maxEntries = 4;
-    int32_t nextFrameNumber = 0;
+    int32_t nextFrameNumber = 1;     // FrameNumber 0 is no frame: SetDPB entries carrying it are dropped
     int32_t frameNumberFromIdr = 0;
     int32_t longTermFromIdr = 0;
     int32_t howManyShortTermFromIdr = 0;
@@ -866,6 +866,7 @@ inline void advanceDpb(DpbState &st, const DpbState *incomingSetDpb, bool isKey,
     uint32_t limit = st.maxEntries;
     if (limit < 1) limit = 1;
     if (limit > DpbState::MaxEntries) limit = DpbState::MaxEntries;
+    if (st.nextFrameNumber < 1) st.nextFrameNumber = 1;   // a zeroed state (startEncoder memsets it)
 
     if (isKey) {
         const int32_t fn = st.nextFrameNumber++;
