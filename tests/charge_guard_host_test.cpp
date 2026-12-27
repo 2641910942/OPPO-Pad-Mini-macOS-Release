@@ -552,6 +552,98 @@ void testNoTemperature() {
     assert(n.events == 0u && n.fw.got == 0u);
 }
 
+// Without a temperature the battery gets nothing. When it is known again the current comes back whatever is plugged in, and with the screen as it was
+// never more of it than without the loss: "oplus_spec,fccmax-ma-lv" (live.dts:38266) for a charger at 5 V, 3.3 A for one that speaks PD, and the rows from
+// 41 C on with the screen on and off. Between 41 and 39 C on the way down it is still the row of 41 C.
+void testCurrentComesBack() {
+    struct Row { int32_t before, after; bool screenOn; int32_t plain, pd; };
+    const Row rows[] = {
+        {3000, 3000, true,  2200000, 3300000}, {3000, 3000, false, 2200000, 3300000}, {4000, 4000, true, 2200000, 3300000},   // never at 41 C
+        {4200, 4000, true,  2000000, 2000000}, {4200, 4000, false, 2200000, 2500000}, {4600, 4000, true, 2000000, 2000000},
+        {4200, 3900, true,  2200000, 3300000}, {4200, 4200, true,  2000000, 2000000}, {3000, 4200, false, 2200000, 2500000},
+        {3000, 4400, true,  1500000, 1500000}, {3000, 4600, true,  1000000, 1000000}, {4600, 4600, false, 2000000, 2000000},
+        {3000, 5300, true,  0, 0},             {3000, -100, true,  0, 0},             {5400, 3000, true, 2200000, 3300000},
+    };
+    enum Plug { kHost, kNobodySays, kWall, kPd, kPlugs };
+    enum Loss { kAwake, kOtherPlug, kLosses };   // half a minute without one, and the plug is changed meanwhile
+    for (const Row &r : rows) for (int plug = 0; plug < kPlugs; ++plug) for (int loss = 0; loss < kLosses; ++loss) {
+        const auto start = [&](Sim &s) {
+            s.l.plug = true;
+            s.l.host = plug == kHost;
+            s.l.wall = plug >= kWall;
+            s.l.pd = plug == kPd;
+            s.l.screenOn = r.screenOn;
+            s.l.s.centiC = r.before;
+            s.steps(3u);
+        };
+        Sim s, w;                              // w: the same way without the loss, degree by degree
+        start(s);
+        start(w);
+        const int32_t mv = s.fw.v[kVolt];
+        s.l.s.tempOk = false;
+        s.steps(7u);
+        assert(s.fw.v[kCurr] == 0 && s.fw.v[kOutput] == 0 && s.fw.v[kVolt] == mv);
+        if (loss == kOtherPlug) {
+            s.l.plug = w.l.plug = false;
+            s.steps(3u);
+            w.steps(3u);
+            s.l.plug = w.l.plug = true;        // the firmware may have kept the 0, and without the loss it has its own limits
+            w.fw.restart();
+        }
+        s.l.s.tempOk = true;
+        s.l.s.centiC = r.after;
+        s.steps(loss == kAwake ? 13u : 1u);
+        if (loss != kOtherPlug) for (int32_t c = r.before; c != r.after; c += r.after > c ? 100 : -100) { w.l.s.centiC = c; w.step(); }
+        w.l.s.centiC = r.after;
+        w.step();
+        const bool band = r.after == 4000 && r.before != 4000;
+        const int32_t want = band && loss == kOtherPlug ? (plug == kPd ? 3300000 : 2200000) : plug == kPd ? r.pd : r.plain;   // a new plug begins cool
+        assert(s.fw.v[kCurr] == want && s.fw.v[kOutput] == 1 && s.fw.v[kInput] == -1);
+        assert(s.fw.v[kCurr] <= w.fw.v[kCurr] && s.fw.v[kVolt] <= w.fw.v[kVolt]);
+        const unsigned got = s.fw.got;
+        s.steps(50u);
+        assert(s.fw.v[kCurr] == want && s.fw.got == got);   // said once
+    }
+    // The same 0 from a battery that is too hot or too cold, and the plug is changed before it is right again
+    for (const int32_t bad : {5300, -100}) for (int from = 0; from < kPlugs; ++from) for (int plug = 0; plug < kPlugs; ++plug) {
+        Sim s;
+        const auto in = [&](int p) { s.l.plug = true; s.l.host = p == kHost; s.l.wall = p >= kWall; s.l.pd = p == kPd; };
+        in(from);
+        s.l.s.centiC = 3000;
+        s.steps(3u);
+        s.l.s.centiC = bad;
+        s.steps(3u);
+        assert(s.fw.v[kCurr] == 0);
+        s.l.plug = s.l.host = s.l.wall = s.l.pd = false;
+        s.steps(3u);
+        s.l.s.centiC = 2000;
+        in(plug);
+        s.steps(3u);
+        assert(s.fw.v[kCurr] == (plug == kPd ? 3300000 : 2200000));
+        const unsigned got = s.fw.got;
+        s.steps(50u);
+        assert(s.fw.got == got);
+    }
+    // The message that gives it back is lost, the charger goes, and a computer's port comes
+    {
+        Sim s;
+        s.l.plug = s.l.wall = true;
+        s.l.s.centiC = 5300;
+        s.steps(3u);
+        assert(s.fw.v[kCurr] == 0);
+        s.l.s.centiC = 2000;
+        s.fw.lose = 8;
+        s.step();
+        assert(s.fw.v[kCurr] == 0);
+        s.l.plug = s.l.wall = false;
+        s.steps(3u);
+        s.fw.lose = 0;
+        s.l.plug = s.l.host = true;
+        s.steps(20u);
+        assert(s.fw.v[kCurr] == 2200000);
+    }
+}
+
 // OPPO's sys_high_temp_protect: the battery's shutdown at 70 C. By the clock: it used to count the ticks of the governor's thread.
 void testPowerOff() {
     Sim s;
@@ -962,6 +1054,7 @@ int main() {
     testBlind();
     testQuiet();
     testNoTemperature();
+    testCurrentComesBack();
     testPowerOff();
     printf("charge_guard_host_test: ALL PASSED\n");
     return 0;

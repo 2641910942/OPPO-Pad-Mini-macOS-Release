@@ -157,6 +157,7 @@ struct Guard {
     bool     capped;       // the warm limits' hysteresis
     bool     fvLow;        // the lower end voltage's
     bool     noTemp;       // charging stopped because nobody knows the temperature
+    bool     noCurr;       // the firmware still has a 0 for the battery's current, from then or from a battery too hot or too cold, whatever is plugged in now
     bool     fresh;        // the channel has just come up: what the firmware was told before, perhaps by a kernel that has died, is not known
     uint64_t lostAt, backAt;
     uint64_t hotAt;
@@ -217,6 +218,7 @@ static inline bool hotKnown(const opd2515_watch::BatterySample &s, int32_t *outC
 static inline void guardLimits(Guard &g, const Look &l, bool known) {
     if (g.noTemp) {
         keepWant(g.k[kCurr], 0);
+        g.noCurr = true;
         return;
     }
     if (!known) return;                    // what was set for the last temperature stays until it is known again or charging stops
@@ -228,9 +230,17 @@ static inline void guardLimits(Guard &g, const Look &l, bool known) {
     if (lim.apply || ((l.wall || g.fresh) && !lim.capped)) {
         keepWant(g.k[kVolt], lim.fvMv);
         keepWant(g.k[kCurr], fccUa);
-    } else if (volt && !lim.capped) {
-        keepWant(g.k[kVolt], lim.fvMv);    // on a computer's port, too
+    } else {
+        if (volt && !lim.capped) keepWant(g.k[kVolt], lim.fvMv);    // on a computer's port, too
+        // Nothing above gives back a current that was set to 0 without a temperature, or at 53 C before the plug was changed: the one for now. Between 41 and 39 C on the way down the
+        // limit of 41 C is still in force.
+        if (g.noCurr) {
+            const int32_t back = lim.capped ? opd2515_fastchg::computeBuckThermalLimit(4100, l.screenOn, true, true).fccUa : fccUa;
+            keepWant(g.k[kCurr], back < fccUa ? back : fccUa);
+        }
     }
+    if (fccUa == 0) g.noCurr = true;
+    else if (g.k[kCurr].used && keepDone(g.k[kCurr]) && g.k[kCurr].have != 0) g.noCurr = false;    // only what the firmware confirmed counts
 }
 
 // Is the battery charged although it was confirmed that it is not? Then the firmware has lost the setting.
