@@ -114,7 +114,8 @@ bash scripts/extract_vendor_fw.sh --for-build
 # 方式 1：从你的 p17 unixnu_esp 512 MiB 备份镜像导入（最推荐）
 python3 scripts/prepare_runtime_inputs.py import-from-esp --esp-img esp-backup/unixnu_esp-backup.img
 
-# 方式 2：或者从已挂载的 p17 ESP 目录导入
+# 方式 2：或者从已挂载的 p17 ESP 目录导入（macOS 不会自动挂载它，先在 `diskutil list` 里找到 "OPD2515 unixnu_esp (p17)" 对应的 diskN 只读挂上）
+diskutil mount readOnly diskN
 python3 scripts/prepare_runtime_inputs.py import-from-esp --esp-dir /Volumes/UNIXNU_ESP
 
 # 方式 3：或者从你电脑上保留的旧版本地 boot.img / .img.zst 导入

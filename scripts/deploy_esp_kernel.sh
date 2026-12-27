@@ -44,6 +44,10 @@ Examples:
   bash scripts/deploy_esp_kernel.sh --target /tmp/esp-stage --slot stable --promote-stable --apply
 
   # 3. Deploy a new test kernel to mounted unixnu_esp `next` slot (leaves `stable` untouched!)
+  #    macOS does not mount unixnu_esp by itself: open the write lease, then mount it
+  #    (diskN = "OPD2515 unixnu_esp (p17)" in `diskutil list`).
+  sudo sysctl kern.opd2515.esp_rw_lease=180
+  diskutil mount diskN
   bash scripts/deploy_esp_kernel.sh --target /Volumes/UNIXNU_ESP --slot next --apply
 EOF
 }

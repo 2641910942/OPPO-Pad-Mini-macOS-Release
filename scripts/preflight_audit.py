@@ -1384,7 +1384,7 @@ def gate_c_host_unit_test(
                 "test_ufs_driver_sim",
                 ufs_sim_test,
                 [ROOT / "tests/ufs_driver_sim.c", PKG_DIR / "Opd2515UfsQueue.h", PKG_DIR / "Opd2515RootWindows.cpp",
-                 ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
+                 PKG_DIR / "Opd2515UfsBlockStorage.cpp", ROOT / "board/opd2515/patches/xnu/series", *sorted((ROOT / "board/opd2515/patches/xnu").glob("*.patch"))],
             )
         )
 
