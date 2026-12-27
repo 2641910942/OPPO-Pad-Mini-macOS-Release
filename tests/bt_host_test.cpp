@@ -1403,6 +1403,106 @@ void test_tripped_guard_lets_the_worker_sleep() {
     assert(opd_bt_work_waits(&w, 0u, false)); // now it is sent
 }
 
+// What a crashed controller sends: its event (as a WCN7750 sent it, OnePlus Pad port #722), then memory without framing.
+struct CrashChip {
+    uint8_t buf[OPD_BT_PKT_MAX];
+    OpdBtChipFramer framer;
+    OpdBtCrash crash = {};
+    uint32_t good = 0u;
+    CrashChip() { opd_bt_chip_framer_init(&framer, buf, sizeof(buf)); }
+    static void onPkt(void *ctx, uint8_t *p, uint32_t n) {
+        auto *c = static_cast<CrashChip *>(ctx);
+        if (c->crash.why != OPD_BT_CRASH_NONE) return;
+        c->crash.why = opd_bt_crash_event(p, n);
+        if (c->crash.why != OPD_BT_CRASH_NONE) c->crash.seen++; else c->good++;
+    }
+    static void onIbs(void *, uint8_t) {}
+    void send(const std::vector<uint8_t> &bytes) { for (uint8_t b : bytes) opd_bt_chip_feed_byte(&framer, b, onIbs, onPkt, this); }
+    bool look(uint32_t ms) { return opd_bt_crash_bytes(&crash, framer.stray, framer.oversize, ms); }
+};
+
+void test_controller_crash() {
+    const std::vector<uint8_t> inquiry = { 0x04, 0x01, 0x01, 0x00 }, log = { 0x04, 0xff, 0x04, 0x50, 0x01, 0x09, 0x00 };
+    {   // its own event
+        CrashChip c;
+        c.send(inquiry); c.send(log);
+        assert(c.crash.why == OPD_BT_CRASH_NONE && c.good == 2u);
+        c.send({ 0x04, 0xff, 0x04, 0x01, 0x09, 0x00, 0x00 });
+        assert(c.crash.why == OPD_BT_CRASH_EVENT && c.crash.seen == 1u);
+        c.send(inquiry);
+        assert(c.good == 2u && !c.look(5u) && c.crash.seen == 1u);   // nothing of it goes on, and it is one crash
+        assert(opd_bt_crash_take(&c.crash, c.framer.stray, c.framer.oversize, 10u) && c.crash.why == OPD_BT_CRASH_NONE);
+    }
+    {   // HCI Hardware Error (Core specification 7.7.16)
+        CrashChip c;
+        c.send({ 0x04, 0x10, 0x01, 0x42 });
+        assert(c.crash.why == OPD_BT_CRASH_HW_ERROR);
+        const uint8_t other[] = { 0x02, 0x10, 0x01, 0x42 };
+        assert(opd_bt_crash_event(other, 4u) == OPD_BT_CRASH_NONE && opd_bt_crash_event(other, 0u) == OPD_BT_CRASH_NONE);
+    }
+    {   // the event is lost, only memory arrives: 300 bytes a millisecond
+        CrashChip c;
+        uint32_t x = 1u, ms = 0u;
+        bool found = false;
+        while (!found && ms < 1000u) {
+            std::vector<uint8_t> dump(300u);
+            for (auto &b : dump) { x = x * 1664525u + 1013904223u; b = static_cast<uint8_t>(x >> 24); }
+            c.send(dump);
+            found = c.look(++ms);
+        }
+        assert(found && ms <= 200u && c.crash.why == OPD_BT_CRASH_BYTES && c.crash.seen == 1u);
+        assert(opd_bt_crash_take(&c.crash, c.framer.stray, c.framer.oversize, ms));
+        assert(!c.look(ms + 1u));                                    // the old bytes are not counted again
+    }
+    {   // a handful at every wake of the line, for a day
+        CrashChip c;
+        for (uint32_t ms = 0u; ms < 86400000u; ms += 1000u) {
+            c.send(std::vector<uint8_t>(20u, 0x00)); c.send(inquiry);
+            assert(!c.look(ms));
+        }
+        assert(c.good == 86400u);
+    }
+    {   // the largest packet, cut in two when bluetoothd opens the port again: its rest is no crash, whatever is in it
+        for (uint32_t seed = 1u; seed <= 200u; ++seed) {
+            CrashChip c;
+            uint32_t x = seed;
+            for (uint32_t i = 0u; i < OPD_BT_PKT_MAX; ++i) { x = x * 1664525u + 1013904223u; c.send({ static_cast<uint8_t>(x >> 24) }); }
+            c.crash.why = OPD_BT_CRASH_NONE;      // the bytes may contain what looks like an event; only their number counts here
+            c.send(std::vector<uint8_t>(OPD_BT_PKT_MAX, 0x00));
+            assert(!c.look(1u));
+        }
+    }
+    {   // the framer is set up anew, with its counters or without: no crash
+        CrashChip c;
+        c.send(std::vector<uint8_t>(400u, 0x00));
+        assert(!c.look(1u) && !c.look(3000u));
+        opd_bt_chip_framer_reset(&c.framer);
+        assert(!c.look(3001u) && !c.look(9000u));
+        opd_bt_chip_framer_init(&c.framer, c.buf, sizeof(c.buf));
+        assert(!c.look(9001u) && !c.look(12000u) && c.crash.seen == 0u);
+    }
+    {   // it crashes on the way into a sleep that switches it off: the start after the sleep is enough, and does not count as one of the three
+        CrashChip c;
+        c.send({ 0x04, 0xff, 0x04, 0x01, 0x09, 0x00, 0x00 });
+        c.send(std::vector<uint8_t>(5000u, 0x00));
+        assert(c.crash.why == OPD_BT_CRASH_EVENT);
+        opd_bt_crash_drop(&c.crash, c.framer.stray, c.framer.oversize, 1000u);
+        opd_bt_chip_framer_reset(&c.framer);
+        c.send(inquiry);
+        assert(c.good == 1u && !c.look(9000u) && c.crash.why == OPD_BT_CRASH_NONE);
+        assert(c.crash.seen == 1u && c.crash.restarts == 0u);
+        c.send({ 0x04, 0x10, 0x01, 0x42 });
+        assert(c.crash.why == OPD_BT_CRASH_HW_ERROR && c.crash.seen == 2u);      // a new one is seen
+    }
+    {   // three new starts in ten minutes, not a fourth; later again
+        OpdBtCrash c = {};
+        assert(opd_bt_crash_take(&c, 0u, 0u, 1000u) && opd_bt_crash_take(&c, 0u, 0u, 60000u) && opd_bt_crash_take(&c, 0u, 0u, 120000u));
+        assert(!opd_bt_crash_take(&c, 0u, 0u, 180000u) && !opd_bt_crash_take(&c, 0u, 0u, 600000u));
+        assert(opd_bt_crash_take(&c, 0u, 0u, 601000u) && !opd_bt_crash_take(&c, 0u, 0u, 602000u) && !opd_bt_crash_take(&c, 0u, 0u, 659999u));
+        assert(opd_bt_crash_take(&c, 0u, 0u, 660000u) && c.restarts == 5u);     // never more than three in any ten minutes
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1426,6 +1526,7 @@ int main() {
     test_rlist_translation_and_serialization();
     test_rlist_multibatch_abort_recovery();
     test_host_rand_addr_timeout_and_retry_cap();
+    test_controller_crash();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }

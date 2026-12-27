@@ -125,6 +125,7 @@ static volatile bool gCtrlFailed = false;
 static volatile bool gBootReq = false;
 static volatile bool gStopReq = false;
 static volatile bool gResetReq = false;
+static volatile bool gCrashAsk = false;   /* bt crash: the controller is made to crash, to see that it comes back */
 static volatile bool gNvmDumpReq = false;
 static volatile bool gScanReq = false;
 static volatile bool gLeTestReq = false;
@@ -867,11 +868,14 @@ static bool bt_hw_bringup_with_retry(void) {
     }
 }
 
+static OpdBtCrash gCrash;
+
 __attribute__((noinline))
 static void bt_hw_shutdown(void) {
     gHwReady = false;
     gVerOk = false;
     opd_bt_ibs_reset(&gIbs, false, bt_now_ms());
+    opd_bt_crash_drop(&gCrash, gChipFramer.stray, gChipFramer.oversize, bt_now_ms());
     if (gBtApid >= 0) (void)spmi_wr8(gBtApid, 0x44, 0x00); /* bt_en LOW */
     if (gSe) bt_wr32(gSe, 0x634u, 1u << 1);
     (void)opd2515_rpmh_clk_vote_client("rfclka1", OPD_CLK_CLIENT_BT, 0);
@@ -910,8 +914,11 @@ static void bt_dump_orne_nvm(void) {
     opd2515_fw_free_buf(nvBuf, nvSz);
 }
 
+static volatile uint32_t gStartsAgain;    /* a restart is going on: a sleep waits for its end */
+
 __attribute__((noinline))
 static void bt_hw_recover(const char *reason, bool manual) {
+    __atomic_store_n(&gStartsAgain, 1u, __ATOMIC_RELEASE);
     uint32_t now = bt_now_ms();
     if (manual) gTxGuard.consec_recoveries = 0u;
     opd_bt_txguard_begin_recovery(&gTxGuard, now);
@@ -944,6 +951,7 @@ static void bt_hw_recover(const char *reason, bool manual) {
     lck_mtx_unlock(gBtLock);
     sm8845_usbcon_printf("[bt] === Recovery %s (totalRec=%u) ===\r\n",
                          ok ? "OK" : "FAILED", gTxGuard.recoveries);
+    __atomic_store_n(&gStartsAgain, 0u, __ATOMIC_RELEASE);
     if (ok && manual && gDevOpen) {
         static const uint8_t kHwErr[4] = { 0x04u, 0x10u, 0x01u, 0x01u };
         rx_push_cb(NULL, kHwErr, (uint32_t)sizeof(kHwErr));
@@ -991,9 +999,18 @@ static void bt_trace_print_hex(const uint8_t *p, uint32_t n) {
     sm8845_usbcon_printf("\r\n");
 }
 
+static uint8_t gCrashHead[8];            /* of the event that told of it */
+
 static void pump_on_chip_pkt(void *ctx, uint8_t *p, uint32_t n) {
 #pragma unused(ctx)
     uint32_t now = bt_now_ms();
+    if (gCrash.why != OPD_BT_CRASH_NONE) return;             /* its memory, not packets */
+    gCrash.why = opd_bt_crash_event(p, n);
+    if (gCrash.why != OPD_BT_CRASH_NONE) {
+        gCrash.seen++;
+        memcpy(gCrashHead, p, n < sizeof(gCrashHead) ? n : sizeof(gCrashHead));
+        return;                                              /* bluetoothd hears of it when the controller works again */
+    }
     if (n > 0u) gRxH4Cnt[(p[0] <= 5u) ? p[0] : 0u]++;
     if (gTraceMode && gTraceBudget > 0u) {
         if (p[0] == 0x05u && n >= 5u) {
@@ -1624,7 +1641,7 @@ static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
     ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
     lck_mtx_lock(gBtLock);
     const OpdBtWork w = bt_work_locked();
-    if (!opd_bt_work_waits(&w, gTxLen, hostTxPaused) && !gResetReq && !gNvmDumpReq && !gFreshClient && !gTxGuard.recover_pending) {
+    if (!opd_bt_work_waits(&w, gTxLen, hostTxPaused) && !gResetReq && !gCrashAsk && !gNvmDumpReq && !gFreshClient && !gTxGuard.recover_pending) {
         (void)msleep(&gWorkerWake, gBtLock, PZERO, "opd2515-bt-w", &ts);
     }
     lck_mtx_unlock(gBtLock);
@@ -1634,7 +1651,7 @@ static void bt_worker_sleep_ms(uint32_t ms, bool hostTxPaused) {
  * The serial engine loses its power in a deep sleep and the lines to the controller float: the controller takes that for bytes and answers
  * nothing afterwards. So it is switched off in order before the sleep and gets its firmware again after it, a second or two. bluetoothd hears
  * of it as after any restart of the controller and connects its devices again. */
-static volatile uint32_t gRestAsk, gRested, gStartsAgain;
+static volatile uint32_t gRestAsk, gRested;
 static uint32_t gRestCount = 0u;
 
 /* Worker thread only. Returns after the wake. */
@@ -1661,8 +1678,10 @@ int opd2515_bt_sleep(int sleeping) {
     if (!sleeping) return 0;
     if (!gBtLock) return -1;
     wakeup(&gWorkerWake);
-    const unsigned tries = __atomic_load_n(&gStartsAgain, __ATOMIC_ACQUIRE) != 0u ? 2000u : 150u;   /* its clock may not go in the middle of a start */
-    for (unsigned k = 0; k < tries && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) IOSleep(2);
+    for (unsigned k = 0, idle = 0; k < 2000u && idle < 150u && __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) == 0u; ++k) {
+        idle = __atomic_load_n(&gStartsAgain, __ATOMIC_ACQUIRE) != 0u ? 0u : idle + 1u;   /* its clock may not go in the middle of a start */
+        IOSleep(2);
+    }
     return __atomic_load_n(&gRested, __ATOMIC_ACQUIRE) != 0u ? 0 : -110;
 }
 
@@ -1722,6 +1741,32 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
         if (gResetReq) {
             gResetReq = false;
             bt_hw_recover("manual-reset", true);
+            continue;
+        }
+        if (gCrashAsk) {
+            gCrashAsk = false;
+            uint8_t bad[64];
+            memset(bad, OPD_BT_CRASH_BYTE, sizeof(bad));
+            bool sent = gCtrlUp && gHwReady && (!gIbs.on || opd_bt_ibs_wake(&gIbs, &kPumpIbsOps, NULL));
+            for (uint32_t i = 0; sent && i < OPD_BT_CRASH_SEND; i += (uint32_t)sizeof(bad)) sent = se_tx(bad, sizeof(bad));
+            sm8845_usbcon_printf("\r\n[bt] crash bytes %s\r\n", sent ? "sent" : "not all sent: the controller is off, its line sleeps, or it has crashed already");
+        }
+        if (gCtrlUp && gHwReady && !gStopReq) (void)opd_bt_crash_bytes(&gCrash, gChipFramer.stray, gChipFramer.oversize, bt_now_ms());
+        if (gCrash.why != OPD_BT_CRASH_NONE && !gStopReq) {
+            const uint32_t why = gCrash.why;
+            const bool again = opd_bt_crash_take(&gCrash, gChipFramer.stray, gChipFramer.oversize, bt_now_ms());
+            sm8845_usbcon_printf("\r\n[bt] the controller crashed (%s, %02x %02x %02x %02x %02x %02x), #%u: %s\r\n",
+                                 why == OPD_BT_CRASH_EVENT ? "its crash event" : why == OPD_BT_CRASH_HW_ERROR ? "hardware error" : "bytes without packets",
+                                 gCrashHead[0], gCrashHead[1], gCrashHead[2], gCrashHead[3], gCrashHead[4], gCrashHead[5], gCrash.seen,
+                                 again ? "started again" : "too often, it stays off");
+            if (again) {
+                bt_hw_recover("the controller crashed", true);
+            } else {
+                gTxGuard.wedged = true;
+                gTxGuard.recover_pending = false;   /* or a line that takes nothing any more would start it after all */
+                gStopReq = true;
+            }
+            memset(gCrashHead, 0, sizeof(gCrashHead));
             continue;
         }
         if (gTxGuard.recover_pending && !gStopReq) {
@@ -1788,7 +1833,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                     gStatRxBytes += rxn;
                     for (uint32_t i = 0; i < rxn; ++i) {
                         pump_chip_feed_byte(NULL, tmp[i]);
-                        if (opd_bt_txguard_should_skip_tx(&gTxGuard)) break;
+                        if (gCrash.why != OPD_BT_CRASH_NONE || opd_bt_txguard_should_skip_tx(&gTxGuard)) break;
                     }
                     gLastActivityMs = now;
                     busy = true;
@@ -1798,6 +1843,7 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
                 gStatRfrHold++;
                 rfrHeld = true;
             }
+            if (gCrash.why != OPD_BT_CRASH_NONE) continue;   /* nothing more goes to it, the top of the loop starts it again */
 
             /* 2. Serialize internal Multi-Adv/scan-pause transaction against host 0x01 HCI commands
              * without stalling 0x02 ACL / 0x03 SCO or bleeding into a following 0x01 command. */
@@ -1949,9 +1995,9 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u crashes=%u\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount, gCrash.seen);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,
@@ -1983,6 +2029,10 @@ static int cmd_bt(const char *line) {
         gResetReq = true;
         wakeup(&gWorkerWake);
         sm8845_usbcon_printf("\r\n[bt] hardware reset requested\r\n");
+        return 1;
+    } else if (strcmp(arg, "crash") == 0) {
+        gCrashAsk = true;
+        wakeup(&gWorkerWake);
         return 1;
     } else if (strcmp(arg, "nvm") == 0) {
         gNvmDumpReq = true;

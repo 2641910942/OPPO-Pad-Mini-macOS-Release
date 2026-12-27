@@ -636,6 +636,69 @@ static inline void opd_bt_chip_feed_byte(OpdBtChipFramer *f, uint8_t b,
     }
 }
 
+/* ---- 3b. The controller's own firmware crashed ----
+ * It says so with a vendor event (class 0x01, message 0x08 or 0x09) or HCI "Hardware Error", then sends about 1 MB of its memory without any
+ * framing and has forgotten everything, its address too: only a new start with its firmware helps. The event can be lost, so many bytes that
+ * fit no packet count as well. Seen on a sibling (96 minutes asleep, WCN7750) by the OnePlus Pad port, whose signs these are (6ee14162c). */
+#define OPD_BT_CRASH_BYTE       0xfbu    /* this many of them make the controller crash: Linux does it so, hci_qca.c qca_send_crashbuffer() */
+#define OPD_BT_CRASH_SEND       1096u
+#define OPD_BT_CRASH_WINDOW_MS  2000u
+#define OPD_BT_CRASH_STRAY      (2u * OPD_BT_PKT_MAX)   /* a wake of the line leaves a handful, a packet cut in two at most its length; a dump brings 300 bytes a millisecond */
+#define OPD_BT_CRASH_OVERSIZE   128u
+#define OPD_BT_CRASH_RESTARTS   3u       /* in any OPD_BT_CRASH_SPAN_MS; after that it stays off until bluetoothd opens the port again */
+#define OPD_BT_CRASH_SPAN_MS    600000u
+
+enum { OPD_BT_CRASH_NONE = 0u, OPD_BT_CRASH_EVENT, OPD_BT_CRASH_HW_ERROR, OPD_BT_CRASH_BYTES };
+
+typedef struct {
+    uint32_t why;                        /* OPD_BT_CRASH_*, until the restart */
+    uint32_t seen;                       /* crashes since the start */
+    uint32_t stray0, oversize0, window_ms;
+    uint32_t restarts, restart_ms[OPD_BT_CRASH_RESTARTS];   /* all of them, and when the last ones were */
+} OpdBtCrash;
+
+static inline uint32_t opd_bt_crash_event(const uint8_t *p, uint32_t n) {
+    if (n < 4u || p[0] != 0x04u) return OPD_BT_CRASH_NONE;
+    if (p[1] == 0x10u && p[2] == 1u) return OPD_BT_CRASH_HW_ERROR;
+    if (p[1] == 0xffu && n >= 5u && p[3] == 0x01u && (p[4] == 0x08u || p[4] == 0x09u)) return OPD_BT_CRASH_EVENT;
+    return OPD_BT_CRASH_NONE;
+}
+
+/* The controller is switched off: a crash it told of before that is over, and its next start needs no other one. */
+static inline void opd_bt_crash_drop(OpdBtCrash *c, uint32_t stray, uint32_t oversize, uint32_t now_ms) {
+    c->why = OPD_BT_CRASH_NONE;
+    c->stray0 = stray;
+    c->oversize0 = oversize;
+    c->window_ms = now_ms;
+}
+
+/* The framer's counters so far; true once when they jumped. */
+static inline bool opd_bt_crash_bytes(OpdBtCrash *c, uint32_t stray, uint32_t oversize, uint32_t now_ms) {
+    if (c->why != OPD_BT_CRASH_NONE) return false;
+    if (stray < c->stray0 || oversize < c->oversize0) opd_bt_crash_drop(c, stray, oversize, now_ms);   /* the framer was set up anew */
+    if (stray - c->stray0 >= OPD_BT_CRASH_STRAY || oversize - c->oversize0 >= OPD_BT_CRASH_OVERSIZE) {
+        c->why = OPD_BT_CRASH_BYTES;
+        c->seen++;
+        return true;
+    }
+    if ((uint32_t)(now_ms - c->window_ms) >= OPD_BT_CRASH_WINDOW_MS) {
+        c->window_ms = now_ms;
+        c->stray0 = stray;
+        c->oversize0 = oversize;
+    }
+    return false;
+}
+
+/* Before the restart; false: the third one before this is less than the span ago, leave it off. */
+static inline bool opd_bt_crash_take(OpdBtCrash *c, uint32_t stray, uint32_t oversize, uint32_t now_ms) {
+    uint32_t *const oldest = &c->restart_ms[c->restarts % OPD_BT_CRASH_RESTARTS];
+    opd_bt_crash_drop(c, stray, oversize, now_ms);
+    if (c->restarts >= OPD_BT_CRASH_RESTARTS && (uint32_t)(now_ms - *oldest) < OPD_BT_CRASH_SPAN_MS) return false;
+    *oldest = now_ms;
+    c->restarts++;
+    return true;
+}
+
 /* ---- 4. Soft-rewrite return parameter length table (after status byte) ---- */
 static inline int opd_bt_soft_ret_len(uint16_t op) {
     /* Read commands whose zero-filled return parameter length is known (Core 5.4) */
