@@ -1475,6 +1475,16 @@ def gate_c_host_unit_test(
             )
         )
 
+    firmware_memory_test = ROOT / "tests/test_firmware_memory.py"
+    if run_portable and firmware_memory_test.is_file():
+        jobs.append(
+            lambda: _run_workspace_unittest(
+                "test_firmware_memory",
+                firmware_memory_test,
+                [ROOT / "board/opd2515/board.toml"],
+            )
+        )
+
     ota_local_test = ROOT / "tests/test_ota_local_build.py"
     if run_portable and ota_local_test.is_file():
         jobs.append(

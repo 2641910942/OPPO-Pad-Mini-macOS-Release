@@ -315,14 +315,26 @@ owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 256
 loader_inputs = true
 owned_memory_outside_ranges = 64
+# Everything below 4 GiB that is not ordinary memory for stock Android either: the enabled regions of its device tree at a fixed address, and
+# the gaps of its /memory. The boot loader's memory map is not enough: GBL 6.3.226 calls the hypervisor's memory and more
+# free, and leaves it to Linux to spare the "no-map" regions. XNU has no such step. Not in here: trust_ui_vm and oem_vm (0xf3800000 to
+# 0xfc800000), "reusable" memory until such a guest is started, which macOS never does. Compared by tests/test_firmware_memory.py.
 owned_memory_outside_reserved = [
+  "0x80000000:0x02800000",  # hypervisor (14 MiB), CPUCP, AOP, TME, SMEM, logs and dumps, TZ statistics (40 MiB with 3.4 MiB of ordinary memory between them)
+  "0x99500000:0x00a00000",  # q6_mpss_dtb, IPA, GPU microcode (no-map), up to wpss_region
   "0x99f00000:0x01900000",  # wpss_region (25 MiB, no-map)
+  "0x9b800000:0x01000000",  # camera_region + camera_2_region (16 MiB, no-map)
   "0x9c800000:0x00800000",  # video_region (8 MiB, VPU PAS 9 carveout, no-map)
+  "0x9d000000:0x02080000",  # cvp_region + cdsp_region + q6_cdsp_dtb (32.5 MiB, no-map)
   "0x9f080000:0x04b80000",  # q6_adsp_dtb + adspslpi_region (75.5 MiB, no-map)
+  "0xa4080000:0x00380000",  # dcp_dtb + dcp_region (3.5 MiB, no-map)
   "0xa4400000:0x00640000",  # soccp + soccp_dtb (6.25 MiB, no-map)
   "0xa7f00000:0x00008000",  # device_info_mem (32 KiB)
+  "0xb8000000:0x001c0000",  # xbl_ramdump_region (1.75 MiB, no-map)
   "0xd4800000:0x00900000",  # UEFI DXE/UFS (8 MiB) + hwfence-shmem (0xd4e23000..0xd5100000, no-map)
+  "0xd63d0000:0x00a30000",  # hypervisor_extended_heap_region (8 MiB, no-map), up to wlan_msa_region
   "0xd6e00000:0x00c00000",  # wlan_msa_region (12 MiB, no-map)
+  "0xd7a00000:0x0a150000",  # global_sync_region + TrustZone up to 0xe1b50000 (161 MiB with 4 MiB of ordinary memory at 0xd7c00000)
   "0xc4000000:0x00800000",  # adsp_rpc_remote_heap (8 MiB, 4 MiB-aligned, no-map for AudioPD FastRPC; inside UEFI efi[13] type=7)
   "0xfc800000:0x02b00000",  # cont_splash_region (43 MiB)
   "0xff800000:0x00800000",  # llcc_lpi_region (6 MiB, ADSP LPI, no-map) + ncc_sam_region (2 MiB, no-map)

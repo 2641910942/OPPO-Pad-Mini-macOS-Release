@@ -8,7 +8,7 @@
 
 | 子系统 | 关键地址 / 资源 | 状态与硬红线 |
 |---|---|---|
-| **SoC / 内存窗口** | SM8845P（`soc_id=727`，8-core Oryon），高位 RAM `0x9_8000_0000..0xB_0000_0000` | 低位保留区 `0xD4800000`（8 MiB UEFI UFS/DXE）与 `0xFC800000`（43 MiB `cont_splash_region`）必须留在 `owned_memory_outside_reserved` 中，**禁止**被 VM 回收 |
+| **SoC / 内存窗口** | SM8845P（`soc_id=727`，8-core Oryon），高位 RAM `0x9_8000_0000..0xB_0000_0000` | 低位保留区 `0xD4800000`（8 MiB UEFI UFS/DXE）与 `0xFC800000`（43 MiB `cont_splash_region`）必须留在 `owned_memory_outside_reserved` 中，**禁止**被 VM 回收；新版 GBL（6.3.x）会把虚拟机管理程序等固件内存也报成空闲，所以这个清单要包含原厂设备树里 4 GiB 以下全部启用的固定保留区，以及 `/memory` 之外的空档（`trust_ui_vm`、`oem_vm` 是可复用内存，不在内；`tests/test_firmware_memory.py`） |
 | **APPS SMMU** | `apps-smmu@15000000` | **严禁向 `S2CR[0]` 写入 `0x10000`（`TYPE=BYPASS`）**，高通 SMMU 会将其转为 FAULT 导致 SoC 立即复位 |
 | **UFS 4.0 存储** | `CB0` + 高位 DDR 私有 `ownlist` + GIC SPI `265` | **严禁触碰 UEFI 遗留 `0xd48d9000` UTRL 区域**；UTRD 必须置 `DW0 bit 24 (UTP_REQ_DESC_INT_CMD)` 才会触发 `IS.UTRCS` 中断；写盘操作须遵循双系统分区护栏 |
 | **DPU13 显示** | `CB3`（`1680×2520 @ 120 Hz`，BOE XN254 OLED） | 零拷贝直出 + `vsync-fixed=1` + OLED DCS `0x28/0x10` ↔ `0x11/0x29` 息屏唤醒；修改或卸载外屏/DPU 路径必须先停帧 + AXI drain 再清 CB3 PTE |
