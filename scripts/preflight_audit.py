@@ -112,6 +112,8 @@ IRIS_CORE_REST_HOST_TEST_C = ROOT / "tests/iris_core_rest_host_test.c"
 IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 VT_PARAVIRT_HOST_TEST_CPP = ROOT / "tests/vt_paravirt_host_test.cpp"
+# Each comes with the change it tests; those that are there run.
+VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_host_close_host_test.cpp", "vt_host_jump_host_test.cpp")]
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
@@ -1066,6 +1068,33 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_vt_host(test: Path):
+        # The driver's own VtHost.cpp between a model of the decoder device and one of VideoToolbox (tests/host_shims/vt_host).
+        label = test.stem
+        iris_dir = PKG_DIR / "qcom_iris"
+        srcs = [test, iris_dir / "kernel/VtHost.cpp"]
+        inc_dirs = [ROOT / "tests/host_shims/vt_host", iris_dir / "kernel", iris_dir / "include"]
+        # The driver prints uint64_t with %llu, right on Darwin, and keeps constants for its comments alone.
+        flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused", "-Wno-unused-parameter", "-Wno-missing-field-initializers",
+                 "-Wno-format", "-O1", "-fsanitize=address,undefined"]
+        cxx = _host_cc(cxx=True)
+        key = _compute_cache_key(label, _collect_local_includes(srcs, inc_dirs), [cxx, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            incs = [arg for d in inc_dirs for arg in ("-I", str(d))]
+            for cmd in ([cxx, *flags, *incs, *(str(s) for s in srcs), "-lpthread", "-o", str(exe)], [str(exe)]):
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_fw_replay():
         label = "fw_loader_replay_host_test"
         srcs = [
@@ -1377,6 +1406,9 @@ def gate_c_host_unit_test(
             jobs.append(_run_iris_media)
         if VT_PARAVIRT_HOST_TEST_CPP.is_file():
             jobs.append(_run_vt_paravirt)
+        for test in VT_HOST_TESTS_CPP:
+            if test.is_file():
+                jobs.append(lambda test=test: _run_vt_host(test))
         if FW_LOADER_REPLAY_HOST_TEST_C.is_file():
             jobs.append(_run_fw_replay)
         if TFA9866_CNT_HOST_TEST_CPP.is_file():

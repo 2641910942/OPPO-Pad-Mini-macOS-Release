@@ -48,6 +48,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <mach/vm_region.h>
 #include <stdarg.h>
 #include "VtWire.h"
@@ -184,6 +185,7 @@ constexpr unsigned MaxSyncReplies = 8;
 // Asynchronous frames given and not handed over before a dfrm's reply waits (Apple's host: at most 3 in flight).
 constexpr unsigned AsyncInFlight = 3;
 constexpr uint32_t AsyncDemtMs = 2000;
+constexpr uint32_t CloseMs = 2000;   // a dinv waits no longer for the guest to answer its Demts (closeLater)
 constexpr uint32_t IdleCloseMs = 1000;   // workerMain: the lock screen's player opens a new session every 3 s or so
 constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for this long drops what is left (answerFinish)
 // Device sessions held at once (makeRoom). The lock screen's player starts a session for every clip and lets the old ones go
@@ -520,6 +522,11 @@ struct Session {
     // it (its queue behind). One unanswered for AsyncDemtMs no longer counts (an answer lost must not hold the player for ever).
     struct SentDemt { uint64_t request, at; } sentDemts[32];
     unsigned sentDemtCount = 0;
+    // The Demts sent, of whatever frame, that the guest has not answered yet, and the dinvs that wait for that (closeLater).
+    uint32_t openDemts = 0;
+    uint64_t closeRequests[4];
+    unsigned closeCount = 0;
+    thread_call_t closeLimit = nullptr;   // they are answered after CloseMs all the same; made by the first that waits
     bool dflLogged = false;
     // A dfrm that comes in pieces (vt_host_message, under the client's lock; not teardown's: a start again reads the frame in it).
     Pieces<PieceMemory> pieces;
@@ -920,14 +927,16 @@ __attribute__((noinline)) void replyStatus(Client *c, const Header &h, int32_t e
     sendToGuest(c, w, buffer);
 }
 
-// A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds).
-bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request) {
+// A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds). `sent`: whether it went, so that its reply may still
+// come after a false.
+bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request, bool *sent = nullptr) {
     IOLockLock(s->lock);
     s->awaitedRequest = request;
     s->replied = false;
     s->replyHasSurface = false;
     IOLockUnlock(s->lock);
     if (!sendToGuest(s->client, w, buffer)) return false;
+    if (sent) *sent = true;
     IOLockLock(s->lock);
     AbsoluteTime deadline;
     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
@@ -1504,16 +1513,53 @@ void forgetDemt(Session *s, uint64_t request) {
     IOLockUnlock(s->lock);
 }
 
+// The dinvs that wait, answered: with `all` at once, otherwise if every Demt is. How many.
+unsigned answerCloses(Session *s, bool all) {
+    uint64_t requests[4];
+    unsigned count = 0;
+    IOLockLock(s->lock);
+    if (all || !s->openDemts) {
+        count = s->closeCount;
+        memcpy(requests, s->closeRequests, sizeof requests);
+        s->closeCount = 0;
+    }
+    IOLockUnlock(s->lock);
+    for (unsigned i = 0; i < count; ++i) {
+        Header h;
+        h.type = cc("dinv");
+        h.request = requests[i];
+        memcpy(h.uuid, s->uuid, 16);
+        replyStatus(s->client, h, 0);
+    }
+    return count;
+}
+
+// CloseMs after the first of them (freeSession waits for its end).
+void closeLimitOver(thread_call_param_t session, thread_call_param_t) {
+    Session *s = static_cast<Session *>(session);
+    if (answerCloses(s, true)) failed(110, int32_t(s->openDemts));
+}
+
+// A Demt answered, or one that did not go.
+void demtDone(Session *s) {
+    IOLockLock(s->lock);
+    if (s->openDemts) --s->openDemts;
+    IOLockUnlock(s->lock);
+    answerCloses(s, false);
+}
+
 // A Demt: for a synchronous frame waited for (as Apple's host does: the dfrm's reply after the Demt's), then the dfrm answered;
 // otherwise sent and not waited for (see emitFrame). Whether it went. `wait` false on the thread that takes the guest's
 // messages (the dfrm's own): the Demt's answer comes on it, waiting there only ever times out -- sent, then the dfrm answered.
+// Every Demt goes through here: a dinv waits till all are answered (closeLater).
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait) {
     if (!sync) {
         IOLockLock(s->lock);
         if (s->decodeOrder && s->sentDemtCount < 32) s->sentDemts[s->sentDemtCount++] = {request, mach_absolute_time()};
+        ++s->openDemts;
         IOLockUnlock(s->lock);
         const bool sent = sendToGuest(s->client, e, message);
-        if (!sent) forgetDemt(s, request);
+        if (!sent) { forgetDemt(s, request); demtDone(s); }
         releaseAsync(s);   // one frame fewer out (or none, till its Demt is answered)
         return sent;
     }
@@ -1521,10 +1567,33 @@ bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, i
     IOLockLock(s->lock);
     for (unsigned i = 0; i < s->syncReplyCount; ++i)
         if (s->syncReplies[i].frame == frame) s->syncReplies[i].demt = request;
+    ++s->openDemts;
     IOLockUnlock(s->lock);
-    const bool sent = wait ? hostRequest(s, e, message, request) : sendToGuest(s->client, e, message);
-    if (sent == wait) answerFrame(s, frame, 0);   // waited and answered; or never went (sent without waiting: its answer will)
+    bool sent = false;
+    const bool answered = wait && hostRequest(s, e, message, request, &sent);
+    if (!wait) sent = sendToGuest(s->client, e, message);
+    if (!sent) demtDone(s);
+    if (answered || !sent) answerFrame(s, frame, 0);
     return sent;
+}
+
+// The answer to a dinv waits till the guest has answered every Demt. VideoToolbox waits for each picture that it gave, and takes none any
+// more from the moment it has that answer: sent right behind the last pictures it overtook them, and VTDecompressionSessionInvalidate never
+// came back (the tablet, 2026-12-26). Not waited for here, see sendDemt. False: nothing to wait for (or too many wait), the caller answers.
+// Under the client's lock, as is all that frees the session.
+bool closeLater(Session *s, uint64_t request) {
+    IOLockLock(s->lock);
+    const bool later = s->openDemts && s->closeCount < sizeof s->closeRequests / sizeof s->closeRequests[0];
+    if (later) s->closeRequests[s->closeCount++] = request;
+    const bool first = later && s->closeCount == 1;
+    IOLockUnlock(s->lock);
+    if (first && !s->closeLimit) s->closeLimit = thread_call_allocate(closeLimitOver, s);
+    if (first && s->closeLimit) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(CloseMs, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(s->closeLimit, deadline);
+    }
+    return later;
 }
 
 // A frame handed over as dropped, no pixels (a frame the session skipped: a temporal layer above the kept ones, a frame of a
@@ -1545,7 +1614,8 @@ __attribute__((noinline)) void handOverDropped(Session *s, int64_t frame, bool w
 // The frames that never came out (a codec that dropped them, a decoder too small for the stream, a device session let go): each
 // handed over as dropped -- not failed: a failed frame kills the lock screen's player (11-04, an evicted session's). Not waited for, as emitFrame's Demt is not: each was a round trip to the player's process (40 ms for the lock screen's), and
 // the guest's answers cannot come while its thread is in a send to this side (selector 3) waiting for the worker.
-__attribute__((noinline)) void dropOutstanding(Session *s) {
+// `wait` as sendDemt's: false on the guest's own thread (a close), which gives up at the first that does not get across.
+__attribute__((noinline)) void dropOutstanding(Session *s, bool wait = true) {
     for (;;) {
         IOLockLock(s->lock);
         if (!s->outstandingCount) { IOLockUnlock(s->lock); return; }
@@ -1559,7 +1629,9 @@ __attribute__((noinline)) void dropOutstanding(Session *s) {
         e.s64(cc(",frm"), frame);
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), (sync ? 0 : 1) | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
-        if (sendDemt(s, e, message, request, frame, sync)) vt_host_frames_dropped = vt_host_frames_dropped + 1;
+        const bool sent = sendDemt(s, e, message, request, frame, sync, wait);
+        if (sent) vt_host_frames_dropped = vt_host_frames_dropped + 1;
+        else if (!wait) return;
         ++s->statDropped;
     }
 }
@@ -1624,17 +1696,8 @@ __attribute__((noinline)) bool feedInput(Session *s) {
         if (first)
             IOLog("vt %u keeps layers 0-%u of %u (%lld us)\n", s->v4l2, keptLayer(s),
                   s->temporalLayers, s->minStepUs);
-        uint8_t message[160];
-        const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
-        Writer e(message, sizeof message);
-        e.header(cc("Demt"), FlagHostRequest, s->uuid, request);
-        e.s64(cc(",frm"), input.frame);
-        e.s32(cc(",err"), 0);
-        e.u32(cc(",inf"), 1 | 2);   // kVTDecodeInfo_Asynchronous | kVTDecodeInfo_FrameDropped
-        if (sendToGuest(s->client, e, message)) {
-            vt_host_frames_dropped = vt_host_frames_dropped + 1;
-            vt_host_frames_skipped = vt_host_frames_skipped + 1;
-        }
+        handOverDropped(s, input.frame);
+        vt_host_frames_skipped = vt_host_frames_skipped + 1;
         IOLockLock(s->lock);
         return true;
     }
@@ -1669,6 +1732,19 @@ int decoderCommand(Session *s, uint32_t command) {
     return ioctl(s, IocDecoderCmd, cmd, sizeof cmd, sizeof cmd);
 }
 
+// The reply to the dfin that waits, if one does (the lock held, let go for the message).
+void replyFinish(Session *s) {
+    if (!s->finishWanted) return;
+    Header h;
+    h.type = cc("dfin");
+    memcpy(h.uuid, s->uuid, 16);
+    h.request = s->finishRequest;
+    s->finishWanted = false;
+    IOLockUnlock(s->lock);
+    replyStatus(s->client, h, 0);
+    IOLockLock(s->lock);
+}
+
 __attribute__((noinline)) void answerFinish(Session *s) {
     if (!s->finishWanted) return;
     // Every given frame fed and some still inside the codec: drain it (once per dfin).
@@ -1697,15 +1773,8 @@ __attribute__((noinline)) void answerFinish(Session *s) {
         IOLockLock(s->lock);
         s->pendingFrames = 0;
     }
-    Header h;
-    h.type = cc("dfin");
-    memcpy(h.uuid, s->uuid, 16);
-    h.request = s->finishRequest;
-    s->finishWanted = false;
     s->finished = true;
-    IOLockUnlock(s->lock);
-    replyStatus(s->client, h, 0);
-    IOLockLock(s->lock);
+    replyFinish(s);
 }
 
 // A drain's end (its LAST buffer, or EOS): the decoder takes frames again.
@@ -1850,15 +1919,9 @@ void workerMain(void *argument, wait_result_t) {
             s->resync = true;
             s->evict = false;
             s->evictDrainUntil = 0;
-            // A dfin still waiting: every frame is handed over now.
-            const bool finish = s->finishWanted;
-            Header h;
-            h.type = cc("dfin");
-            memcpy(h.uuid, s->uuid, 16);
-            h.request = s->finishRequest;
-            s->finishWanted = s->draining = false;
+            s->draining = false;
+            replyFinish(s);   // every frame is handed over now
             IOLockUnlock(s->lock);
-            if (finish) replyStatus(s->client, h, 0);
             if (evicted) logEnd(s, "let go");
             closeDevice(s);
             IOLockLock(s->lock);
@@ -1918,9 +1981,11 @@ void workerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
         }
     }
+    // A dfin that came while the device session was closed (the longer the larger its buffers): no one answers it after this thread.
+    while (s->finishWanted) replyFinish(s);
     s->workerRunning = false;
+    IOLockWakeup(s->lock, &s->workerRunning, false);   // before the lock is let go: after that the session may be freed
     IOLockUnlock(s->lock);
-    IOLockWakeup(s->lock, &s->workerRunning, false);
     thread_terminate(current_thread());
 }
 
@@ -1935,7 +2000,7 @@ void workerMain(void *argument, wait_result_t) {
 // 16 KiB, so a larger one goes in pieces flagged 0x10, the last with the request), ecfr (answered once every frame given is
 // handed over), einv, -enc. Over iris media's stateful encoder: OUTPUT tightly packed NV12, CAPTURE the bitstream (Annex B,
 // the parameter sets alone in a buffer of their own or before a key frame), V4L2_ENC_CMD_STOP to drain.
-void teardown(Session *s);
+void teardown(Session *s, bool ending = false);
 
 enum : uint32_t { IocEncoderCmd = 77, EncCmdStart = 0, EncCmdStop = 1, BufFlagKeyframe = 0x8 };
 constexpr uint32_t MaxGuestMessage = 16384;
@@ -2911,7 +2976,9 @@ void closeDevice(Session *s) {
     s->captureCount = 0;
 }
 
-void teardown(Session *s) {
+// The device session closed, the session as new. `ending`: VideoToolbox closes it (dinv). It waits for every picture it gave, so those it
+// has not got back are handed over as dropped then.
+void teardown(Session *s, bool ending) {
     if (s->workerRunning) {
         IOLockLock(s->lock);
         s->stopping = true;
@@ -2922,6 +2989,7 @@ void teardown(Session *s) {
         s->stopping = false;
     }
     closeDevice(s);
+    if (ending) dropOutstanding(s, false);
     s->decodeOrder = false;
     s->sentDemtCount = 0;
     s->idleClosed = s->finished = s->evict = s->resync = false;
@@ -3317,6 +3385,21 @@ void keepStartMessage(Session *s, const uint8_t *m, uint32_t n) {
     if (!(s->startMessage = static_cast<uint8_t *>(IOMalloc(n)))) return;
     memcpy(s->startMessage, m, n);
     s->startSize = n;
+}
+
+// A session that no message finds any more. Its closeLimit goes first: if it runs just now, its end is waited for (it takes no lock of the
+// client's). The kernel does not wait when it cancelled one that was still to come (a second dinv's, thread_call.c), so it is asked till
+// there is none. A dinv that still waits is answered.
+void freeSession(Session *s) {
+    if (s->closeLimit) {
+        while (thread_call_cancel_wait(s->closeLimit)) {}
+        thread_call_free(s->closeLimit);
+    }
+    answerCloses(s, true);
+    IOLockFree(s->lock);
+    IOLockFree(s->surfaceLock);
+    forgetStartMessage(s);
+    delete s;
 }
 
 int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh = true);
@@ -3760,10 +3843,7 @@ void vt_host_client_close(void *host) {
         if (!s) break;
         teardown(s);
         answerAllFrames(s, -12903);
-        IOLockFree(s->lock);
-        IOLockFree(s->surfaceLock);
-        forgetStartMessage(s);
-        delete s;
+        freeSession(s);
     }
     if (c->lock) IOLockFree(c->lock);
     if (c->listLock) IOLockFree(c->listLock);
@@ -3837,6 +3917,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)
             forgetDemt(s, h.request);
             releaseAsync(s);
+            demtDone(s);
         }
         IOLockUnlock(c->listLock);
         return 0;
@@ -3916,10 +3997,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             for (Session **at = &c->sessions; *at; at = &(*at)->next)
                 if (*at == s) { *at = s->next; break; }
             IOLockUnlock(c->listLock);
-            IOLockFree(s->lock);
-            IOLockFree(s->surfaceLock);
-            forgetStartMessage(s);
-            delete s;
+            freeSession(s);
         }
         break;
     case cc("+dec"): createDecoder(c, h, m, n); break;
@@ -4018,25 +4096,29 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         sendToGuest(c, w, buffer);
         break;
     }
-    case cc("dfin"):
-        if (s && s->workerRunning) {
+    case cc("dfin"): {
+        bool waits = false;
+        if (s) {
             IOLockLock(s->lock);
-            s->finishWanted = true;
-            s->finishRequest = h.request;
-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
-            s->pendingAtDeadline = s->pendingFrames;
+            waits = s->workerRunning;   // under the lock: the worker's last look is under it too
+            if (waits) {
+                s->finishWanted = true;
+                s->finishRequest = h.request;
+                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+                s->pendingAtDeadline = s->pendingFrames;
+                IOLockWakeup(s->lock, &s->events, false);
+            }
             IOLockUnlock(s->lock);
-            IOLockWakeup(s->lock, &s->events, false);
-        } else {
-            replyStatus(c, h, 0);
         }
+        if (!waits) replyStatus(c, h, 0);
         break;
+    }
     case cc("dinv"):
         if (s) logEnd(s, "dinv");
-        if (s) teardown(s);
+        if (s) teardown(s, true);
         if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
         if (s) s->pieces.drop();
-        replyStatus(c, h, 0);
+        if (!s || !closeLater(s, h.request)) replyStatus(c, h, 0);
         break;
     case cc("-dec"):
         if (s) {
@@ -4047,10 +4129,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             for (Session **at = &c->sessions; *at; at = &(*at)->next)
                 if (*at == s) { *at = s->next; break; }
             IOLockUnlock(c->listLock);
-            IOLockFree(s->lock);
-            IOLockFree(s->surfaceLock);
-            forgetStartMessage(s);
-            delete s;
+            freeSession(s);
         }
         break;
     default:
