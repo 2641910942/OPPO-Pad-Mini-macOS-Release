@@ -48,6 +48,8 @@
 0050-opd2515-platform-sleep.patch
 0051-opd2515-usbcon-frames-stopped.patch
 0052-opd2515-sleep-late-clients.patch
+# Speculative loads past stores for user threads (kern.opd_user_ssbs)
+0053-opd2515-user-ssbs.patch
 # macOS 27's libdispatch asks the kernel in a way that macOS 26's does not know
 0054-opd2515-kqueue-owner-probe.patch
 0060-opd2515-busy-threads-to-prime.patch
