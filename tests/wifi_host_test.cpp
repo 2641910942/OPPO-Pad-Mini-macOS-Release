@@ -723,10 +723,10 @@ static void testEapolSource() {
     assert(arrives(keyMessage(sta, ap, 0x008a, 1, anonce, {}, nullptr)).sendReply);
     const EapolAction third = arrives(keyMessage(sta, ap, 0x13ca, 2, anonce, gtk(1, 0x21), ptk));
     assert(third.installPtk && third.installGtk && third.completed);
-    // Proof that the message is dangerous: the engine by itself answers it and forgets the session key
+    // The second line of defence: the engine by itself answers it, too, but the session key stays until a message 3 proves another one
     Wpa2Session copy = s;
     const auto bad = keyMessage(sta, other, 0x008a, 9, foreignNonce, {}, nullptr);
-    assert(wpa2ProcessEapol(&copy, bad.data(), uint32_t(bad.size()), reply, sizeof(reply), scratch).sendReply && memcmp(copy.ptk, ptk, 48) != 0);
+    assert(wpa2ProcessEapol(&copy, bad.data(), uint32_t(bad.size()), reply, sizeof(reply), scratch).sendReply && memcmp(copy.ptk, ptk, 48) == 0);
     const EapolAction foreign = arrives(bad);
     assert(!foreign.sendReply && from.foreign == 1 && memcmp(s.ptk, ptk, 48) == 0);
     const EapolAction group = arrives(keyMessage(sta, ap, 0x1382, 3, nullptr, gtk(2, 0x43), ptk));
@@ -1240,7 +1240,7 @@ static void testWpa3SaePmfAndHe160() {
 
             uint8_t apPtk[48] = {};
             deriveWpa3Ptk(ap.pmk, apMac, staMac, anonce, snonce, apPtk);
-            assert(memcmp(w3.ptk, apPtk, 48u) == 0);
+            assert(memcmp(w3.tptk, apPtk, 48u) == 0 && !w3.hasPtk);   // proven by message 3
 
             // M3 encrypted Key Data containing BOTH GTK KDE (24B) + IGTK KDE (30B) + padding -> 56B plain -> 64B wrapped
             uint8_t plain[56] = {};

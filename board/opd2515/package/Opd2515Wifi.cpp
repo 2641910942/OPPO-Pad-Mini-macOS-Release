@@ -2550,7 +2550,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         if (vdevId == 1u) gWifi.gotAwdlVdevDeleteResp = true;
     } else if (evtId == kWmiEvtVdevInstallKeyComp) {
-        gWifi.installKeyStatus = (tlvLen >= 0x1cu) ? rdLe32(tlvs + 0x18u) : 0u;
+        gWifi.installKeyStatus = (tlvLen >= 0x1cu) ? rdLe32(tlvs + 0x18u) : 0xffu;   // cut off: not a good answer
         gWifi.gotInstallKeyComp = true;
         sm8845_usbcon_printf("[wifi] WMI INSTALL_KEY_COMP status=%u\r\n", gWifi.installKeyStatus);
     } else if (evtId == kWmiEvtVdevTsfReport) {
@@ -3212,6 +3212,31 @@ bool wifiInstallWpa2Key(uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
     return ok;
 }
 
+// The keys of one message. False: the firmware did not take one of them (`why`).
+__attribute__((noinline))
+bool wifiInstallKeys(const EapolAction &act, uint16_t &why) {
+    Wpa2Session &s = gWifi.wpa2;
+    const auto failed = [&](uint16_t noAnswer) {
+        why = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : noAnswer);
+        return false;
+    };
+    if (act.installPtk) {
+        if (!wifiInstallWpa2Key(0u, kWmiKeyPairwise, kWmiCipherAesCcm, s.ptk + 32u, 16u, nullptr)) return failed(0xfeu);
+        opd2515_wpa2::wpa2PtkIn(&s);
+    }
+    if (act.installGtk) {
+        const uint32_t gtkLen = s.gtkLen ? s.gtkLen : 16u;
+        const uint32_t gtkCipher = (gtkLen >= 32u) ? kWmiCipherTkip : kWmiCipherAesCcm;
+        if (!wifiInstallWpa2Key(s.gtkKeyIdx, kWmiKeyGroup, gtkCipher, s.gtk, gtkLen, s.gtkRsc)) return failed(0xfdu);
+        opd2515_wpa2::wpa2GtkIn(&s);
+    }
+    if (act.installIgtk) {
+        if (!wifiInstallWpa2Key(s.igtkKeyIdx, kWmiKeyGroup, kWmiCipherAesCmac, s.igtk, 16u, s.igtkIpn)) return failed(0xfcu);
+        opd2515_wpa2::wpa2IgtkIn(&s);
+    }
+    return true;
+}
+
 void wifiApplyEnterpriseMskIfPending() {
     if (!gWifi.lock) return;
     IOLockLock(gWifi.lock);
@@ -3280,26 +3305,27 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
         gWifi.eapolReplyBuf, sizeof(gWifi.eapolReplyBuf), gWifi.eapolScratch);
 
     if (act.micFailed) {
-        sm8845_usbcon_printf("[wifi] WPA2 EAPOL MIC verification FAILED (len=%u keyInfo=0x%04x, wrong passphrase?)\r\n",
-                             ethLen, keyInfo);
+        // Anybody can send such a message, so nothing follows from it. With a wrong passphrase the access point refuses our answer to message 1 and
+        // says goodbye, or the time for the handshake runs out: both end the join.
+        sm8845_usbcon_printf("[wifi] WPA2 EAPOL MIC verification FAILED, dropped (len=%u keyInfo=0x%04x)\r\n", ethLen, keyInfo);
         if (gWifi.staState == OPD_STA_KEYS) {
             opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_MIC_FAIL, keyInfo,
                                gWifi.connFreqMhz, gWifi.connAkm,
                                static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
                                gWifi.connSsid, gWifi.connSsidLen);
-            gWifi.lastConnResult = OPD_WIFI_RES_BAD_KEY;
-            gWifi.staState = OPD_STA_IDLE;
-            __atomic_store_n(&gWifi.pendDisconnect, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&gWifi.doneConnGen, gWifi.activeConnGen, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&gWifi.connDoneSeq, 1u, __ATOMIC_RELEASE);
-            if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(OPD_WIFI_RES_BAD_KEY);
         }
         return;
     }
 
     if (!act.sendReply) {
-        sm8845_usbcon_printf("[wifi] WPA2 EAPOL RX no-action (len=%u keyInfo=0x%04x hasPtk=%u)\r\n",
-                             ethLen, keyInfo, gWifi.wpa2.hasPtk ? 1u : 0u);
+        sm8845_usbcon_printf("[wifi] WPA2 EAPOL RX no-action (len=%u keyInfo=0x%04x hasPtk=%u repeated=%u otherNonce=%u noGroupKey=%u)\r\n",
+                             ethLen, keyInfo, gWifi.wpa2.hasPtk ? 1u : 0u, act.repeated ? 1u : 0u, act.otherNonce ? 1u : 0u, act.noGroupKey ? 1u : 0u);
+    }
+    bool keysOk = true;
+    uint16_t keyFailSt = 0u;
+    if (act.replyLast) {
+        keysOk = wifiInstallKeys(act, keyFailSt);
+        if (!keysOk) act.sendReply = false;   // the access point sends it again
     }
 
     if (act.sendReply && act.replyLen >= 113u) {
@@ -3327,28 +3353,16 @@ void wifiHandleEapolRx(const uint8_t *eth, uint32_t ethLen) {
         }
     }
 
-    bool keysOk = true;
-    uint16_t keyFailSt = 0u;
-    if (act.installPtk) {
-        if (!wifiInstallWpa2Key(0u, kWmiKeyPairwise, kWmiCipherAesCcm, gWifi.wpa2.ptk + 32u, 16u, nullptr)) {
-            keysOk = false;
-            keyFailSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfeu);
-        }
-    }
-    if (keysOk && act.installGtk) {
-        const uint32_t gtkLen = gWifi.wpa2.gtkLen ? gWifi.wpa2.gtkLen : 16u;
-        const uint32_t gtkCipher = (gtkLen >= 32u) ? kWmiCipherTkip : kWmiCipherAesCcm;
-        if (!wifiInstallWpa2Key(gWifi.wpa2.gtkKeyIdx, kWmiKeyGroup, gtkCipher, gWifi.wpa2.gtk, gtkLen, gWifi.wpa2.gtkRsc)) {
-            keysOk = false;
-            keyFailSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfdu);
-        }
-    }
-    if (keysOk && act.installIgtk) {
-        if (!wifiInstallWpa2Key(gWifi.wpa2.igtkKeyIdx, kWmiKeyGroup, kWmiCipherAesCmac,
-                                gWifi.wpa2.igtk, 16u, gWifi.wpa2.igtkIpn)) {
-            keysOk = false;
-            keyFailSt = static_cast<uint16_t>(gWifi.gotInstallKeyComp ? gWifi.installKeyStatus : 0xfcu);
-        }
+    if (!act.replyLast) keysOk = wifiInstallKeys(act, keyFailSt);
+    // A new pairwise key that is not in: the access point has it, and nothing passes any more. No answer at all from the firmware: it may still come,
+    // and would then be taken for that to the next key. In both cases the connection begins anew.
+    if (!keysOk && gWifi.staState == OPD_STA_UP && (!act.replyLast || !gWifi.gotInstallKeyComp)) {
+        opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_KEY_INSTALL, keyFailSt,
+                           gWifi.connFreqMhz, gWifi.connAkm,
+                           static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
+                           gWifi.connSsid, gWifi.connSsidLen);
+        wifiQueueLinkLoss(4u);
+        return;
     }
     if (!keysOk && gWifi.staState == OPD_STA_KEYS) {
         opd_wifi_diag_push(&gWifi.diagRing, OPD_JSTG_KEY_INSTALL, keyFailSt,

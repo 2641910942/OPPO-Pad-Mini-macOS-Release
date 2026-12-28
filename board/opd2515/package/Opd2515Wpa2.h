@@ -958,7 +958,8 @@ struct Wpa2Session {
     uint8_t staMac[6];
     uint8_t bssid[6];
     uint8_t pmk[32];
-    uint8_t anonce[32];
+    uint8_t anonce[32];      // of the last message 1
+    uint8_t ptkAnonce[32];   // the one in ptk
     uint8_t snonce[32];
     uint8_t ptk[48];      // [0..15]=KCK, [16..31]=KEK, [32..47]=TK
     uint8_t gtk[32];      // 16B CCMP or 32B TKIP (16B key + 8B TX MIC + 8B RX MIC)
@@ -978,6 +979,18 @@ struct Wpa2Session {
     bool    hasGtk;
     bool    hasIgtk;
     bool    handshakeDone;
+    // Message 1 has no check sum, so the key made from it stays apart until message 3 proves it (as in wpa_supplicant, src/rsn_supp/wpa.c)
+    uint8_t tptk[48];
+    bool    hasTptk;
+    bool    renewSnonce;      // the last handshake is over: the next one gets a number of its own
+    bool    hasReplay;
+    uint8_t replay[8];        // the last key message with a good check sum; the next one must be higher (IEEE 802.11-2020 12.7.2)
+    // What the firmware has. Installing a key a second time starts its packet numbers again: the access point then drops our frames as
+    // old ones, and the same numbers get used twice.
+    bool    ptkIn;
+    uint8_t tkIn[16];
+    uint8_t gtkInLen, gtkInIdx, gtkIn[32];   // length 0: none
+    uint8_t igtkInIdx, igtkIn[16];           // index 0: none
 };
 
 struct EapolAction {
@@ -988,6 +1001,10 @@ struct EapolAction {
     bool     installIgtk;
     bool     completed;
     bool     micFailed;
+    bool     replyLast;      // group key message: the answer says that the key is in use, so it goes out after the installation
+    bool     repeated;       // dropped: the counter did not go up
+    bool     otherNonce;     // dropped: not the nonce of the message 1 that the key was made of
+    bool     noGroupKey;     // dropped: no group key could be read from it
 };
 
 // Key Info bit definitions (IEEE 802.11i)
@@ -1132,6 +1149,21 @@ inline void swapTkipMicForSta(uint8_t dst[32], const uint8_t src[32]) {
     memcpy(dst + 24u, tmp, 8u);
 }
 
+// The firmware has taken the key: the same one is not installed again
+inline void wpa2PtkIn(Wpa2Session *s) {
+    memcpy(s->tkIn, s->ptk + 32u, 16u);
+    s->ptkIn = true;
+}
+inline void wpa2GtkIn(Wpa2Session *s) {
+    memcpy(s->gtkIn, s->gtk, 32u);
+    s->gtkInLen = s->gtkLen;
+    s->gtkInIdx = s->gtkKeyIdx;
+}
+inline void wpa2IgtkIn(Wpa2Session *s) {
+    memcpy(s->igtkIn, s->igtk, 16u);
+    s->igtkInIdx = s->igtkKeyIdx;
+}
+
 // Process an incoming Ethernet frame with EtherType 0x888e (EAPOL-Key).
 // Uses caller-provided scratch buffer `scratch[512]` (keeps stack < 256 B and handles large M3 KDEs!).
 inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32_t ethLen,
@@ -1157,16 +1189,26 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
     const bool hasSecure  = (keyInfo & kKeyInfoSecure) != 0u;
     const bool hasEncData = (keyInfo & kKeyInfoEncData) != 0u;
     const uint16_t ver    = keyInfo & kKeyInfoVerMask;
+    if (hasAck && s->hasReplay && memcmp(eapol + 9u, s->replay, 8u) <= 0) {
+        act.repeated = true;
+        return act;
+    }
 
     // ---- M1: Pairwise + Ack + !Mic ----
     if (isPairwise && hasAck && !hasMic) {
         memcpy(s->anonce, eapol + 17u, 32u);
-        if (s->useSha256) {
-            opd2515_sae::deriveWpa3Ptk(s->pmk, s->bssid, s->staMac, s->anonce, s->snonce, s->ptk);
-        } else {
-            deriveWpa2Ptk(s->pmk, s->bssid, s->staMac, s->anonce, s->snonce, s->ptk);
+        if (s->renewSnonce) {
+            uint8_t next[32];
+            opd2515_sae::hmacSha256(s->pmk, 32u, s->snonce, 32u, s->anonce, 32u, next);
+            memcpy(s->snonce, next, 32u);
+            s->renewSnonce = false;
         }
-        s->hasPtk = true;
+        if (s->useSha256) {
+            opd2515_sae::deriveWpa3Ptk(s->pmk, s->bssid, s->staMac, s->anonce, s->snonce, s->tptk);
+        } else {
+            deriveWpa2Ptk(s->pmk, s->bssid, s->staMac, s->anonce, s->snonce, s->tptk);
+        }
+        s->hasTptk = true;
 
         // Build RSN IE (+ optional 3B RSNXE for H2E) into scratch[0..31]
         uint32_t ieLen = fillRsnIe(scratch, s->groupCipher, s->akmSuite, s->pmfEnabled,
@@ -1196,7 +1238,7 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
         memcpy(eo + 99u, scratch, ieLen);
 
         uint8_t mic[16];
-        computeEapolMic(s->akmSuite, s->ptk, eo, 4u + 95u + ieLen, mic);
+        computeEapolMic(s->akmSuite, s->tptk, eo, 4u + 95u + ieLen, mic);
         memcpy(eo + 81u, mic, 16u);
 
         act.sendReply = true;
@@ -1205,19 +1247,34 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
     }
 
     // ---- M3 (Pairwise + Ack + Mic) or Group Key M1 (!Pairwise + Ack + Mic + Secure) ----
-    if (hasAck && hasMic && s->hasPtk) {
+    if (hasAck && hasMic && (s->hasPtk || s->hasTptk)) {
         const uint32_t eapolTotal = 4u + bodyLen;
         if (eapolTotal > 512u) return act;
         memcpy(scratch, eapol, eapolTotal);
         memset(scratch + 81u, 0, 16u); // zero MIC field before verifying
-        uint8_t expectMic[16];
-        computeEapolMic(s->akmSuite, s->ptk, scratch, eapolTotal, expectMic);
-        uint8_t diff = 0u;
-        for (unsigned k = 0; k < 16u; ++k) diff |= static_cast<uint8_t>(expectMic[k] ^ eapol[81u + k]);
-        if (diff != 0u) {
+        const auto checks = [&](const uint8_t *key) {
+            uint8_t expectMic[16], diff = 0u;
+            computeEapolMic(s->akmSuite, key, scratch, eapolTotal, expectMic);
+            for (unsigned k = 0; k < 16u; ++k) diff |= static_cast<uint8_t>(expectMic[k] ^ eapol[81u + k]);
+            return diff == 0u;
+        };
+        if (s->hasTptk && checks(s->tptk)) {
+            memcpy(s->ptk, s->tptk, sizeof(s->ptk));
+            memcpy(s->ptkAnonce, s->anonce, 32u);
+            s->hasPtk = true;
+            s->hasTptk = false;
+            memset(s->tptk, 0, sizeof(s->tptk));
+        } else if (!s->hasPtk || !checks(s->ptk)) {
             act.micFailed = true;
             return act;
         }
+        memcpy(s->replay, eapol + 9u, 8u);
+        s->hasReplay = true;
+        if (isPairwise && memcmp(eapol + 17u, s->ptkAnonce, 32u) != 0) {
+            act.otherNonce = true;
+            return act;
+        }
+        bool gotGroupKey = false;
 
         // Unwrap encrypted Key Data if present (GTK KDE + optional IGTK KDE for PMF/WPA3)
         if (hasEncData && keyDataLen >= 24u && keyDataLen <= 496u) {
@@ -1232,7 +1289,8 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
                     s->gtkKeyIdx = idx;
                     memcpy(s->gtkRsc, eapol + 65u, 8u);
                     s->hasGtk = true;
-                    act.installGtk = true;
+                    gotGroupKey = true;
+                    act.installGtk = !(s->gtkInLen == klen && s->gtkInIdx == idx && memcmp(s->gtkIn, gtk, klen) == 0);
                 }
                 uint8_t igtk[16], iIdx = 4u, iIpn[8] = {};
                 if (extractIgtkFromKeyData(scratch, plainLen, igtk, &iIdx, iIpn)) {
@@ -1240,9 +1298,16 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
                     s->igtkKeyIdx = iIdx;
                     memcpy(s->igtkIpn, iIpn, 8u);
                     s->hasIgtk = true;
-                    act.installIgtk = true;
+                    act.installIgtk = !(s->igtkInIdx == iIdx && memcmp(s->igtkIn, igtk, 16u) == 0);
                 }
             }
+        }
+        // Without the group key the answer would be a lie: the access point believes that it arrived, and every broadcast is lost from then
+        // on. Unanswered it sends the message again and says goodbye in the end.
+        if (!gotGroupKey) {
+            act.installIgtk = false;
+            act.noGroupKey = true;
+            return act;
         }
 
         // Build M4 (or Group M2): 14B Eth + 4B EAPOL + 95B Key = 113B
@@ -1271,10 +1336,12 @@ inline EapolAction wpa2ProcessEapol(Wpa2Session *s, const uint8_t *ethIn, uint32
 
         act.sendReply = true;
         act.replyLen = totalLen;
+        act.replyLast = !isPairwise;
         if (isPairwise) {
-            act.installPtk = true;
+            act.installPtk = !(s->ptkIn && memcmp(s->tkIn, s->ptk + 32u, 16u) == 0);
             act.completed = true;
             s->handshakeDone = true;
+            s->renewSnonce = true;
         }
         return act;
     }
