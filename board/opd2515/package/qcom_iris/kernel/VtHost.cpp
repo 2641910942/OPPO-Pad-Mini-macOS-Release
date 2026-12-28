@@ -52,6 +52,7 @@
 #include <mach/vm_region.h>
 #include <stdarg.h>
 #include "VtWire.h"
+#include "VtHidden.h"
 #include "VtRoom.h"
 #include "VtPieces.h"
 #include "IrisMedia.h"
@@ -79,6 +80,7 @@ KeepCounts *vt_host_kept;             // allocated with the first program that d
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;   // given to a Main 10 encoder: with ten bits, with eight (widened)
+volatile uint32_t vt_host_frames_hidden;      // AV1 and VP9: given in a sample that shows nothing (VtHidden.h)
 volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder's input buffer holds
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
@@ -210,6 +212,9 @@ constexpr uint32_t EvictDrainMs = 500;
 // IdleDrainMs, EvictDrainMs and MaxBacklog are for display order only (a device without the display delay control: the codec,
 // a device without the control): in decode order every frame comes out as soon as decoded and a synchronous player waits for each (dfrm).
 constexpr uint32_t IdleDrainMs = 200;
+// In decode order the frames inside the codec come out without a drain. A dfin only starts one when none came for this long: after a drain the
+// device begins again (DEC_CMD_START), which it does badly (beginsAnew), and a player may wait like that after every few frames.
+constexpr uint32_t FinishDrainMs = 200;
 constexpr unsigned EvictFrames = 16;
 // Frames waiting for an OUTPUT buffer (queueFrame): past MaxBacklog the session is behind (its worker waiting on the guest, the
 // device slower than the stream) and sheds one more temporal layer (keptLayer), at most every ShedMs -- never a frame another
@@ -456,6 +461,7 @@ struct Session {
         if (parameterSets) IOFree(parameterSets, parameterSetsCapacity);
     }
     bool parametersSent = false;
+    vthidden::Av1Sequence av1;
 
     unsigned device = ~0u;
     uint32_t v4l2 = 0;
@@ -489,10 +495,11 @@ struct Session {
     // The frames sent and not yet given to the device. MaxInputs, not 128: the lock screen's video player sends 100-200 frames at
     // once when a session starts; refused at 128 (-12911), VideoToolbox opened another session without invalidating the first, every
     // few seconds, and each kept a 4K hardware decoder and its buffers on the host (500 MB apiece) until the host ran out of memory.
-    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; } inputs[MaxInputs];
+    struct Input { int64_t frame; uint8_t *bytes; uint32_t size, capacity; int64_t ptsUs; uint8_t tid; bool hidden, blank; } inputs[MaxInputs];
     // The presentation times (microseconds, -1 unknown) of the frames given to the device, by frame % FrameTimes; and that of the
     // last frame handed over with pixels (INT64_MIN: none yet).
-    struct FrameTime { int64_t frame = -1, ptsUs = -1; } frameTimes[FrameTimes];
+    // hidden: no picture of the stream at that time; blank: the device returns none for it either (VtHidden.h)
+    struct FrameTime { int64_t frame = -1, ptsUs = -1; bool hidden = false, blank = false; } frameTimes[FrameTimes];
     int64_t lastShownUs = INT64_MIN;
     uint32_t deliveryLimitFps = 0;
     unsigned inputHead = 0, inputTail = 0;
@@ -510,6 +517,11 @@ struct Session {
     // dropped until a sync sample, which (re)starts the device session if it was let go.
     bool evict = false, resync = false;
     bool drained = false;           // a drain has ended, the decoder is told to go on with the next frame (goOn)
+    // The player waits for its pictures every so often and goes on (a dfin after at most MaxReplay frames: ffmpeg, so mpv and IINA, after
+    // every single one). Its device session stays open like any other's: closed at each dfin it began again from the last sync sample for
+    // every picture, slower each time, and MaxReplay pictures later there was nothing to begin from.
+    bool waits = false;
+    unsigned sinceFinish = 0;       // frames given since the last dfin
     uint64_t evictDrainUntil = 0;   // evicted with frames inside the codec: drained first, till then (evictNow)
     bool idleDrained = false;   // drained for having been given nothing for IdleDrainMs, since the last frame given
     // Decode order (the device's display delay 0, set at startSession): a frame out for every one given, as soon as it is
@@ -536,6 +548,7 @@ struct Session {
     // last went out with pixels.
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
     uint64_t lastOutAt = 0;
+    uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not (the worker's)
     uint8_t shed = 0;          // temporal layers given up below keptLayer's own choice because the session fell behind
     uint64_t shedAfter = 0;    // the next shedding not before this (mach_absolute_time)
     uint64_t resumeAfter = 0;   // a start again the device refused: the next try not before this (mach_absolute_time)
@@ -822,6 +835,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
     }
     const uint8_t start[4] = {0, 0, 0, 1};
     s->parameterSetsSize = 0;
+    s->av1 = {};
     auto add = [&](const uint8_t *nal, uint32_t n) {
         if (s->parameterSetsSize > OutputBytes - 4 || n > OutputBytes - 4 - s->parameterSetsSize) return false;
         const uint32_t required = s->parameterSetsSize + 4 + n;
@@ -896,6 +910,7 @@ bool parameterSets(Session *s, const ImageDescription &d) {
             }
             memcpy(s->parameterSets, p + 4, obus);
             s->parameterSetsSize = obus;
+            vthidden::av1Plan(s->parameterSets, obus, s->av1);   // for its sequence header
         }
         return true;
     }
@@ -1319,12 +1334,13 @@ bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
 
 // Returns whether the slot's pool surface went with the frame (direct): the slot then needs another.
-__attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
+// `blank`: the device returned no picture as there is none to show, and the player gets a pixel buffer with what is in it.
+__attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bool blank = false) {
     Mapped &buffer = s->capture[index];
     uint8_t message[256];
     const Session::FrameTime &time = s->frameTimes[uint64_t(frame) % FrameTimes];
     const int64_t pts = time.frame == frame ? time.ptsUs : -1;
-    if (s->deliveryLimitFps && bytesused && pts >= 0) {
+    if (s->deliveryLimitFps && bytesused && pts >= 0 && !time.hidden) {   // a hidden one must not take the place of the next that is shown
         const int64_t intervalUs = 1000000 / s->deliveryLimitFps;
         if (s->lastShownUs != INT64_MIN && pts >= s->lastShownUs && pts - s->lastShownUs < intervalUs) {
             handOverDropped(s, frame);
@@ -1387,7 +1403,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
     Writer e(message, sizeof message);
     e.header(cc("Demt"), FlagHostRequest, s->uuid, emit);
     e.s64(cc(",frm"), frame);
-    e.s32(cc(",err"), bytesused ? 0 : -12911);
+    e.s32(cc(",err"), bytesused || blank ? 0 : -12911);
     e.u32(cc(",inf"), sync ? 0 : 1);
     e.uuid(cc(",uui"), pixelBuffer);
     // An asynchronous frame's not waited for: the guest's answer to a Demt carries nothing this side uses (an answer no one
@@ -1707,7 +1723,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
     for (unsigned i = 0; i < OutputBuffers; ++i) if (!s->output[i].queued) { index = i; break; }
     if (index == OutputBuffers) return false;
     const Session::Input input = s->inputs[s->inputTail++ % MaxInputs];
-    s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs};
+    s->frameTimes[uint64_t(input.frame) % FrameTimes] = {input.frame, input.ptsUs, input.hidden, input.blank};
     s->output[index].queued = true;
     IOLockUnlock(s->lock);
     Mapped &out = s->output[index];
@@ -1747,10 +1763,18 @@ void replyFinish(Session *s) {
     IOLockLock(s->lock);
 }
 
+// When a dfin starts a drain in decode order.
+uint64_t finishDrainAt(const Session *s) {
+    uint64_t wait;
+    nanoseconds_to_absolutetime(uint64_t(FinishDrainMs) * 1000000, &wait);
+    return (s->backAt > s->lastInputAt ? s->backAt : s->lastInputAt) + wait;
+}
+
 __attribute__((noinline)) void answerFinish(Session *s) {
     if (!s->finishWanted) return;
-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // Every given frame fed and some still inside the codec: drain it (once per dfin), in decode order only if they do not come by themselves.
+    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline &&
+        (!s->decodeOrder || mach_absolute_time() >= finishDrainAt(s))) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
@@ -1886,7 +1910,9 @@ void workerMain(void *argument, wait_result_t) {
             // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
             // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
             // start again from (11-04). Sessions left open are makeRoom's.
-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
+            // In decode order not at the dfin already, but once nothing came for IdleCloseMs: the player may only have waited for its
+            // pictures. One that does so all the time (waits) keeps it.
+            if (sessionQuiet(s) && s->finished && !s->pendingFrames && (!s->decodeOrder || (!s->waits && idleSince(s->lastInputAt, IdleCloseMs)))) {
                 idle = true;
                 break;
             }
@@ -1913,6 +1939,8 @@ void workerMain(void *argument, wait_result_t) {
                 if (s->lastInputAt + idleFor < deadline) deadline = s->lastInputAt + idleFor;
             }
             if (s->finishWanted && s->finishDeadline < deadline) deadline = s->finishDeadline;
+            if (s->finishWanted && s->decodeOrder && s->pendingFrames && !s->draining && s->inputHead == s->inputTail && finishDrainAt(s) < deadline)
+                deadline = finishDrainAt(s);
             if (s->evictDrainUntil && s->evictDrainUntil < deadline) deadline = s->evictDrainUntil;
             IOLockSleepDeadline(s->lock, &s->events, deadline, THREAD_UNINT);
         }
@@ -1953,9 +1981,12 @@ void workerMain(void *argument, wait_result_t) {
             IOLockUnlock(s->lock);
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
+            s->backAt = mach_absolute_time();
             bool handedOver = false;
-            if (e.bytesused && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
-                handedOver = emitFrame(s, e.index, e.sec, e.bytesused);
+            const Session::FrameTime &given = s->frameTimes[uint64_t(e.sec) % FrameTimes];
+            const bool blank = !e.bytesused && given.frame == e.sec && given.blank;
+            if ((e.bytesused || blank) && !(e.flags & BufFlagError) && isOutstanding(s, e.sec)) {
+                handedOver = emitFrame(s, e.index, e.sec, e.bytesused, blank);
                 forgetFrame(s, e.sec);
                 IOLockLock(s->lock);
                 if (s->pendingFrames) --s->pendingFrames;
@@ -3009,7 +3040,7 @@ void teardown(Session *s, bool ending) {
     s->evictDrainUntil = 0;
     s->idleDrained = false;
     s->statIn = s->statOut = s->statDropped = 0;
-    s->lastOutAt = 0;
+    s->lastOutAt = s->backAt = 0;
     s->shed = 0;
     s->shedAfter = 0;
     while (s->inputTail != s->inputHead) {
@@ -3022,6 +3053,8 @@ void teardown(Session *s, bool ending) {
     for (Session::FrameTime &t : s->frameTimes) t = {-1, -1};
     s->lastInputUs = INT64_MIN;
     s->minStepUs = INT64_MAX;
+    s->waits = false;
+    s->sinceFinish = 0;
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
@@ -3375,13 +3408,14 @@ void clearReplay(Session *s) {
 void replayInputs(Session *s) {
     for (unsigned i = 0; i < s->replayCount; ++i) {
         const Session::Saved &saved = s->replay[i];
+        if (s->codec == cc("av01")) (void)vthidden::av1Plan(saved.bytes, saved.size, s->av1);   // the stream's own sequence header, which may not be av1C's
         const uint32_t prefix = configurationBefore(s->parametersSent, s->codec, saved.bytes, saved.size, s->parameterSetsSize);
         uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
         if (!bytes) return;
         if (prefix) memcpy(bytes, s->parameterSets, prefix);
         memcpy(bytes + prefix, saved.bytes, saved.size);
         s->parametersSent = true;
-        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid, false, false};
     }
 }
 
@@ -3424,11 +3458,15 @@ void resumeSession(Session *s) {
     // The same stream: the layers kept stay as they were (frames above them were never given, and nothing can refer to them).
     const int64_t minStepUs = s->minStepUs, lastInputUs = s->lastInputUs;
     const unsigned steps = s->steps;
+    const bool waits = s->waits;
+    const unsigned sinceFinish = s->sinceFinish;
     const int error = startSession(s, s->startMessage, s->startSize, false);
     if (error) failed(90, error);
     s->minStepUs = minStepUs;
     s->lastInputUs = lastInputUs;
     s->steps = steps;
+    s->waits = waits;
+    s->sinceFinish = sinceFinish;
 }
 
 // Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
@@ -3453,11 +3491,12 @@ bool makeRoom(Session *self, bool force = false) {
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
             // Of those idle for EvictIdleMs with every frame fed and at most EvictFrames to come out (drained before it goes),
-            // one whose stream finished (dfin) first, then the least recently fed. Not one with more: the player reads a clip in
+            // one whose stream finished (dfin, and not a player that only waits) first, then the least recently fed. Not one with more: the player reads a clip in
             // at once and shows it over seconds -- the clip on screen, cut (11-04: its frames failed, the player killed).
+            const auto done = [](const Session *t) { return t->finished && !t->waits; };
             if (now - s->lastInputAt >= idleTicks && drainable &&
-                (!oldestIdle || (s->finished && !oldestIdle->finished) ||
-                 (s->finished == oldestIdle->finished && s->lastInputAt < oldestIdle->lastInputAt)))
+                (!oldestIdle || (done(s) && !done(oldestIdle)) ||
+                 (done(s) == done(oldestIdle) && s->lastInputAt < oldestIdle->lastInputAt)))
                 oldestIdle = s;
         }
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
@@ -3672,8 +3711,10 @@ int refuseFrame(Session *s, int64_t frame, int32_t error) {
 // comes on this thread. One that does not end by then may never end (the firmware says nothing any more), and no frame is fed till it does:
 // the worker lets the device session go at once then, as an evicted one's, with what is still inside handed over as dropped. Without its
 // start message a session cannot begin anew (keepStartMessage had no memory).
-__attribute__((noinline)) bool beginsAnew(Session *s) {
-    if (!vt_host_anew) return false;
+// `jump`: it comes after a dfin and does not go on with the stream (goesOn): the same without a drain, as the device session is not closed at
+// the dfin any more. Pictures that belong before the sync sample would be decoded with those of the old place.
+__attribute__((noinline)) bool beginsAnew(Session *s, bool jump) {
+    if (!vt_host_anew && !jump) return false;
     AbsoluteTime deadline;
     clock_interval_to_deadline(EvictDrainMs, kMillisecondScale, &deadline);
     IOLockLock(s->lock);
@@ -3691,15 +3732,27 @@ __attribute__((noinline)) bool beginsAnew(Session *s) {
         IOLockUnlock(s->lock);
         return true;
     }
-    const bool anew = s->startMessage && s->drained && !s->idleClosed && s->inputHead == s->inputTail && !s->outstandingCount && s->lastInputAt >= s->resumeAfter;
+    const bool anew = s->startMessage && (s->drained || jump) && !s->idleClosed && s->inputHead == s->inputTail && !s->outstandingCount && s->lastInputAt >= s->resumeAfter;
     if (anew) s->idleClosed = s->resync = true;
     IOLockUnlock(s->lock);
     return anew;
 }
 
+// Whether a sync sample after a dfin goes on with the stream. It is shown after everything given before it, and at most 16 pictures are shown
+// between two that follow each other in decode order. A step of less than a second counts as going on whatever the period: a jump that short leaves out
+// pictures the player does not show either. Without times (ffmpeg, which leaves out by itself what a jump makes undecodable) nobody can tell:
+// then it goes on if the player waits every few frames, and a whole clip before the dfin was read to its end.
+bool goesOn(const Session *s, const Atom &sbuf) {
+    const int64_t at = presentationUs(sbuf);
+    if (at < 0 || s->lastInputUs == INT64_MIN) return s->sinceFinish <= MaxReplay;
+    const int64_t step = at - s->lastInputUs;
+    return step > 0 && (step < 1000000 || (s->steps && step / 17 <= s->minStepUs));
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
+    const bool afterFinish = s->finished;
     s->finished = false;
     s->idleDrained = false;
     IOLockUnlock(s->lock);
@@ -3713,7 +3766,13 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         return named ? refuseFrame(s, frame, -12902) : -12902;
     }
     const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
-    if (sync) beginsAnew(s);
+    const bool on = !sync || goesOn(s, sbuf);
+    if (afterFinish) {
+        s->waits = on;
+        s->sinceFinish = 0;
+    }
+    if (++s->sinceFinish > MaxReplay) s->waits = false;
+    if (sync) beginsAnew(s, afterFinish && !on);
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -3758,11 +3817,17 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
     uint8_t tid = 0;
+    bool hidden = false, blank = false;
     if (rawBitstreamSession(s)) {
-        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed verbatim without Annex B start codes! */
-        if (at + sdat.size <= capacity) {
-            memcpy(bytes + at, sdat.body, sdat.size);
-            at += sdat.size;
+        /* AV1 (OBU) and VP9 (uncompressed/compressed frame) are passed without Annex B start codes; behind a hidden picture on its own
+         * goes the request to show it (VtHidden.h) */
+        if (at + sdat.size + vthidden::MaxExtra <= capacity) {
+            const bool av1 = s->codec == cc("av01");
+            const vthidden::Plan plan = av1 ? vthidden::av1Plan(sdat.body, sdat.size, s->av1) : vthidden::vp9Plan(sdat.body, sdat.size);
+            blank = plan.kind == vthidden::Sample::Blank;
+            hidden = plan.kind != vthidden::Sample::Shows;
+            if (hidden) vt_host_frames_hidden = vt_host_frames_hidden + 1;
+            at += vthidden::withShow(bytes + at, sdat.body, sdat.size, plan, av1);
         } else {
             failed(7, int32_t(sdat.size));
         }
@@ -3837,7 +3902,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
-    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
+    s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid, hidden, blank};
     ++s->pendingFrames;
     ++s->statIn;
     if (s->outstandingCount < MaxInputs) s->outstanding[s->outstandingCount++] = frame;

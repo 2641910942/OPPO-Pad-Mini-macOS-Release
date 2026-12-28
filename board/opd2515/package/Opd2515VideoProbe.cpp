@@ -54,6 +54,7 @@ extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames, vt_host
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
+extern volatile uint32_t vt_host_frames_hidden;
 extern char              vt_host_trace[64][112];
 extern volatile uint32_t vt_host_trace_count;
 }
@@ -1123,6 +1124,7 @@ static void doVideoStatus() {
         for (uint32_t i = 0; i < native_video_fw_errors && i < 6; ++i)
             sm8845_usbcon_printf("[video] fwerr[%u]: %s\r\n", i, native_video_fw_error[i]);
     }
+    sm8845_usbcon_printf("[video] vt: hidden pictures given on their own (AV1, VP9)=%u\r\n", vt_host_frames_hidden);
 }
 
 __attribute__((noinline))
