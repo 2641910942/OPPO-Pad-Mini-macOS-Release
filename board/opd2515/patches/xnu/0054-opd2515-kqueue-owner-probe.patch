@@ -1,0 +1,74 @@
+Answer a new question of macOS 27.3's libdispatch without leaving a wake-up behind (EVFILT_WORKLOOP, fflags bit 9).
+
+Found and first fixed by yzddmr6 (yzddmr6/onepluspad-2pro-macos 529fb4024, APSL-2.0). What macOS 27 sends is that author's finding too; the source
+of its libdispatch is not public, so "only look" is a reading of the bit. That patch also notes the thread it finds as the workloop's owner for the
+time being, this one does not: with an owner the kernel asks for no thread, and the thread that was noted does not know of it. With that rule a
+process can stand still for good.
+
+Before a thread waits for a queue in front of a workloop, libdispatch asks the kernel who holds that queue. It sends
+NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER | NOTE_WL_IGNORE_ESTALE and, new in macOS 27, bit 9 (0x200). This kernel is the one of macOS 26, it does
+not know the bit and says nothing about it. So the question stayed behind as a wake-up:
+
+- The thread that is named has no knote yet: filt_wlattach() keeps one with NOTE_WL_SYNC_WAKE. Nothing tells that thread that it was named, so
+  it does not delete it. The next time it waits on the same workloop, filt_wltouch() finds the wake-up already there and lets it go at once.
+- It waits by then: filt_wlupdate() wakes it.
+
+Either way dispatch_sync() can return too early, while the queue still points to a record on the stack of that thread. The crash reports of
+locationd (a pointer that fails authentication) and mds_stores ("dispatch_sync called on queue already owned by current thread") look like that.
+
+Now nothing is kept and nobody is woken. The holder of the queue gets no boost from this question.
+
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..fafd412 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1999,6 +1999,24 @@ SECURITY_READ_ONLY_EARLY(static struct filterops) user_filtops = {
+ 
+ #define EPREEMPTDISABLED (-1)
+ 
++/*
++ * Before a thread waits for a queue in front of a workloop, macOS 27's
++ * libdispatch asks who holds that queue: NOTE_WL_SYNC_WAKE and
++ * NOTE_WL_DISCOVER_OWNER with this bit, which we read as "only look".
++ *
++ * The thread that holds the queue is not noted as the owner of the workloop. It
++ * need not be the owner, nothing tells it that it was named, and as long as
++ * there is an owner no thread is asked for.
++ */
++#define NOTE_WL_DISCOVER_ONLY    0x00000200
++
++static inline bool
++filt_wlonly_look(const struct kevent_qos_s *kev)
++{
++	return (kev->fflags & (NOTE_WL_COMMANDS_MASK | NOTE_WL_DISCOVER_ONLY)) ==
++	       (NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_ONLY);
++}
++
+ static inline void
+ filt_wllock(struct kqworkloop *kqwl)
+ {
+@@ -2478,6 +2496,12 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 		goto out;
+ 	}
+ 
++	if (filt_wlonly_look(kev)) {
++		/* a knote would stay as a wake-up for the thread: fail the attach without an error */
++		knote_set_error(kn, 0);
++		return 0;
++	}
++
+ 	if (command == NOTE_WL_SYNC_IPC) {
+ 		error = filt_wlupdate_sync_ipc(kqwl, kn, kev, FILT_WLATTACH);
+ 	} else {
+@@ -2719,6 +2743,11 @@ filt_wltouch(struct knote *kn, struct kevent_qos_s *kev)
+ 		goto out;
+ 	}
+ 
++	if (filt_wlonly_look(kev)) {
++		/* the thread may be waiting, or about to: this is no wake-up */
++		return result;
++	}
++
+ 	uint32_t command = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	if (command == NOTE_WL_SYNC_IPC) {
+ 		error = filt_wlupdate_sync_ipc(kqwl, kn, kev, FILT_WLTOUCH);
