@@ -24,15 +24,14 @@ permissions:
   pull-requests: write
   statuses: write
 
-concurrency:
-  group: pr-policy-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   policy:
     name: PR Policy Triage
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: pr-policy-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: Checkout trusted base branch only (NEVER PR head)
         uses: actions/checkout@v4
@@ -260,3 +259,180 @@ jobs:
             }
 
             core.info(`PR #${prNum} policy evaluation finished: ok=${result.ok} errors=${result.errors.length} warnings=${result.warnings.length} rc=${rc}`);
+
+  overlap:
+    name: PR File-Overlap Check (Advisory)
+    if: >-
+      ${{
+        github.event.pull_request.state == 'open' &&
+        (
+          github.event.action == 'opened' ||
+          github.event.action == 'synchronize' ||
+          github.event.action == 'reopened' ||
+          github.event.action == 'ready_for_review'
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    concurrency:
+      group: pr-overlap-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout trusted base branch only (NEVER PR head)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check cross-developer Open/Draft PR file overlaps
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+
+            const prNum = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            try {
+              const { data: pr } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: prNum,
+              });
+              if (pr.state !== 'open') {
+                return;
+              }
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: prNum,
+                per_page: 100,
+              });
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: prNum,
+                per_page: 100,
+              });
+
+              const collectPaths = (list) => {
+                const paths = [];
+                for (const f of list || []) {
+                  if (f && f.filename) paths.push(f.filename);
+                  if (f && f.previous_filename) paths.push(f.previous_filename);
+                }
+                return paths;
+              };
+
+              const curAuthor = ((pr.user && pr.user.login) || '').toLowerCase();
+              const openPrs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: 100,
+              });
+              const seenPrNums = new Set();
+              const allCandidates = openPrs.filter((p) => {
+                if (p.number === prNum || seenPrNums.has(p.number)) return false;
+                const otherAuthor = ((p.user && p.user.login) || '').toLowerCase();
+                if (curAuthor && otherAuthor === curAuthor) return false;
+                seenPrNums.add(p.number);
+                return true;
+              });
+              const candidateOthers = allCandidates.slice(0, 40);
+              let skippedOthers = Math.max(0, allCandidates.length - candidateOthers.length);
+
+              const othersWithFiles = [];
+              for (const other of candidateOthers) {
+                try {
+                  const otherFiles = await github.paginate(github.rest.pulls.listFiles, {
+                    owner,
+                    repo,
+                    pull_number: other.number,
+                    per_page: 100,
+                  });
+                  othersWithFiles.push({
+                    number: other.number,
+                    author: (other.user && other.user.login) || '',
+                    title: other.title || '',
+                    draft: Boolean(other.draft),
+                    html_url: other.html_url || '',
+                    files: collectPaths(otherFiles),
+                  });
+                } catch (err) {
+                  skippedOthers += 1;
+                  core.warning(`Skipping overlap file fetch for PR #${other.number}: ${err.message}`);
+                }
+              }
+
+              fs.writeFileSync('/tmp/overlap_current.json', JSON.stringify({
+                number: pr.number,
+                author: (pr.user && pr.user.login) || '',
+                title: pr.title || '',
+                draft: Boolean(pr.draft),
+                files: collectPaths(files),
+              }), 'utf8');
+              fs.writeFileSync('/tmp/overlap_others.json', JSON.stringify(othersWithFiles), 'utf8');
+
+              execFileSync(
+                'python3',
+                [
+                  'scripts/collab_guard.py',
+                  'check-overlap',
+                  '--current-pr', '/tmp/overlap_current.json',
+                  '--other-prs', '/tmp/overlap_others.json',
+                  '--json-out', '/tmp/overlap_result.json',
+                  '--comment-out', '/tmp/overlap_comment.md',
+                ],
+                { stdio: 'inherit' }
+              );
+
+              const overlapResult = JSON.parse(fs.readFileSync('/tmp/overlap_result.json', 'utf8'));
+              const overlapBody = fs.readFileSync('/tmp/overlap_comment.md', 'utf8');
+              const OVERLAP_MARKER = '<!-- opd2515-pr-overlap -->';
+              const existingOverlap = comments.find(
+                (c) => ((c.user && c.user.login) || '').toLowerCase() === 'github-actions[bot]'
+                  && (c.body || '').includes(OVERLAP_MARKER)
+              );
+
+              if (overlapResult.has_overlap) {
+                if (existingOverlap) {
+                  if (existingOverlap.body !== overlapBody) {
+                    await github.rest.issues.updateComment({
+                      owner,
+                      repo,
+                      comment_id: existingOverlap.id,
+                      body: overlapBody,
+                    });
+                  }
+                } else {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: prNum,
+                    body: overlapBody,
+                  });
+                }
+              } else if (existingOverlap && skippedOthers === 0 && existingOverlap.body !== overlapBody) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existingOverlap.id,
+                  body: overlapBody,
+                });
+              } else if (existingOverlap && skippedOthers > 0) {
+                core.warning(`Keeping existing overlap warning on PR #${prNum} because ${skippedOthers} open PR(s) were skipped or truncated.`);
+              }
+              core.info(`PR #${prNum} overlap check: has_overlap=${overlapResult.has_overlap} count=${overlapResult.overlap_count} skipped=${skippedOthers}`);
+            } catch (err) {
+              core.warning(`PR overlap check failed (non-fatal): ${err.message}`);
+            }

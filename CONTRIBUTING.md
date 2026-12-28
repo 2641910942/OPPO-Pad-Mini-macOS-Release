@@ -22,16 +22,24 @@
 
 ---
 
-## 二、提交 PR 的基本原则
+## 二、提交 PR 的基本原则与多人防重复开发机制
 
-1. **先搜后提**：提交前请先检索现有 Issues 与 PRs，避免重复工作；涉及架构调整或跨子系统的大改动，请先开 Issue 讨论方案。
-2. **单 PR 单职责**：一个 PR 只解决一个明确问题。请勿把无关重构、顺手格式化或仅用于排障的临时诊断日志混入核心修复。
-3. **如实申报验证状态**：我们欢迎**尚未完成真机验证、但根因清晰且附带权威单测**的 PR。请务必在 PR 模板中如实填写基线 commit、验证级别以及是否包含 PR 外补丁，**切勿**将仅跑过单测或仅在旧版本试跑过的改动标为 `full-hw`。
-4. **严格区分 `Fixes` 与 `Refs`**：
+为避免多位开发者在信息不透明的情况下重复投入同一模块，请遵守以下协作与提交基本原则（前 2 条为防重复开发约定）：
+
+1. **先查看板与活跃 PR（先搜后干）**：
+   - 开工前先查看跨仓库公开看板 **[OPD2515 Roadmap & WIP](https://github.com/users/GuangYiDing/projects/3)**（覆盖主仓与全部 7 个 Fork 仓）及现有 [Open / Draft PR](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pulls?q=is%3Aopen+is%3Apr)、[`status:in-progress`](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) Issues；
+   - 处于前期逆向/硬件摸底阶段（尚无代码可提 PR）时，可在 [GitHub Discussions](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/discussions) 发简短帖子同步研究方向；涉及架构调整或跨子系统大改动，请先开 Issue 对齐方案。
+2. **用 `/claim` 认领 Issue + 尽早开 Draft PR**：
+   - 在目标 Issue 下评论 **`/claim`**（或调研阶段评论 **`/investigate`**）：机器人（`.github/workflows/issue-claim.yml`）会自动指派负责人、标记 `status:in-progress` / `status:investigating`，并在已有认领人时阻止误覆盖；暂时无法继续时评论 **`/unclaim`** 主动释放；
+   - **7 天无进展释放约定**：认领后超过 7 天无关联 Draft PR 或进展更新时，维护者可通过 `/unclaim @用户名` 释放该 Issue；
+   - 确定实现方向并有初步改动后，建议尽早提交 **Draft PR** 并在描述中写入 `Refs #编号`（GitHub 会在 Issue 右侧 `Development` 栏自动关联）；同时 CI（`.github/workflows/pr-policy.yml`）会在当前 PR 打开/推送时自动检测与其他开发者 Open/Draft PR 之间的**精确文件重叠**（含重命名文件），并在当前 PR 评论区列出碰撞 PR 与对应开发者以便提前对齐（仅提醒、不阻塞合入）。
+3. **单 PR 单职责**：一个 PR 只解决一个明确问题。请勿把无关重构、顺手格式化或仅用于排障的临时诊断日志混入核心修复。
+4. **如实申报验证状态**：我们欢迎**尚未完成真机验证、但根因清晰且附带权威单测**的 PR。请务必在 PR 模板中如实填写基线 commit、验证级别以及是否包含 PR 外补丁，**切勿**将仅跑过单测或仅在旧版本试跑过的改动标为 `full-hw`。
+5. **严格区分 `Fixes` 与 `Refs`**：
    - 仅当你在 OPD2515 真机上复现了原问题、并在修复后证实根因消除时，使用 `Fixes #编号`（自动关闭 Issue）。
    - 若仅为防御性缓解、故障恢复增强或部分修复，请使用 `Refs #编号` 并说明剩余未解决部分。
-5. **AI 辅助代码政策**：允许使用 AI 编程助手协助编写代码与测试，但必须让 AI 先阅读并严格遵守本仓 `AGENTS.md` 与 `.agents/skills/`，并在 PR 中如实说明**所使用的工具与具体模型名称**（例如 `Claude Code (Claude Opus 4.6)`、`Codex (GPT-5.4)` 等）。**提交者本人**对每一行提交的代码负责——请勿提交未经阅读、未经编译或凭空臆测寄存器/协议位域的改动。
-6. **`docs/LESSONS_LEARNED.md` 沉淀口径**：仅当你的 PR 发现了**跨子系统可复用且经 E2/E3 实证**的隐蔽硬件/内核 ABI/Apple 框架雷区时，才按 [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) 第六节标准同步更新；普通单点代码 Bug 仅需通过 Gate C `Red → Green` 单测与 PR 说明锁死，请勿向 `LESSONS_LEARNED.md` 写入一次性排障流水账。
+6. **AI 辅助代码政策**：允许使用 AI 编程助手协助编写代码与测试，但必须让 AI 先阅读并严格遵守本仓 `AGENTS.md` 与 `.agents/skills/`，并在 PR 中如实说明**所使用的工具与具体模型名称**（例如 `Claude Code (Claude Opus 4.6)`、`Codex (GPT-5.4)` 等）。**提交者本人**对每一行提交的代码负责——请勿提交未经阅读、未经编译或凭空臆测寄存器/协议位域的改动。
+7. **`docs/LESSONS_LEARNED.md` 沉淀口径**：仅当你的 PR 发现了**跨子系统可复用且经 E2/E3 实证**的隐蔽硬件/内核 ABI/Apple 框架雷区时，才按 [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) 第六节标准同步更新；普通单点代码 Bug 仅需通过 Gate C `Red → Green` 单测与 PR 说明锁死，请勿向 `LESSONS_LEARNED.md` 写入一次性排障流水账。
 
 ---
 

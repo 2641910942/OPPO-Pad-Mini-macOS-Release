@@ -1723,6 +1723,16 @@ def gate_c_host_unit_test(
         ),
         ("test_display_icc_extractor", "tests/test_display_icc_extractor.py", ["scripts/extract_display_icc.py"]),
         (
+            "test_collab_guard",
+            "tests/test_collab_guard.py",
+            [
+                "scripts/collab_guard.py",
+                "scripts/check_pr_hygiene.py",
+                ".github/workflows/issue-claim.yml",
+                ".github/workflows/pr-policy.yml",
+            ],
+        ),
+        (
             "test_panel_mask_rebuild",
             "tests/test_panel_mask_rebuild.py",
             [

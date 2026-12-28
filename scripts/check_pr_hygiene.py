@@ -102,6 +102,7 @@ HIGH_RISK_PATHS = (
     "scripts/preflight_audit.py",
     "scripts/check_pr_hygiene.py",
     "scripts/check_pr_policy.py",
+    "scripts/collab_guard.py",
     "scripts/setup_build.sh",
     "board/opd2515/board.toml",
     "releases/",
@@ -120,6 +121,7 @@ GATE_C_PREFIXES = (
 GATE_C_EXACT = {
     ".github/workflows/pr-ci.yml",
     ".github/workflows/pr-policy.yml",
+    ".github/workflows/issue-claim.yml",
 }
 
 GATE_C_MACOS_PREFIXES = (

@@ -1,0 +1,247 @@
+name: Issue Claim & Unclaim
+
+# Security design:
+# - Triggers only on new comments on Issues (never PRs) containing a claim verb.
+# - Checks out ONLY the trusted default branch (`persist-credentials: false`).
+# - Passes untrusted comment/issue payloads strictly via JSON files and
+#   `execFileSync('python3', ['scripts/collab_guard.py', ...])` — never shell
+#   interpolation.
+# - Serializes concurrent comments on the same Issue via `concurrency` group
+#   (`cancel-in-progress: false`) so two simultaneous `/claim` comments cannot
+#   race and double-assign.
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: issue-claim-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  claim:
+    name: Process /claim, /investigate, /unclaim
+    if: >-
+      ${{
+        !github.event.issue.pull_request &&
+        github.event.comment.user.type != 'Bot' &&
+        (
+          contains(github.event.comment.body, '/claim') ||
+          contains(github.event.comment.body, '/investigate') ||
+          contains(github.event.comment.body, '/unclaim')
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted default branch only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Evaluate claim command and update assignees/labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNum = context.payload.issue.number;
+            const comment = context.payload.comment;
+
+            // Fetch fresh issue state & prior comments AFTER concurrency lock
+            const { data: freshIssue } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: issueNum,
+            });
+            const allComments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: issueNum,
+              per_page: 100,
+            });
+
+            fs.writeFileSync('/tmp/claim_meta.json', JSON.stringify({
+              body: comment.body || '',
+              author: (comment.user && comment.user.login) || '',
+              author_association: comment.author_association || 'NONE',
+              is_pull_request: Boolean(freshIssue.pull_request),
+              issue_state: freshIssue.state || 'open',
+              issue_number: issueNum,
+              assignees: (freshIssue.assignees || []).map((a) => a.login),
+              labels: (freshIssue.labels || []).map((l) => (typeof l === 'string' ? l : l.name)),
+            }), 'utf8');
+
+            fs.writeFileSync('/tmp/claim_comments.json', JSON.stringify(
+              allComments.map((c) => ({
+                author: (c.user && c.user.login) || '',
+                user_type: (c.user && c.user.type) || '',
+                body: c.body || '',
+              }))
+            ), 'utf8');
+
+            execFileSync(
+              'python3',
+              [
+                'scripts/collab_guard.py',
+                'parse-claim',
+                '--meta', '/tmp/claim_meta.json',
+                '--comments', '/tmp/claim_comments.json',
+                '--json-out', '/tmp/claim_result.json',
+              ],
+              { stdio: 'inherit' }
+            );
+
+            const result = JSON.parse(fs.readFileSync('/tmp/claim_result.json', 'utf8'));
+            core.info(`Issue #${issueNum} claim result: ${JSON.stringify({ handled: result.handled, action: result.action })}`);
+            if (!result.handled) {
+              return;
+            }
+
+            // 1-3. Apply label, assignee, and comment mutations inside a single rollback scope
+            const labelDefs = {
+              'status:in-progress': { color: 'fbca04', description: 'Claimed & actively being worked on' },
+              'status:investigating': { color: 'd4c5f9', description: 'Investigating or reverse engineering' },
+            };
+            const addedLabels = [];
+            const removedLabels = [];
+            const addedAssignees = [];
+            const removedAssignees = [];
+            let liveAssignees = (freshIssue.assignees || []).map((a) => a.login);
+
+            try {
+              // Step 1: Sync status labels FIRST
+              if (result.labels_to_add && result.labels_to_add.length > 0) {
+                for (const name of result.labels_to_add) {
+                  try {
+                    await github.rest.issues.getLabel({ owner, repo, name });
+                  } catch (err) {
+                    if (err.status === 404) {
+                      const def = labelDefs[name] || { color: 'ededed', description: '' };
+                      try {
+                        await github.rest.issues.createLabel({ owner, repo, name, ...def });
+                      } catch (_) {}
+                    }
+                  }
+                }
+                await github.rest.issues.addLabels({
+                  owner,
+                  repo,
+                  issue_number: issueNum,
+                  labels: result.labels_to_add,
+                });
+                addedLabels.push(...result.labels_to_add);
+              }
+              if (result.labels_to_remove && result.labels_to_remove.length > 0) {
+                for (const name of result.labels_to_remove) {
+                  try {
+                    await github.rest.issues.removeLabel({ owner, repo, issue_number: issueNum, name });
+                    removedLabels.push(name);
+                  } catch (err) {
+                    if (!err || err.status !== 404) {
+                      throw err;
+                    }
+                  }
+                }
+              }
+
+              // Step 2: Update GitHub assignees (best-effort; external contributors still tracked via label + claim marker)
+              if (result.assignees_to_add && result.assignees_to_add.length > 0) {
+                const requestedAdd = new Set(result.assignees_to_add.map((a) => a.toLowerCase()));
+                try {
+                  const { data: updated } = await github.rest.issues.addAssignees({
+                    owner,
+                    repo,
+                    issue_number: issueNum,
+                    assignees: result.assignees_to_add,
+                  });
+                  const prevLower = new Set(liveAssignees.map((a) => a.toLowerCase()));
+                  liveAssignees = (updated.assignees || []).map((a) => a.login);
+                  for (const a of liveAssignees) {
+                    const lower = a.toLowerCase();
+                    if (requestedAdd.has(lower) && !prevLower.has(lower)) {
+                      addedAssignees.push(a);
+                    }
+                  }
+                } catch (err) {
+                  core.warning(`addAssignees failed (non-fatal for external contributors): ${err.message}`);
+                }
+              }
+              if (result.assignees_to_remove && result.assignees_to_remove.length > 0) {
+                const requestedRemove = new Set(result.assignees_to_remove.map((a) => a.toLowerCase()));
+                try {
+                  const prevAssignees = [...liveAssignees];
+                  const { data: updated } = await github.rest.issues.removeAssignees({
+                    owner,
+                    repo,
+                    issue_number: issueNum,
+                    assignees: result.assignees_to_remove,
+                  });
+                  liveAssignees = (updated.assignees || []).map((a) => a.login);
+                  const liveLower = new Set(liveAssignees.map((a) => a.toLowerCase()));
+                  for (const a of prevAssignees) {
+                    const lower = a.toLowerCase();
+                    if (requestedRemove.has(lower) && !liveLower.has(lower)) {
+                      removedAssignees.push(a);
+                    }
+                  }
+                } catch (err) {
+                  core.warning(`removeAssignees failed (non-fatal): ${err.message}`);
+                }
+              }
+
+              // Step 3: Stamp live GitHub assignees into claim marker & post comment
+              if (result.comment) {
+                fs.writeFileSync('/tmp/claim_comment.md', result.comment, 'utf8');
+                fs.writeFileSync('/tmp/claim_live_assignees.json', JSON.stringify(liveAssignees), 'utf8');
+                execFileSync(
+                  'python3',
+                  [
+                    'scripts/collab_guard.py',
+                    'stamp-marker',
+                    '--comment', '/tmp/claim_comment.md',
+                    '--assignees', '/tmp/claim_live_assignees.json',
+                  ],
+                  { stdio: 'inherit' }
+                );
+                const finalComment = fs.readFileSync('/tmp/claim_comment.md', 'utf8');
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: issueNum,
+                  body: finalComment,
+                });
+              }
+            } catch (err) {
+              // Roll back all mutations performed by this run so partial failure never corrupts claim state
+              for (const name of addedLabels) {
+                try {
+                  await github.rest.issues.removeLabel({ owner, repo, issue_number: issueNum, name });
+                } catch (_) {}
+              }
+              if (removedLabels.length > 0) {
+                try {
+                  await github.rest.issues.addLabels({ owner, repo, issue_number: issueNum, labels: removedLabels });
+                } catch (_) {}
+              }
+              if (addedAssignees.length > 0) {
+                try {
+                  await github.rest.issues.removeAssignees({ owner, repo, issue_number: issueNum, assignees: addedAssignees });
+                } catch (_) {}
+              }
+              if (removedAssignees.length > 0) {
+                try {
+                  await github.rest.issues.addAssignees({ owner, repo, issue_number: issueNum, assignees: removedAssignees });
+                } catch (_) {}
+              }
+              throw err;
+            }
