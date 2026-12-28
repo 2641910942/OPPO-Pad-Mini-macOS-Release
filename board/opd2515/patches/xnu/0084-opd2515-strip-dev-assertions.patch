@@ -1,0 +1,55 @@
+The kernel is a DEVELOPMENT build. Its internal self-checks (assert, IOKit's assertions, the log of process references, the timing of sections with
+interrupts or preemption off, and of register accesses) are left out, as in a RELEASE kernel; most of the rest of the DEVELOPMENT build stays.
+Beside the time, the records of the checks take 0x2f974 bytes of __DATA_CONST, which has about 3 KB left before it runs into the first kept kext
+(XnuPrelink: "Native __LASTDATA_CONST overlaps a retained segment"); their texts are in __TEXT, which has about 8 KB left.
+Lost with them: the panics of pmap_assert_free (a page freed while still mapped) and of register accesses that take longer than 500 us.
+After mccding/Snapdragon8Elite-Hackintosh 0016 (without its UBSAN part), and the hygiene timing.
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index b434bb5f2c..e7435e20aa 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -19,7 +19,7 @@
+ #  ARM_EXTRAS_BASE = [ config_pmap_ppl nos_arm_asm nos_arm_pmap ]
+ #  KERNEL_BASE =    [ arm64 xsmall msgb_small config_embedded config_code_signature_reconstitution config_requires_u32_munging config_darkboot ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits config_ext_paniclog ]
++#  KERNEL_DEV =     [ KERNEL_BASE development config_xnupost config_proc_resource_limits config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits config_ext_paniclog ]
+ #  BSD_EXTRAS_BASE = [ ]
+ #  BSD_EXTRAS_DEV = [ config_coredump config_ucoredump ]
+@@ -61,7 +61,7 @@
+ 
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger config_debug_syscall_rejection PERF_EXTRAS_DEV ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #if SOC_IS_VIRTUALIZED
+diff --git a/iokit/conf/Makefile.template b/iokit/conf/Makefile.template
+index 53ede013e6..4b8c4e4d5a 100644
+--- a/iokit/conf/Makefile.template
++++ b/iokit/conf/Makefile.template
+@@ -22,7 +22,7 @@ SFLAGS+= -include meta_features.h
+ #-DIOKITDEBUG=-1
+ 
+ CFLAGS_RELEASE += -DIOASSERT=0
+-CFLAGS_DEVELOPMENT += -DIOASSERT=1
++CFLAGS_DEVELOPMENT += -DIOASSERT=0
+ CFLAGS_DEBUG += -DIOASSERT=1
+ 
+ #
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index b4293ab707..01e63a2d9f 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -200,7 +200,7 @@ struct ipc_port {
+ 	uint32_t                        ip_made_pid;    /* for debugging */
+ #endif  /* MACH_ASSERT */
+ };
+-#if DEVELOPMENT || DEBUG
++#if MACH_ASSERT
+ xnu_static_assert_struct_size(struct ipc_port, 160);
+ #else /* DEVELOPMENT || DEBUG */
+ xnu_static_assert_struct_size(struct ipc_port, 144);

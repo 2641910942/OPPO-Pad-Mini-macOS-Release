@@ -64,3 +64,4 @@
 0081-opd2515-ufs-coherent-after-sleep.patch
 0082-upstream-owner-compat-inject.patch
 0083-opd2515-ufs-write-ddr-guard.patch
+0084-opd2515-strip-dev-assertions.patch
