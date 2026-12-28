@@ -30,6 +30,7 @@ struct OPDTouchSettingsView: View {
                 .pickerStyle(.segmented)
             }
 
+            OPDSelectionSettings(enhancements: store.selectionBar)
             Section(OPDL10n.s(en: "Pointer and Scroll Speed", zh: "指针与滚动速度")) {
                 HStack {
                     Text(OPDL10n.s(en: "Tracking Speed", zh: "跟踪速度"))

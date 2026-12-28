@@ -7,6 +7,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef struct {
+    uint8_t contactID;
+    double x;
+    double y;
+} OPDTouchContact;
+
 // Darwin notification is a wakeup only. Pull an expiring intent from the root daemon.
 FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
 FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
@@ -114,6 +120,10 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 // Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).
 // Coordinates are normalized [0, 1] in upright display-logical space (top-left origin, rotation-aware).
 @property (nonatomic, copy, nullable) void (^onTouchScreenEdge)(BOOL isDown, double normX, double normY);
+
+// Valid for the duration of this main-run-loop callback. Same coordinates as onTouchScreenEdge.
+// A cancelled frame means a system gesture took ownership; never treat it as a normal lift.
+@property (nonatomic, copy, nullable) void (^onDirectTouchFrame)(const OPDTouchContact *contacts, NSUInteger count, BOOL cancelled);
 
 // Virtual Keyboard zero-TCC Feature Report ID 7 injection & 2D physical sensor direct-touch rect
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;

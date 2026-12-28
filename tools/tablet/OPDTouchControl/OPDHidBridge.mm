@@ -948,23 +948,43 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 // -----------------------------------------------------------------------------
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
     (void)length;
+    auto frame = self.onDirectTouchFrame;
+    OPDTouchContact contacts[opd2515_touch::kMaxContacts];
+    NSUInteger count = 0;
+    bool cancelled = false;
+    const uint8_t rotation = static_cast<uint8_t>((_displayRotDeg / 90) & 3);
+    int32_t maxX = 0, maxY = 0;
+    if (frame) opd2515_touch::logicalBoundsForRotation(rotation, maxX, maxY);
     uint32_t mask = 0u;
     int32_t firstX = 0, firstY = 0;
     BOOL haveFirst = NO;
     for (uint32_t i = 0u; i < opd2515_touch::kMaxContacts; ++i) {
         const uint8_t *slot = report + 1u + i * opd2515_touch::kTouchSlotBytes;
         const uint8_t flags = slot[0];
+        if ((_prevTouchMask & (1u << i)) && !(flags & opd2515_touch::kFlagConfidence)) {
+            cancelled = true;
+        }
         if ((flags & opd2515_touch::kFlagTip) != 0u) {
             mask |= (1u << i);
+            const int32_t x = slot[2] | (slot[3] << 8);
+            const int32_t y = slot[4] | (slot[5] << 8);
             if (!haveFirst) {
-                firstX = (int32_t)((uint16_t)slot[2] | ((uint16_t)slot[3] << 8));
-                firstY = (int32_t)((uint16_t)slot[4] | ((uint16_t)slot[5] << 8));
+                firstX = x;
+                firstY = y;
                 haveFirst = YES;
+            }
+            if (frame) {
+                int32_t lx = 0, ly = 0;
+                opd2515_touch::physToLogicalPx(x, y, rotation, lx, ly);
+                contacts[count++] = {slot[1], double(lx) / maxX, double(ly) / maxY};
             }
         }
     }
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
+    if (frame && _mode == opd2515_touch::kModeTouch && (mask || prev)) {
+        frame(contacts, count, cancelled);
+    }
     if (prev == 0u && mask != 0u && (mask & (mask - 1u)) == 0u && haveFirst) {
         int rotDeg = (int)llround(CGDisplayRotation(resolveBuiltinDisplayID()));
         uint8_t rot = (uint8_t)(((rotDeg / 90) % 4 + 4) % 4);

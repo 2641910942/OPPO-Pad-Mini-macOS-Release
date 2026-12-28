@@ -44,6 +44,7 @@ swiftc -parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
   "$SCRIPT_DIR/OPDL10n.swift" \
   "$SCRIPT_DIR/OPDInteractionCore.swift" \
+  "$SCRIPT_DIR"/TouchEnhancements/*.swift \
   "$SCRIPT_DIR/OPDRotationWindowAdapter.swift" \
   "$SCRIPT_DIR/OPDLiquidGlassUI.swift" \
   "$SCRIPT_DIR/OPDPopoverView.swift" \

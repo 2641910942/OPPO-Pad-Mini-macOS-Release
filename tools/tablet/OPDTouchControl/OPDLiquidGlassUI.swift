@@ -71,6 +71,8 @@ func opdBuiltinNSScreen(displayID: UInt32 = 0) -> NSScreen? {
 @MainActor
 final class TouchControlStore: ObservableObject {
     let bridge = OPDTouchBridge()
+    lazy var selectionBar = OPDSelectionBar()
+    lazy var enhancements = OPDTouchSession(bridge: bridge)
 
     @Published var mode: UInt32 = 1
     @Published var modeSeq: UInt32 = 0
@@ -695,6 +697,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         OPDUnlockDaemonClient.primeCacheAsync()
         installStandardEditMenuIfNeeded()
+        // Only the interactive Aqua session owns overlays. Reuse the keyboard's
+        // secure-input/session watcher instead of scheduling another poll.
+        let enhancements = store.enhancements
+        store.selectionBar.keyboard = kbd
+        enhancements.register(store.selectionBar)
+        focus.onInputProtectionChecked = { [weak enhancements] protected in
+            enhancements?.updateProtection(protected)
+        }
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
@@ -789,10 +799,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         store.onBridgeStateSynced = { [weak self] in
             self?.syncControlWidgets()
+            enhancements.syncMode()
         }
         store.onTogglePanel = { [weak self] _ in self?.togglePanel() }
         store.onToggleKeyboard = { [weak self] in self?.kbdController?.toggle() }
         store.onLockScreen = { [weak self] in
+            self?.store.enhancements.updateProtection(true)
             self?.panelController?.hide()
             self?.kbdController?.hide(animated: false, manual: false)
             OPDUnlockDaemonClient.triggerLockScreen()
@@ -924,6 +936,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         adapter.start()
         kbd.start()
         focus.start()
+        enhancements.start()
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
@@ -960,6 +973,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenIsLockedNotification(_ note: Notification) {
         Task { @MainActor [weak self] in
+            self?.store.enhancements.updateProtection(true)
             self?.redirectNativeLockToOPDUnlock(source: "dist_screenIsLocked")
         }
     }
@@ -1000,6 +1014,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             keyboardStatusItem = nil
         }
         telemetry.stop()
+        if !Self.isLoginWindowSession { store.enhancements.stop() }
         focusMonitor?.stop()
         kbdController?.stop()
         windowAdapter?.stop()
