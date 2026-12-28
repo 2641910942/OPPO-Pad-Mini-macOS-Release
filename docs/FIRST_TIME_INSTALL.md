@@ -4,7 +4,7 @@
 > 为严格遵守开源许可证与版权合规规范，本仓库与 GitHub Releases **不分发**预编译 `boot.img` / `kernel.macho` / `.trustcache` / `Data` 种子，也不分发任何高通/OPPO 私有固件或 Apple OS 二进制。  
 > 全新装机的所有核心文件均由你在 **Apple Silicon Mac** 上通过本仓库自动化脚本**本地生成并逐项校验 SHA-256**：
 > - **系统根盘（`16.395 GiB SHNGROOT v2`）+ Data 种子 + 官方 `TrustCache`**：直接从 **Apple 官方 CDN**（`UniversalMac_27.3_26C5035r_Restore.ipsw`）按需拉取并校验；
-> - **硬件固件（7 个文件）**：从**你自己的已 Root OPPO Pad Mini** 只读提取；
+> - **硬件固件与音频 DSP 资源（7 个必选固件 + 推荐一并提取的 Smart PA / OplusAudioX 音频库与预设）**：在原厂已 Root Android 阶段通过 `scripts/extract_vendor_fw.sh` 一次性只读提取；
 > - **内核、GPU 插件与随行套件**：从本仓库纯开源代码本地构建（或使用仓库附带的纯开源 EFI 与随行套件）。
 
 > [!CAUTION]
@@ -29,8 +29,8 @@
       → 写入 /dev/block/by-name/unixnu 前端并回读校验
       （同时自动把解密后的 OS DMG 缓存至 .shngroot-cache/26C5035r/，供第 5 步直接复用，不重复下载！）
       ↓
-[4] 运行 scripts/extract_vendor_fw.sh --for-build 从本机原厂 Android 只读提取 7 个固件
-      （5 个构建期 GPU/Wi-Fi BDF + 2 个运行期视频硬解/IMU 校准）
+[4] 运行 scripts/extract_vendor_fw.sh --for-build --smartpa --audiox 从本机原厂 Android 一次性只读提取固件
+      （5 个构建期 GPU/Wi-Fi BDF + 2 个运行期视频硬解/IMU 校准 + 推荐一并提取的 Smart PA 闭环功放与 OplusAudioX 音效库/预设，避免装完二次返安卓）
       ↓
 [5] 在 Apple Silicon Mac 上本地构建启动镜像 out/opd2515-stage6b.img
       （setup_build.sh → prepare_runtime_inputs.py 生成 Data 种子/GPU 插件/TrustCache → build_and_audit.sh）
@@ -38,7 +38,7 @@
 [6] 只读体检 check_prereqs.sh → 进 GBL Fastboot 执行【仅此一次】 boot_macos.sh --init-data
       初始化持久化 SHNGDATA APFS Data 卷并首次进入原生 macOS 27.3 桌面
       ↓
-[7] 拷贝运行期固件与开源随行套件（OPDTouchControl / OPDCamera / OPDUnlock / opd-colorspace）
+[7] 拷贝运行期固件（含 Smart PA / OplusAudioX 音频资源）与开源随行套件（OPDTouchControl / OPDCamera / OPDUnlock / opd-colorspace / 可选 OPDAudioX）
       → 继续按 docs/DUALBOOT_GUIDE.md 部署脱离电脑线双系统（此后可用平板本机双槽 OTA 升级！）
 ```
 
@@ -303,18 +303,37 @@ adb shell "su -c 'dd if=/dev/block/by-name/unixnu bs=1048576 count=$MIB 2>/dev/n
 
 ---
 
-## 第 4 步：从本机原厂 Android 只读提取 7 个专有固件
+## 第 4 步：从本机原厂 Android 一次性只读提取专有固件与音频 DSP 资源
 
-在原厂 Android（Root ADB）下执行一条只读命令：
+> [!TIP]
+> **强烈建议趁现在还在原厂 Android 一次性提取完整音频资源（`--smartpa --audiox`）**：  
+> 除构建与开机必需的 7 个基础固件外，若后续想启用 **TFA9866 + ADSP SpeakerBoost 7.0 闭环 Smart PA** 或 **OplusAudioX 用户态原厂扬声器音效服务**（控制中心「音效设置」所依赖的 `liboplus_audiox.so`、各场景参数与空间声场模型），也都需要从本机原厂 `/odm/` 与 `/mnt/vendor/persist/` 提取。现在用一条命令全部拉齐，**避免装好 macOS 后发现音频服务缺库/缺固件而二次切回原厂 Android**！
+
+在原厂 Android（Root ADB）下执行一条 100% 只读命令：
 
 ```bash
-bash scripts/extract_vendor_fw.sh --for-build
+# 推荐：一次性提取全部构建期固件 + 运行期硬解/旋屏 + Smart PA 闭环功放 + OplusAudioX 音效库与预设
+bash scripts/extract_vendor_fw.sh --for-build --smartpa --audiox
+
+# （如暂不需要 Smart PA 与 OplusAudioX，也可仅提取 7 个基础固件：）
+# bash scripts/extract_vendor_fw.sh --for-build
 ```
 
 输出位置（均已 `.gitignore`，绝不上传 Git）：
-- `inputs/gpu-firmware/{gen80900_gmu.bin,gen80900_sqe.fw,gen80900_zap.mbn}`（构建期）
-- `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}`（构建期）
-- `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`（运行期：Iris 4 视频硬解 + ADSP 本机 IMU 自动旋屏）
+- **构建期必选（5 个，自动对照 `board/opd2515/configs/*.pins` 校验）**：
+  - `inputs/gpu-firmware/{gen80900_gmu.bin,gen80900_sqe.fw,gen80900_zap.mbn}`（Adreno GPU 固件）
+  - `inputs/wifi-bdf/{bdwlan.elf,regdb.bin}`（WCN7750 Wi-Fi BDF 与规管表）
+- **运行期必选（2 个）**：
+  - `vendor-fw-out/{vpu40_1v.mbn,sensors_registry.bin}`（Iris 4 视频硬解 + ADSP 本机 IMU 校准自动旋屏）
+- **音频服务 · Smart PA 闭环功放运行期固件（`--smartpa`，写入 `vendor-fw-out/`）**：
+  - `vendor-fw-out/libtfadsp_sb7_0_rx.so`、`vendor-fw-out/libtfadsp_sb7_0_tx.so`（来自 `/odm/lib/rfsa/adsp/`，ADSP SpeakerBoost 7.0 RX/TX 模块）
+  - `vendor-fw-out/tfa98xx.cnt`（来自 `/odm/firmware/tfa98xx.cnt`，双 TFA9866 功放配置文件）
+  - `vendor-fw-out/acdb_cal.acdb`（来自 `/odm/etc/acdbdata/acdb_cal.acdb`，原厂 ACDB 声学校准库）
+  - `vendor-fw-out/tfa_cali.bin`（来自 `/mnt/vendor/persist/media/tfa_cali.bin`，本机出厂 R0 校准；若本机无此文件脚本会提示并跳过，驱动安全回退至 `6800 mOhm` 默认值）
+- **音频服务 · OplusAudioX 用户态音效库与预设（`--audiox`，写入 `vendor-fw-out/audiox/`）**：
+  - `vendor-fw-out/audiox/lib64/liboplus_audiox.so`（来自 `/odm/lib64/liboplus_audiox.so`，OplusAudioX 核心算法库；脚本也会一并提取 `/odm/lib64/libMNN.so`，但 macOS 版 `opd-audioxd` 已静态链接原生 macOS MNN 2.9.2，运行时自动忽略 Android 版 `libMNN.so`）
+  - `vendor-fw-out/audiox/etc/audio/audiox_param/*.bin`（来自 `/odm/etc/audio/audiox_param/`，含 `SPK_{COMMON,MOVIE,MUSIC,GAME1,GAME2,VOICE}_lvl{1..5}.bin` 全场景/全音量档位预设）
+  - `vendor-fw-out/audiox/etc/spatializer/SPAT_AUDIOX_ROOMMODEL_{MUSIC,MOVIE}_SPK.bin`（来自 `/odm/etc/spatializer/`，音乐/电影空间声场房间模型）
 
 ---
 
@@ -384,17 +403,28 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 进入 macOS 27.3 桌面后，通过 USB-C 单线复合网卡 `en1`（IPv6 Link-Local）或连上 Wi-Fi 后的 SSH 登录平板（用户名 `macos`，密码 `macos`）：
 
-### 7.1 拷贝第 4 步提取的运行期固件（开启视频硬解 + 自动旋屏 + 供未来平板本机 OTA 使用）
+### 7.1 拷贝第 4 步提取的运行期固件与音频资源（硬解 + 自动旋屏 + Smart PA / OplusAudioX + 本机 OTA）
 
 ```bash
 TABLET="macos@<TABLET_IP>"   # 或 USB-C en1 IPv6 地址（加 -6）
 
-# 1. 拷贝运行期固件（Iris 4 硬解 + ADSP 自动旋屏）
+# 1. 拷贝必选运行期固件（Iris 4 硬解 + ADSP 自动旋屏）
 ssh "$TABLET" "mkdir -p /Users/macos/Library/Firmware"
 scp vendor-fw-out/vpu40_1v.mbn vendor-fw-out/sensors_registry.bin \
     "$TABLET:/Users/macos/Library/Firmware/"
 
-# （可选，推荐）把构建期 5 个固件也顺手存到平板，后续启用免电脑双槽 OTA 时直接就绪
+# 2. （推荐）拷贝 Smart PA 闭环功放固件（若第 4 步加了 --smartpa）
+scp vendor-fw-out/libtfadsp_sb7_0_rx.so vendor-fw-out/libtfadsp_sb7_0_tx.so \
+    vendor-fw-out/tfa98xx.cnt vendor-fw-out/acdb_cal.acdb \
+    "$TABLET:/Users/macos/Library/Firmware/"
+[ -f vendor-fw-out/tfa_cali.bin ] && scp vendor-fw-out/tfa_cali.bin \
+    "$TABLET:/Users/macos/Library/Firmware/"
+
+# 3. （推荐）拷贝 OplusAudioX 音效库与全场景预设（若第 4 步加了 --audiox，保持 lib64/ 与 etc/ 目录结构）
+ssh "$TABLET" "mkdir -p /Users/macos/Library/Firmware/audiox"
+scp -r vendor-fw-out/audiox/* "$TABLET:/Users/macos/Library/Firmware/audiox/"
+
+# 4. （可选，推荐）把构建期 5 个固件也顺手存到平板，后续启用免电脑双槽 OTA 时直接就绪
 scp inputs/gpu-firmware/gen80900_* inputs/wifi-bdf/bdwlan.elf inputs/wifi-bdf/regdb.bin \
     "$TABLET:/Users/macos/Library/Firmware/"
 ```
@@ -436,7 +466,10 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
 # 回滚：sudo bash "/Library/Application Support/org.unixnu.OPDUnlock/restore_authdb.sh"
 ```
 
-> 可选套件：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。
+> 可选套件与进阶音频：
+> - **OplusAudioX 原厂扬声器音效（`OPDAudioX`）**：确认第 7.1 步已将 `audiox/` 拷入平板 `/Users/macos/Library/Firmware/audiox/` 后，按 **[`tools/tablet/OPDAudioX/README.md`](../tools/tablet/OPDAudioX/README.md)** 编译（`make -C tools/tablet/OPDAudioX all`）并在平板执行 `bash tools/tablet/OPDAudioX/install.sh`，即可启用 `opd-audioxd` 并在 `OPDTouchControl` → **「音效设置」** 实时切换 6 种原厂音效模式；
+> - **Smart PA 闭环功放**：确认第 7.1 步已将 `libtfadsp_sb7_0_{rx,tx}.so`、`tfa98xx.cnt`、`acdb_cal.acdb`（及可选 `tfa_cali.bin`）拷入 `/Users/macos/Library/Firmware/` 后，可在平板终端按需运行 `sudo sysctl -w kern.opd2515_smartpa=1` 热开启闭环模式，并用 `sysctl kern.opd2515_smartpa_status` 核验状态；
+> - **其他可选套件**：OPPO Pencil 3 用户可安装 `releases/companion/OPDPenBridge-kit.tar.zst`；需要 Rime 雾凇拼音输入法可在本地运行 `bash tools/tablet/OPDInputMethod/build_and_install.sh`。
 
 重启一次（使用普通 `bash scripts/boot_macos.sh`，**不带 `--init-data`**）后，在平板终端运行 `~/bin/opd-hw-check --doctor`，预期返回 `Result: HEALTHY`！
 
@@ -463,7 +496,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img --delete-aea
      ```
      校验通过后直接用 `adb` 写入平板 `/dev/block/by-name/unixnu`（**16.4 GiB 大文件全程不走云端！**）。
-   - 第 4 步：执行 `bash scripts/extract_vendor_fw.sh --for-build`（Windows 可用 Git Bash / WSL），把本机提取的 5 个构建期固件打包（仅 ~150 KiB）：
+   - 第 4 步：执行 `bash scripts/extract_vendor_fw.sh --for-build --smartpa --audiox`（Windows 可用 Git Bash / WSL；一次性把构建期 + 运行期硬解/旋屏 + Smart PA / OplusAudioX 音效资源全部拉出，避免装完二次返安卓），然后**仅把 5 个构建期固件**打包上传给云端构建（仅 ~150 KiB；`vendor-fw-out/` 留在本地供第 7 步直接拷入平板即可）：
      ```bash
      tar -czf opd2515-my-fw.tar.gz inputs/gpu-firmware inputs/wifi-bdf
      ```
