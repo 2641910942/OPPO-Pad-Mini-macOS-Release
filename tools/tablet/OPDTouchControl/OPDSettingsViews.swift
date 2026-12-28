@@ -321,6 +321,149 @@ private struct OPDIdleDisplaySection: View {
 }
 
 @available(macOS 26.0, *)
+@MainActor
+private final class OPDAutoSleepController: ObservableObject {
+    static let shared = OPDAutoSleepController()
+    @Published var installed = false
+    @Published var busy = false
+    @Published var feedback: String?
+
+    private static let plistPath = "/Library/LaunchDaemons/org.unixnu.opd-sleepd.plist"
+    private static let binPath = "/usr/local/libexec/opd-sleepd"
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+        return vals.isRegularFile == true && vals.isSymbolicLink == false
+    }
+
+    private static func bundledPaths() -> (bin: String, installer: String)? {
+        guard let valid = OPDSleepdBundleValidator.validateAppBundle(Bundle.main.bundleURL) else {
+            return nil
+        }
+        let bin = valid.binary.path
+        let installer = valid.installer.path
+        guard !bin.contains(where: { $0.isNewline }), !installer.contains(where: { $0.isNewline }) else {
+            return nil
+        }
+        return (bin, installer)
+    }
+
+    func refresh() {
+        let fm = FileManager.default
+        let binURL = URL(fileURLWithPath: Self.binPath)
+        let nowInstalled = fm.fileExists(atPath: Self.plistPath) &&
+            Self.isRegularFile(binURL) &&
+            fm.isExecutableFile(atPath: Self.binPath)
+        if nowInstalled != installed && !busy {
+            feedback = nil
+        }
+        installed = nowInstalled
+    }
+
+    func runAction(install: Bool) {
+        guard !busy else { return }
+        guard let paths = Self.bundledPaths() else {
+            feedback = OPDL10n.s(
+                en: "Built-in opd-sleepd helper not found inside OPDTouchControl.app. Please update OPDTouchControl.app first.",
+                zh: "未在应用包内找到内置 opd-sleepd 组件，请先更新新版 OPDTouchControl.app。"
+            )
+            return
+        }
+        busy = true
+        feedback = nil
+        let escInst = paths.installer.replacingOccurrences(of: "'", with: "'\\''")
+        let escBin = paths.bin.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = install ? "/bin/sh '\(escInst)' install '\(escBin)'" : "/bin/sh '\(escInst)' remove"
+        let script = "do shell script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+        Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", script]
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+            do {
+                try proc.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                await MainActor.run {
+                    self.busy = false
+                    self.refresh()
+                    if proc.terminationStatus != 0 {
+                        let canceled = errText.contains("(-128)") || errText.localizedCaseInsensitiveContains("User canceled") || errText.contains("用户已取消")
+                        self.feedback = canceled ? nil : OPDL10n.s(
+                            en: "Failed to update opd-sleepd: \(errText)",
+                            zh: "更新 opd-sleepd 失败：\(errText)"
+                        )
+                    } else if self.installed != install {
+                        self.feedback = OPDL10n.s(
+                            en: "Installer returned, but opd-sleepd state did not change as expected.",
+                            zh: "安装脚本已返回，但未检测到 opd-sleepd 状态按预期更新。"
+                        )
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.busy = false
+                    self.refresh()
+                    self.feedback = OPDL10n.s(
+                        en: "Failed to start privilege escalation: \(error.localizedDescription)",
+                        zh: "启动提权失败：\(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct OPDAutoSleepSection: View {
+    @ObservedObject private var controller = OPDAutoSleepController.shared
+
+    var body: some View {
+        Section(OPDL10n.s(en: "Automatic Deep Sleep (opd-sleepd)", zh: "自动深睡（opd-sleepd）")) {
+            HStack {
+                Label(
+                    controller.installed
+                        ? OPDL10n.s(en: "Enabled — replaces caffeinate, sleeps 10 s after screen-off on battery", zh: "已启用 — 已替换 caffeinate，电池模式下息屏 10 秒后自动深睡")
+                        : OPDL10n.s(en: "Not installed — caffeinate currently keeps the tablet awake", zh: "未安装 — 当前仍由 caffeinate 阻止系统自动深睡"),
+                    systemImage: controller.installed ? "moon.zzz.fill" : "cup.and.saucer.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(controller.installed ? .green : .secondary)
+                Spacer()
+                if controller.installed {
+                    Button(OPDL10n.s(en: "Restore Awake (caffeinate)", zh: "恢复常亮（caffeinate）")) {
+                        controller.runAction(install: false)
+                    }
+                    .disabled(controller.busy)
+                } else {
+                    Button(OPDL10n.s(en: "Enable Automatic Deep Sleep", zh: "启用自动深睡")) {
+                        controller.runAction(install: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(controller.busy)
+                }
+            }
+            Text(OPDL10n.s(
+                en: "When enabled, opd-sleepd replaces org.unixnu.desktop-awake (caffeinate) and puts the tablet into hardware deep sleep after the screen turns off, unless audio, downloads, or a USB device keeps it busy.",
+                zh: "启用后将由 opd-sleepd 接管并停用 org.unixnu.desktop-awake（caffeinate）；息屏后若无音乐播放、下载任务或外接 USB 设备，系统会自动进入硬件深睡，按电源键即可唤醒。"
+            ))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if let feedback = controller.feedback {
+                Text(feedback)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .onAppear { controller.refresh() }
+    }
+}
+
+@available(macOS 26.0, *)
 struct OPDDisplaySensorsSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var telemetry: OPDTelemetryStore
@@ -390,6 +533,7 @@ struct OPDDisplaySensorsSettingsView: View {
             }
 
             OPDIdleDisplaySection()
+            OPDAutoSleepSection()
         }
         .formStyle(.grouped)
         .onAppear {

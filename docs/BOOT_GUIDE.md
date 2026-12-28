@@ -113,6 +113,7 @@ zstd -d releases/companion/OPDTouchControl.app.tar.zst -c | tar -xf - -C /tmp/
 - 首次打开后，在菜单栏右上角会出现**手势图标**，点击即可弹出 1:1 清透 Liquid Glass 控制中心。
 - 如需「点击输入框自动弹出虚拟键盘」，请在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 `OPDTouchControl`。
 - 可在 **系统设置 → 通用 → 登录项** 中将 `OPDTouchControl` 设为开机自启。
+- **自动深睡（`opd-sleepd` 替换 `caffeinate`）**：`OPDTouchControl.app` 已内置 `opd-sleepd`；在执行 `sudo opd-updater install-daemon` 或通过 OTA 升级套件时会自动启用 `org.unixnu.opd-sleepd` 并停用 `org.unixnu.desktop-awake`（`caffeinate`），也可在控制中心 **设置 → 显示与传感器 → 自动深睡（opd-sleepd）** 一键开启或恢复常亮。
 
 ### 2. 安装 `OPDUnlock`（8.8 寸大按钮 Liquid Glass PIN & 九宫格手势锁屏解锁）
 

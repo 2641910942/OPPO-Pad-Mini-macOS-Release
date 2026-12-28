@@ -1025,6 +1025,61 @@ private func testKitOwnerRecursiveAssignment() {
     }
 }
 
+func testSleepdBundleSymlinkValidation() {
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("opd-sleepd-val-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tmp) }
+
+    func makeValidApp(at app: URL) {
+        let helpers = app.appendingPathComponent("Contents/Helpers")
+        let sleepdRes = app.appendingPathComponent("Contents/Resources/opd-sleepd")
+        try! fm.createDirectory(at: helpers, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: sleepdRes, withIntermediateDirectories: true)
+        let bin = helpers.appendingPathComponent("opd-sleepd")
+        let inst = sleepdRes.appendingPathComponent("install.sh")
+        try! "#!/bin/sh\n".write(to: bin, atomically: true, encoding: .utf8)
+        try! "#!/bin/sh\n".write(to: inst, atomically: true, encoding: .utf8)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: inst.path)
+    }
+
+    // 1. Valid real bundle passes
+    let good = tmp.appendingPathComponent("Good.app")
+    makeValidApp(at: good)
+    expect(OPDSleepdBundleValidator.validateAppBundle(good) != nil, "valid app bundle passes sleepd validator")
+
+    // 2. Top-level symlink to valid app is rejected (TOCTOU escape)
+    let topLink = tmp.appendingPathComponent("Link.app")
+    try! fm.createSymbolicLink(at: topLink, withDestinationURL: good)
+    expect(OPDSleepdBundleValidator.validateAppBundle(topLink) == nil, "top-level symlink app must be rejected")
+
+    // 3. Intermediate directory symlink (Contents/Resources/opd-sleepd) is rejected
+    let midLinkApp = tmp.appendingPathComponent("MidLink.app")
+    makeValidApp(at: midLinkApp)
+    let realRes = tmp.appendingPathComponent("outside-res")
+    try! fm.createDirectory(at: realRes, withIntermediateDirectories: true)
+    try! "#!/bin/sh\n".write(to: realRes.appendingPathComponent("install.sh"), atomically: true, encoding: .utf8)
+    let midDir = midLinkApp.appendingPathComponent("Contents/Resources/opd-sleepd")
+    try! fm.removeItem(at: midDir)
+    try! fm.createSymbolicLink(at: midDir, withDestinationURL: realRes)
+    expect(OPDSleepdBundleValidator.validateAppBundle(midLinkApp) == nil, "intermediate symlink dir must be rejected")
+
+    // 4. Leaf symlink on install.sh or directory at opd-sleepd is rejected
+    let leafLinkApp = tmp.appendingPathComponent("LeafLink.app")
+    makeValidApp(at: leafLinkApp)
+    let leafInst = leafLinkApp.appendingPathComponent("Contents/Resources/opd-sleepd/install.sh")
+    try! fm.removeItem(at: leafInst)
+    try! fm.createSymbolicLink(at: leafInst, withDestinationURL: realRes.appendingPathComponent("install.sh"))
+    expect(OPDSleepdBundleValidator.validateAppBundle(leafLinkApp) == nil, "leaf symlink install.sh must be rejected")
+
+    let dirBinApp = tmp.appendingPathComponent("DirBin.app")
+    makeValidApp(at: dirBinApp)
+    let binPath = dirBinApp.appendingPathComponent("Contents/Helpers/opd-sleepd")
+    try! fm.removeItem(at: binPath)
+    try! fm.createDirectory(at: binPath, withIntermediateDirectories: false)
+    expect(OPDSleepdBundleValidator.validateAppBundle(dirBinApp) == nil, "directory at opd-sleepd binary must be rejected")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -1041,6 +1096,7 @@ struct OtaUpdaterSwiftTestMain {
         testGitMainEarlyAdopterHelpers()
         testKitOwnershipNormalization()
         testKitOwnerRecursiveAssignment()
-        print("PASS: ota_updater_swift_test (13/13 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment 100% GREEN)")
+        testSleepdBundleSymlinkValidation()
+        print("PASS: ota_updater_swift_test (14/14 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation 100% GREEN)")
     }
 }

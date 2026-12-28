@@ -281,6 +281,10 @@ clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 # 7. opd-tuned（可选：把系统设置里的能源模式交给驱动，并保存控制中心里的性能设置；不安装时驱动保持默认行为）
 clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework IOKit -o out/opd-tuned
 # 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
+
+# 8. opd-sleepd（已内置于 OPDTouchControl.app，并在安装/OTA 升级后台服务时默认启用以替换 caffeinate）
+clang -arch arm64e -O2 -Wall tools/tablet/opd-sleepd/opd-sleepd.c -framework CoreFoundation -framework IOKit -o out/opd-sleepd
+# 在平板上：sudo sh tools/tablet/opd-sleepd/install.sh install out/opd-sleepd    （恢复常亮：install.sh remove）
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。这些脚本和 `scripts/package_companions.sh`（OPDCamera-kit、opd-hw-check）在钥匙串里有多个团队的 `Developer ID Application` 时，优先用 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift` 中 `expectedTeamID` 那个团队的证书（顺序见 `scripts/codesign_identity.sh`）。`scripts/package_companions.sh` 打发布包时只用这个团队的证书或显式设置的 `OPD_CODESIGN_ID`（`"-"` 为 ad-hoc），找不到就报错停下，因为 opd-updater 拒收别的团队签名或 ad-hoc 签名的包。

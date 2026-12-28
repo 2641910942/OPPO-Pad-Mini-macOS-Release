@@ -34,6 +34,7 @@ KIT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "tools/tablet/OPDTouchControl",
             "tools/tablet/OPDUpdater",
             "tools/tablet/opd-tuned",
+            "tools/tablet/opd-sleepd",
             "tools/tablet/OPDUnlock/OPDUnlockCore.h",
             "tools/tablet/OPDUnlock/OPDIdleDisplayPreferences.h",
             "tools/tablet/OPDUnlock/OPDIdleDisplayStatus.h",

@@ -327,6 +327,14 @@ with (root / ".trust_log").open("a", encoding="utf-8") as f:
         self.assertTrue(statuses["touchcontrol"].stale)
         self.assertFalse(statuses["camera"].stale)
 
+    def test_opd_sleepd_change_marks_touchcontrol_stale(self):
+        self._write("tools/tablet/opd-sleepd/opd-sleepd.c", "// opd-sleepd v2\n")
+        self._git("add", "tools/tablet/opd-sleepd/opd-sleepd.c")
+        self._git("commit", "-q", "-m", "update opd-sleepd")
+        statuses = {s.kit: s for s in cf.check_companions(self.repo)}
+        self.assertTrue(statuses["touchcontrol"].stale)
+        self.assertFalse(statuses["camera"].stale)
+
 
 if __name__ == "__main__":
     unittest.main()

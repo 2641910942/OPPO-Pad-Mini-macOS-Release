@@ -1847,6 +1847,11 @@ def gate_c_host_unit_test(
             "scripts/build_and_audit.sh",
             "scripts/build_ota_manifest.py",
         ]),
+        ("test_opd_sleepd_install", "tests/test_opd_sleepd_install.py", [
+            "tools/tablet/opd-sleepd/install.sh",
+            "tools/tablet/OPDTouchControl/build_and_install.sh",
+            "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
+        ]),
         ("test_codesign_identity", "tests/test_codesign_identity.py", [
             "scripts/codesign_identity.sh",
             "tools/tablet/OPDTouchControl/build_and_install.sh",

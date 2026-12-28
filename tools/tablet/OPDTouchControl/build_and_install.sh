@@ -272,7 +272,16 @@ cp "$REPO_ROOT/tools/tablet/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents
 chmod 644 "$APP/Contents/Resources/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents/Library/LaunchDaemons/org.unixnu.opd-tuned.plist"
 chmod 755 "$APP/Contents/Resources/opd-tuned/install.sh"
 
-echo "==> [5/5] Signing appex, opd-updater & opd-tuned helpers & app..."
+echo "==> [4.7/5] Building & bundling opd-sleepd automatic deep-sleep daemon + install.sh..."
+clang -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" -O2 -Wall -Wextra \
+  "$REPO_ROOT/tools/tablet/opd-sleepd/opd-sleepd.c" \
+  -framework CoreFoundation -framework IOKit \
+  -o "$APP/Contents/Helpers/opd-sleepd"
+mkdir -p "$APP/Contents/Resources/opd-sleepd"
+cp "$REPO_ROOT/tools/tablet/opd-sleepd/install.sh" "$APP/Contents/Resources/opd-sleepd/install.sh"
+chmod 755 "$APP/Contents/Resources/opd-sleepd/install.sh"
+
+echo "==> [5/5] Signing appex, opd-updater, opd-tuned & opd-sleepd helpers & app..."
 # Prefer a stable local signing identity so macOS TCC (Accessibility / Device Control)
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name; scripts/codesign_identity.sh
@@ -283,6 +292,7 @@ opd_codesign_identity "$REPO_ROOT"
 echo "    Signing mode: $SIGN_DESC"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-updater"
 codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-tuned"
+codesign --force --sign "$SIGN_ID" "$APP/Contents/Helpers/opd-sleepd"
 codesign --force --sign "$SIGN_ID" --entitlements "$OUT_DIR/widget.entitlements" "$APPEX"
 codesign --force --sign "$SIGN_ID" "$APP"
 

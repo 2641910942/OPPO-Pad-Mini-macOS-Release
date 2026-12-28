@@ -2100,3 +2100,51 @@ public enum OPDKitOwnerAssignment {
         if let traversalError { throw traversalError }
     }
 }
+
+/// Validates that a staged `OPDTouchControl.app` bundle has no symlinks anywhere along
+/// the path chains to `Contents/Helpers/opd-sleepd` and `Contents/Resources/opd-sleepd/install.sh`,
+/// preventing symlink TOCTOU escapes when `opd-updater` runs `install.sh` as root.
+public enum OPDSleepdBundleValidator {
+    public struct ValidatedPaths: Equatable, Sendable {
+        public let binary: URL
+        public let installer: URL
+    }
+
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else {
+            return false
+        }
+        return vals.isDirectory == true && vals.isSymbolicLink == false
+    }
+
+    private static func isRealRegularFile(_ url: URL) -> Bool {
+        guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+            return false
+        }
+        return vals.isRegularFile == true && vals.isSymbolicLink == false
+    }
+
+    public static func validateAppBundle(_ appURL: URL) -> ValidatedPaths? {
+        guard isRealDirectory(appURL) else { return nil }
+        let contents = appURL.appendingPathComponent("Contents")
+        let helpers = contents.appendingPathComponent("Helpers")
+        let resources = contents.appendingPathComponent("Resources")
+        let sleepdDir = resources.appendingPathComponent("opd-sleepd")
+        guard isRealDirectory(contents),
+              isRealDirectory(helpers),
+              isRealDirectory(resources),
+              isRealDirectory(sleepdDir) else {
+            return nil
+        }
+        let binary = helpers.appendingPathComponent("opd-sleepd")
+        let installer = sleepdDir.appendingPathComponent("install.sh")
+        let fm = FileManager.default
+        guard isRealRegularFile(binary),
+              isRealRegularFile(installer),
+              fm.isExecutableFile(atPath: binary.path),
+              fm.isReadableFile(atPath: installer.path) else {
+            return nil
+        }
+        return ValidatedPaths(binary: binary, installer: installer)
+    }
+}

@@ -2077,6 +2077,9 @@ public final class OPDUpdaterEngine {
         var installedHashes: [String: String] = [:]
         var toReload: [String] = []
         var daemonBinaryUpdated = false
+        var stagedSleepdDir: URL? = nil
+        var stagedSleepd: (installer: URL, binary: URL)? = nil
+        defer { if let dir = stagedSleepdDir { try? fm.removeItem(at: dir) } }
         var files: [(source: URL, target: URL)] = []
         for app in companions {
             let archive = dir.appendingPathComponent(app.assetName)
@@ -2151,6 +2154,28 @@ public final class OPDUpdaterEngine {
                 }
                 daemonBinaryUpdated = true
             }
+            if app.bundleId == OPDUpdaterConstants.trustedClientBundleID && geteuid() == 0 && !isolated {
+                // Stage opd-sleepd + install.sh under fixed root-owned /private/tmp (0700, ignoring TMPDIR)
+                // after verifying zero symlinks along the staged bundle chain so post-swap root execution
+                // has no /Applications or TMPDIR TOCTOU window.
+                let stagedApp = stage.appendingPathComponent(members[0].name)
+                if let valid = OPDSleepdBundleValidator.validateAppBundle(stagedApp) {
+                    try verifyBundleSignature(at: valid.binary, expectedTeamID: team, identifier: "opd-sleepd")
+                    let sleepdRoot = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("opd-sleepd-ota-\(UUID().uuidString)")
+                    try fm.createDirectory(at: sleepdRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                    _ = chown(sleepdRoot.path, 0, 0)
+                    stagedSleepdDir = sleepdRoot
+                    let sleepdBinCopy = sleepdRoot.appendingPathComponent("opd-sleepd")
+                    let sleepdInstCopy = sleepdRoot.appendingPathComponent("install.sh")
+                    try fm.copyItem(at: valid.binary, to: sleepdBinCopy)
+                    try fm.copyItem(at: valid.installer, to: sleepdInstCopy)
+                    _ = chown(sleepdBinCopy.path, 0, 0)
+                    _ = chown(sleepdInstCopy.path, 0, 0)
+                    _ = chmod(sleepdBinCopy.path, 0o755)
+                    _ = chmod(sleepdInstCopy.path, 0o755)
+                    stagedSleepd = (sleepdInstCopy, sleepdBinCopy)
+                }
+            }
             installedHashes[app.id] = sha
             if ["OPDTouchControl", "OPDCamera", "OPDPenBridge"].contains(app.id) {
                 toReload.append(targetURL.deletingPathExtension().lastPathComponent)
@@ -2199,6 +2224,12 @@ public final class OPDUpdaterEngine {
             throw error
         }
         // L-21: Swap disk bundles FIRST, then trigger clean post-swap respawn so LaunchAgent/launchd loads the new inode.
+        if let sleepd = stagedSleepd {
+            let sleepdResult = runSleepDaemonEnsure(installerURL: sleepd.installer, binaryURL: sleepd.binary)
+            if sleepdResult.hasPrefix("error") {
+                fputs("[opd-updater] opd-sleepd ensure: \(sleepdResult)\n", stderr)
+            }
+        }
         if reloadProcesses && !isolated && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" {
             for procName in toReload {
                 let delay: TimeInterval = (procName == "OPDTouchControl") ? 1.0 : 0.2
@@ -2216,6 +2247,86 @@ public final class OPDUpdaterEngine {
             }
         }
         return installedHashes
+    }
+
+    private static func runSleepDaemonEnsure(installerURL: URL, binaryURL: URL) -> String {
+        guard geteuid() == 0,
+              ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] == nil,
+              ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" else {
+            return "skipped_env"
+        }
+        let fm = FileManager.default
+        guard let binVals = try? binaryURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              let instVals = try? installerURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              binVals.isRegularFile == true, binVals.isSymbolicLink == false,
+              instVals.isRegularFile == true, instVals.isSymbolicLink == false,
+              fm.isExecutableFile(atPath: binaryURL.path),
+              fm.isReadableFile(atPath: installerURL.path) else {
+            return "not_bundled"
+        }
+        do {
+            let res = try OPDProcessRunner.run("/bin/sh", [installerURL.path, "ensure", binaryURL.path])
+            let msg = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+            return res.exitCode == 0 ? (msg.isEmpty ? "ok" : msg) : "error(\(res.exitCode)): \(msg)"
+        } catch {
+            return "error: \(error.localizedDescription)"
+        }
+    }
+
+    /// Best-effort default installation / upgrade of `opd-sleepd` replacing `org.unixnu.desktop-awake` (`caffeinate`).
+    /// Never throws: respects user opt-out (`install.sh remove`) and older kernels without `stage=2` deep sleep.
+    /// Stages the enclosing app bundle into a root-only 0700 directory and verifies both the app bundle signature
+    /// (which seals `Contents/Resources/opd-sleepd/install.sh` in CodeResources) and `Contents/Helpers/opd-sleepd`
+    /// before executing `install.sh` as root, eliminating any `/Applications` TOCTOU or unverified-script gap.
+    @discardableResult
+    public static func ensureSleepDaemon(fromAppBundle appURL: URL) -> String {
+        guard geteuid() == 0,
+              ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] == nil,
+              ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" else {
+            return "skipped_env"
+        }
+        let fm = FileManager.default
+        guard OPDSleepdBundleValidator.validateAppBundle(appURL) != nil else {
+            return "not_bundled_or_symlink"
+        }
+        // Use fixed root-owned /private/tmp rather than FileManager.temporaryDirectory (which honors TMPDIR).
+        let scratch = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("opd-sleepd-verify-\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            _ = chown(scratch.path, 0, 0)
+        } catch {
+            return "error: scratch mkdir failed: \(error.localizedDescription)"
+        }
+        defer { try? fm.removeItem(at: scratch) }
+
+        let stagedApp = scratch.appendingPathComponent("OPDTouchControl.app")
+        do {
+            try fm.copyItem(at: appURL, to: stagedApp)
+            guard let valid = OPDSleepdBundleValidator.validateAppBundle(stagedApp) else {
+                let msg = "error: staged bundle failed symlink/file validation"
+                fputs("[opd-updater] opd-sleepd ensure: \(msg)\n", stderr)
+                return msg
+            }
+            try verifyBundleSignature(
+                at: stagedApp,
+                expectedTeamID: OPDUpdaterConstants.expectedTeamID,
+                identifier: OPDUpdaterConstants.trustedClientBundleID
+            )
+            try verifyBundleSignature(
+                at: valid.binary,
+                expectedTeamID: OPDUpdaterConstants.expectedTeamID,
+                identifier: "opd-sleepd"
+            )
+            let result = runSleepDaemonEnsure(installerURL: valid.installer, binaryURL: valid.binary)
+            if result.hasPrefix("error") {
+                fputs("[opd-updater] opd-sleepd ensure: \(result)\n", stderr)
+            }
+            return result
+        } catch {
+            let msg = "unverified_or_copy_failed: \(error.localizedDescription)"
+            fputs("[opd-updater] opd-sleepd ensure: \(msg)\n", stderr)
+            return msg
+        }
     }
 
     /// Installs or upgrades the root LaunchDaemon (`opd-updaterd`) and helper scripts from the current binary / app bundle.
@@ -2325,12 +2436,15 @@ public final class OPDUpdaterEngine {
         _ = try OPDProcessRunner.check("/bin/launchctl", ["bootstrap", "system", plistDst.path])
         _ = try? OPDProcessRunner.run("/bin/launchctl", ["kickstart", "-k", "system/org.unixnu.opd-updaterd"])
 
+        let sleepdStatus = ensureSleepDaemon(fromAppBundle: appURL)
+
         let installedSha = (try? OPDOtaCrypto.sha256Hex(fileURL: dstBin)) ?? ""
         return [
             "binary": dstBin.path,
             "plist": plistDst.path,
             "version": OPDUpdaterConstants.updaterVersion,
             "sha256": installedSha,
+            "sleepd": sleepdStatus,
         ]
     }
 
