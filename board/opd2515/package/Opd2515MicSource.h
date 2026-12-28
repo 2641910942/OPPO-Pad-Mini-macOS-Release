@@ -22,7 +22,7 @@ constexpr uint32_t code(const char (&c)[5]) {
 }
 
 constexpr uint32_t kInternalMic = code("imic");
-constexpr uint32_t kControlID   = 3u;   // 1 and 2 are the volume and mute of the speakers: "set control" takes these two only
+constexpr uint32_t kControlID   = 3u;   // 1 and 2 are the volume and mute of the speakers: "set control" does not take this one
 
 struct Field { const char *key; uint32_t value; };
 constexpr Field kFields[] = {

@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "Opd2515AudioVolume.h"
+#include "Opd2515MicGain.h"
 #include "Opd2515MicSource.h"
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
@@ -285,7 +286,7 @@ public:
     int32_t hogOwner = -1;
     iceaud::Owners owners = {};
     iceaud::Slew slew = {};
-    volatile uint32_t volWant = 0;
+    volatile uint32_t volWant = 0;   // what run() uses: the gain of the speakers (Q24), the step of the microphone
     uint32_t volRaw = 48u; // start at -16 dB (75% bar)
     bool volMute = false;
 
@@ -343,9 +344,9 @@ bool Opd2515AudioDevice::initDevice(bool input, bool dp) {
     dpPlug = 0;
     strlcpy(dpName, "DisplayPort", sizeof(dpName));
     hogOwner = -1;
-    volRaw = 48u;
+    volRaw = isInput ? opd2515_micgain::kAmplifierStep : 48u;
     volMute = false;
-    volWant = iceaud::gainQ24(volRaw, false);
+    volWant = isInput ? volRaw : iceaud::gainQ24(volRaw, false);
     iceaud::slewReset(slew, volWant);
     lock = IOLockAlloc();
     ownLock = IOLockAlloc();
@@ -376,6 +377,9 @@ OSArray *Opd2515AudioDevice::controls() {
     // Siri takes a built-in microphone only when its data source says that it is the internal one
     if (a && isInput && !opd2515_micsrc::add<OSDictionary, OSNumber, OSString>(a, kMicName, kOSBooleanTrue)) {
         sm8845_usbcon_printf("[audio] mic: no memory for the data source, Siri will not take it\r\n");
+    }
+    if (a && isInput && !opd2515_micgain::add<OSDictionary, OSNumber>(a, volRaw, static_cast<uint64_t>(fixed64(kRate)), kOSBooleanFalse)) {
+        sm8845_usbcon_printf("[audio] mic: no memory for the volume control\r\n");
     }
     return a;
 }
@@ -413,6 +417,13 @@ void Opd2515AudioDevice::publish(IORegistryEntry *e) {
 }
 
 IOReturn Opd2515AudioDevice::setControl(uint32_t id, uint64_t raw) {
+    if (isInput && id == opd2515_micgain::kControlID && raw <= opd2515_micgain::kSteps) {
+        IOLockLock(lock);
+        volWant = volRaw = static_cast<uint32_t>(raw);
+        IOLockUnlock(lock);
+        publish(this);
+        return kIOReturnSuccess;
+    }
     if (isInput || (id != 1u && id != 2u) || raw > (id == 1u ? static_cast<uint64_t>(iceaud::kVolRawMax) : 1u)) {
         return kIOReturnBadArgument;
     }
@@ -550,6 +561,8 @@ void Opd2515AudioDevice::run() {
     retain();
     int16_t *buffer = static_cast<int16_t *>(ring->getBytesNoCopy());
     uint64_t done = 0;
+    opd2515_micgain::Ramp micRamp;
+    if (isInput) opd2515_micgain::start(micRamp, volWant);
     for (;;) {
         IOLockLock(lock);
         const bool live = running;
@@ -569,6 +582,7 @@ void Opd2515AudioDevice::run() {
             (void)gMicRing.dropPreSession();
             if (done >= micLead) (void)gMicRing.pop(at, kPeriodFrames);
             else bzero(at, kPeriodFrames * 2u * kMicChannels);
+            opd2515_micgain::apply(micRamp, volWant, at, kPeriodFrames, channels());
             gMicPeriods = gMicPeriods + 1u;
         } else if (isDp) {
             iceaud::apply(at, kPeriodFrames, slew, volWant, done);
@@ -690,7 +704,7 @@ IOReturn Opd2515AudioUserClient::externalMethod(uint32_t selector, IOExternalMet
     case 1: case 11:
         return device->own(startedIO, false);
     case 2:
-        if (a->scalarInputCount >= 2 && a->scalarInput[0] <= 2 &&
+        if (a->scalarInputCount >= 2 && a->scalarInput[0] <= opd2515_micgain::kControlID &&
             device->setControl(static_cast<uint32_t>(a->scalarInput[0]), a->scalarInput[1]) == kIOReturnSuccess) {
             const uint32_t id = static_cast<uint32_t>(a->scalarInput[0]);
             const uint32_t raw = static_cast<uint32_t>(a->scalarInput[1]);
@@ -700,7 +714,7 @@ IOReturn Opd2515AudioUserClient::externalMethod(uint32_t selector, IOExternalMet
                 a->scalarOutput[0] = raw;
                 a->scalarOutputCount = 1;
             }
-            if (gVolLogs < 64u) {
+            if (gVolLogs < 64u && !device->isInput) {
                 gVolLogs++;
                 const int32_t e = -iceaud::rawDb8(device->volRaw);
                 sm8845_usbcon_printf("[audio] volctl: %s=%u -> vol=%u/64 (-%d.%03d dB%s) cval=0x%x\r\n",
