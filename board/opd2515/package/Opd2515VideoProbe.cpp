@@ -45,7 +45,7 @@ extern volatile uint32_t vt_paravirt_again;
 int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
-extern volatile uint32_t iris_media_stats[15];
+extern volatile uint32_t iris_media_stats[16];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_keep;
@@ -293,7 +293,7 @@ struct VideoPlatform {
     bool     ccInited;
     bool     ready;
     bool     initSignalled;
-    unsigned irqDepth;
+    struct qcom_iris_irq_line irqLine; // under irqLock
     volatile uint32_t irqPending;
     uint64_t suspendAt;
     uint64_t recoveryAt;
@@ -695,12 +695,12 @@ static int opSetRemoteState(void *, bool resume) {
 // ============================================================================
 static void opEnableIrq(void *) {
     IOSimpleLockLock(gV.irqLock);
-    if (gV.irqDepth && --gV.irqDepth == 0u) (void)armcpu_spi_mask(kVpuIntId, false);
+    if (qcom_iris_irq_enable(&gV.irqLine)) (void)armcpu_spi_mask(kVpuIntId, false);
     IOSimpleLockUnlock(gV.irqLock);
 }
 static void opDisableIrq(void *) {
     IOSimpleLockLock(gV.irqLock);
-    if (gV.irqDepth++ == 0u) (void)armcpu_spi_mask(kVpuIntId, true);
+    if (qcom_iris_irq_disable(&gV.irqLine)) (void)armcpu_spi_mask(kVpuIntId, true);
     IOSimpleLockUnlock(gV.irqLock);
 }
 static bool opWaitInit(void *, unsigned ms) {
@@ -778,17 +778,15 @@ static void irqThread(void *, wait_result_t) {
         clear_wait(current_thread(), THREAD_AWAKENED);
         IOLockLock(gV.lock);
         const bool reenable = qcom_iris_core_thread(&gV.core);
+        IOSimpleLockLock(gV.irqLock);
+        if (qcom_iris_irq_thread_done(&gV.irqLine, reenable)) (void)armcpu_spi_mask(kVpuIntId, false);
+        IOSimpleLockUnlock(gV.irqLock);
         native_video_stats[4] = native_video_stats[4] + 1;
         native_video_stats[5] = static_cast<int32_t>(gV.core.state);
         native_video_stats[6] = static_cast<int32_t>(gV.core.last_error);
         native_video_stats[7] = static_cast<int32_t>(gV.core.recoveries);
         if (gV.core.version[0]) strlcpy(native_video_text, gV.core.version, sizeof(native_video_text));
         IOLockUnlock(gV.lock);
-        if (reenable) {
-            IOSimpleLockLock(gV.irqLock);
-            if (gV.irqDepth == 0u) (void)armcpu_spi_mask(kVpuIntId, false);
-            IOSimpleLockUnlock(gV.irqLock);
-        }
     }
 }
 
@@ -1024,7 +1022,7 @@ static bool setupPlatform() {
     native_video_stats[0] = 3;
 
     // Attach SPI 174 (INTID 206) masked until core powers on
-    gV.irqDepth = 1u;
+    gV.irqLine.disabled = 1u;
     if (armcpu_spi_attach(kVpuIntId, false, primaryIrq, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
         native_video_stats[0] = -4;
         return false;
@@ -1328,7 +1326,7 @@ int QcomIrisDeviceSend(const void *message, uint32_t size) { return qcom_iris_co
 bool QcomIrisDeviceWait(struct qcom_iris_session *s, unsigned ms) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    while (!s->responded && s->state != QcomIrisError && mach_absolute_time() < deadline) {
+    while (qcom_iris_core_answer_pending(&gV.core, s) && mach_absolute_time() < deadline) {
         IOLockSleepDeadline(gV.lock, s, deadline, THREAD_UNINT);
     }
     return s->responded;
