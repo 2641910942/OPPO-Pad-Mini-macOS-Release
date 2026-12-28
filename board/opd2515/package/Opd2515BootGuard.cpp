@@ -5,8 +5,9 @@
 //   - On normal/RAMDisk/stable boots (pending==0 or cell empty): purely passive RO
 //     monitor; never writes SDAM and never triggers a watchdog reboot.
 //   - On an armed canary boot (UniXNU.efi set pending=1 for macos-next):
-//       1) Polls live processes every 2s for `WindowServer` (deadlock-free
-//          proc_iterate -> proc_name).
+//       1) Polls live processes every 2s for `WindowServer` (proc_iterate ->
+//          proc_name). That may wait for ever for a process that hangs in exec,
+//          so a thread of its own does it and this one keeps the time.
 //       2) Once WindowServer stays alive for 3 consecutive polls (6s) and the system
 //          has been awake for 180s, confirms healthy (clears pending=0, fail_count=0
 //          in sdam@71b8) and exits. An ordered restart or power-off before confirms too.
@@ -14,6 +15,8 @@
 //          120s, clamped 30..600s; 0 disables active reboot), triggers clean
 //          sm8845_usbcon_psci_reset() so UniXNU.efi increments fail_count and
 //          automatically falls back to `macos-stable` after max_failures.
+//          The same when the process list gives no answer for 60s after the
+//          desktop was there: the system stands still.
 //   - Exposes serial `bootguard [status|confirm|reset|arm next [fails]]` and
 //     sysctls `kern.opd2515.boot_guard` (RO string) & `kern.opd2515.boot_guard_confirm` (RW).
 
@@ -52,6 +55,7 @@ using namespace opd2515_bootguard;
 namespace {
 
 constexpr unsigned int kProcAllProcList = 0x1u;
+constexpr unsigned int kProcNoWaitTrans = 0x4u;   // without it the walk waits for the end of every exec that is going on
 constexpr int kProcReturned = 0;
 
 struct BgDriverState {
@@ -64,6 +68,9 @@ struct BgDriverState {
     int              wsPid;
     uint32_t         confirmUptimeS;
     BgWatchdogState  wdog;
+    BgLookState      look;
+    volatile uint32_t looks;     // finished looks for WindowServer
+    volatile uint32_t lookRound; // whose looking thread goes on (bgLookBegin)
     BgAutoResetState autoReset;
     IOLock          *lock;
     volatile uint32_t busy;
@@ -96,7 +103,7 @@ int findWindowServerPid() {
     int *pids = static_cast<int *>(IOMallocData(sizeof(int) * kCap));
     if (!pids) return 0;
     BgProcList ctx = { pids, 0u, kCap };
-    proc_iterate(kProcAllProcList, bgProcIterCb, &ctx, nullptr, nullptr);
+    proc_iterate(kProcAllProcList | kProcNoWaitTrans, bgProcIterCb, &ctx, nullptr, nullptr);
     int found = 0;
     for (uint32_t i = 0u; i < ctx.count; ++i) {
         char name[32] = {};
@@ -164,7 +171,7 @@ int doConfirmHealthy(const char *why) {
         gBg.wdog.armed = false;
         gBg.confirmUptimeS = uptimeSeconds();
         sm8845_usbcon_printf("\r\n[boot-guard] confirmed healthy (%s, ws_pid=%d, up=%us): sdam@71b8 -> 0x%08x\r\n",
-                             why, gBg.wsPid, gBg.confirmUptimeS, rb);
+                             why, __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED), gBg.confirmUptimeS, rb);
     } else {
         sm8845_usbcon_printf("\r\n[boot-guard] confirm write FAILED rc=%d (new=0x%08x rb=0x%08x)\r\n",
                              rc, newRaw, rb);
@@ -241,7 +248,7 @@ void formatStatus(char *buf, size_t cap) {
              gBg.wdog.armed ? 1u : 0u,
              gBg.wdog.timeoutSec,
              arDeadline,
-             gBg.wsPid,
+             __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED),
              gBg.wdog.confirmed ? 1u : 0u,
              gBg.lastRaw);
 }
@@ -261,8 +268,6 @@ void bgCmdWorker(void *, wait_result_t) {
     const uint32_t arg = __atomic_load_n(&gBg.cmdArg, __ATOMIC_ACQUIRE);
     if (req == kCmdStatus) {
         refreshSdamSnapshot();
-        int pid = findWindowServerPid();
-        if (pid > 1) gBg.wsPid = pid;
         formatStatus(gBgCmdStatusBuf, sizeof(gBgCmdStatusBuf));
         sm8845_usbcon_printf("\r\n[boot-guard] %s\r\n", gBgCmdStatusBuf);
     } else if (req == kCmdConfirm) {
@@ -343,6 +348,22 @@ IOReturn bgLeaving(void *, void *, natural_t message, IOService *, void *, vm_si
     return kIOReturnSuccess;
 }
 
+void lookDone(int pid) {
+    __atomic_store_n(&gBg.wsPid, pid, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gBg.looks, 1u, __ATOMIC_RELEASE);
+}
+
+void bgLookThread(void *round, wait_result_t) {
+    const uint32_t mine = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(round));
+    while (bgLookGoesOn(&gBg.lookRound, mine)) {
+        const int pid = findWindowServerPid();
+        if (!bgLookGoesOn(&gBg.lookRound, mine)) break;   // an old answer is none for the next round
+        lookDone(pid);
+        IOSleep(2000);
+    }
+    thread_terminate(current_thread());
+}
+
 void bgMonitorThread(void *, wait_result_t) {
     if (!gBg.monitorInited) {
         gBg.monitorInited = true;
@@ -380,6 +401,15 @@ void bgMonitorThread(void *, wait_result_t) {
             }
         }
     }
+    bool looksItself = false;
+    uint32_t round = 0u;
+    if (!gBg.wdog.confirmed) {
+        gBg.look = {__atomic_load_n(&gBg.looks, __ATOMIC_ACQUIRE), 0u};
+        round = bgLookBegin(&gBg.lookRound);
+        thread_t th = nullptr;
+        if (kernel_thread_start(bgLookThread, reinterpret_cast<void *>(static_cast<uintptr_t>(round)), &th) == KERN_SUCCESS) thread_deallocate(th);
+        else looksItself = true;
+    }
 
     // If neither boot-guard nor HIL autoreset is armed, observe for at most 90s then exit cleanly.
     const uint32_t maxPassiveWaitS = 90u;
@@ -387,10 +417,9 @@ void bgMonitorThread(void *, wait_result_t) {
     for (;;) {
         const uint32_t up = uptimeSeconds();
         if (!wdogDone) {
-            const int pid = findWindowServerPid();
-            if (pid > 1) gBg.wsPid = pid;
-
-            const BgWatchdogAction act = bgWatchdogStep(gBg.wdog, pid > 1, up);
+            if (looksItself) lookDone(findWindowServerPid());
+            const uint32_t looks = __atomic_load_n(&gBg.looks, __ATOMIC_ACQUIRE);
+            const BgWatchdogAction act = bgWatchdogTurn(gBg.wdog, gBg.look, looks, __atomic_load_n(&gBg.wsPid, __ATOMIC_RELAXED) > 1, up);
             if (act == kBgWdogConfirm) {
                 // One failed write would count this good start as a failed one, and two of those switch to the stable system.
                 for (unsigned turn = 0; turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
@@ -402,8 +431,8 @@ void bgMonitorThread(void *, wait_result_t) {
                 wdogDone = true;
             } else if (act == kBgWdogReboot) {
                 sm8845_usbcon_printf(
-                    "\r\n[boot-guard] WATCHDOG TIMEOUT (%us >= %us) before WindowServer healthy (raw=0x%08x) -> PSCI reset!\r\n",
-                    up, gBg.wdog.timeoutSec, gBg.lastRaw);
+                    "\r\n[boot-guard] WATCHDOG TIMEOUT: up %us, limit %us, desktop seen %u, process list silent for %us (raw=0x%08x) -> PSCI reset!\r\n",
+                    up, gBg.wdog.timeoutSec, gBg.wdog.healthy ? 1u : 0u, gBg.look.turns * 2u, gBg.lastRaw);
                 IOSleep(150);
                 sm8845_usbcon_psci_reset();
                 break;
@@ -420,11 +449,13 @@ void bgMonitorThread(void *, wait_result_t) {
             if (arAct != kBgAutoResetReboot &&
                 (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) &&
                 !gBg.autoReset.armed) {
+                bgLookEnd(&gBg.lookRound, round);
                 gBg.monitorRunning = false;
                 shouldExit = true;
             }
             IOLockUnlock(gBg.lock);
         } else if (wdogDone || (!gBg.wdog.armed && up >= maxPassiveWaitS)) {
+            bgLookEnd(&gBg.lookRound, round);
             shouldExit = true;
         }
 
@@ -440,6 +471,7 @@ void bgMonitorThread(void *, wait_result_t) {
         if (shouldExit) {
             break;
         }
+        if (wdogDone) bgLookEnd(&gBg.lookRound, round);
         IOSleep(2000);
     }
 

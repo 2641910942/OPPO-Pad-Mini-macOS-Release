@@ -278,6 +278,46 @@ static inline BgWatchdogAction bgWatchdogStep(BgWatchdogState &st,
     return kBgWdogContinue;
 }
 
+// Looking for WindowServer asks the kernel for processes, and that can wait for one which hangs in exec: the walk for every exec that is going on
+// (proc_transwait; it is told not to), a look at one process while its exec changes over (proc_ref_wait_for_exec). So a thread of its own looks, and the
+// one that keeps the time only counts its turns (2 s each) since the last look came back. Seen on the tablet: a start stood still after 20 s, and the
+// 120 s time limit did nothing for 16 minutes.
+constexpr uint32_t kBgLookStuckTurns = 30u;   // 60 s without an answer: "no WindowServer" and the usual time limit; a restart if the desktop was there already
+
+constexpr uint32_t kBgLookLateTurns = 5u;     // 10 s
+
+struct BgLookState {
+    uint32_t seen;    // looks counted so far
+    uint32_t turns;   // turns since the last of them
+};
+
+// The looking thread serves one round of the monitor. It can come back from the process list, or from its sleep, long after its round is over and
+// the next one has begun ("bootguard autoreset"), so it asks for its own round and not for a flag that the next round takes back.
+static inline uint32_t bgLookBegin(volatile uint32_t *round) {
+    return __atomic_add_fetch(round, 1u, __ATOMIC_ACQ_REL);
+}
+
+static inline void bgLookEnd(volatile uint32_t *round, uint32_t mine) {
+    (void)__atomic_compare_exchange_n(round, &mine, mine + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static inline bool bgLookGoesOn(const volatile uint32_t *round, uint32_t mine) {
+    return __atomic_load_n(round, __ATOMIC_ACQUIRE) == mine;
+}
+
+static inline BgWatchdogAction bgWatchdogTurn(BgWatchdogState &st, BgLookState &look, uint32_t looks, bool wsAlive, uint32_t uptimeSec) {
+    if (looks != look.seen) {
+        look.seen = looks;
+        look.turns = 0u;
+        return bgWatchdogStep(st, wsAlive, uptimeSec);
+    }
+    if (st.confirmed) return kBgWdogDone;
+    if (++look.turns >= kBgLookLateTurns) st.wsStableCnt = 0u;    // the desktop is not known to be there now (bgConfirmOnReset)
+    if (look.turns < kBgLookStuckTurns) return kBgWdogContinue;
+    if (st.armed && st.healthy && st.timeoutSec > 0u) return kBgWdogReboot;
+    return bgWatchdogStep(st, false, uptimeSec);
+}
+
 // An ordered restart or power-off before the time is up: the start counts as good if the desktop was there. macOS has ended WindowServer by then.
 static inline bool bgConfirmOnLeaving(const BgWatchdogState &st) {
     return st.armed && st.healthy && !st.confirmed;
