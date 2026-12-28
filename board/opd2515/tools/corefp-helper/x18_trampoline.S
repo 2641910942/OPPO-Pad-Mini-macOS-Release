@@ -28,11 +28,12 @@ _corefp_x18_call8:
     mov     x29, sp
 
     mov     x19, x0
-    mov     x20, x18
 
-    // Record Darwin's x18 for this thread while Darwin's x18 is still valid.
-    mov     x0, x20
+    // Record Darwin's x18 on outermost entry (or retrieve the preserved outer
+    // value on nested Host -> Guest entry) before entering foreign ELF code.
+    mov     x0, x18
     bl      _corefp_x18_slot_push
+    mov     x20, x0
 
     // Load guest arguments a0..a7 into x0..x7 and call Linux AArch64 ELF code.
     ldp     x0, x1, [sp, #32]
@@ -41,10 +42,12 @@ _corefp_x18_call8:
     ldp     x6, x7, [sp, #80]
     blr     x19
 
-    // Restore Darwin's x18 immediately before invoking any Darwin C code.
+    // Restore Darwin's x18 before calling Darwin C code, and re-apply x20
+    // after _corefp_x18_slot_pop in case mutex contention entered XNU.
     mov     x18, x20
     stp     x0, x1, [sp, #96]
     bl      _corefp_x18_slot_pop
+    mov     x18, x20
     ldp     x0, x1, [sp, #96]
 
     ldp     x19, x20, [sp, #16]
@@ -59,37 +62,54 @@ _corefp_x18_call8:
 .globl _corefp_x18_call_with_sentinel
 .p2align 2
 _corefp_x18_call_with_sentinel:
-    sub     sp, sp, #48
+    sub     sp, sp, #64
     stp     x29, x30, [sp, #0]
     stp     x19, x20, [sp, #16]
-    str     x21, [sp, #32]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
     mov     x29, sp
 
     mov     x19, x18
     mov     x20, x4
     mov     x21, x3
+    mov     x22, x0
+    mov     x23, x1
+    mov     x24, x2
 
-    // Install sentinel value in x18, then invoke corefp_x18_call8.
-    mov     x18, x21
+    // Install sentinel_x18 directly into this thread's slot via x0 so an XNU
+    // preemption prior to slot_push cannot zero the recorded Darwin sentinel.
+    mov     x0, x21
+    bl      _corefp_x18_slot_push
+
     sub     sp, sp, #16
     str     xzr, [sp, #0]
+    mov     x0, x22
+    mov     x1, x23
+    mov     x2, x24
     mov     x3, #0
     mov     x4, #0
     mov     x5, #0
     mov     x6, #0
     mov     x7, #0
+    mov     x18, x21
     bl      _corefp_x18_call8
+    mov     x22, x18
     add     sp, sp, #16
 
-    cbz     x20, 1f
-    str     x18, [x20]
-1:
+    mov     x23, x0
     mov     x18, x19
+    bl      _corefp_x18_slot_pop
+    mov     x18, x19
+    mov     x0, x23
 
-    ldr     x21, [sp, #32]
+    cbz     x20, 1f
+    str     x22, [x20]
+1:
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp, #0]
-    add     sp, sp, #48
+    add     sp, sp, #64
     ret
 
 // Shared lock-free x18 restoration macro used by both standard and variadic
@@ -302,6 +322,7 @@ COREFP_SHIM_TRAMP corefp_tramp_strxfrm,                   corefp_shim_strxfrm
 COREFP_SHIM_TRAMP corefp_tramp_strerror,                  corefp_shim_strerror
 COREFP_SHIM_TRAMP corefp_tramp_atoi,                      corefp_shim_atoi
 COREFP_SHIM_TRAMP corefp_tramp_atoll,                     corefp_shim_atoll
+COREFP_SHIM_TRAMP corefp_tramp_qsort,                     corefp_shim_qsort
 COREFP_VA_TRAMP   corefp_tramp_snprintf,                  corefp_shim_snprintf_va
 COREFP_SHIM_TRAMP corefp_tramp_vsnprintf,                 corefp_shim_vsnprintf
 COREFP_SHIM_TRAMP corefp_tramp_vasprintf,                 corefp_shim_vasprintf
@@ -341,3 +362,4 @@ COREFP_SHIM_TRAMP corefp_tramp___register_atfork,         corefp_shim___register
 COREFP_SHIM_TRAMP corefp_tramp___cxa_atexit,              corefp_shim___cxa_atexit
 COREFP_SHIM_TRAMP corefp_tramp___cxa_finalize,            corefp_shim___cxa_finalize
 COREFP_SHIM_TRAMP corefp_tramp_test_observe_x18,          corefp_shim_test_observe_x18
+COREFP_SHIM_TRAMP corefp_tramp_test_peek_slot_x18,        corefp_shim_test_peek_slot_x18

@@ -36,9 +36,16 @@ _Static_assert(offsetof(corefp_x18_slot_t, depth) == 16, "depth offset mismatch"
 extern corefp_x18_slot_t g_corefp_x18_slots[COREFP_X18_MAX_SLOTS];
 
 // Register/unregister the current thread's Darwin x18 around guest execution.
-// Called by x18_trampoline.S while Darwin's x18 is valid.
-void corefp_x18_slot_push(uint64_t darwin_x18);
-void corefp_x18_slot_pop(void);
+// On outermost entry (depth 0 -> 1), records darwin_x18 in the thread's slot;
+// on nested Host -> Guest re-entry (depth > 0), preserves the outer slot's
+// darwin_x18 (preventing an XNU EL0 eret x18=0 clear during Darwin shim code
+// from clobbering the thread's outer value) and returns the slot's darwin_x18.
+uint64_t corefp_x18_slot_push(uint64_t darwin_x18);
+uint64_t corefp_x18_slot_pop(void);
+
+// Returns the current thread's active slot darwin_x18 in memory (0 if depth == 0)
+// and optionally writes *out_depth. Immune to XNU EL0 eret hardware x18 clearing.
+uint64_t corefp_x18_slot_peek(uint64_t *out_depth);
 
 // Captures Linux AAPCS64 register state on entry to variadic Bionic shims
 // (snprintf, __android_log_print, etc.), where Linux passes variadic arguments
@@ -64,8 +71,11 @@ uint64_t corefp_x18_call8(void *fn,
                           uint64_t a6,
                           uint64_t a7);
 
-// Test helper: temporarily sets x18 = sentinel_x18, calls corefp_x18_call8(fn, a0, a1, ...),
-// captures x18 immediately after return into *out_x18_after, and restores original x18.
+// Top-level (depth == 0) test helper: installs sentinel_x18 directly into the
+// thread's x18 slot before calling corefp_x18_call8(fn, a0, a1, ...), captures
+// hardware x18 immediately after return into *out_x18_after (which may be 0 on
+// unentitled Darwin ARM64 tasks if an XNU interrupt/eret lands on the return
+// boundary), pops the sentinel slot, and restores original x18.
 uint64_t corefp_x18_call_with_sentinel(void *fn,
                                        uint64_t a0,
                                        uint64_t a1,

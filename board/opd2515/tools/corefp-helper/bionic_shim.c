@@ -42,7 +42,7 @@ static uint64_t current_tid_key(void) {
     return v & ~7ULL;
 }
 
-void corefp_x18_slot_push(uint64_t darwin_x18) {
+uint64_t corefp_x18_slot_push(uint64_t darwin_x18) {
     uint64_t tid = current_tid_key();
     pthread_mutex_lock(&g_x18_slot_lock);
     int free_idx = -1;
@@ -50,42 +50,67 @@ void corefp_x18_slot_push(uint64_t darwin_x18) {
         uint64_t slot_tid = __atomic_load_n(&g_corefp_x18_slots[i].tid, __ATOMIC_RELAXED);
         uint64_t depth = __atomic_load_n(&g_corefp_x18_slots[i].depth, __ATOMIC_RELAXED);
         if (slot_tid == tid && depth > 0) {
-            // Update darwin_x18 if re-entering with a fresh value (e.g. sentinel test),
-            // and increment depth with release ordering.
-            g_corefp_x18_slots[i].darwin_x18 = darwin_x18;
+            // Preserve the thread's outermost darwin_x18 across nested Host -> Guest
+            // re-entry (e.g. corefp_shim_qsort -> corefp_x18_call2): on unentitled
+            // Darwin ARM64 tasks, XNU exception_return zeroes hardware x18 to 0 on
+            // any preemption/syscall while running Darwin shim C code.
+            uint64_t saved = __atomic_load_n(&g_corefp_x18_slots[i].darwin_x18, __ATOMIC_RELAXED);
             __atomic_store_n(&g_corefp_x18_slots[i].depth, depth + 1ULL, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&g_x18_slot_lock);
-            return;
+            return saved;
         }
         if (depth == 0 && free_idx < 0) {
             free_idx = i;
         }
     }
     if (free_idx >= 0) {
-        g_corefp_x18_slots[free_idx].darwin_x18 = darwin_x18;
+        __atomic_store_n(&g_corefp_x18_slots[free_idx].darwin_x18, darwin_x18, __ATOMIC_RELAXED);
         __atomic_store_n(&g_corefp_x18_slots[free_idx].tid, tid, __ATOMIC_RELEASE);
         __atomic_store_n(&g_corefp_x18_slots[free_idx].depth, 1ULL, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_x18_slot_lock);
+    return darwin_x18;
 }
 
-void corefp_x18_slot_pop(void) {
+uint64_t corefp_x18_slot_pop(void) {
     uint64_t tid = current_tid_key();
+    uint64_t saved = 0;
     pthread_mutex_lock(&g_x18_slot_lock);
     for (int i = 0; i < (int)COREFP_X18_MAX_SLOTS; ++i) {
         uint64_t slot_tid = __atomic_load_n(&g_corefp_x18_slots[i].tid, __ATOMIC_RELAXED);
         uint64_t depth = __atomic_load_n(&g_corefp_x18_slots[i].depth, __ATOMIC_RELAXED);
         if (slot_tid == tid && depth > 0) {
+            saved = __atomic_load_n(&g_corefp_x18_slots[i].darwin_x18, __ATOMIC_RELAXED);
             uint64_t next_depth = depth - 1ULL;
             __atomic_store_n(&g_corefp_x18_slots[i].depth, next_depth, __ATOMIC_RELEASE);
             if (next_depth == 0) {
                 __atomic_store_n(&g_corefp_x18_slots[i].tid, 0ULL, __ATOMIC_RELEASE);
-                g_corefp_x18_slots[i].darwin_x18 = 0;
+                __atomic_store_n(&g_corefp_x18_slots[i].darwin_x18, 0ULL, __ATOMIC_RELAXED);
             }
             break;
         }
     }
     pthread_mutex_unlock(&g_x18_slot_lock);
+    return saved;
+}
+
+uint64_t corefp_x18_slot_peek(uint64_t *out_depth) {
+    uint64_t tid = current_tid_key();
+    uint64_t saved = 0;
+    uint64_t found_depth = 0;
+    pthread_mutex_lock(&g_x18_slot_lock);
+    for (int i = 0; i < (int)COREFP_X18_MAX_SLOTS; ++i) {
+        uint64_t slot_tid = __atomic_load_n(&g_corefp_x18_slots[i].tid, __ATOMIC_RELAXED);
+        uint64_t depth = __atomic_load_n(&g_corefp_x18_slots[i].depth, __ATOMIC_RELAXED);
+        if (slot_tid == tid && depth > 0) {
+            saved = __atomic_load_n(&g_corefp_x18_slots[i].darwin_x18, __ATOMIC_RELAXED);
+            found_depth = depth;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_x18_slot_lock);
+    if (out_depth) *out_depth = found_depth;
+    return saved;
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,6 +1579,68 @@ char *corefp_shim_strerror(int errnum) { return strerror(errnum); }
 int corefp_shim_atoi(const char *s) { return s ? atoi(s) : 0; }
 long long corefp_shim_atoll(const char *s) { return s ? atoll(s) : 0LL; }
 
+static void corefp_swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
+    if (a == b) return;
+    uint8_t tmp[64];
+    while (size > 0u) {
+        size_t chunk = (size < sizeof(tmp)) ? size : sizeof(tmp);
+        memcpy(tmp, a, chunk);
+        memcpy(a, b, chunk);
+        memcpy(b, tmp, chunk);
+        a += chunk;
+        b += chunk;
+        size -= chunk;
+    }
+}
+
+static void corefp_sift_down(uint8_t *arr, size_t start, size_t count, size_t size, void *compar_fn) {
+    size_t root = start;
+    while (root < count / 2u) {
+        size_t child = root * 2u + 1u;
+        size_t swap_idx = root;
+        if ((int)(int32_t)corefp_x18_call2(
+                compar_fn,
+                (uintptr_t)(arr + swap_idx * size),
+                (uintptr_t)(arr + child * size)) < 0) {
+            swap_idx = child;
+        }
+        if (child + 1u < count &&
+            (int)(int32_t)corefp_x18_call2(
+                compar_fn,
+                (uintptr_t)(arr + swap_idx * size),
+                (uintptr_t)(arr + (child + 1u) * size)) < 0) {
+            swap_idx = child + 1u;
+        }
+        if (swap_idx == root) {
+            return;
+        }
+        corefp_swap_bytes(arr + root * size, arr + swap_idx * size, size);
+        root = swap_idx;
+    }
+}
+
+// In-place O(N log N) heapsort invoking the foreign Linux/Android AArch64 comparator via
+// corefp_x18_call2 (required by Apple Music 7.1.0+ libFPDIFor3P.so; zero heap allocation,
+// re-entrant, and preserves Darwin's reserved x18 across every guest comparison).
+void corefp_shim_qsort(void *base, size_t nmemb, size_t size, void *compar_fn) {
+    if (!base || !compar_fn || nmemb < 2u || size == 0u) return;
+    if (nmemb > SIZE_MAX / size) return;
+    uint8_t *arr = (uint8_t *)base;
+
+    size_t start = nmemb / 2u;
+    while (start > 0u) {
+        --start;
+        corefp_sift_down(arr, start, nmemb, size, compar_fn);
+    }
+
+    size_t end = nmemb;
+    while (end > 1u) {
+        --end;
+        corefp_swap_bytes(arr, arr + end * size, size);
+        corefp_sift_down(arr, 0u, end, size, compar_fn);
+    }
+}
+
 void *corefp_shim___memcpy_chk(void *dst, const void *src, size_t n, size_t dstlen) {
     if (n > dstlen) corefp_shim___stack_chk_fail();
     return memcpy(dst, src, n);
@@ -2487,6 +2574,10 @@ uint64_t corefp_shim_test_observe_x18(void) {
     return corefp_x18_read_current();
 }
 
+uint64_t corefp_shim_test_peek_slot_x18(void) {
+    return corefp_x18_slot_peek(NULL);
+}
+
 // ---------------------------------------------------------------------------
 // Extern declarations for all x18-restoring trampoline symbols in x18_trampoline.S
 // ---------------------------------------------------------------------------
@@ -2604,6 +2695,7 @@ DECL_TRAMP(strxfrm);
 DECL_TRAMP(strerror);
 DECL_TRAMP(atoi);
 DECL_TRAMP(atoll);
+DECL_TRAMP(qsort);
 DECL_TRAMP(snprintf);
 DECL_TRAMP(vsnprintf);
 DECL_TRAMP(vasprintf);
@@ -2641,6 +2733,7 @@ DECL_TRAMP(__register_atfork);
 DECL_TRAMP(__cxa_atexit);
 DECL_TRAMP(__cxa_finalize);
 DECL_TRAMP(test_observe_x18);
+DECL_TRAMP(test_peek_slot_x18);
 
 #undef DECL_TRAMP
 
@@ -2771,6 +2864,7 @@ static void *resolve_bionic_only(const char *name) {
         SHIM_FN(strerror),
         SHIM_FN(atoi),
         SHIM_FN(atoll),
+        SHIM_FN(qsort),
         SHIM_FN(snprintf),
         SHIM_FN(vsnprintf),
         SHIM_FN(vasprintf),
@@ -2808,6 +2902,7 @@ static void *resolve_bionic_only(const char *name) {
         SHIM_FN(__cxa_atexit),
         SHIM_FN(__cxa_finalize),
         { "unixnu_test_observe_x18", (void *)(uintptr_t)corefp_tramp_test_observe_x18 },
+        { "unixnu_test_peek_slot_x18", (void *)(uintptr_t)corefp_tramp_test_peek_slot_x18 },
     };
 
     for (size_t i = 0; i < sizeof(kTable) / sizeof(kTable[0]); ++i) {

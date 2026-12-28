@@ -123,6 +123,19 @@ sleep:1
             self.assertTrue(cph._needs_gate_c([("M", mb_path)]), mb_path)
             self.assertTrue(cph._needs_gate_c_macos([("M", mb_path)]), mb_path)
 
+        # pure-arm64 Darwin<->Bionic corefp-helper and its host test require macOS arm64 Gate C
+        for corefp_path in (
+            "board/opd2515/tools/corefp-helper/bionic_shim.c",
+            "board/opd2515/tools/corefp-helper/bionic_shim.h",
+            "board/opd2515/tools/corefp-helper/x18_trampoline.S",
+            "board/opd2515/tools/corefp-helper/elf_loader.c",
+            "board/opd2515/tools/corefp-helper/build.py",
+            "tests/corefp_shim_host_test.c",
+        ):
+            self.assertTrue(cph._needs_gate_c([("M", corefp_path)]), corefp_path)
+            self.assertTrue(cph._needs_gate_c_macos([("M", corefp_path)]), corefp_path)
+        self.assertFalse(cph._needs_gate_c_macos([("M", "board/opd2515/tools/corefp-helper/README.md")]))
+
     def test_preflight_audit_diff_macos_routing(self) -> None:
         changed = [
             ("A", "scripts/extract_display_icc.py"),

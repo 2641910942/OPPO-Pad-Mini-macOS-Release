@@ -94,6 +94,8 @@ AGX_SURFACE_HOST_TEST_CPP = ROOT / "tests/agx_surface_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
+COREFP_DIR = ROOT / "board/opd2515/tools/corefp-helper"
+COREFP_SHIM_HOST_TEST_C = ROOT / "tests/corefp_shim_host_test.c"
 AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
 MUSIC_BRIDGE_DIR = ROOT / "board/opd2515/tools/music-bridge"
 MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM = ROOT / "tests/music_bridge_fairplay_host_test.mm"
@@ -1180,6 +1182,49 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_corefp_shim():
+        label = "corefp_shim_host_test"
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            return label, "SKIP", "SKIP: corefp_shim_host_test (macOS arm64 host only)", False
+        srcs = [
+            COREFP_SHIM_HOST_TEST_C,
+            COREFP_DIR / "bionic_shim.c",
+            COREFP_DIR / "elf_loader.c",
+            COREFP_DIR / "x18_trampoline.S",
+        ]
+        cc = _host_cc(cxx=False)
+        cflags = [
+            "-std=c11",
+            "-target",
+            "arm64-apple-macos",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ]
+        deps = [*_collect_local_includes([s for s in srcs if s.suffix != ".S"], [COREFP_DIR]), COREFP_DIR / "x18_trampoline.S"]
+        key = _compute_cache_key(label, deps, [cc, *cflags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run([cc, *cflags, "-I", str(COREFP_DIR), *(str(s) for s in srcs), "-lpthread", "-o", str(exe)],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_swift(label: str, srcs: list[Path], frameworks: list[str] | None = None, pass_tmpdir: bool = False):
         key = _compute_cache_key(label, srcs, ["swiftc", "-parse-as-library", "-O", *(frameworks or [])])
         if use_cache:
@@ -1295,6 +1340,8 @@ def gate_c_host_unit_test(
         jobs.append(_run_audiox)
     if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():
         jobs.append(_run_music_bridge_fairplay)
+    if run_macos and COREFP_SHIM_HOST_TEST_C.is_file():
+        jobs.append(_run_corefp_shim)
 
     kbd_dir = ROOT / "tools/tablet/OPDTouchControl/Keyboard"
     swift_l10n = ROOT / "tools/tablet/OPDTouchControl/OPDL10n.swift"
