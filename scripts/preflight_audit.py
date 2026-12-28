@@ -70,6 +70,7 @@ SMC_HOST_TEST_CPP = ROOT / "tests/smc_host_test.cpp"
 FASTCHG_WORKER_HOST_TEST_CPP = ROOT / "tests/fastchg_worker_host_test.cpp"
 UFCS_HOST_TEST_CPP = ROOT / "tests/ufcs_host_test.cpp"
 BATTERY_WATCH_HOST_TEST_CPP = ROOT / "tests/battery_watch_host_test.cpp"
+RAILS_HOST_TEST_CPP = ROOT / "tests/rails_host_test.cpp"
 CHARGE_GUARD_HOST_TEST_CPP = ROOT / "tests/charge_guard_host_test.cpp"
 PLUG_TEMP_HOST_TEST_CPP = ROOT / "tests/plug_temp_host_test.cpp"
 PENCHG_HOST_TEST_CPP = ROOT / "tests/penchg_host_test.cpp"
@@ -897,6 +898,7 @@ def gate_c_host_unit_test(
         ("fastchg_worker_host_test", FASTCHG_WORKER_HOST_TEST_CPP),
         ("ufcs_host_test", UFCS_HOST_TEST_CPP),
         ("battery_watch_host_test", BATTERY_WATCH_HOST_TEST_CPP),
+        ("rails_host_test", RAILS_HOST_TEST_CPP),
         ("charge_guard_host_test", CHARGE_GUARD_HOST_TEST_CPP),
         ("plug_temp_host_test", PLUG_TEMP_HOST_TEST_CPP),
         ("penchg_host_test", PENCHG_HOST_TEST_CPP),

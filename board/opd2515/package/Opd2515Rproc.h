@@ -73,6 +73,9 @@ int  opd2515_rpmh_clk_vote_client(const char *name, uint32_t client_bit, int ena
 int  opd2515_rpmh_bcm_info(const char *name, uint32_t *out_addr, uint32_t *out_unit, uint32_t *out_width);
 int  opd2515_rpmh_bcm_vote(const char *name, uint32_t cmd, int quiet);
 int  opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uint32_t *out_addr, uint32_t *out_idx);
+// Shared by several blocks (Opd2515Rails.h, client: opd2515_rails::Client): what this one needs from now on, 0 = nothing
+int  opd2515_rail_need(uint32_t client, uint32_t mmcx, uint32_t mxc, uint32_t mx);
+int  opd2515_mm1_need(uint32_t client, int on);
 int  opd2515_wpss_get_wlfw(uint32_t *node, uint32_t *port, uint32_t *inst);
 void opd2515_wpss_qrtr_set_cb(void (*cb)(uint32_t src_node, uint32_t src_port, const uint8_t *data, uint32_t len));
 int  opd2515_wpss_qrtr_send(uint32_t dst_node, uint32_t dst_port, uint32_t src_port, const void *payload, uint32_t len);

@@ -79,8 +79,11 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 
 #include "Opd2515RprocProto.h"
 #include "Opd2515SleepVotes.h"
+#include "Opd2515Rails.h"
 
 static int rpmhDirectTcs1(const uint32_t *addrs, const uint32_t *vals, unsigned count, const char *tag);
+
+static bool opd2515_rails_resolved();
 
 namespace {
 
@@ -715,7 +718,7 @@ bool readCmdDbCopy(uint8_t *copy) {
     return true;
 }
 
-QcomRpmhResource gLcx = {}, gLmx = {}, gCx = {}, gMx = {}, gCe0 = {}, gLp0 = {};
+QcomRpmhResource gLcx = {}, gLmx = {}, gCx = {}, gCe0 = {}, gLp0 = {};
 bool gAdspRailsResolved = false;
 bool gWpssRailsResolved = false;
 
@@ -758,12 +761,14 @@ int voteAdspRails(uint32_t lcxIdx, uint32_t lmxIdx) {
     return rpmhVoteN(addrs, vals, 2u, tag);
 }
 
-int voteWpssRails(uint32_t cxIdx, uint32_t mxIdx) {
-    const uint32_t addrs[2] = { gCx.address, gMx.address };
-    const uint32_t vals[2]  = { cxIdx, mxIdx };
+// mx.lvl is shared (Opd2515Rails.h): up before cx, down after it
+int voteWpssRails(uint32_t cxIdx, uint32_t mxLevel) {
+    const int up = mxLevel != 0u ? opd2515_rail_need(opd2515_rails::kWifi, 0u, 0u, mxLevel) : 0;
     char tag[64];
-    snprintf(tag, sizeof(tag), "cx=%u(0x%x) mx=%u(0x%x)", cxIdx, gCx.address, mxIdx, gMx.address);
-    return rpmhVoteN(addrs, vals, 2u, tag);
+    snprintf(tag, sizeof(tag), "cx=%u(0x%x) mx.lvl=%u", cxIdx, gCx.address, mxLevel);
+    const int cx = rpmhVoteN(&gCx.address, &cxIdx, 1u, tag);
+    const int down = mxLevel == 0u ? opd2515_rail_need(opd2515_rails::kWifi, 0u, 0u, 0u) : 0;
+    return up != 0 ? up : cx != 0 ? cx : down;
 }
 
 void dropWpssVotes() {
@@ -1670,8 +1675,7 @@ bool startWpssFirmware() {
     if (!gWpssRailsResolved) {
         uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
         bool ok = db && readCmdDbCopy(db) &&
-                  qcom_cmd_db_find(db, kCmdDbSize, "cx.lvl", &gCx) == QcomRpmhOk &&
-                  qcom_cmd_db_find(db, kCmdDbSize, "mx.lvl", &gMx) == QcomRpmhOk;
+                  qcom_cmd_db_find(db, kCmdDbSize, "cx.lvl", &gCx) == QcomRpmhOk && opd2515_rails_resolved();
         if (db) {
             if (!gCe0.address) (void)qcom_cmd_db_find(db, kCmdDbSize, "CE0", &gCe0);
             IOFreeData(db, kCmdDbSize);
@@ -1688,10 +1692,9 @@ bool startWpssFirmware() {
     // stopped). handedOver keeps any handover bit in that window from releasing the votes just taken.
     e.handedOver = true;
     if (gWpssVotes.take()) voteBcm("CE0", gCe0.address, true);
-    uint32_t cxIdx = 0, mxIdx = 0;
+    uint32_t cxIdx = 0;
     qcom_rpmh_level_index(&gCx, 0x180u, &cxIdx);
-    qcom_rpmh_level_index(&gMx, 0x180u, &mxIdx);
-    voteWpssRails(cxIdx, mxIdx);
+    voteWpssRails(cxIdx, opd2515_rails::kTurbo);
 
     // 3. AOSS QMP load_state wpss=on
     if (!ensureAossOpen()) {
@@ -5594,6 +5597,57 @@ extern "C" int opd2515_rpmh_arc_vote(const char *name, uint32_t corner_hlvl, uin
     return done ? 0 : -60;
 }
 
+// ---- Votes shared by several blocks (Opd2515Rails.h) ----
+static IOLock *gRailLock;
+static opd2515_rails::Rails  gRails;
+static opd2515_rails::Switch gMm1;
+static QcomRpmhResource gRailRes[opd2515_rails::kRails];
+static bool gRailsResolved;
+static const char *const kRailNames[opd2515_rails::kRails] = {"mx.lvl", "mxc.lvl", "mmcx.lvl"};
+
+static bool railsResolvedLocked() {
+    if (gRailsResolved) return true;
+    if (!ensureMapped()) return false;
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    bool ok = db && readCmdDbCopy(db);
+    for (uint32_t i = 0u; ok && i < opd2515_rails::kRails; ++i) {
+        ok = qcom_cmd_db_find(db, kCmdDbSize, kRailNames[i], &gRailRes[i]) == QcomRpmhOk && gRailRes[i].address != 0u;
+    }
+    if (db) IOFreeData(db, kCmdDbSize);
+    if (!ok) sm8845_usbcon_printf("[rproc] cmd-db lookup of mx, mxc and mmcx failed\r\n");
+    gRailsResolved = ok;
+    return ok;
+}
+
+static bool opd2515_rails_resolved() {
+    IOLockLock(gRailLock);
+    const bool ok = railsResolvedLocked();
+    IOLockUnlock(gRailLock);
+    return ok;
+}
+
+extern "C" int opd2515_rail_need(uint32_t client, uint32_t mmcx, uint32_t mxc, uint32_t mx) {
+    if (client >= opd2515_rails::kClients || !gRailLock) return -22;
+    IOLockLock(gRailLock);
+    const int rc = !railsResolvedLocked() ? -2 : gRails.set(client, mmcx, mxc, mx, [](uint32_t rail, uint32_t level) {
+        uint32_t idx = 0u;
+        if (qcom_rpmh_level_index(&gRailRes[rail], level, &idx) != QcomRpmhOk) return -2;
+        char tag[48];
+        snprintf(tag, sizeof(tag), "%s@0x%x=%u(%u)", kRailNames[rail], gRailRes[rail].address, level, idx);
+        return rpmhDirectTcs1(&gRailRes[rail].address, &idx, 1u, tag);
+    });
+    IOLockUnlock(gRailLock);
+    return rc;
+}
+
+extern "C" int opd2515_mm1_need(uint32_t client, int on) {
+    if (client >= opd2515_rails::kClients || !gRailLock) return -22;
+    IOLockLock(gRailLock);
+    const int rc = gMm1.set(client, on != 0, [](uint32_t word) { return opd2515_rpmh_bcm_vote("MM1", word, 1); });
+    IOLockUnlock(gRailLock);
+    return rc;
+}
+
 // ---- Sleep and wake votes (Opd2515Sleep.cpp; tables and register order in Opd2515SleepVotes.h) ----
 // The sets are written with every other core off and interrupts masked, and taken out again right after the wake.
 struct RscIo {
@@ -6110,9 +6164,10 @@ extern "C" void opd2515_rproc_init(void) {
     opd_wifi_fault_init();
     gClientLock = IOLockAlloc();
     gRpmhLock = IOLockAlloc();
+    gRailLock = IOLockAlloc();
     gCmdLock = IOSimpleLockAlloc();
     gCmdApiLock = IOLockAlloc();
-    if (!gClientLock || !gRpmhLock || !gCmdLock || !gCmdApiLock) return;
+    if (!gClientLock || !gRpmhLock || !gRailLock || !gCmdLock || !gCmdApiLock) return;
     sm8845_usbcon_register_cmd(cmdRproc);
     opd2515_battery_init();
     opd2515_stage6_init();

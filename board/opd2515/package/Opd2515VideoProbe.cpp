@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "Opd2515Rproc.h"
+#include "Opd2515Rails.h"
 #include "Opd2515VideoProto.h"
 #include "QcomIrisDevice.h"
 #include "VtKeep.h"
@@ -415,15 +416,12 @@ static void gdscDisable(uint32_t gdscrOff) {
 
 static int controllerVotes(void) {
     if (!gV.rpmhVoted) {
-        uint32_t a1 = 0, i1 = 0, a2 = 0, i2 = 0;
-        int r1 = opd2515_rpmh_arc_vote("mxc.lvl",  256u, &a1, &i1);
-        int r2 = opd2515_rpmh_arc_vote("mmcx.lvl", 256u, &a2, &i2);
-        int r3 = opd2515_rpmh_bcm_vote("MM1", (1u << 30) | (1u << 29) | 1u, 1);
-        if (r1 == 0) native_video_stats[14] |= 2;
-        if (r2 == 0) native_video_stats[14] |= 1;
+        const int r1 = opd2515_rail_need(opd2515_rails::kVideo, opd2515_rails::kNom, opd2515_rails::kNom, 0u);
+        const int r3 = opd2515_mm1_need(opd2515_rails::kVideo, 1);
+        if (r1 == 0) native_video_stats[14] |= 3;
         if (r3 == 0) native_video_stats[14] |= 4;
-        if (r1 != 0 || r2 != 0 || r3 != 0) {
-            sm8845_usbcon_printf("[video] opPowerOnController RPMh FAIL r1=%d r2=%d r3=%d\r\n", r1, r2, r3);
+        if (r1 != 0 || r3 != 0) {
+            sm8845_usbcon_printf("[video] opPowerOnController RPMh FAIL rails=%d MM1=%d\r\n", r1, r3);
             return -EIO;
         }
         gV.rpmhVoted = true;

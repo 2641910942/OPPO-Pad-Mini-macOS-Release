@@ -17,6 +17,7 @@
 #include "Opd2515CameraSensorTables.h"
 #include "Opd2515HwMon.h"
 #include "Opd2515Rproc.h"
+#include "Opd2515Rails.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -421,6 +422,7 @@ struct CamState {
 
     uint32_t  pwrMask; // bit 0 = front, bit 1 = rear
     bool      titanGdscOn;
+    bool      titanStuck;       // it did not go on or off in time
     uint32_t  titanGdscSaved;
     uint16_t  frontChipId;
     uint16_t  rearChipId;
@@ -578,15 +580,22 @@ bool gdscSetLocked(uint32_t off, bool on, bool *flag, uint32_t *saved) {
     }
 }
 
+// The supply rails (Opd2515Rails.h): up before the camera block or a stream needs them, and given back when both are gone for sure
+bool camUsesRailsLocked() { return gC.titanGdscOn || gC.titanStuck || gC.st.bcmOn; }
+void camRailsLocked(bool up) {
+    const uint32_t level = up ? opd2515_rails::kNomL1 : 0u;
+    (void)opd2515_rail_need(opd2515_rails::kCamera, level, level, level);
+}
+
 __attribute__((noinline))
 bool setTitanTopGdscLocked(bool on) {
-    if (on && !gC.titanGdscOn) {
-        uint32_t a = 0u, idx = 0u;
-        (void)opd2515_rpmh_arc_vote("mxc.lvl",  320u, &a, &idx);
-        (void)opd2515_rpmh_arc_vote("mmcx.lvl", 320u, &a, &idx);
-        (void)opd2515_rpmh_arc_vote("mx.lvl",   320u, &a, &idx);
+    if (on && !gC.titanGdscOn) camRailsLocked(true);
+    const bool was = gC.titanGdscOn, ok = gdscSetLocked(kCamCcTitanGdscOff, on, &gC.titanGdscOn, &gC.titanGdscSaved);
+    if (on || was) {        // neither may have been carried out in time
+        gC.titanStuck = on ? !ok : (mmioRd32(gC.camCc.va, kCamCcTitanGdscOff + 4u) & kGdscCfgDownBit) == 0u;
     }
-    return gdscSetLocked(kCamCcTitanGdscOff, on, &gC.titanGdscOn, &gC.titanGdscSaved);
+    if (!camUsesRailsLocked()) camRailsLocked(false);
+    return ok;
 }
 
 // Verified against camcc-alor.ko (cam_cc_pll0_config & cam_cc_pll3_config: config_ctl_hi = 0x0a8060e0).
@@ -1306,8 +1315,9 @@ void streamTeardownLocked() {
         gC.st.gccAxiOn = false;
     }
     if (gC.st.bcmOn) {
-        (void)opd2515_rpmh_bcm_vote("MM1", 0u, 1);
+        (void)opd2515_mm1_need(opd2515_rails::kCamera, 0);
         gC.st.bcmOn = false;
+        if (!camUsesRailsLocked()) camRailsLocked(false);
     }
     if (gC.st.csiLdoOn) {
         (void)opd2515_rpmh_vrm_vote_client("L2I_E0", OPD_VRM_CLIENT_CAMERA, 880u, 7u, 0);
@@ -1589,11 +1599,8 @@ bool startStreamLocked(CamId cam) {
             return false;
         }
         // 1. Power + BCM MM1 + CSIPHY LDOs
-        uint32_t a = 0u, idx = 0u;
-        (void)opd2515_rpmh_arc_vote("mxc.lvl",  320u, &a, &idx);
-        (void)opd2515_rpmh_arc_vote("mmcx.lvl", 320u, &a, &idx);
-        (void)opd2515_rpmh_arc_vote("mx.lvl",   320u, &a, &idx);
-        (void)opd2515_rpmh_bcm_vote("MM1", (1u << 30) | (1u << 29) | 1u, 1);
+        camRailsLocked(true);
+        (void)opd2515_mm1_need(opd2515_rails::kCamera, 1);
         gC.st.bcmOn = true;
         (void)opd2515_rpmh_vrm_vote_client("L2F_E0", OPD_VRM_CLIENT_CAMERA, 1200u, 7u, 1);
         (void)opd2515_rpmh_vrm_vote_client("L2I_E0", OPD_VRM_CLIENT_CAMERA,  880u, 7u, 1);
@@ -1915,15 +1922,15 @@ void probeSensorLocked(CamId cam) {
 __attribute__((noinline))
 void surveyCamCcLocked() {
     if (!gC.gcc.open(kGccPa, kGccMapSize) || !gC.camCc.open(kCamCcPa, 0x30000u)) return;
-    uint32_t a1 = 0u, i1 = 0u, a2 = 0u, i2 = 0u;
-    const int rMxc  = opd2515_rpmh_arc_vote("mxc.lvl",  256u, &a1, &i1);
-    const int rMmcx = opd2515_rpmh_arc_vote("mmcx.lvl", 256u, &a2, &i2);
+    const bool idle = !camUsesRailsLocked();    // else the rails are up already, and higher
+    const int rails = idle ? opd2515_rail_need(opd2515_rails::kCamera, opd2515_rails::kNom, opd2515_rails::kNom, 0u) : 0;
     sm8845_usbcon_printf(
-        "[cam] camcc: arc(mxc=%d mmcx=%d) pll0(m=0x%x L=0x%x) pll3(m=0x%x L=0x%x) tfe0G=0x%x titanG=0x%x\r\n",
-        rMxc, rMmcx,
+        "[cam] camcc: rails=%d pll0(m=0x%x L=0x%x) pll3(m=0x%x L=0x%x) tfe0G=0x%x titanG=0x%x\r\n",
+        rails,
         mmioRd32(gC.camCc.va, 0x0000u), mmioRd32(gC.camCc.va, 0x0010u),
         mmioRd32(gC.camCc.va, 0x3000u), mmioRd32(gC.camCc.va, 0x3010u),
         mmioRd32(gC.camCc.va, kCamCcTfe0GdscOff), mmioRd32(gC.camCc.va, kCamCcTitanGdscOff));
+    if (idle) camRailsLocked(false);
 }
 
 __attribute__((noinline))
