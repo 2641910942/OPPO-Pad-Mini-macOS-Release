@@ -2023,3 +2023,60 @@ public enum OPDGitMainHelper {
         return out.joined(separator: ":")
     }
 }
+
+// MARK: - Companion kit install ownership
+
+// launchd rejects /Library/LaunchDaemons plists whose files are not root-owned
+// (bootstrap fails with EIO), which silently kills the daemon — and with it
+// autologin/unlock handoff — after every companion update that re-swaps the
+// plist with a user-owned inode. Kit installs must therefore normalize the
+// owner of system-domain destinations instead of inheriting the /tmp staging
+// directory's owner.
+
+public struct OPDKitOwner: Equatable, Sendable {
+    public let uid: UInt32
+    public let gid: UInt32
+}
+
+public enum OPDKitOwnership {
+    /// Ownership a staged kit member must carry at `targetPath`, or `nil` when
+    /// the install should keep the staged owner. System domains (`/Library/`,
+    /// `/usr/`) are root:wheel so launchd accepts LaunchDaemons/LaunchAgents
+    /// plists across reboots; `~/...` user-home targets are wired separately
+    /// to `inheritKitOwner` (destination-parent owner), and other paths (e.g.
+    /// `/Applications/...`) keep the staged owner.
+    public static func ownerFor(targetPath: String) -> OPDKitOwner? {
+        if targetPath.hasPrefix("/Library/") || targetPath.hasPrefix("/usr/") {
+            return OPDKitOwner(uid: 0, gid: 0)
+        }
+        return nil
+    }
+}
+
+// A directory swap installs the WHOLE bundle tree, so normalizing only the
+// top-level member would leave every inner file (Contents/MacOS/<exe>,
+// _CodeSignature, …) on the staging owner inside /Library/. Shared by the
+// system-domain install path and the staged updater helpers; never follows a
+// kit symlink (lchown everywhere, matching the /tmp staging contract).
+public enum OPDKitOwnerAssignment {
+    public static func apply(_ file: URL, uid: UInt32, gid: UInt32) throws {
+        let fm = FileManager.default
+        guard lchown(file.path, uid, gid) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return }
+        var traversalError: Error?
+        guard let entries = fm.enumerator(at: file, includingPropertiesForKeys: nil, errorHandler: { _, error in
+            traversalError = error
+            return false
+        }) else {
+            throw POSIXError(POSIXErrorCode(rawValue: EIO) ?? .EIO)
+        }
+        for case let member as URL in entries {
+            guard lchown(member.path, uid, gid) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        if let traversalError { throw traversalError }
+    }
+}

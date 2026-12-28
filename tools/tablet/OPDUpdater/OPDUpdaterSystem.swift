@@ -1762,24 +1762,7 @@ public final class OPDUpdaterEngine {
               let gid = owner[.groupOwnerAccountID] as? NSNumber else {
             throw OPDUpdaterSysError.invalidPackage("Missing owner for \(parent.lastPathComponent)")
         }
-        func assign(_ file: URL) throws {
-            guard lchown(file.path, uid.uint32Value, gid.uint32Value) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-        }
-        try assign(source)
-        guard try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return }
-        var traversalError: Error?
-        guard let entries = fm.enumerator(at: source, includingPropertiesForKeys: nil, errorHandler: { _, error in
-            traversalError = error
-            return false
-        }) else {
-            throw OPDUpdaterSysError.invalidPackage("Cannot enumerate \(source.lastPathComponent)")
-        }
-        for case let file as URL in entries {
-            try assign(file)
-        }
-        if let traversalError { throw traversalError }
+        try OPDKitOwnerAssignment.apply(source, uid: uid.uint32Value, gid: gid.uint32Value)
     }
 
     private static func tarEnvForArchive(_ archive: URL) throws -> [String: String]? {
@@ -1849,8 +1832,16 @@ public final class OPDUpdaterEngine {
                 if let mode = member.mode {
                     try fm.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: source.path)
                 }
-                if member.target.hasPrefix("~/") && geteuid() == 0 {
-                    try inheritKitOwner(source, from: target.deletingLastPathComponent())
+                if geteuid() == 0 {
+                    if member.target.hasPrefix("~/") {
+                        try inheritKitOwner(source, from: target.deletingLastPathComponent())
+                    } else if let owner = OPDKitOwnership.ownerFor(targetPath: member.target) {
+                        // launchd rejects non-root-owned /Library/LaunchDaemons
+                        // plists (bootstrap EIO), so system domains stay root:wheel —
+                        // recurse into bundles so their Contents/ members land on
+                        // the same owner instead of the staging owner.
+                        try OPDKitOwnerAssignment.apply(source, uid: owner.uid, gid: owner.gid)
+                    }
                 }
                 files.append((source, target))
             }
@@ -1862,6 +1853,9 @@ public final class OPDUpdaterEngine {
                 func stageHelper(_ bundled: URL) throws {
                     let copy = scratch.appendingPathComponent(UUID().uuidString)
                     try fm.copyItem(at: bundled, to: copy)
+                    if let owner = OPDKitOwnership.ownerFor(targetPath: helperDir.path) {
+                        try OPDKitOwnerAssignment.apply(copy, uid: owner.uid, gid: owner.gid)
+                    }
                     files.append((copy, helperDir.appendingPathComponent(bundled.lastPathComponent)))
                 }
                 try stageHelper(contents.appendingPathComponent("Helpers/opd-updater"))

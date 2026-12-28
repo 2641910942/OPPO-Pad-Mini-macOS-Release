@@ -957,6 +957,59 @@ private func testGitMainEarlyAdopterHelpers() {
     expect(!olderStableManifest.hasUpdate(for: onNewerStable, diff: emptyDiff, installedCompanionHashes: [:]), "SemVer downgrade v0.5.4 -> v0.5.3 must still return false")
 }
 
+private func testKitOwnershipNormalization() {
+    // launchd rejects /Library/LaunchDaemons plists that are not root:wheel
+    // (bootstrap EIO) — a user-owned plist silently kills opd-unlockd and
+    // therefore autologin/unlock handoff after every companion update.
+    let rootWheel: OPDKitOwner? = OPDKitOwner(uid: 0, gid: 0)
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist") == rootWheel,
+           "LaunchDaemons plist must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle") == rootWheel,
+           "system plugin bundle must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/usr/local/bin/opd-unlock-ctl") == rootWheel,
+           "system bin must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/usr/lib/opd2515/foo") == rootWheel,
+           "the whole /usr system domain must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Library/LaunchAgents/org.unixnu.example.plist") == rootWheel,
+           "LaunchAgents plist must normalize to root:wheel")
+    expect(OPDKitOwnership.ownerFor(targetPath: "~/Library/OPDCamera/OPDCamera.systemextension") == nil,
+           "user-home destination must inherit owner")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/Applications/OPDTouchControl.app") == nil,
+           "Applications destination keeps inherited owner")
+    expect(OPDKitOwnership.ownerFor(targetPath: "/LibraryFoo/bin/x") == nil,
+           "prefix match must be path-exact (/Library/ not /LibraryFoo/)")
+}
+
+private func testKitOwnerRecursiveAssignment() {
+    // A directory swap installs the WHOLE bundle tree: normalizing only the
+    // top-level member would leave Contents/MacOS/<exe> and _CodeSignature on
+    // the staging owner inside /Library/. The shared helper must lchown every
+    // descendant and surface lchown failures instead of swallowing them.
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("opd-kit-owner-\(getpid())")
+    defer { try? fm.removeItem(at: root) }
+    let inner = root.appendingPathComponent("Contents/MacOS")
+    try! fm.createDirectory(at: inner, withIntermediateDirectories: true)
+    let exe = inner.appendingPathComponent("OPDUnlockPlugin")
+    try! Data("exe".utf8).write(to: exe)
+    let owner = try! fm.attributesOfItem(atPath: root.path)
+    let uid = (owner[.ownerAccountID] as! NSNumber).uint32Value
+    let gid = (owner[.groupOwnerAccountID] as! NSNumber).uint32Value
+    try! OPDKitOwnerAssignment.apply(root, uid: uid, gid: gid)
+    for path in [root, inner, exe] {
+        let attrs = try! fm.attributesOfItem(atPath: path.path)
+        expect((attrs[.ownerAccountID] as! NSNumber).uint32Value == uid &&
+               (attrs[.groupOwnerAccountID] as! NSNumber).uint32Value == gid,
+               "every bundle member must carry the requested owner")
+    }
+    do {
+        try OPDKitOwnerAssignment.apply(root.appendingPathComponent("missing"), uid: uid, gid: gid)
+        expect(false, "missing member must throw, not pass silently")
+    } catch {
+        expect(true, "missing member throws")
+    }
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -971,6 +1024,8 @@ struct OtaUpdaterSwiftTestMain {
         testGitHubRateLimitAndDirectReleaseFallback()
         testFileHashReleasesChunks()
         testGitMainEarlyAdopterHelpers()
-        print("PASS: ota_updater_swift_test (11/11 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel 100% GREEN)")
+        testKitOwnershipNormalization()
+        testKitOwnerRecursiveAssignment()
+        print("PASS: ota_updater_swift_test (13/13 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment 100% GREEN)")
     }
 }
