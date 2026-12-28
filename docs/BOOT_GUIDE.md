@@ -146,6 +146,7 @@ zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
    ```
    常用内置只读体检命令：
    - `sys snap`：一键打印电量、功耗、TSENS 温度、CPU/GPU 频率、IFPC/C-state 占比、背光与 SMMU 错账（健康态 `smmu_err=0`）。
+   - `s6 why`：电源芯片自己的记录：最近几次为什么关机、为什么开机（长按电源键、欠压、过流、过热、芯片自己的看门狗、插充电器等）。分不出“有人要求重启”和“卡死后被看门狗重启”，这两种的记录一样。开机时也会写进系统日志，过几天仍能查：`log show --last 3d --predicate "processID == 0" | grep "last run ended"`。
    - `reboot`：干净软断开 USB 并重启回原厂 Android。
    - `reboot gbl`：0 按键直进 GBL Fastboot（无需长按实体按键）。
 

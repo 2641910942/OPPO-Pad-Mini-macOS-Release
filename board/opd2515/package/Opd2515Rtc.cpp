@@ -17,6 +17,7 @@
 // BEFORE IOKitInitializeTime() calls getGMTTimeOfDay(), and lazily maps SPMI MMIO on first use.
 
 #include "Opd2515AuxProto.h"
+#include "Opd2515PonLogProto.h"
 #include "Opd2515PowerProto.h"
 
 #include <IOKit/IODeviceMemory.h>
@@ -107,6 +108,8 @@ static RtcState gRtc = {
     0u, 0u, 0u, 0u, 0u, 0u, 0ULL, { 0u, 0u, 0u, 0u }
 };
 
+static int32_t gLogApid[opd2515_ponlog::kBlocks] = {-1, -1};   // the power chip's own log, see opd2515_why_log()
+
 static inline void rtcLock() {
     while (__atomic_exchange_n(&gRtc.lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
         __asm__ volatile("yield" ::: "memory");
@@ -155,6 +158,8 @@ bool ensureProbedLocked() {
                 gRtc.sdamWrOk = (ee == 0u);
             }
         }
+        for (uint32_t i = 0u; i < opd2515_ponlog::kBlocks; ++i)
+            if (ppid == opd2515_ponlog::kPpid[i] && gLogApid[i] < 0) gLogApid[i] = static_cast<int32_t>(apid);
     }
 
     OSSafeReleaseNULL(mCore);
@@ -436,6 +441,79 @@ extern "C" int opd2515_sdam71_write_u32_bg(uint32_t newVal, uint32_t *outReadbac
     if (outReadback) *outReadback = rb;
     if (wrc != 0 || rrc != 0 || rb != newVal) return -5;
     return 0;
+}
+
+// ============================================================================
+// Why the last run ended, by the power chip's own log (Opd2515PonLogProto.h). Read only, through the observer; the lock is free between the reads.
+// ============================================================================
+namespace {
+struct WhyLog { uint8_t ring[opd2515_ponlog::kRing]; opd2515_ponlog::Entry e[opd2515_ponlog::kMaxEntries]; uint32_t regs; char line[128]; };
+constexpr int kWhyOdd = -100;   // read, but its registers are not those of a log
+
+int whyRead(WhyLog *w) {
+    volatile uint8_t *va[opd2515_ponlog::kBlocks] = {};
+    IOMemoryMap *map[opd2515_ponlog::kBlocks] = {};
+    uint32_t regs = 0u;
+    int rc = 0;
+    rtcLock();
+    (void)ensureProbedLocked();
+    rtcUnlock();
+    for (uint32_t i = 0u; i < opd2515_ponlog::kBlocks; ++i) {
+        if (gLogApid[i] < 0) rc = -2;
+        else map[i] = mapMmio(kSpmiObsPhys + static_cast<uint64_t>(gLogApid[i]) * kObsStrideV8, 0x20u, &va[i], false);
+        if (!map[i]) rc = -2;
+    }
+    if (rc == 0) {
+        rtcLock();
+        rc = obsRead(va[0], opd2515_ponlog::kRegBlocks, 3u, &regs);
+        rtcUnlock();
+    }
+    for (uint32_t i = 0u; rc == 0 && i < opd2515_ponlog::kRing; ++i) {
+        const uint32_t reg = opd2515_ponlog::kRegFirst + i % opd2515_ponlog::kPerBlock;
+        uint32_t v = 0u;
+        rtcLock();
+        rc = obsRead(va[i / opd2515_ponlog::kPerBlock], static_cast<uint8_t>(reg), 1u, &v);
+        rtcUnlock();
+        w->ring[i] = static_cast<uint8_t>(v);
+    }
+    for (IOMemoryMap *m : map) OSSafeReleaseNULL(m);
+    w->regs = regs & 0xffffffu;
+    if (rc != 0) return rc;
+    const int n = opd2515_ponlog::read(w->ring, static_cast<uint8_t>(regs), static_cast<uint8_t>(regs >> 8u * (opd2515_ponlog::kRegPush - opd2515_ponlog::kRegBlocks)),
+                                       static_cast<uint8_t>(regs >> 8u * (opd2515_ponlog::kRegPushBlock - opd2515_ponlog::kRegBlocks)), w->e);
+    return n < 0 ? kWhyOdd : n;
+}
+}  // namespace
+
+// Once at the start: for the system log, so that `log show` still knows it days later. One line for each entry, the log cuts long ones.
+extern "C" void opd2515_why_log(void) {
+    WhyLog *w = IOMallocType(WhyLog);
+    const int n = whyRead(w);
+    int from = 0, to = 0, said = 0;
+    if (n > 0 && opd2515_ponlog::lastTurn(w->e, n, &from, &to)) {
+        for (int i = from; i < to; ++i) {
+            if (!opd2515_ponlog::tells(w->e[i])) continue;
+            opd2515_ponlog::say(w->e[i], w->line, sizeof(w->line));
+            IOLog("opd2515: why the last run ended, by the power chip, %d: %s\n", ++said, w->line);
+        }
+    }
+    if (said == 0) IOLog("opd2515: why the last run ended: the power chip's log says nothing (result %d, registers 0x%06x)\n", n, w->regs);
+    IOFreeType(w, WhyLog);
+}
+
+// `s6 why`: the whole log, the oldest first; * = the last way down and up.
+extern "C" void opd2515_why_show(void) {
+    WhyLog *w = IOMallocType(WhyLog);
+    const int n = whyRead(w);
+    int from = 0, to = -1;
+    if (n > 0 && !opd2515_ponlog::lastTurn(w->e, n, &from, &to)) to = -1;
+    if (n < 0) sm8845_usbcon_printf("\r\n[why] no log: %s %d, registers 0x%06x\r\n", n == kWhyOdd ? "not the registers of one," : "not read,", n, w->regs);
+    else sm8845_usbcon_printf("\r\n[why] the power chip's log: %d entries, the oldest first, * = the last time\r\n", n);
+    for (int i = 0; i < n; ++i) {
+        opd2515_ponlog::say(w->e[i], w->line, sizeof(w->line));
+        sm8845_usbcon_printf("[why]%c%2d (%s) %s\r\n", i >= from && i <= to ? '*' : ' ', i, opd2515_ponlog::stateName(w->e[i].state), w->line);
+    }
+    IOFreeType(w, WhyLog);
 }
 
 // ============================================================================

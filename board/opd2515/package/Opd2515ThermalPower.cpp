@@ -61,6 +61,7 @@ void opd2515_battery_probe_out_susp_ro(void);
 void opd2515_battery_set_charge_limit(int enable, uint32_t limitPct);
 void opd2515_battery_dump_charge_limit(void);
 void opd2515_rtc_dump(void);
+void opd2515_why_show(void);
 int  opd2515_rtc_sync(uint64_t unixSec);
 void opd2515_spmi_dump_thermal_ntc_ro(void);
 void opd2515_spmi_dump_thermal_ntc_live(void);
@@ -1844,6 +1845,7 @@ enum Stage7Cmd : uint32_t {
     kCmdThermalNtc     = 35,
     kCmdThermalNtcLive = 36,
     kCmdSysId          = 37,
+    kCmdWhy            = 38,
 };
 
 static volatile uint32_t gPendingCmd = kCmdNone;
@@ -1971,6 +1973,9 @@ static void stage7Worker(void *, wait_result_t) {
         break;
     case kCmdRtcDump:
         opd2515_rtc_dump();
+        break;
+    case kCmdWhy:
+        opd2515_why_show();
         break;
     case kCmdRtcSync:
         (void)opd2515_rtc_sync(gCmdArg64);
@@ -2230,6 +2235,10 @@ static int parseStage7Cmd(const char *line) {
     }
     if (strcmp(line, "rtc") == 0 || strcmp(line, "rtc status") == 0) {
         dispatchStage7(kCmdRtcDump);
+        return 1;
+    }
+    if (strcmp(line, "why") == 0) {   // why the tablet went off and on again
+        dispatchStage7(kCmdWhy);
         return 1;
     }
     if (strncmp(line, "rtc sync ", 9) == 0) {
