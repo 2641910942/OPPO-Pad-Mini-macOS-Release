@@ -81,6 +81,10 @@ extra_args = [
   "--root", "com.apple.filesystems.smbfs",
   "--root", "com.apple.filesystems.autofs",
   "--root", "com.apple.filesystems.webdav",
+  # VPN (L2TP / PPTP / PPPoE, Refs #269):
+  "--root", "com.apple.nke.ppp",
+  "--root", "com.apple.nke.l2tp",
+  "--root", "com.apple.nke.pppoe",
 ]
 
 [device_tree]
