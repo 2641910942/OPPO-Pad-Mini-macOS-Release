@@ -103,6 +103,7 @@ AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
 MUSIC_BRIDGE_DIR = ROOT / "board/opd2515/tools/music-bridge"
 MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM = ROOT / "tests/music_bridge_fairplay_host_test.mm"
 AUDIO_HOST_TEST_CPP = ROOT / "tests/audio_host_test.cpp"
+MIC_SOURCE_HOST_TEST_CPP = ROOT / "tests/mic_source_host_test.cpp"
 FW_LOADER_REPLAY_HOST_TEST_C = ROOT / "tests/fw_loader_replay_host_test.c"
 POWER_THERMAL_SIM_HOST_TEST_CPP = ROOT / "tests/power_thermal_sim_host_test.cpp"
 IRIS_SESSION_HOST_TEST_C = ROOT / "tests/iris_session_host_test.c"
@@ -926,6 +927,7 @@ def gate_c_host_unit_test(
         ("agx_surface_host_test", AGX_SURFACE_HOST_TEST_CPP),
         ("tfa9866_host_test", TFA9866_HOST_TEST_CPP),
         ("audio_host_test", AUDIO_HOST_TEST_CPP),
+        ("mic_source_host_test", MIC_SOURCE_HOST_TEST_CPP),
         ("power_thermal_sim_host_test", POWER_THERMAL_SIM_HOST_TEST_CPP),
     ]
 

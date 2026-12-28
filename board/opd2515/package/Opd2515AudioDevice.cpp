@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "Opd2515AudioVolume.h"
+#include "Opd2515MicSource.h"
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
 extern "C" {
@@ -79,6 +80,8 @@ struct EngineStatus {
 };
 static_assert(sizeof(EngineStatus) >= 0x28, "EngineStatus size");
 static_assert(kRingFrames % kPeriodFrames == 0, "ring multiple of period");
+
+constexpr char kMicName[] = "OPPO Pad Mini Microphone";
 
 constexpr int64_t fixed64(uint32_t hz) {
     return static_cast<int64_t>(hz) << 32;
@@ -370,12 +373,16 @@ OSArray *Opd2515AudioDevice::controls() {
             d->release();
         }
     }
+    // Siri takes a built-in microphone only when its data source says that it is the internal one
+    if (a && isInput && !opd2515_micsrc::add<OSDictionary, OSNumber, OSString>(a, kMicName, kOSBooleanTrue)) {
+        sm8845_usbcon_printf("[audio] mic: no memory for the data source, Siri will not take it\r\n");
+    }
     return a;
 }
 
 void Opd2515AudioDevice::publish(IORegistryEntry *e) {
     const char *uid = isDp ? "DisplayPort-0" : (isInput ? "Mic" : "Speaker");
-    const char *nm  = isDp ? dpName : (isInput ? "OPPO Pad Mini Microphone" : "OPPO Pad Mini Speakers");
+    const char *nm  = isDp ? dpName : (isInput ? kMicName : "OPPO Pad Mini Speakers");
     e->setProperty("device UID", uid);
     e->setProperty("device name", nm);
     e->setProperty("device manufacturer", isDp ? "OPD2515" : "Apple Inc.");
