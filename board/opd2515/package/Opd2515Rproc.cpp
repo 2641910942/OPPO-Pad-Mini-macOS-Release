@@ -52,6 +52,7 @@ extern "C" {
 #include "Opd2515Sensors.h"
 #include "Opd2515Usb.h"
 #include "Opd2515Dp.h"
+#include "Opd2515FastChg.h"
 #include "Opd2515Lpm.h"
 #include "Opd2515Sleep.h"
 #include "Opd2515WifiDiagProto.h"
@@ -3453,8 +3454,10 @@ void runTfaSurveyReadOnly() {
 // Proven on SM8850 (UniXNU-iceland): QUPv3 SE4 uses GPI DMA in Android so FIFO mode is disabled
 // (GENI_IF_DISABLE=1). Driving GPIO 52/53 open-drain directly works with zero QUP clock risk and
 // restores both pins' CFG registers cleanly after every session.
-struct BbI2c {
+struct BbI2c {   // the fast charge switch is on the same wires: one session at a time (Opd2515FastChg.cpp)
     Window wSda, wScl;
+    bool shared = false;
+    ~BbI2c() { end(); }
     uint32_t savedSda = 0, savedScl = 0;
     uint32_t halfTicks = 0, msTicks = 0;
     bool open = false;
@@ -3538,6 +3541,7 @@ struct BbI2c {
     }
 
     bool begin() {
+        shared = opd2515_i2c20_take(false);
         uint64_t t = 0;
         nanoseconds_to_absolutetime(5000ULL, &t); // 5 us half-period (~100 kHz)
         halfTicks = t ? static_cast<uint32_t>(t) : 1u;
@@ -3560,11 +3564,16 @@ struct BbI2c {
         return lvl(wSda.va) && lvl(wScl.va);
     }
     void end() {
-        if (!open) return;
-        mmioWr32(wSda.va, 0x00u, savedSda);
-        mmioWr32(wScl.va, 0x00u, savedScl);
-        wSda.close(); wScl.close();
-        open = false;
+        if (open) {
+            mmioWr32(wSda.va, 0x00u, savedSda);
+            mmioWr32(wScl.va, 0x00u, savedScl);
+            wSda.close(); wScl.close();
+            open = false;
+        }
+        if (shared) {
+            shared = false;
+            opd2515_i2c20_give();
+        }
     }
     bool probeAddr(uint8_t addr) const {
         start();

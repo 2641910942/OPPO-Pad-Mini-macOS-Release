@@ -13,7 +13,7 @@
 //   - NEVER switches WAS4783 away from USB(DP1/DN1) when attached to SDP/CDP (USB data host).
 //   - Hardware OVP/OCP + 1s SC8547D watchdog (REG 0x09=0x13) armed before CHG_EN=1 on both CPs.
 //   - Slave VBAT ADC reads ~7mV (floating pin on OPD2515); closed-loop uses master VBAT + SOCCP VBAT only.
-//   - Lockless emergencyRestoreSync() registered on sm8845_usbcon_register_reset_hook().
+//   - emergencyRestoreSync(), without a lock that could stay taken, registered on sm8845_usbcon_register_reset_hook().
 //   - Gunyah EL2 ISV=1 compliant: explicit noinline ldr/str MMIO helpers.
 
 #ifndef OPD2515_FASTCHG_HOST_TEST   // tests/fastchg_worker_host_test.cpp: the same file with a model in place of the kernel and of the wires
@@ -89,9 +89,45 @@ struct Window {
     }
 };
 
+// GPIO 52 and 53 lead to the fast charge switch (0x42) and to both speaker amplifiers (0x34 and 0x35, Opd2515Rproc.cpp). Two drivers move these wires
+// by hand, and each takes the pins over for a session and puts them back at its end: one session at a time.
+IOLock *volatile gI2c20Lock = nullptr;
+constexpr uint32_t kI2c20UrgentTries = 3000u;   // of 100 us. The longest session, all settings of both amplifiers in the closed loop, takes about 154 ms
+
+} // namespace
+
+// urgent: on the way to a restart or in a panic, where the holder may never run again. False = goes on without the lock.
+extern "C" bool opd2515_i2c20_take(bool urgent) {
+    IOLock *lock = __atomic_load_n(&gI2c20Lock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+        if (urgent) return false;
+        IOLock *fresh = IOLockAlloc();
+        if (!fresh) return false;
+        if (__atomic_compare_exchange_n(&gI2c20Lock, &lock, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) lock = fresh;
+        else IOLockFree(fresh);
+    }
+    if (!urgent) {
+        IOLockLock(lock);
+        return true;
+    }
+    for (uint32_t i = 0u; i < kI2c20UrgentTries; ++i) {
+        if (IOLockTryLock(lock)) return true;
+        IODelay(100);
+    }
+    return false;
+}
+
+extern "C" void opd2515_i2c20_give(void) {
+    IOLockUnlock(gI2c20Lock);
+}
+
+namespace {
+
 // ---- Open-Drain TLMM Bit-Bang I2C (100 kHz default; 400 kHz for VOOCPHY TX window) ----
 struct BbI2cBus {
     Window wSda, wScl;
+    bool shared = false;   // holds the lock of GPIO 52 and 53
+    ~BbI2cBus() { end(); }
     uint32_t savedSda = 0u, savedScl = 0u;
     uint32_t halfTicks = 1u, msTicks = 1000u;
     bool active = false;
@@ -175,7 +211,8 @@ struct BbI2cBus {
     }
 
     __attribute__((noinline))
-    bool begin(uint32_t gpioSda, uint32_t gpioScl, uint32_t halfNs = 5000u) {
+    bool begin(uint32_t gpioSda, uint32_t gpioScl, uint32_t halfNs = 5000u, bool urgent = false) {
+        if (gpioSda == kGpioSwSda) shared = opd2515_i2c20_take(urgent);
         uint64_t t = 0ULL;
         nanoseconds_to_absolutetime(halfNs, &t);
         halfTicks = t ? static_cast<uint32_t>(t) : 1u;
@@ -198,11 +235,16 @@ struct BbI2cBus {
 
     __attribute__((noinline))
     void end() {
-        if (!active) return;
-        mmioWr32(wSda.va, 0x00u, savedSda);
-        mmioWr32(wScl.va, 0x00u, savedScl);
-        wSda.close(); wScl.close();
-        active = false;
+        if (active) {
+            mmioWr32(wSda.va, 0x00u, savedSda);
+            mmioWr32(wScl.va, 0x00u, savedScl);
+            wSda.close(); wScl.close();
+            active = false;
+        }
+        if (shared) {
+            shared = false;
+            opd2515_i2c20_give();
+        }
     }
 
     __attribute__((noinline))
@@ -387,7 +429,6 @@ constexpr uint32_t kTraceCap = 8192u;
 struct FastChgState {
     IOLock *lock = nullptr;
     IOLock *soccpLock = nullptr;
-    IOLock *wasLock = nullptr;
     IOSimpleLock *logLock = nullptr;
     bool inited = false;
     bool resetHooked = false;
@@ -680,15 +721,13 @@ bool sendPpsReqSync(uint32_t mv, uint32_t ma) {
 }
 
 // ---- Low-level WAS4783 & SC8547D helpers (aligned with oplus_chg_v2.ko & oplus_typec_switch_i2c.ko) ----
-// Shared mutex-protected bit-masked RMW: FastChg exclusively owns 0x04/0x05 mask 0x98,
+// Bit-masked RMW inside one session of the bus: FastChg exclusively owns 0x04/0x05 mask 0x98,
 // preserving DP AUX SBU bits [6:5] (mask 0x60) at all times.
 __attribute__((noinline))
 bool was4783SetFastChg(bool toFastChg) {
-    if (gFc.wasLock) IOLockLock(gFc.wasLock);
     BbI2cBus bus;
     if (!bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
         bus.end();
-        if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
         return false;
     }
     uint8_t st0 = 0u, cur04 = kWasEnDefault, cur05 = kWasSelUsb;
@@ -696,12 +735,10 @@ bool was4783SetFastChg(bool toFastChg) {
         bus.readReg8(kI2cAddrWas4783, kWasRegSwEnable, &cur04) != 0 ||
         bus.readReg8(kI2cAddrWas4783, kWasRegSwSelect, &cur05) != 0) {
         bus.end();
-        if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
         return false;
     }
     if (decodeWas4783Route(st0) == kWasRouteAudio) {
         bus.end();
-        if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
         return false;
     }
     uint8_t new04 = 0u, new05 = 0u;
@@ -712,7 +749,6 @@ bool was4783SetFastChg(bool toFastChg) {
     uint8_t rb = 0u;
     if (ok) (void)bus.readReg8(kI2cAddrWas4783, kWasRegSwStatus0, &rb);
     bus.end();
-    if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
     const uint8_t want = toFastChg ? 0x0fu : 0x05u;
     if (ok && (rb & 0x0fu) == want) {
         gFc.wasSwitched = toFastChg;
@@ -2955,7 +2991,6 @@ extern "C" void opd2515_fastchg_init(void) {
     gFc.inited = true;
     gFc.lock = IOLockAlloc();
     gFc.soccpLock = IOLockAlloc();
-    gFc.wasLock = IOLockAlloc();
     gFc.logLock = IOSimpleLockAlloc();
     if (!gFc.resetHooked) {
         sm8845_usbcon_register_reset_hook(fastChgResetHook);
@@ -3052,7 +3087,7 @@ extern "C" int opd2515_fastchg_plug_watch(int on) {
 }
 
 extern "C" void opd2515_fastchg_emergency_restore(void) {
-    // Panic/reset-safe (lockless): stop worker, disable both CPs FIRST, then drop PD->5V,
+    // Panic/reset-safe (no lock but the one of GPIO 52 and 53, waited for 300 ms at most): stop worker, disable both CPs FIRST, then drop PD->5V,
     // restore WAS4783 to USB, clear cpWorkStart, and resume main buck.
     __atomic_store_n(&gFc.armedLevel, 0u, __ATOMIC_RELEASE);
     const uint32_t hadMode = __atomic_exchange_n(&gFc.activeMode, static_cast<uint32_t>(kFcModeIdle), __ATOMIC_ACQ_REL);
@@ -3075,7 +3110,7 @@ extern "C" void opd2515_fastchg_emergency_restore(void) {
             }
         }
         bus.end();
-        if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
+        if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u, true)) {
             uint8_t c04 = kWasEnDefault, c05 = kWasSelUsb, n04 = kWasEnDefault, n05 = kWasSelUsb;
             if (bus.readReg8(kI2cAddrWas4783, kWasRegSwEnable, &c04) == 0 &&
                 bus.readReg8(kI2cAddrWas4783, kWasRegSwSelect, &c05) == 0) {
@@ -3100,7 +3135,6 @@ extern "C" __attribute__((noinline))
 int opd2515_was4783_read_regs(uint8_t *r00, uint8_t *r04, uint8_t *r05,
                               uint8_t *r06, uint8_t *r07) {
     opd2515_fastchg_init();
-    if (gFc.wasLock) IOLockLock(gFc.wasLock);
     BbI2cBus bus;
     int rc = -1;
     if (bus.begin(kGpioSwSda, kGpioSwScl, 2500u)) {
@@ -3117,14 +3151,12 @@ int opd2515_was4783_read_regs(uint8_t *r00, uint8_t *r04, uint8_t *r05,
         if (r07) *r07 = v07;
     }
     bus.end();
-    if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
     return rc;
 }
 
 extern "C" __attribute__((noinline))
 int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1) {
     opd2515_fastchg_init();
-    if (gFc.wasLock) IOLockLock(gFc.wasLock);
     BbI2cBus bus;
     int rc = -1;
     uint8_t st1 = 0u;
@@ -3152,7 +3184,6 @@ int opd2515_was4783_set_dp_aux(int enable, int reverseOrient, uint8_t *outSt1) {
         }
     }
     bus.end();
-    if (gFc.wasLock) IOLockUnlock(gFc.wasLock);
     if (outSt1) *outSt1 = st1;
     return rc;
 }

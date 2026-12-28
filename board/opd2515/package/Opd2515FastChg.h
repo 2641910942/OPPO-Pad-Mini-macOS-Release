@@ -21,7 +21,12 @@ int opd2515_fastchg_handle_s6_cmd(const char *arg);
 // Synchronous emergency restore called on reboot/shutdown/panic.
 void opd2515_fastchg_emergency_restore(void);
 
-// Shared mutex-protected WAS4783@0x42 I2C arbiter (TLMM GPIO 52/53).
+// One session at a time on TLMM GPIO 52/53: the fast charge switch WAS4783 and both speaker amplifiers are on these two wires, and each driver moves
+// them by hand. urgent = before a restart or in a panic: waits 300 ms at most. True = give it back.
+bool opd2515_i2c20_take(bool urgent);
+void opd2515_i2c20_give(void);
+
+// WAS4783@0x42, each call a session of its own.
 // FastChg exclusively owns 0x04/0x05 mask 0x98 (USB/VOOC D+/D-);
 // DisplayPort AUX exclusively owns 0x04/0x05 mask 0x60 (SBU1/SBU2, OPD2515 0x6548 flipped).
 int opd2515_was4783_read_regs(uint8_t *r00, uint8_t *r04, uint8_t *r05,

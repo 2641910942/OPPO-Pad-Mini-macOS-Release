@@ -353,7 +353,7 @@ static void ufcsHear(const uint8_t *b, uint32_t len) {
 struct BbI2cBus {
     unsigned chip = kChips;
     bool active = false;
-    bool begin(uint32_t sda, uint32_t, uint32_t = 5000u) {
+    bool begin(uint32_t sda, uint32_t, uint32_t = 5000u, bool = false) {
         chip = sda == kGpioMasterSda ? kMaster : sda == kGpioSlaveSda ? kSlave : kSwitch;
         active = true;
         return true;

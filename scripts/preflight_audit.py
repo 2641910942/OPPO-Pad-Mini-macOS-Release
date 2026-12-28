@@ -1802,6 +1802,11 @@ def gate_c_host_unit_test(
                 "tests/panel_mask_rebuild_host_test.cpp",
             ],
         ),
+        (
+            "test_i2c20_bus",
+            "tests/test_i2c20_bus.py",
+            ["board/opd2515/package/Opd2515FastChg.cpp", "board/opd2515/package/Opd2515Rproc.cpp", "tests/i2c20_bus_host_test.cpp"],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
