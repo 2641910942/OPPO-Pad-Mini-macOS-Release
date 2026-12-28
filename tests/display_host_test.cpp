@@ -1,5 +1,6 @@
 // Gate C real shared-source host unit test for BOE XN254 OLED / DPU 13.0 / DSI0 protocol codec.
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "../board/opd2515/package/Opd2515DisplayProto.h"
@@ -133,6 +134,20 @@ static void testNativeBrightness() {
         assert(dbv(p) > 0 && dbv(p) <= kDsiBlNormalMax);
         if (p > 5) assert(dbv(p) > dbv(p-1));
     }
+}
+
+// While HDR content is shown macOS asks for up to `headroom` times the nits and draws white darker by as much: white has to keep its light.
+// The light grows with the 2.2 power of the level, as measured on the panel (oledLeakMilliLux in Opd2515AuxProto.h).
+// This is about the value only. That the service publishes it, and that macOS takes it, shows on the tablet alone.
+static double whiteDuringHdr(double headroom, int pct) {
+    using namespace opd2515_bl;
+    const int32_t nits = (6 * pct) << 16, raised = static_cast<int32_t>(nits * headroom);
+    const double level = dbv(static_cast<int>(pctFromFixedNits(nits))), high = dbv(static_cast<int>(pctFromFixedNits(raised)));
+    return pow(high / level, 2.2) / headroom;
+}
+static void testHdrKeepsWhite() {
+    for (int p = 5; p <= 100; ++p) assert(fabs(whiteDuringHdr(opd2515_bl::kHeadroom / 65536.0, p) - 1.0) < 0.01);
+    assert(whiteDuringHdr(2.0, 30) > 2.0);   // what macOS assumes without the value
 }
 
 static void test_dpu_vblank_irq_state_machine() {
@@ -545,6 +560,7 @@ static void test_content_protection_contract() {
 
 int main() {
     testNativeBrightness();
+    testHdrKeepsWhite();
     test_fps_modes_and_batches();
     test_ulps_helpers();
     testScreenOffPacing();

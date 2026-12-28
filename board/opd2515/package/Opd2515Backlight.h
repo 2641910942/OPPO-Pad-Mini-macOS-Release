@@ -9,6 +9,9 @@ constexpr uint32_t kMaxNits = 600;
 constexpr uint32_t kMinPct = 5;
 constexpr uint32_t kSliderMax = 65536;
 constexpr uint32_t kMaxDbv = 3515;
+// How much brighter than white macOS may make HDR content, 16.16. For it macOS raises the whole panel in steps and draws white darker by the same
+// factor. That only cancels out where the nits are real; here they stand for a share of the drive level, and white gets up to 2.3 times as bright.
+constexpr uint32_t kHeadroom = 1u << 16;
 constexpr uint32_t clampPct(int pct) {
     return pct < 5 ? kMinPct : pct > 100 ? 100u : static_cast<uint32_t>(pct);
 }
