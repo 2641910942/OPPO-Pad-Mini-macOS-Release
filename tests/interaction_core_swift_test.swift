@@ -9,6 +9,7 @@
 //   7. Multi-display built-in selection, external orientation alignment, and window scoping
 //   8. Portrait secondary window (AXSheet / AXDialog / oversized panel) fit, pan HUD, and cooldown
 
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -40,6 +41,8 @@ private func checkRect(_ a: CGRect?, _ b: CGRect, tol: CGFloat = 1.5, _ msg: Str
 @main
 struct InteractionCoreSwiftTest {
     static func main() {
+        testWindowPull()
+        testFullScreenFallback()
         testRotationAndCoords()
         testAdaptableWindowFilter()
         testWindowAdaptGeometry()
@@ -345,6 +348,127 @@ struct InteractionCoreSwiftTest {
         } else {
             check(false, "wider than screen should clamp")
         }
+    }
+
+    private static func testFullScreenFallback() {
+        check(opdWindowElement(nil) == nil, "absent window")
+        check(opdWindowElement("AXWindow" as CFString) == nil, "wrong AX result type")
+        let app = AXUIElementCreateApplication(getpid())
+        check(opdWindowElement(app) === app, "valid AX reference")
+        for desired in [false, true] {
+            check(opdCanToggleFullScreen(desired: desired, read: .success, current: !desired), "opposite state")
+            check(!opdCanToggleFullScreen(desired: desired, read: .success, current: desired), "already there")
+            check(!opdCanToggleFullScreen(desired: desired, read: .success, current: nil), "invalid value")
+            check(!opdCanToggleFullScreen(desired: desired, read: .cannotComplete, current: nil), "read timeout")
+            check(opdCanToggleFullScreen(desired: desired, read: .attributeUnsupported, current: nil) == desired,
+                  "unsupported attribute permits explicit entry only")
+        }
+
+        // Z-order A1, B1, A2. A1 is the primary and A3 is on another Space.
+        let owners: [CGWindowID: pid_t] = [1: 10, 2: 10, 3: 10, 4: 20, 5: 30]
+        var queries: [pid_t] = []
+        func load(_ pid: pid_t) -> [CGWindowID: String] {
+            queries.append(pid)
+            return pid == 10 ? [2: "A2", 3: "A3"] : [4: "B1"]
+        }
+        let companions = opdCompanionWindows(visible: [1, 4, 4, 2], owners: owners, maxCount: 3,
+                                             load: load, eligible: { _ in true })
+        check(companions == ["B1", "A2"], "visible windows in front-to-back order without duplicates")
+        check(queries == [10, 20], "query each application once")
+        queries.removeAll()
+        _ = opdCompanionWindows(visible: [1, 4, 5], owners: owners, maxCount: 1, load: load, eligible: { _ in true })
+        check(queries == [10, 20], "stop before querying the unused third application")
+        for fixed in [kAXSizeAttribute, kAXPositionAttribute] {
+            let flexible = opdCompanionWindows(visible: [4, 2], owners: owners, maxCount: 1, load: load) { window in
+                opdCanArrangeWindow { attribute, writable in
+                    writable = DarwinBoolean(window != "B1" || (attribute as String) != fixed)
+                    return .success
+                }
+            }
+            check(flexible == ["A2"], "a fixed window does not consume the available slot")
+        }
+        check(!opdCanArrangeWindow { _, writable in
+            writable = true
+            return .cannotComplete
+        }, "a failed AX query cannot confirm writability")
+        var moves = 0
+        var changes: [Bool] = []
+        let refused = opdWriteWindowFrame(enhancedUI: true, setEnhancedUI: { value in
+            changes.append(value)
+            return value ? .success : .cannotComplete
+        }, resize: { .cannotComplete }, move: { moves += 1; return .success })
+        check(changes == [false, true], "restore an originally enabled AX setting after a timeout")
+        check(refused == .cannotComplete && moves == 0, "stop at the first rejected resize")
+        var resizes = 0
+        let blocked = opdWriteWindowFrame(enhancedUI: false, setEnhancedUI: { _ in
+            check(false, "leave an originally disabled AX setting alone")
+            return .failure
+        }, resize: { resizes += 1; return .success }, move: { .failure })
+        check(blocked == .failure && resizes == 1, "no retry after a rejected move")
+
+        func actions(_ write: AXError, _ button: AXError = .noValue,
+                     focused: Bool = true, losesFocus: Bool = false) -> [String] {
+            var targetIsCurrent = focused
+            var calls: [String] = []
+            opdFullScreenFallback(after: write, canToggle: { targetIsCurrent }, pressButton: {
+                calls.append("button")
+                if losesFocus { targetIsCurrent = false }
+                return button
+            }, sendShortcut: {
+                calls.append("shortcut")
+            })
+            return calls
+        }
+        // A slow AppKit host still reports full screen after accepting the exit.
+        check(actions(.success).isEmpty, "no toggle while the Space transition is pending")
+        check(actions(.cannotComplete).isEmpty, "write timeout may mean delivery")
+        check(actions(.invalidUIElement).isEmpty, "stale window")
+        check(actions(.attributeUnsupported, .success) == ["button"], "button accepted")
+        check(actions(.attributeUnsupported, .cannotComplete) == ["button"], "button timeout")
+        check(actions(.attributeUnsupported) == ["button", "shortcut"], "missing button")
+        check(actions(.notImplemented, .actionUnsupported) == ["button", "shortcut"], "no press action")
+        check(actions(.attributeUnsupported, focused: false).isEmpty, "window already changed")
+        check(actions(.attributeUnsupported, losesFocus: true) == ["button"], "focus lost before shortcut")
+    }
+
+    private static func testWindowPull() {
+        let checks = OPDWindowPull.transitionChecks
+        check(checks.count <= 3 && checks.allSatisfy { $0 > 0 && $0 <= 1 }, "bounded Space transition checks")
+        func points(_ down: CGFloat, dx: CGFloat = 0, count: Int = 3) -> [OPDTouchPoint] {
+            var result: [OPDTouchPoint] = []
+            for n in 0..<count {
+                let position = CGPoint(x: 220 + CGFloat(n) * 65 + dx, y: 600 - down)
+                result.append(OPDTouchPoint(id: UInt8(n), position: position))
+            }
+            return result
+        }
+        var pull = OPDWindowPull()
+        _ = pull.update(points(0), now: 0)
+        check(pull.update(points(24), now: 0.1) == .progress(24, readyToExit: false), "short pull")
+        check(pull.update(points(24, count: 2), now: 0.2) == .showPanel, "staggered lift commits once")
+        check(pull.update([], now: 0.3) == nil, "last lift does not fire twice")
+        _ = pull.update(points(0), now: 1)
+        check(pull.update(points(82), now: 1.1) == .progress(82, readyToExit: true), "exit threshold")
+        check(pull.update([], now: 1.2) == .exitFullScreen, "deep pull")
+        _ = pull.update(points(0), now: 2)
+        _ = pull.update(points(36), now: 2.1)
+        _ = pull.update(points(6), now: 2.2)
+        check(pull.update([], now: 2.3) == .cancel, "retracted pull")
+        _ = pull.update(points(0), now: 3)
+        _ = pull.update(points(95), now: 3.1)
+        check(pull.update(points(95, count: 4), now: 3.2) == .cancel, "fourth finger cancels")
+        pull.dismissPanel()
+        check(pull.update(points(95), now: 3.3) == nil, "lifting only the fourth finger cannot rearm")
+        check(pull.update(points(190), now: 3.4) == nil, "three remaining fingers stay locked out")
+        check(pull.update([], now: 3.5) == nil, "no exit after fourth finger")
+        _ = pull.update(points(0), now: 4)
+        _ = pull.update(points(3, dx: 60), now: 4.1)
+        check(pull.update(points(100), now: 4.2) == nil, "horizontal edit swipe stays locked out")
+        _ = pull.update([], now: 4.3)
+        _ = pull.update(points(0), now: 5)
+        _ = pull.update(points(90), now: 5.1)
+        pull.reset()
+        check(pull.update([], now: 5.2) == nil, "system cancellation is not a lift")
     }
 
     private static func testDoubleTapDetector() {

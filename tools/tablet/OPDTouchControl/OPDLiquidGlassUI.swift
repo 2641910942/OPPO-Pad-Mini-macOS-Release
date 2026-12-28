@@ -79,6 +79,7 @@ final class TouchControlStore: ObservableObject {
     @Published var hidConnected: Bool = false
     @Published var hasExternalHardwareKeyboard: Bool = false
     let unlockStore = OPDUnlockSettingsStore()
+    lazy var windowLayout = OPDWindowLayout()
 
     @Published var trackingScale: Double = 0.875
     @Published var gainMultiplier: Double = 0.94
@@ -936,6 +937,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         adapter.start()
         kbd.start()
         focus.start()
+        enhancements.register(store.windowLayout)
         enhancements.start()
         telemetry.reconcilePolling()
         syncControlWidgets()
@@ -1162,6 +1164,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             panelController.hide()
             statusItem?.button?.highlight(false)
         } else {
+            store.windowLayout.rememberFrontWindow()
             store.bridge.refreshNow()
             statusItem?.button?.highlight(true)
             panelController.show(relativeTo: statusItem?.button)

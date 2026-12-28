@@ -4,6 +4,7 @@
 //   - OPDFocusMonitor (double-tap focused input area to show virtual keyboard)
 //   - Host-side Gate C unit tests (tests/interaction_core_swift_test.swift)
 
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -654,6 +655,165 @@ public struct OPDSecondaryResizeCooldown: Equatable, Sendable {
 
     public mutating func reset() {
         rejectedAt.removeAll(keepingCapacity: false)
+    }
+}
+
+// MARK: - Direct-touch full-screen pull
+
+/// The AX API can return arbitrary CF objects. Swift cannot dynamically check
+/// an AXUIElement cast, so validate the type ID before using the reference.
+func opdWindowElement(_ value: CFTypeRef?) -> AXUIElement? {
+    guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    let element = value as! AXUIElement
+    AXUIElementSetMessagingTimeout(element, 0.20)
+    return element
+}
+
+func opdCanToggleFullScreen(desired: Bool, read: AXError, current: Bool?) -> Bool {
+    switch read {
+    case .success:
+        return current == !desired
+    case .attributeUnsupported, .notImplemented:
+        // An explicit enter request may use the green button in older apps.
+        return desired
+    default:
+        return false
+    }
+}
+
+func opdWriteWindowFrame(enhancedUI: Bool, setEnhancedUI: (Bool) -> AXError,
+                         resize: () -> AXError, move: () -> AXError) -> AXError {
+    // A timed-out AX write can take effect. Restore based on the original value.
+    defer {
+        if enhancedUI { _ = setEnhancedUI(true) }
+    }
+    if enhancedUI { _ = setEnhancedUI(false) }
+    let first = resize()
+    guard first == .success else { return first }
+    let position = move()
+    guard position == .success else { return position }
+    return resize()
+}
+
+func opdCanArrangeWindow(query: (CFString, inout DarwinBoolean) -> AXError) -> Bool {
+    for attribute in [kAXSizeAttribute, kAXPositionAttribute] {
+        var writable: DarwinBoolean = false
+        guard query(attribute as CFString, &writable) == .success, writable.boolValue else { return false }
+    }
+    return true
+}
+
+func opdCompanionWindows<Window>(visible: [CGWindowID], owners: [CGWindowID: pid_t], maxCount: Int,
+                                 load: (pid_t) -> [CGWindowID: Window], eligible: (Window) -> Bool) -> [Window] {
+    var seen = Set<CGWindowID>()
+    var byOwner: [pid_t: [CGWindowID: Window]] = [:]
+    var result: [Window] = []
+    for id in visible where seen.insert(id).inserted {
+        guard result.count < maxCount else { break }
+        guard let pid = owners[id] else { continue }
+        if byOwner[pid] == nil { byOwner[pid] = load(pid) }
+        if let window = byOwner[pid]?[id], eligible(window) { result.append(window) }
+    }
+    return result
+}
+
+/// Both the button and Control-Command-F toggle the current state. A successful
+/// write can precede the Space transition, and a timeout can still mean delivery.
+func opdFullScreenFallback(
+    after write: AXError,
+    canToggle: () -> Bool,
+    pressButton: () -> AXError,
+    sendShortcut: () -> Void
+) {
+    guard write == .attributeUnsupported || write == .notImplemented, canToggle() else { return }
+    switch pressButton() {
+    case .attributeUnsupported, .actionUnsupported, .noValue, .notImplemented:
+        if canToggle() { sendShortcut() }
+    default:
+        return
+    }
+}
+
+/// Operates in logical AppKit points. A system cancellation is passed to reset(),
+/// never to the normal finger-lift path.
+struct OPDWindowPull {
+    // Finite animation tail for apps that do not send AX window notifications.
+    static let transitionChecks: [TimeInterval] = [0.18, 0.55, 0.95]
+
+    enum Event: Equatable {
+        case progress(CGFloat, readyToExit: Bool)
+        case showPanel
+        case exitFullScreen
+        case cancel
+    }
+
+    private var origins: [UInt8: CGPoint] = [:]
+    private var lockedOut = false
+    private var distance: CGFloat?
+    private var cooldownUntil: TimeInterval = 0
+    private let exitThreshold: CGFloat = 82
+
+    var engaged: Bool { distance != nil }
+
+    // Hiding the panel ends visual tracking, but fingers may still be down.
+    mutating func dismissPanel() {
+        origins.removeAll(keepingCapacity: true)
+        distance = nil
+    }
+
+    mutating func reset() {
+        dismissPanel()
+        lockedOut = false
+    }
+
+    mutating func update(_ points: [OPDTouchPoint], now: TimeInterval) -> Event? {
+        if points.count > 3 {
+            let cancel = engaged
+            reset()
+            lockedOut = true
+            return cancel ? .cancel : nil
+        }
+        if points.count < 3 {
+            let finalDistance = distance
+            let tracked = !origins.isEmpty || lockedOut
+            reset()
+            lockedOut = tracked && !points.isEmpty
+            guard let finalDistance else { return nil }
+            cooldownUntil = now + 0.45
+            if finalDistance >= exitThreshold { return .exitFullScreen }
+            return finalDistance >= 24 ? .showPanel : .cancel
+        }
+        guard !lockedOut, now >= cooldownUntil else { return nil }
+        if origins.isEmpty {
+            for point in points { origins[point.id] = point.position }
+            return nil
+        }
+
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        var movingDown = 0
+        for point in points {
+            guard let start = origins[point.id] else {
+                let cancel = engaged
+                reset()
+                lockedOut = true
+                return cancel ? .cancel : nil
+            }
+            dx += point.position.x - start.x
+            let delta = start.y - point.position.y
+            dy += delta
+            if delta >= 10 { movingDown += 1 }
+        }
+        dx /= 3
+        dy /= 3
+        if !engaged {
+            guard dy >= 18, dy > abs(dx) * 1.2, movingDown >= 2 else {
+                if abs(dx) >= 34 || dy <= -26 { lockedOut = true }
+                return nil
+            }
+        }
+        distance = max(0, dy)
+        return .progress(max(0, dy), readyToExit: dy >= exitThreshold)
     }
 }
 

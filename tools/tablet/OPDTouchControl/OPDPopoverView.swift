@@ -614,6 +614,7 @@ struct OPDPopoverView: View {
                 }
                 // 4. SMMU 7-LED Strip + Entry Capsules
                 healthAndEntryRow
+                OPDWindowLayoutShortcut(enhancements: store.windowLayout, onDismiss: onDismiss)
                 // 5. Dual-OS Reboot Row (Confirmation-guarded)
                 rebootRow
             }
@@ -1003,5 +1004,26 @@ struct OPDPopoverView: View {
     private func fmtRate(_ kbps: Double) -> String {
         if kbps >= 1024 { return String(format: "%.1fM", kbps / 1024.0) }
         return String(format: "%.0fK", kbps)
+    }
+}
+
+private struct OPDWindowLayoutShortcut: View {
+    @ObservedObject var enhancements: OPDWindowLayout
+    let onDismiss: () -> Void
+
+    var body: some View {
+        if enhancements.previewTarget != nil {
+            Button {
+                onDismiss()
+                enhancements.presentWindowPanel()
+            } label: {
+                Label(OPDL10n.s(en: "Window Layout", zh: "窗口排版"), systemImage: "rectangle.split.2x1")
+                    .font(.system(size: 12, weight: .medium))
+                    .frame(maxWidth: .infinity, minHeight: 30)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.clear.tint(kCCGlassTint).interactive(), in: .capsule)
+        }
     }
 }
