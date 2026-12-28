@@ -34,12 +34,16 @@ typedef struct {
     bool     data_win_rw;
     bool     esp_win_set;
     bool     esp_win_rw;
+    bool     efisp_tail_set;
+    bool     efisp_tail_armed;
     bool     waking;
+    uint8_t  efisp_lun;
     uint32_t max_write_blocks;
     uint64_t data_win_first;
     uint64_t data_win_last;
     uint64_t esp_win_first;
     uint64_t esp_win_last;
+    uint64_t efisp_tail_lba;
 } OpdUfsPolicy;
 
 typedef struct {
@@ -221,8 +225,12 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
         uint32_t cnt;
         bool in_data;
         bool in_esp;
-        /* Hard LBA-whitelisted WRITE(16) strictly inside verified Data OR leased ESP window only. */
-        if (u[0] != 0x01u || u[1] != 0x20u || u[2] != 0u || u[3] != (uint8_t)slot ||
+        bool in_efisp_tail;
+        /* Hard LBA-whitelisted WRITE(16):
+         * - LUN 0: strictly inside verified Data OR leased p17 ESP window
+         * - Non-LUN0 (LUN 1..5): ONLY when kernel-private efisp_tail_armed is true,
+         *   and strictly cnt == 1 at the exact single tail LBA of verified EF00 efisp. */
+        if (u[0] != 0x01u || u[1] != 0x20u || u[3] != (uint8_t)slot ||
             op != 0x8au || (u[17] & ~0x08u) != 0u) {
             return false;
         }
@@ -232,11 +240,19 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
             opd_ufs_be32(u + 12) != cnt * OPD_UFS_BLOCK_SIZE) {
             return false;
         }
-        in_data = pol->data_win_set && pol->data_win_rw &&
-                  opd_ufs_lba_in_window(lba, cnt, pol->data_win_first, pol->data_win_last);
-        in_esp = pol->esp_win_set && pol->esp_win_rw &&
-                 opd_ufs_lba_in_window(lba, cnt, pol->esp_win_first, pol->esp_win_last);
-        return in_data || in_esp;
+        if (u[2] == 0u) {
+            in_data = pol->data_win_set && pol->data_win_rw &&
+                      opd_ufs_lba_in_window(lba, cnt, pol->data_win_first, pol->data_win_last);
+            in_esp = pol->esp_win_set && pol->esp_win_rw &&
+                     opd_ufs_lba_in_window(lba, cnt, pol->esp_win_first, pol->esp_win_last);
+            return in_data || in_esp;
+        }
+        in_efisp_tail = pol->efisp_tail_set && pol->efisp_tail_armed &&
+                        pol->efisp_lun >= 1u && pol->efisp_lun <= 5u &&
+                        u[2] == pol->efisp_lun &&
+                        lba == pol->efisp_tail_lba &&
+                        cnt == 1u;
+        return in_efisp_tail;
     }
 
     if ((u[1] & 0x20u) != 0u) {
@@ -288,10 +304,17 @@ static inline bool opd_ufs_permitted(const uint8_t u[32], uint32_t dw0,
     case 0x28u: /* READ(10) */
     case 0x88u: /* READ(16) */
         return true;
-    case 0x35u: /* SYNCHRONIZE CACHE(10): LUN 0 only when RW Data or leased ESP window is open */
-        return ((pol->data_win_set && pol->data_win_rw) ||
-                (pol->esp_win_set && pol->esp_win_rw)) &&
-               dir == 0u && u[1] == 0u && u[2] == 0u && opd_ufs_be32(u + 12) == 0u;
+    case 0x35u: /* SYNCHRONIZE CACHE(10): LUN 0 when Data/ESP RW, or efisp LUN only while tail-write armed */
+        if (dir != 0u || u[1] != 0u || opd_ufs_be32(u + 12) != 0u) {
+            return false;
+        }
+        if (u[2] == 0u) {
+            return (pol->data_win_set && pol->data_win_rw) ||
+                   (pol->esp_win_set && pol->esp_win_rw);
+        }
+        return pol->efisp_tail_set && pol->efisp_tail_armed &&
+               pol->efisp_lun >= 1u && pol->efisp_lun <= 5u &&
+               u[2] == pol->efisp_lun;
     case 0x9eu: /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
         return (u[17] & 0x1fu) == 0x10u;
     default:

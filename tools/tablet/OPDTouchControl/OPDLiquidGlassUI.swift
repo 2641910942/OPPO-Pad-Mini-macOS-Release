@@ -255,23 +255,40 @@ final class TouchControlStore: ObservableObject {
         }
     }
 
-    func confirmAndReboot(toGbl: Bool) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if toGbl {
-            alert.messageText = OPDL10n.s(en: "Reboot to GBL Fastboot?", zh: "重启到 GBL Fastboot？")
-            alert.informativeText = OPDL10n.s(en: "Will sync the disk cache and write a one-time GBL tag (sdam@7148 = 0x3d), then reboot into GBL Fastboot. The next normal restart will automatically restore the default system.", zh: "将同步磁盘缓存并写入一次性 GBL 标记（sdam@7148 = 0x3d），随后重启进入 GBL Fastboot。下次正常重启会自动恢复默认系统。")
-            alert.addButton(withTitle: OPDL10n.s(en: "Reboot to GBL", zh: "重启到 GBL"))
-        } else {
-            alert.messageText = OPDL10n.s(en: "Reboot to stock Android?", zh: "重启到原厂 Android？")
-            alert.informativeText = OPDL10n.s(en: "The synchronized disk cache will be written to a one-time Android tag (sdam@7148 = 0x3e), and the button-free shortcut will directly boot the original Android (without rewriting the BDS default system; if the BDS.efi containing the 0x3e patch has not been updated yet, please press and hold the \"Volume Up Key\" to open the Boot Menu if the screen stays black after restarting).", zh: "将同步磁盘缓存并写入一次性 Android 标记（sdam@7148 = 0x3e），0 按键直接启动原厂 Android（不改写 BDS 默认系统；如尚未更新含 0x3e 补丁的 BDS.efi，请在重启黑屏时按住「音量上键」打开 Boot Menu）。")
-            alert.addButton(withTitle: OPDL10n.s(en: "Switch back to Android now", zh: "立即切回 Android"))
+    func readSwitchStatus() -> OPDSwitchStatus {
+        var buf = [CChar](repeating: 0, count: 512)
+        var len: Int = buf.count - 1
+        guard sysctlbyname("kern.opd2515.switch_status", &buf, &len, nil, 0) == 0, len > 1 else {
+            return OPDSwitchStatus(sysctlUnavailable: true)
         }
+        buf[min(len, buf.count - 1)] = 0
+        return OPDSwitchStatus.parse(String(cString: buf))
+    }
+
+    func confirmAndReboot(toGbl: Bool) {
+        let status = readSwitchStatus()
+        let decision = toGbl
+            ? OPDSwitchPlan.planGblFastboot(status: status)
+            : OPDSwitchPlan.planAndroidSwitch(status: status)
+
+        let alert = NSAlert()
+        alert.messageText = OPDL10n.s(en: decision.titleEn, zh: decision.titleZh)
+        alert.informativeText = OPDL10n.s(en: decision.detailEn, zh: decision.detailZh)
+        if !decision.allowed {
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: OPDL10n.s(en: "OK", zh: "知道了"))
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
+        }
+
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: OPDL10n.s(en: decision.confirmEn, zh: decision.confirmZh))
         alert.addButton(withTitle: OPDL10n.s(en: "Cancel", zh: "取消"))
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let targetVal: Int32 = toGbl ? 1 : 2
+        let targetVal: Int32 = decision.sysctlValue
         DispatchQueue.global(qos: .userInitiated).async {
             Darwin.sync()
             usleep(250_000)
@@ -283,7 +300,10 @@ final class TouchControlStore: ObservableObject {
                     let fail = NSAlert()
                     fail.alertStyle = .critical
                     fail.messageText = OPDL10n.s(en: "Failed to trigger restart", zh: "触发重启失败")
-                    fail.informativeText = OPDL10n.s(en: "sysctl kern.opd2515_reboot_gbl=\(targetVal) Return errno=\(err)", zh: "sysctl kern.opd2515_reboot_gbl=\(targetVal) 返回 errno=\(err)")
+                    let hint = (err == ENOTSUP)
+                        ? OPDL10n.s(en: " (0-button switch blocked to avoid reboot loop; check efisp / LUN0 EF00 status)", zh: "（为避免重启后仍回到 macOS 已拦截，请检查 efisp 或 LUN0 EF00 状态）")
+                        : ""
+                    fail.informativeText = OPDL10n.s(en: "sysctl kern.opd2515_reboot_gbl=\(targetVal) returned errno=\(err)\(hint)", zh: "sysctl kern.opd2515_reboot_gbl=\(targetVal) 返回 errno=\(err)\(hint)")
                     fail.runModal()
                 }
             }

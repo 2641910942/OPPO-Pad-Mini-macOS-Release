@@ -27,9 +27,10 @@
 
 ### 1. USB-C 串口复位与体检命令
 ```bash
-python3 scripts/usb_console.py --send 'reboot status'   # 纯只读检查 SPMI v8 sdam@7144/7148 与 PSCI
-python3 scripts/usb_console.py --send 'reboot gbl'      # 写 sdam@7148=0x7a (0x3d) -> 0 按键直进 GBL Fastboot
-python3 scripts/usb_console.py --send 'reboot android'  # 写 sdam@7148=0x7c (0x3e) -> 0 按键单次切回原厂 Android
+python3 scripts/usb_console.py --send 'reboot status'   # 纯只读检查 SPMI v8 sdam@7144/7148、efisp 尾槽与 BDS 能力
+python3 scripts/usb_console.py --send 'reboot gbl'      # 写 sdam@7148=0x7a (0x3d) -> 0 按键直进 GBL Fastboot（需新版 BDS）
+python3 scripts/usb_console.py --send 'reboot android'  # 通用 0 按键切回原厂 Android（安全更新 efisp 尾槽 + 0x3e 兜底，全版本 BDS 通用）
+python3 scripts/usb_console.py --send 'reboot android oneshot' # 仅写 0x3e 一次性切回原厂 Android（保留 BDS 默认项，需新版 BDS）
 python3 scripts/usb_console.py --send 'reboot'          # 干净软断开 USB + PSCI 正常重启至 BDS 默认项
 python3 scripts/usb_console.py --send 'sys snap'        # 原子系统健康快照（SMMU / 电池 / 温度 / uptime）
 python3 scripts/usb_console.py --send 'sys health'      # 全系统 SMMU 错误总账（验收要求 smmu_err=0）
@@ -39,10 +40,12 @@ python3 scripts/usb_console.py --send 'sys id'          # 打印运行中内核 
 ### 2. macOS SSH 内核热控 `sysctl`（无需 `sudo`）
 ```bash
 sysctl kern.opd2515.build_info                 # 查询运行中内核版本号 / git SHA / 构建时间
+sysctl kern.opd2515.switch_status              # 只读查询 efisp 尾槽、LUN0 EF00 冲突与 BDS.efi 能力位
 sysctl -w kern.opd2515_usbcon_reconnect=1      # DWC3 软断开重连，原地恢复 /dev/cu.usbmodemOPD25151
 sysctl -w kern.opd2515_reboot_gbl=1            # 0 按键一次性直进 GBL Fastboot (0x3d)
-sysctl -w kern.opd2515_reboot_gbl=2            # 0 按键一次性单次切回原厂 Android (0x3e，保留 BDS 默认项)
-sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至 BDS 默认项
+sysctl -w kern.opd2515_reboot_gbl=2            # 通用 0 按键切回原厂 Android (efisp 尾槽校验更新 + 0x3e，全版本 BDS 通用)
+sysctl -w kern.opd2515_reboot_gbl=3            # 普通 PSCI 复位至当前 BDS 默认项
+sysctl -w kern.opd2515_reboot_gbl=4            # 仅 0x3e 一次性切回原厂 Android（保留 BDS 默认项，需新版 BDS）
 ```
 
 ---

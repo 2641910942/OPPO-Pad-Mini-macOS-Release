@@ -1,0 +1,6 @@
+id=opd2515_os_switch
+name=OPD2515 0-Button OS Switcher (Android <-> macOS)
+version=v1.0.0
+versionCode=100
+author=OPD2515 macOS Community
+description=Zero-button bidirectional Android <-> macOS switcher for OPPO Pad Mini (OPD2515). Works with both stock and patched BDS.efi via verified efisp tail slot 0 RMW + qcom-reboot-reason guard. Tap Action or Open WebUI to switch to macOS without holding any keys.

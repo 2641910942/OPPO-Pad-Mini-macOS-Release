@@ -462,6 +462,7 @@ struct OPDPowerSystemSettingsView: View {
     @ObservedObject var kbd: OPDKeyboardController
     @ObservedObject var telemetry: OPDTelemetryStore
     @State private var unlockExpanded = true
+    @State private var switchStatus = OPDSwitchStatus()
 
     var body: some View {
         Form {
@@ -613,7 +614,15 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
-            Section(OPDL10n.s(en: "Switch OS / Restart", zh: "双系统重启")) {
+            Section(OPDL10n.s(en: "Switch OS / Restart", zh: "双系统 0 按键互切")) {
+                let badge = OPDSwitchPlan.summaryBadge(status: switchStatus)
+                HStack(spacing: 8) {
+                    Image(systemName: badge.healthy ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(badge.healthy ? .green : .orange)
+                    Text(OPDL10n.s(en: badge.en, zh: badge.zh))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 HStack(spacing: 12) {
                     Button {
                         store.confirmAndReboot(toGbl: false)
@@ -633,6 +642,7 @@ struct OPDPowerSystemSettingsView: View {
         }
         .formStyle(.grouped)
         .onAppear {
+            switchStatus = store.readSwitchStatus()
             telemetry.refreshSwitchesFromKernel()
             telemetry.refreshRecorderStatus()
             store.unlockStore.refresh()

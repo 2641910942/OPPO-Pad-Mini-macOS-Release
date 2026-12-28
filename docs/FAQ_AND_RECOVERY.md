@@ -64,8 +64,8 @@
 
 ### Q2：屏幕卡死或需要强制重启进入 GBL Fastboot 怎么办？
 - **优先软重启（如果串口或 SSH 在线）**：
-  - USB-C 串口输入 `reboot gbl`（写入 `0x3d`，约 7 秒 0 按键直进 GBL Fastboot）、`reboot android`（写入 `0x3e`，0 按键直切原厂 Android 且不改写 BDS 默认项），或 `reboot`（重启至当前 BDS 默认系统）。
-  - SSH 下可执行 `sysctl -w kern.opd2515_reboot_gbl=1`（直进 GBL `0x3d`）、`=2`（0 按键直切原厂 Android `0x3e`）或 `=3`（PSCI 普通重启至 BDS 默认项）。
+  - USB-C 串口输入 `reboot gbl`（写入 `0x3d`，约 7 秒 0 按键直进 GBL Fastboot，需新版 `0x3d` `BDS.efi`）、`reboot android`（全版本 `BDS.efi` 通用：严格校验后安全更新 `efisp` 尾 4 KiB 槽位 0 并附带 `0x3e` 兜底，0 按键直切原厂 Android）、`reboot android oneshot`（仅新版 `0x3e` `BDS.efi`：单次 `0x3e` 切 Android，不改写默认项），或 `reboot`（重启至当前 BDS 默认系统）。
+  - SSH 下可执行 `sysctl -w kern.opd2515_reboot_gbl=1`（直进 GBL `0x3d`）、`=2`（全版本通用 0 按键直切原厂 Android）、`=3`（PSCI 普通重启至 BDS 默认项）或 `=4`（单次 `0x3e` 切 Android，原版 `BDS.efi` 返回 `ENOTSUP`）；只读状态可查 `sysctl kern.opd2515.switch_status`。原厂 Android 侧可通过极简桌面 App / 下拉快捷开关（`bash tools/android/build_companion_apk.sh`）、KernelSU 模块（`bash tools/android/build_ksu_module.sh`）或宿主机 `bash scripts/reboot_to_macos.sh` 0 按键直切回 macOS。
 - **物理按键兜底**：长按 **电源键 10 秒**强制断电，然后按住 **音量上键（Vol+）不放 + 按电源键开机** → 看到 **`Entering Boot Menu`** 松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键进入 **`FASTBOOT MODE`**。
 
 ### Q3：如何切换显示缩放倍率或强制恢复 144 Hz / 横竖屏？

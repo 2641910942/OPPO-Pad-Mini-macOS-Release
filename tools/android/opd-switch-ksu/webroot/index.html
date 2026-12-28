@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OPD2515 0 按键双系统切换</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #181c24;
+    --border: rgba(255,255,255,0.09);
+    --text: #f2f4f8;
+    --muted: #9aa4b2;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f3f5f9;
+      --card: #ffffff;
+      --border: rgba(15,23,42,0.10);
+      --text: #0f172a;
+      --muted: #64748b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 16px 36px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 18px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+    gap: 12px;
+  }
+  .row:last-child { border-bottom: none; }
+  .label { color: var(--muted); }
+  .val { font-weight: 600; text-align: right; word-break: break-all; }
+  .pill {
+    display: inline-block;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .pill.ok { background: rgba(34,197,94,0.16); color: var(--ok); }
+  .pill.warn { background: rgba(245,158,11,0.16); color: var(--warn); }
+  .pill.err { background: rgba(239,68,68,0.16); color: var(--err); }
+  .btns { display: grid; gap: 10px; }
+  button {
+    width: 100%;
+    border: none;
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    color: #fff;
+    background: var(--accent);
+  }
+  button:active { opacity: 0.88; }
+  button.secondary {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  button:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+  .log {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--muted);
+    margin: 0;
+  }
+  .blocker {
+    background: rgba(239,68,68,0.12);
+    border: 1px solid rgba(239,68,68,0.35);
+    color: var(--err);
+    border-radius: 12px;
+    padding: 12px;
+    font-size: 13px;
+    margin-bottom: 12px;
+    display: none;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>OPD2515 双系统 0 按键切换</h1>
+  <p class="sub">Android ↔ macOS · 同时兼容原版与新版 BDS.efi（仅校验后写 efisp 尾槽）</p>
+
+  <div id="blocker" class="blocker"></div>
+
+  <div class="card">
+    <div class="row"><span class="label">机型 / 槽位</span><span id="v-model" class="val">检测中…</span></div>
+    <div class="row"><span class="label">当前 BDS 默认系统</span><span id="v-cur" class="val">—</span></div>
+    <div class="row"><span class="label">BDS.efi 能力</span><span id="v-bds" class="val">—</span></div>
+    <div class="row"><span class="label">macOS 启动项 (UniXNU.efi)</span><span id="v-macos" class="val">—</span></div>
+    <div class="row"><span class="label">p17 unixnu_esp (0700 FAT32)</span><span id="v-p17" class="val">—</span></div>
+    <div class="row"><span class="label">LUN0 EF00 冲突检测</span><span id="v-ef00" class="val">—</span></div>
+  </div>
+
+  <div class="card btns">
+    <button id="btn-macos" disabled onclick="switchToMacOS()">0 按键重启到 macOS</button>
+    <button id="btn-def-android" class="secondary" disabled onclick="setDefault('android')">仅将默认启动项设为 Android（不重启）</button>
+    <button id="btn-gbl" class="secondary" disabled onclick="switchToGbl()">0 按键进入 GBL Fastboot（0x3d）</button>
+    <button id="btn-refresh" class="secondary" onclick="refreshStatus()">刷新体检状态</button>
+  </div>
+
+  <div class="card">
+    <pre id="log" class="log">准备就绪…</pre>
+  </div>
+</div>
+
+<script>
+const CORE = "/data/adb/modules/opd2515_os_switch/opd_switch_core.sh";
+let lastStatus = null;
+let isBusy = false;
+
+function ksuExec(cmd) {
+  return new Promise((resolve, reject) => {
+    if (typeof ksu === "undefined" || typeof ksu.exec !== "function") {
+      reject(new Error("KernelSU WebUI bridge (ksu.exec) unavailable"));
+      return;
+    }
+    const cb = "cb_" + Date.now() + "_" + Math.floor(Math.random() * 100000);
+    window[cb] = (errno, stdout, stderr) => {
+      delete window[cb];
+      resolve({ errno, stdout: stdout || "", stderr: stderr || "" });
+    };
+    ksu.exec(cmd, "{}", cb);
+  });
+}
+
+function setPill(el, text, cls) {
+  el.textContent = "";
+  const span = document.createElement("span");
+  span.className = "pill " + cls;
+  span.textContent = text;
+  el.appendChild(span);
+}
+
+function applyButtonStates() {
+  const st = lastStatus;
+  document.getElementById("btn-macos").disabled = isBusy || !(st && st.ready_macos);
+  document.getElementById("btn-def-android").disabled = isBusy || !(st && st.ready_android);
+  document.getElementById("btn-gbl").disabled = isBusy || !(st && st.ready_gbl);
+  document.getElementById("btn-refresh").disabled = isBusy;
+}
+
+function setBusy(v) {
+  isBusy = v;
+  applyButtonStates();
+}
+
+function setLog(msg) {
+  document.getElementById("log").textContent = msg;
+}
+
+async function refreshStatus(keepLog = false) {
+  if (isBusy) return;
+  setBusy(true);
+  if (!keepLog) setLog("正在执行只读体检…");
+  try {
+    const r = await ksuExec("sh " + CORE + " status --json");
+    if (r.errno !== 0 || !r.stdout.trim()) {
+      if (!keepLog) setLog("体检失败 (errno=" + r.errno + "):\n" + r.stderr + r.stdout);
+      return;
+    }
+    const st = JSON.parse(r.stdout.trim());
+    lastStatus = st;
+
+    document.getElementById("v-model").textContent = (st.model || "?") + " (" + (st.slot || "?") + ")";
+    const curMap = { macos: "macOS", android: "原厂 Android", empty: "未设定（Boot Menu）", other: "其他", foreign: "异常异物数据" };
+    setPill(document.getElementById("v-cur"), curMap[st.cur_kind] || st.cur_kind, st.cur_kind === "foreign" ? "err" : "ok");
+
+    const bdsText = st.bds_0x3e ? "新版 BDS (SFB1 + 0x3d/0x3e)" : (st.bds_0x3d ? "早期补丁 BDS (SFB1 + 0x3d)" : (st.bds_sfb1 ? "原版 BDS (SFB1 通用兼容)" : "未识别"));
+    setPill(document.getElementById("v-bds"), bdsText, st.bds_sfb1 ? "ok" : "err");
+
+    setPill(document.getElementById("v-macos"), st.macos_efi_ok ? "已就绪" : "未检测到", st.macos_efi_ok ? "ok" : "err");
+    const p17Ok = Boolean(st.p17_found && st.p17_guid_0700 && st.p17_fat32_ok);
+    const p17Text = p17Ok
+      ? "正常 (0700 FAT32)"
+      : (st.p17_found && !st.p17_guid_0700 ? "类型错误（非 0700！）" : "未检测到或非 FAT32");
+    setPill(document.getElementById("v-p17"), p17Text, p17Ok ? "ok" : "err");
+    const ef00Ok = Boolean(st.lun0_gpt_ok && !st.lun0_ef00);
+    const ef00Text = !st.lun0_gpt_ok ? "LUN0 GPT 不可读" : (st.lun0_ef00 ? "发现冲突！需修正为 0700" : "无冲突");
+    setPill(document.getElementById("v-ef00"), ef00Text, ef00Ok ? "ok" : "err");
+
+    const blk = document.getElementById("blocker");
+    if (!st.ready_macos && st.blockers_macos) {
+      blk.style.display = "block";
+      blk.textContent = "已安全拦截切换 macOS：" + st.blockers_macos;
+    } else {
+      blk.style.display = "none";
+    }
+
+    if (!keepLog) setLog(JSON.stringify(st, null, 2));
+  } catch (e) {
+    if (!keepLog) setLog("异常：" + e.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function switchToMacOS() {
+  if (isBusy) return;
+  if (!confirm("确认立即 0 按键重启切换到 macOS？\n\n将安全更新 efisp 尾槽并清理重启标记，不会触碰 BDS.efi 主体。")) return;
+  setBusy(true);
+  setLog("正在写入 efisp 尾槽并准备重启到 macOS…");
+  try {
+    const r = await ksuExec("sh " + CORE + " to-macos");
+    setLog("exit=" + r.errno + "\n" + r.stdout + r.stderr);
+  } catch (e) {
+    setLog("异常：" + e.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function setDefault(os) {
+  if (isBusy) return;
+  setBusy(true);
+  setLog("正在将默认启动项设为 " + os + "…");
+  try {
+    const r = await ksuExec("sh " + CORE + " set-default " + os);
+    setLog("exit=" + r.errno + "\n" + r.stdout + r.stderr);
+  } catch (e) {
+    setLog("异常：" + e.message);
+  } finally {
+    setBusy(false);
+  }
+  await refreshStatus(true);
+}
+
+async function switchToGbl() {
+  if (isBusy) return;
+  if (!confirm("确认 0 按键进入 GBL Fastboot（0x3d）？")) return;
+  setBusy(true);
+  setLog("正在写入 0x3d 并进入 GBL Fastboot…");
+  try {
+    const r = await ksuExec("sh " + CORE + " to-gbl");
+    setLog("exit=" + r.errno + "\n" + r.stdout + r.stderr);
+  } catch (e) {
+    setLog("异常：" + e.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+refreshStatus();
+</script>
+</body>
+</html>

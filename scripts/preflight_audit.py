@@ -60,6 +60,7 @@ UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
+EFISP_SWITCH_HOST_TEST_CPP = ROOT / "tests/efisp_switch_host_test.cpp"
 DISK_RING_HOST_TEST_CPP = ROOT / "tests/disk_ring_host_test.cpp"
 KEYSTORE_STATE_HOST_TEST_CPP = ROOT / "tests/keystore_state_host_test.cpp"
 KEYSTORE_CONFIG_HOST_TEST_CPP = ROOT / "tests/keystore_config_host_test.cpp"
@@ -895,6 +896,7 @@ def gate_c_host_unit_test(
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),
+        ("efisp_switch_host_test", EFISP_SWITCH_HOST_TEST_CPP),
         ("disk_ring_host_test", DISK_RING_HOST_TEST_CPP),
         ("keystore_state_host_test", KEYSTORE_STATE_HOST_TEST_CPP),
         ("keystore_config_host_test", KEYSTORE_CONFIG_HOST_TEST_CPP),
@@ -1532,6 +1534,17 @@ def gate_c_host_unit_test(
             )
         )
 
+    swift_switch_core = ROOT / "tools/tablet/OPDTouchControl/OPDSwitchCore.swift"
+    swift_switch_test = ROOT / "tests/opd_switch_swift_test.swift"
+    if run_macos and swift_switch_core.is_file() and swift_switch_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "opd_switch_swift_test",
+                [swift_switch_core, swift_switch_test],
+                frameworks=["Foundation"],
+            )
+        )
+
     ota_manifest_test = ROOT / "tests/test_build_ota_manifest.py"
     if run_portable and ota_manifest_test.is_file():
         jobs.append(
@@ -1850,6 +1863,28 @@ def gate_c_host_unit_test(
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
         ("test_fastboot_guard", "tests/test_fastboot_guard.py", [
             "scripts/fastboot_guard.py",
+        ]),
+        ("test_android_os_switch", "tests/test_android_os_switch.py", [
+            "tools/android/opd-switch/opd_switch_core.sh",
+            "tools/android/opd-switch-ksu/module.prop",
+            "tools/android/opd-switch-ksu/customize.sh",
+            "tools/android/opd-switch-ksu/action.sh",
+            "tools/android/opd-switch-ksu/webroot/index.html",
+            "tools/android/build_ksu_module.sh",
+            "tools/android/build_companion_apk.sh",
+            "tools/android/opd-switch-app/AndroidManifest.xml",
+            "tools/android/opd-switch-app/res/values/strings.xml",
+            "tools/android/opd-switch-app/res/xml/shortcuts.xml",
+            "tools/android/opd-switch-app/res/mipmap-anydpi-v26/ic_launcher.xml",
+            "tools/android/opd-switch-app/res/drawable/ic_launcher_bg.xml",
+            "tools/android/opd-switch-app/res/drawable/ic_launcher_fg.xml",
+            "tools/android/opd-switch-app/res/drawable/ic_tile_macos.xml",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/OpdSwitchCore.java",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/SwitchRunner.java",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/MainActivity.java",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/OpdSwitchTileService.java",
+            "tests/OpdSwitchCoreHostTest.java",
+            "scripts/reboot_to_macos.sh",
         ]),
         ("test_check_prereqs", "tests/test_check_prereqs.py", [
             "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py", "scripts/fastboot_guard.py",

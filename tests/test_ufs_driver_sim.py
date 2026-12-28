@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "board" / "opd2515" / "package"
 XNU = ROOT / "board" / "opd2515" / "patches" / "xnu"
 SIM = ROOT / "tests" / "ufs_driver_sim.c"
-FILES = ("sm8845_ufs.c", "opd2515_ufs_queue.h")
+FILES = ("sm8845_ufs.c", "opd2515_ufs_queue.h", "opd2515_efisp_switch.h")
 
 
 def assemble(out: Path) -> None:
@@ -27,7 +27,7 @@ def assemble(out: Path) -> None:
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(out.parent)}
     for name in (XNU / "series").read_text(encoding="utf-8").split():
         text = (XNU / name).read_text(encoding="utf-8") if name.endswith(".patch") else ""
-        if name[:4] > last or not re.search(r"^\+\+\+ b/bsd/dev/(sm8845_ufs\.c|opd2515_ufs_queue\.h)", text, re.M):
+        if name[:4] > last or not re.search(r"^\+\+\+ b/bsd/dev/(sm8845_ufs\.c|opd2515_ufs_queue\.h|opd2515_efisp_switch\.h)", text, re.M):
             continue
         r = subprocess.run(["git", "apply", *(f"--include=bsd/dev/{f}" for f in FILES), str(XNU / name)], cwd=out, env=env, capture_output=True, text=True)
         if r.returncode:
@@ -50,6 +50,8 @@ def assemble(out: Path) -> None:
         text = "#define HAVE_PAGES 1\n" + text
     if "\nsm8845_ufs_coherent_check(void)" in text:
         text = "#define HAVE_SLEEP 1\n" + text
+    if "\nsm8845_ufs_efisp_switch_to_android(void)" in text:
+        text = "#define HAVE_EFISP_SWITCH 1\n" + text
     (out / "sm8845_ufs.host.c").write_text(text, encoding="utf-8")
 
 
@@ -74,6 +76,18 @@ class UfsDriverSimTests(unittest.TestCase):
 
     def test_kernel_and_package_have_the_same_header(self) -> None:
         self.assertEqual((self.dir / "bsd/dev" / FILES[1]).read_bytes(), (PKG / "Opd2515UfsQueue.h").read_bytes())
+        efisp_hdr = self.dir / "bsd/dev" / FILES[2]
+        if efisp_hdr.exists():
+            self.assertEqual(efisp_hdr.read_bytes(), (PKG / "Opd2515EfispSwitch.h").read_bytes())
+
+    def test_efisp_tail_switch_stock_conflict_and_foreign(self) -> None:
+        for extra in ((), ("plain-controller",), ("opd-ufs-coh=0", "opd-ufs-wb=0")):
+            self.run_sim("efisp_switch_stock", "efisp-1", *extra)
+        self.run_sim("efisp_lun0_ef00", "efisp-2", "opd-ufs-coh=0", "opd-ufs-wb=0")
+        self.run_sim("efisp_foreign_slot0", "efisp-3", "opd-ufs-coh=0", "opd-ufs-wb=0")
+        self.run_sim("efisp_bad_lun4_crc", "efisp-4", "opd-ufs-coh=0", "opd-ufs-wb=0")
+        self.run_sim("efisp_bad_lun0_gpt", "efisp-5", "opd-ufs-coh=0", "opd-ufs-wb=0")
+        self.run_sim("efisp_write_error", "efisp-1", "opd-ufs-coh=0", "opd-ufs-wb=0")
 
     def test_data_is_what_was_written(self) -> None:
         self.run_sim("plain")

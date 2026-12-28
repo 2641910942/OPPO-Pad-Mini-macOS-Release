@@ -156,8 +156,13 @@ else
     echo "==> Fastboot device detected ($FB_DEVS); triggering 0-button 'fastboot reboot' -> stock Android..."
     run_bounded 10 fastboot reboot
   elif [[ -n "$SER_PORT" ]]; then
-    echo "==> macOS USB-C serial detected ($SER_PORT); triggering 0-button 0x3e 'reboot android' -> stock Android..."
-    python3 -u "$ROOT/scripts/usb_console.py" --port "$SER_PORT" --wait 2 --seconds 2.0 --send "reboot android" >/dev/null || true
+    echo "==> macOS USB-C serial detected ($SER_PORT); triggering 0-button 'reboot android' -> stock Android..."
+    SER_OUT="$(python3 -u "$ROOT/scripts/usb_console.py" --port "$SER_PORT" --wait 2 --seconds 2.0 --send "reboot android" 2>&1 || true)"
+    if grep -q "reboot android REFUSED" <<< "$SER_OUT"; then
+      echo "$SER_OUT" >&2
+      echo "ERROR: kernel refused 0-button Android switch (fix LUN0 EF00 / efisp conflict or use Volume Up Boot Menu)." >&2
+      exit 10
+    fi
     # Legacy pre-v0.3.2 kernel fallback: if serial port is still present after 2s, send plain 'reboot'
     if [[ -e "$SER_PORT" ]]; then
       sleep 1

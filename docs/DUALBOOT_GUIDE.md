@@ -2,10 +2,15 @@
 
 完成本教程后，你的 OPPO Pad Mini 将彻底告别电脑数据线：
 - **平时按电源键直接启动默认系统**（自动记住你上次选择的 Android 或 macOS）；
-- **0 按键一键切回 Android（`0x3e`）**：即便将 `macOS 27.3` 设为 BDS 默认启动项，在 macOS 桌面点 `OPDTouchControl`「重启到原厂 Android」或执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口 `reboot android`，也能 0 按键一次性直启原厂 Android（不改写默认项，下次重启仍自动回 macOS）；
+- **0 按键双向自如互切（Android ↔ macOS，原版与新版 `BDS.efi` 全兼容）**：
+  - **macOS → Android（0 按键）**：在 macOS 桌面点 `OPDTouchControl`「重启到 Android」（或 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口 `reboot android`），内核经严格只读校验（无 LUN0 `EF00` 冲突、`MZ`+`SFB1` 校验、非异物槽位）后安全更新 `efisp` 尾 4 KiB 扇区默认启动槽（槽位 0，原版/新版 `BDS.efi` 100% 通用；若已是 Android 则 0 写盘）并附带 `0x3e` 兜底，直接 0 按键进入原厂 Android；
+  - **Android → macOS（0 按键，详见 [docs/ANDROID_SWITCH_GUIDE.md](ANDROID_SWITCH_GUIDE.md)）**：三种入口复用同一套安全引擎（[opd_switch_core.sh](../tools/android/opd-switch/opd_switch_core.sh)），均执行全量只读体检、安全更新 `efisp` 尾槽并内存态解绑 `qcom-reboot-reason` 清理 `sdam@7148` 后 0 按键直启 macOS：
+    1. **独立桌面 App + 下拉快捷开关（推荐，极简开源 APK）**：执行 `bash tools/android/build_companion_apk.sh out/opd2515-os-switch.apk` 安装到原厂 Android，在 KernelSU 管理器授予本应用 Root 权限后（若未看到请下拉刷新超级用户列表），可点桌面 **「切换 macOS」** 图标、长按快捷方式或在下拉控制中心添加 **「切换 macOS」** 瓷贴一键切换；
+    2. **KernelSU 模块（免装 App）**：执行 `bash tools/android/build_ksu_module.sh` 在 KernelSU 管理器安装模块后，点 **▶ Action** 或打开 **WebUI**；
+    3. **插电脑宿主机命令**：执行 `bash scripts/reboot_to_macos.sh`；
 - **开机按住「音量上键」1 秒**弹出 SuperFb 引导菜单，自由切换 **`macOS 27.3`** 与 **`Normal Boot`（原厂 Android）**；
 - **内置双内核保底槽位（`Stable` + `Next / Canary`）与双槽 Boot Guard 自动回退**：UniXNU 竖屏菜单内置 `[ui] scale = 4` 一屏完整显示全部选项；启用 `[boot] fallback = "macos-stable"` + `max_failures = 2` 后，`next` 槽位若在 `WindowServer` 就绪前、或开机 180 秒内连续启动失败，会自动回退 `Stable` 槽位，永不失联（已部署双系统的用户升级请直接查看 **[安全升级指南](UPGRADE_GUIDE.md)**）；
-- **零破坏原厂系统**：全程 **0 字节改写** `boot_a`、`abl_*`、`xbl_*`、`sde88`（`efisp`）与 Android `userdata`！
+- **零破坏原厂系统**：全程 **0 字节改写** `boot_a`、`abl_*`、`xbl_*`、`BDS.efi` 主体与 Android `userdata`（初始双系统部署对 `sde88` 0 字节写入；后续使用 0 按键双向切换时仅经完整体检后原子更新 `sde88` 尾 4 KiB SuperFb 默认槽位 0，与开头 `BDS.efi` 物理隔离 2.78 MiB）！
 
 ---
 
@@ -14,7 +19,7 @@
 1. **【极其关键】`p17 unixnu_esp` 绝对不能设为 `EF00`（EFI System Partition），必须设为 `0700`（Microsoft Basic Data）！**
    - **原因**：SuperFb / GBL 启动时会按 LUN0 → LUN4 顺序扫描第一个类型为 `EF00` 的分区作为 `efisp` 配置存储区。如果在 LUN0（`sda`）上新建一个 `EF00` 分区，会抢占 LUN4 原厂 `efisp`（`sde88`），导致引导菜单与 `sfb-oneshot` 错乱！
    - **正解**：将 `p17 unixnu_esp` 设为 **`0700` Microsoft Basic Data（`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`）+ FAT32（4096 B 扇区）**。UEFI `SimpleFileSystemProtocol` 原生挂载所有 FAT32 分区，而 SuperFb 只认 `EF00`，二者 100% 物理隔离！
-2. **严禁改写原厂 `sde88`（`efisp` 块设备）**：`BOOTENTRIES` 位于 `/mnt/vendor/persist/efisp/`，只需往该目录拷入 `UniXNU.efi` 并追加一行菜单即可，保持 `Normal Boot:ABL_normal.efi` 默认项不变。
+2. **初始部署严禁手工改写原厂 `sde88`（`efisp` 块设备）**：`BOOTENTRIES` 位于 `/mnt/vendor/persist/efisp/`，只需往该目录拷入 `UniXNU.efi` 并追加一行菜单即可，保持 `Normal Boot:ABL_normal.efi` 默认项不变；切勿手工 `dd` 或刷写 `sde88`（仅允许由内核驱动或本仓 `opd_switch_core.sh` 在全量校验通过后原子更新 `sde88` 尾 4 KiB 扇区中的 SuperFb 槽位 0）。
 3. **改盘前必须完成只读备份**：务必先通过 Root ADB 备份 LUN0/LUN4 主备 GPT 扇区与原始 `BOOTENTRIES` 至电脑本地，保留 1 分钟 100% 还原能力。
 
 ---
@@ -127,10 +132,11 @@ macOS 27.3:UniXNU.efi
 
 - **竖屏完整菜单（`[ui] scale = 4`）**：最新 `releases/efi/unixnu.toml.template` 已内置 `[ui] scale = 4`，解决 OPD2515 `1680×2520` 竖屏默认 `scale=7` 一屏仅显示 2 项且标题截断的问题，所有菜单项（`Stable`、`Next`、`Restart`、`Power off`、`UEFI Tools`）一屏完整可见。老用户直接向 `p17` 上的 `\EFI\UniXNU\unixnu.toml` 补入 `[ui]` + `scale = 4` 即可生效，无需重编 `UniXNU.efi`。
 - **拔线冷开机切换系统**：不插 USB 线，关机状态下**按电源键开机并同时按住「音量上键」约 1 秒**，进入 SuperFb **Boot Menu**，用音量键选择 **`macOS 27.3`** 或 **`Normal Boot`（Android）** 按电源键启动（SuperFb 会自动记住上次选择作为下次直接按电源键的默认系统）。
-- **macOS 原生关机 / 重启 / 0 按键一键切 Android（`0x3e`）与 GBL Fastboot（`0x3d`）**：
-  - **重启保持默认系统**：点击左上角苹果菜单 **「重新启动…」/「关机…」**（或 `sysctl -w kern.opd2515_reboot_gbl=3` / 串口 `reboot`），通过 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF` 干净重启并继续进入 BDS 默认系统（若已设 macOS 为默认则直接回 macOS）；
-  - **0 按键一键切回原厂 Android（`0x3e`）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启 / 切系统」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核向 PMK8550 `sdam@7148` 写入一次性标志 `0x3e`（`0x7c`）；搭配由 [GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe)（`opd2515` 分支）编译的 `BDS.efi`（`fastboot getvar sfb-oneshot` 返回 `0x3d,0x3e-74ed59f`），引导器清零标志后以 `Temporary=TRUE` 直接一次性启动 `Normal Boot`（`ABL_normal.efi`），**不改写已保存的 macOS 默认项**；
-  - **0 按键一键直进 GBL Fastboot（`0x3d`）**：点击 `OPDTouchControl` **「GBL Fastboot」**（或 `sysctl -w kern.opd2515_reboot_gbl=1` / 串口 `reboot gbl`），写入 `0x3d`（`0x7a`）约 7 秒免按键直进 `FASTBOOT MODE`。
+- **macOS 原生关机 / 重启 / 0 按键双向互切（Android ↔ macOS）与 GBL Fastboot（`0x3d`）**：
+  - **重启保持当前系统**：点击左上角苹果菜单 **「重新启动…」/「关机…」**（或 `sysctl -w kern.opd2515_reboot_gbl=3` / 串口 `reboot`），通过 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF` 干净重启并继续进入当前 BDS 默认系统；
+  - **macOS → Android（0 按键，全版本 `BDS.efi` 通用）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启到 Android」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核先通过 `kern.opd2515.switch_status` 核验 LUN4/5 `efisp`（`EF00` + `MZ` + `SFB1` + 无 LUN0 `EF00` 冲突 + 非异物槽位），仅对尾 4 KiB 扇区槽位 0 执行单扇区 FUA 原子写回校验（保留 `[0..2048)` 与自定义槽位 1，绝不触碰前部 `BDS.efi`；若当前已是 Android 则 0 写盘），同时写入 `0x3e` 兜底，**无需任何用户重刷 `BDS.efi`** 即可 0 按键直进原厂 Android！（新版 `BDS.efi` 如需保留 macOS 默认项做一次性切 Android，可使用 `sysctl -w kern.opd2515_reboot_gbl=4` 或串口 `reboot android oneshot`）；
+  - **Android → macOS（0 按键，全版本 `BDS.efi` 通用）**：在电脑运行 `bash tools/android/build_ksu_module.sh` 生成 `out/opd2515-os-switch-ksu.zip` 并在平板 **KernelSU 管理器 → 模块** 安装。平时在 Android 端点击模块 **▶ Action** 或打开 **WebUI**（也可连电脑执行 `bash scripts/reboot_to_macos.sh`），脚本先执行全量只读体检（机型、LUN0 无 `EF00` 冲突、`p17` 0700 FAT32、`UniXNU.efi` `MZ` 校验、`efisp` 尾槽校验），再单扇区校验更新 `efisp` 尾槽，并在重启前内存态解绑 `qcom-reboot-reason`、清零 `sdam@7148`（防止原厂 `"other"=0x3e` 拦截新版 `BDS.efi`），0 按键直启 macOS；
+  - **0 按键一键直进 GBL Fastboot（`0x3d`）**：需刷入含 `sfb-oneshot` 的 `BDS.efi`（[GuangYiDing/gbl_root_canoe](https://github.com/GuangYiDing/gbl_root_canoe) `opd2515` 分支）；原版 `BDS.efi` 点击 `OPDTouchControl`「GBL Fastboot」会自动给出按住音量上键的清晰引导而不再无效重启。
 - **双槽 Boot Guard 失败自动回退 `stable`**：
   - `unixnu.toml` `[boot]` 支持 `fallback = "macos-stable"` 与 `max_failures = 2`（已默认写入 `unixnu.toml.template`）；
   - 当将 `default = "macos-next"` 作为金丝雀槽位试飞时，`UniXNU.efi` 会通过 PMK8550 `sdam@7100@0xb8..0xbb`（带魔数 `0x47` + 校验和 + 异物字节拒写保护）标记 `pending=1`；macOS 内核内置 `WindowServer` 稳定启动看门狗（默认超时 `120 s`，可通过启动参数 `boot-guard-timeout=<30..600>` 调整或 `0` 关闭主动复位），确认 `WindowServer` 稳定运行、并且开机满 180 秒（不含睡眠时间）后自动清零 `pending`（满 180 秒之前正常重启、关机，或在桌面正常时用 `reboot_gbl` / 串口命令重启、切换系统，也算启动成功；此期间内核崩溃、卡死或黑屏后被强制重启则算失败）；若连续失败达 `max_failures` 次，`UniXNU.efi` 会自动切换默认启动项回 `macos-stable` 并在菜单页脚提示；

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="switch_macos"
+        android:enabled="true"
+        android:icon="@drawable/ic_tile_macos"
+        android:shortcutShortLabel="@string/shortcut_macos_short"
+        android:shortcutLongLabel="@string/shortcut_macos_long">
+        <intent
+            android:action="org.opd2515.osswitch.ACTION_PROMPT_MACOS"
+            android:targetPackage="org.opd2515.osswitch"
+            android:targetClass="org.opd2515.osswitch.MainActivity" />
+    </shortcut>
+</shortcuts>

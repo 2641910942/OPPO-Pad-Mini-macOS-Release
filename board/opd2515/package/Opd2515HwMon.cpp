@@ -117,6 +117,7 @@ extern volatile uint32_t opd2515_ufs_iokit_read_errors;
 void     sm8845_ufs_store_stats(uint64_t *writes, uint64_t *blocks, uint64_t *syncs);
 int      sm8845_ufs_esp_get_info(uint64_t *first_lba, uint64_t *blocks, int *rw_active, uint32_t *lease_rem_sec);
 int      sm8845_ufs_esp_set_lease(uint32_t seconds);
+int      sm8845_ufs_efisp_format_status(char *buf, size_t cap);
 void     opd2515_esp_notify_rw_changed(void);
 const char *opd2515_root_policies_get_sha256(void);
 const char *opd2515_root_policies_get_content_sha256(void);
@@ -153,6 +154,7 @@ static char                    gBootSourceCached[16] = {};
 
 static struct sysctl_oid_list  gOpd2515Children = SLIST_HEAD_INITIALIZER(gOpd2515Children);
 static struct sysctl_oid       gOidNode = {};
+static struct sysctl_oid       gOidSwitchStatus = {};
 static struct sysctl_oid       gOidTelemetry = {};
 static struct sysctl_oid       gOidSubsystems = {};
 static struct sysctl_oid       gOidAlsEnable = {};
@@ -1077,6 +1079,17 @@ static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
 }
 
+static void formatSwitchStatus(char *buf, size_t cap) {
+    if (!buf || cap == 0u) return;
+    if (sm8845_ufs_efisp_format_status(buf, cap) <= 0) {
+        buf[0] = '\0';
+    }
+}
+
+static int sysctlSwitchStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, formatSwitchStatus);
+}
+
 static int sysctlBootGuard(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return sysctlDiagString(req, gHwMonLock, 256u, opd2515_boot_guard_format_status);
 }
@@ -1238,6 +1251,7 @@ static void registerSysctls() {
     regChild(&gOidEspRwLease,  "esp_rw_lease", kRwIntRoot, sysctlEspRwLease, "I", "Root-only p17 unixnu_esp RW lease timer (0=lock RO, 1..180s timed RW)");
     regChild(&gOidCmd, "cmd", static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlCmd, "A", "Root only: one s6 console line without the USB cable (s6 wall, s6 tune <name> <number>)");
     regChild(&gOidBootGuard,   "boot_guard",   kRoString, sysctlBootGuard,   "A", "OPD2515 Dual-Slot Boot Guard status (PMK8550 sdam@7100@0xb8)");
+    regChild(&gOidSwitchStatus, "switch_status", kRoString, sysctlSwitchStatus, "A", "OPD2515 0-button dual-OS switch status (efisp tail store & BDS.efi capabilities)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwIntRoot, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
     regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");

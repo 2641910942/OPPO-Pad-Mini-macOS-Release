@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- OPDTouchControl Liquid Glass dual frosted-glass toggle emblem -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Upper toggle soft drop shadow -->
+    <path
+        android:fillColor="#20182058"
+        android:pathData="M34,32.5 L74,32.5 A9.5,9.5 0 0,1 74,51.5 L34,51.5 A9.5,9.5 0 0,1 34,32.5 Z" />
+
+    <!-- Upper frosted glass pill track -->
+    <path android:pathData="M34,31 L74,31 A9.5,9.5 0 0,1 74,50 L34,50 A9.5,9.5 0 0,1 34,31 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="31"
+                android:endX="54"
+                android:endY="50">
+                <item android:offset="0.0" android:color="#46FFFFFF" />
+                <item android:offset="0.5" android:color="#26FFFFFF" />
+                <item android:offset="1.0" android:color="#36E8EEFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Upper track specular glass rim -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="1.2"
+        android:pathData="M34,31 L74,31 A9.5,9.5 0 0,1 74,50 L34,50 A9.5,9.5 0 0,1 34,31 Z">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="31"
+                android:endX="54"
+                android:endY="50">
+                <item android:offset="0.0" android:color="#C8FFFFFF" />
+                <item android:offset="0.5" android:color="#55FFFFFF" />
+                <item android:offset="1.0" android:color="#99D8ECFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Upper knob icy halo -->
+    <path android:pathData="M73.5,31 A9.5,9.5 0 1,0 73.5,50 A9.5,9.5 0 1,0 73.5,31 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="73.5"
+                android:centerY="40.5"
+                android:gradientRadius="10.5">
+                <item android:offset="0.6" android:color="#66DDF7FF" />
+                <item android:offset="1.0" android:color="#00DDF7FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Upper pearl-white knob (right) -->
+    <path android:pathData="M73.5,33.2 A7.3,7.3 0 1,0 73.5,47.8 A7.3,7.3 0 1,0 73.5,33.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="70"
+                android:startY="33"
+                android:endX="77"
+                android:endY="48">
+                <item android:offset="0.0" android:color="#FFFFFFFF" />
+                <item android:offset="1.0" android:color="#FFE4ECFA" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Lower knob concentric ripple rings (left) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#2EFFFFFF"
+        android:strokeWidth="0.9"
+        android:pathData="M34.5,52.5 A15,15 0 1,0 34.5,82.5 A15,15 0 1,0 34.5,52.5 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#48FFFFFF"
+        android:strokeWidth="1.0"
+        android:pathData="M34.5,56 A11.5,11.5 0 1,0 34.5,79 A11.5,11.5 0 1,0 34.5,56 Z" />
+
+    <!-- Lower toggle soft drop shadow -->
+    <path
+        android:fillColor="#24161D52"
+        android:pathData="M34,59.5 L74,59.5 A9.5,9.5 0 0,1 74,78.5 L34,78.5 A9.5,9.5 0 0,1 34,59.5 Z" />
+
+    <!-- Lower frosted glass pill track -->
+    <path android:pathData="M34,58 L74,58 A9.5,9.5 0 0,1 74,77 L34,77 A9.5,9.5 0 0,1 34,58 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="58"
+                android:endX="54"
+                android:endY="77">
+                <item android:offset="0.0" android:color="#40FFFFFF" />
+                <item android:offset="0.5" android:color="#22FFFFFF" />
+                <item android:offset="1.0" android:color="#32DCE8FF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Lower track specular glass rim -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="1.2"
+        android:pathData="M34,58 L74,58 A9.5,9.5 0 0,1 74,77 L34,77 A9.5,9.5 0 0,1 34,58 Z">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="58"
+                android:endX="54"
+                android:endY="77">
+                <item android:offset="0.0" android:color="#C0FFFFFF" />
+                <item android:offset="0.5" android:color="#48FFFFFF" />
+                <item android:offset="1.0" android:color="#88D8ECFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Lower pearl-white knob (left) -->
+    <path android:pathData="M34.5,60.2 A7.3,7.3 0 1,0 34.5,74.8 A7.3,7.3 0 1,0 34.5,60.2 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="31"
+                android:startY="60"
+                android:endX="38"
+                android:endY="75">
+                <item android:offset="0.0" android:color="#FFFFFFFF" />
+                <item android:offset="1.0" android:color="#FFE4ECFA" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>
