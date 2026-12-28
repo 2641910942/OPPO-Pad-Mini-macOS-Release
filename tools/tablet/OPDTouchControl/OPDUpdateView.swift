@@ -94,19 +94,17 @@ struct OPDUpdateView: View {
                 }
             }
 
-            // 3. Channel Selector (GitHub Releases exclusive)
-            Section(OPDL10n.s(en: "Update channel (GitHub Releases)", zh: "更新通道（GitHub Releases）")) {
+            // 3. Channel Selector (Stable Release vs Early-Adopter Git main)
+            Section(OPDL10n.s(en: "Update channel", zh: "更新通道")) {
                 Picker(OPDL10n.s(en: "Release channel", zh: "发布通道"), selection: $updateStore.channel) {
-                    Text(OPDL10n.s(en: "Stable version (Stable)", zh: "稳定版 (Stable)")).tag(OPDOtaChannel.stable)
-                    Text(OPDL10n.s(en: "Early adopter version (Prerelease)", zh: "尝鲜版 (Prerelease)")).tag(OPDOtaChannel.prerelease)
+                    Text(OPDL10n.s(en: "Stable (Release)", zh: "稳定版 (Release)")).tag(OPDOtaChannel.stable)
+                    Text(OPDL10n.s(en: "Early Adopter (Git main)", zh: "尝鲜版 (Git main)")).tag(OPDOtaChannel.prerelease)
                 }
                 .pickerStyle(.segmented)
                 .disabled(updateStore.phase.isBusy)
-                .onChange(of: updateStore.channel) { _, _ in
-                    updateStore.checkResult = nil
-                    updateStore.phase = .idle
-                }
-                Text(OPDL10n.s(en: "Online distribution source: github.com/\(OPDUpdaterConstants.githubRepo) · Full Ed25519 signature verification and component-level SHA-256 difference.", zh: "在线分发源：github.com/\(OPDUpdaterConstants.githubRepo) · 全量 Ed25519 验签与组件级 SHA-256 差分。"))
+                Text(updateStore.channel == .stable
+                     ? OPDL10n.s(en: "Stable channel: github.com/\(OPDUpdaterConstants.githubRepo) Releases · Ed25519 signature verification and component-level SHA-256 diff.", zh: "稳定版：拉取官方 GitHub Releases 正式版 · 全量 Ed25519 验签与组件级 SHA-256 差分。")
+                     : OPDL10n.s(en: "Early-Adopter channel: tracks live Git main commits via on-device dual-slot compilation into next slot; companion kits remain Team \(OPDUpdaterConstants.expectedTeamID)-signed.", zh: "尝鲜版：直接跟踪 GitHub `main` 最新提交并在本机双槽增量编译写入 next 槽位（带 Boot Guard 回滚保护）；随行套件仍严格校验官方签名（Team \(OPDUpdaterConstants.expectedTeamID)）。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -123,6 +121,10 @@ struct OPDUpdateView: View {
                         ProgressView(value: frac)
                         if total > 0 {
                             Text("\(OPDUpdateUIStateMachine.formatBytes(done)) / \(OPDUpdateUIStateMachine.formatBytes(total))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else if done > 0 {
+                            Text(OPDL10n.s(en: "Downloaded \(OPDUpdateUIStateMachine.formatBytes(done))", zh: "已下载 \(OPDUpdateUIStateMachine.formatBytes(done))"))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -154,16 +156,33 @@ struct OPDUpdateView: View {
                 }
             }
 
-            // 5. Discovered Release / Local Package Card & Differential Breakdown
+            // 5. Discovered Release / Git main / Local Package Card & Differential Breakdown
             if let res = updateStore.checkResult {
-                Section(res.source == "github_releases" ? OPDL10n.s(en: "Found version: \(res.manifest.release)", zh: "发现版本：\(res.manifest.release)") : OPDL10n.s(en: "Local offline package: \(res.manifest.release)", zh: "本地离线包：\(res.manifest.release)")) {
+                let cardTitle: String = {
+                    if res.source == "github_releases" {
+                        return OPDL10n.s(en: "Found stable release: \(res.manifest.release)", zh: "发现稳定版：\(res.manifest.release)")
+                    } else if res.source == OPDGitMainHelper.sourceKind {
+                        return OPDL10n.s(en: "Found early-adopter commit: \(res.manifest.release)", zh: "发现尝鲜版 (Git main)：\(res.manifest.release)")
+                    } else {
+                        return OPDL10n.s(en: "Local offline package: \(res.manifest.release)", zh: "本地离线包：\(res.manifest.release)")
+                    }
+                }()
+                let badgeLabel: String = {
+                    if res.signatureVerified {
+                        return OPDL10n.s(en: "Ed25519 signature verification passed", zh: "Ed25519 签名验证通过")
+                    } else if res.source == OPDGitMainHelper.sourceKind {
+                        return OPDL10n.s(en: "Live Git main local build (companions verified Team \(OPDUpdaterConstants.expectedTeamID))", zh: "Git main 源码实时构建（随行套件验签 Team \(OPDUpdaterConstants.expectedTeamID)）")
+                    } else {
+                        return OPDL10n.s(en: "Local bare image (no online signature)", zh: "本地裸镜像（无在线签名）")
+                    }
+                }()
+                let badgeIcon = res.signatureVerified ? "checkmark.seal.fill" : (res.source == OPDGitMainHelper.sourceKind ? "hammer.circle.fill" : "exclamationmark.shield.fill")
+                let badgeColor: Color = res.signatureVerified ? .green : (res.source == OPDGitMainHelper.sourceKind ? .blue : .orange)
+                Section(cardTitle) {
                     HStack(spacing: 8) {
-                        Label(
-                            res.signatureVerified ? OPDL10n.s(en: "Ed25519 signature verification passed", zh: "Ed25519 签名验证通过") : OPDL10n.s(en: "Local bare image (no online signature)", zh: "本地裸镜像（无在线签名）"),
-                            systemImage: res.signatureVerified ? "checkmark.seal.fill" : "exclamationmark.shield.fill"
-                        )
+                        Label(badgeLabel, systemImage: badgeIcon)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(res.signatureVerified ? .green : .orange)
+                        .foregroundStyle(badgeColor)
                         Spacer()
                         if !res.manifest.gitSha.isEmpty {
                             Text("git \(res.manifest.gitSha)")
@@ -183,9 +202,11 @@ struct OPDUpdateView: View {
                                     Text(item.espRelpath).font(.caption2).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(OPDUpdateUIStateMachine.formatBytes(item.size))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                if item.size > 0 {
+                                    Text(OPDUpdateUIStateMachine.formatBytes(item.size))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                                 Text(actionBadge(item.action))
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
@@ -219,9 +240,13 @@ struct OPDUpdateView: View {
                                     if isLocal {
                                         return OPDL10n.s(en: "Write \(rel) to next slot", zh: "写入 \(rel) 到 next 槽位")
                                     } else if isSourceBuild {
-                                        return OPDL10n.s(en: "Download the source code and compile it locally and write \(rel) to the next slot (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "下载源码并在本机编译写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
+                                        let sizeSuffix = dlBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）" : ""
+                                        let enSizeSuffix = dlBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))" : ""
+                                        return OPDL10n.s(en: "Download source, compile locally and write \(rel) to next slot\(enSizeSuffix)", zh: "下载源码并在本机编译写入 \(rel) 到 next 槽位\(sizeSuffix)")
                                     } else if isOssOnly {
-                                        return OPDL10n.s(en: "Update open source components \(rel) (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "更新开源组件 \(rel)（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
+                                        let zhSize = dlBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）" : ""
+                                        let enSize = dlBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))" : ""
+                                        return OPDL10n.s(en: "Update open source components \(rel)\(enSize)", zh: "更新开源组件 \(rel)\(zhSize)")
                                     } else {
                                         return OPDL10n.s(en: "Download and write \(rel) to next slot (\(OPDUpdateUIStateMachine.formatBytes(dlBytes)))", zh: "下载并写入 \(rel) 到 next 槽位（\(OPDUpdateUIStateMachine.formatBytes(dlBytes))）")
                                     }
@@ -229,7 +254,7 @@ struct OPDUpdateView: View {
                                 Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy)
+                            .disabled(updateStore.phase.isBusy || (snap.daemonNeedsUpgrade && OPDSemVer.compare(updateStore.status.updaterVersion, res.manifest.minUpdaterVersion) < 0))
                         } else if case .rebootToTryCanary = snap.primaryAction {
                             Button {
                                 updateStore.rebootNow()
@@ -238,14 +263,21 @@ struct OPDUpdateView: View {
                             }
                             .buttonStyle(.borderedProminent)
                         } else if case .upToDate = updateStore.phase {
-                            Label(OPDL10n.s(en: "It is currently the latest stable version", zh: "当前已是最新稳定版本"), systemImage: "checkmark.circle.fill")
+                            Label(
+                                res.source == OPDGitMainHelper.sourceKind
+                                    ? OPDL10n.s(en: "Already on the latest Git main commit", zh: "当前已是最新尝鲜版 (Git main)")
+                                    : OPDL10n.s(en: "It is currently the latest stable version", zh: "当前已是最新稳定版本"),
+                                systemImage: "checkmark.circle.fill"
+                            )
                                 .foregroundStyle(.green)
                         } else if snap.canInstallOssOnly {
                             Button {
                                 updateStore.stageUpdate(ossOnly: true)
                             } label: {
+                                let zhSize = snap.ossOnlyBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）" : ""
+                                let enSize = snap.ossOnlyBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))" : ""
                                 Label(
-                                    OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release) (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))", zh: "仅更新开源随行套件 \(res.manifest.release)（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）"),
+                                    OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release)\(enSize)", zh: "仅更新开源随行套件 \(res.manifest.release)\(zhSize)"),
                                     systemImage: "arrow.down.app.fill"
                                 )
                             }

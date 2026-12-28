@@ -151,12 +151,125 @@ private func testLocalDropFilteringAndFormatting() {
     expect(OPDUpdateUIStateMachine.formatBytes(10 * 1024 * 1024) == "10.0 MiB", "MiB format")
 }
 
+private func testGitMainChannelUIStates() {
+    let stEsp = OPDUpdaterStatus(
+        buildInfo: OPDBuildInfo(release: "v0.5.3", git: "deadbeef", abi: "v1", boot: "esp", espFound: true),
+        currentSlot: "stable",
+        defaultEntry: "macos-stable",
+        fallbackEntry: "macos-stable",
+        maxFailures: 2
+    )
+    let gitManifest = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "git-14d30f5a",
+        channel: "prerelease",
+        gitSha: "14d30f5a",
+        companions: [
+            OPDOtaCompanion(id: "OPDTouchControl", bundleId: "org.unixnu.OPDTouchControl", installPath: "/Applications/OPDTouchControl.app", assetName: "OPDTouchControl.app.tar.zst", size: 0, sha256: String(repeating: "a", count: 64), teamId: OPDUpdaterConstants.expectedTeamID)
+        ]
+    )
+    // Unsized GitHub archive tarball (downloadBytes == 0, 1 download item, 2 skipped)
+    let unsizedPlan = OPDDiffPlan(
+        items: [
+            OPDDiffPlanItem(id: "source_tarball", kind: "source", assetName: "opd2515-git-14d30f5a-src.tar.gz", espRelpath: "", size: 0, sha256: "", action: "download"),
+            OPDDiffPlanItem(id: "UniXNU.efi", kind: "component", assetName: "UniXNU.efi", espRelpath: "UniXNU.efi", size: 0, sha256: "aa", action: "skip_installed"),
+            OPDDiffPlanItem(id: "DarwinBoot.efi", kind: "component", assetName: "DarwinBoot.efi", espRelpath: "Drivers/DarwinBoot.efi", size: 0, sha256: "bb", action: "skip_installed"),
+        ],
+        totalBytes: 0,
+        downloadBytes: 0,
+        reusedBytes: 0,
+        skippedCount: 2
+    )
+
+    // 1. Online Git main update available -> isLocal MUST be false, diffSummary must not say "0 B"
+    let resAvail = OPDCheckResult(
+        source: OPDGitMainHelper.sourceKind,
+        releaseTag: "14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910",
+        signatureVerified: false,
+        updateAvailable: true,
+        canInstall: true,
+        manifest: gitManifest,
+        blockers: [],
+        diffPlan: unsizedPlan
+    )
+    let snapAvail = OPDUpdateUIStateMachine.deriveSnapshot(status: stEsp, checkResult: resAvail, phase: .available)
+    expect(snapAvail.primaryAction == .installUpdate(release: "git-14d30f5a", downloadBytes: 0, isLocal: false),
+           "github_git_main must set isLocal=false, got \(snapAvail.primaryAction)")
+    expect(!snapAvail.diffSummary.contains("0 B") && snapAvail.diffSummary.contains("2"),
+           "unsized Git main diffSummary must avoid '0 B' and preserve skipped count, got \(snapAvail.diffSummary)")
+
+    // 2. Online Git main already up-to-date with REAL OPDDiffPlanner output (which still includes source_tarball download):
+    //    MUST yield .checkNow AND render an up-to-date diffSummary (NOT "Downloads Git main..." or "0 B"!)
+    let gitManifestWithSource = OPDOtaManifest(
+        schemaVersion: 2,
+        otaMode: "source_build",
+        release: "git-14d30f5a",
+        channel: "prerelease",
+        gitSha: "14d30f5a",
+        companions: gitManifest.companions,
+        sourceBuild: OPDOtaSourceBuild(
+            sourceTarballAsset: "opd2515-git-14d30f5a-src.tar.gz",
+            sourceTarballSha256: "",
+            sourceTarballSize: 0
+        )
+    )
+    let realUpToDatePlan = OPDDiffPlanner.plan(
+        manifest: gitManifestWithSource,
+        installedEspHashes: [:],
+        installedCompanionHashes: [:]
+    )
+    let resUpToDate = OPDCheckResult(
+        source: OPDGitMainHelper.sourceKind,
+        releaseTag: "14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910",
+        signatureVerified: false,
+        updateAvailable: false,
+        canInstall: true,
+        manifest: gitManifestWithSource,
+        blockers: [],
+        diffPlan: realUpToDatePlan
+    )
+    let snapUpToDate = OPDUpdateUIStateMachine.deriveSnapshot(status: stEsp, checkResult: resUpToDate, phase: .upToDate)
+    expect(snapUpToDate.primaryAction == .checkNow, "up-to-date Git main must show .checkNow, got \(snapUpToDate.primaryAction)")
+    expect(!snapUpToDate.diffSummary.contains("0 B") && !snapUpToDate.diffSummary.contains("拉取") && !snapUpToDate.diffSummary.contains("Downloads"),
+           "up-to-date Git main diffSummary must not contradict upToDate status, got \(snapUpToDate.diffSummary)")
+
+    // 3. Git main blocked only by builder_not_ready -> MUST enable Team-verified ossOnly fallback
+    let resBuilderBlocked = OPDCheckResult(
+        source: OPDGitMainHelper.sourceKind,
+        releaseTag: "14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910",
+        signatureVerified: false,
+        updateAvailable: true,
+        canInstall: false,
+        manifest: gitManifest,
+        blockers: [OPDGateBlocker(code: .builderNotReady, title: "Builder", detail: "d", remediation: "r")],
+        diffPlan: unsizedPlan
+    )
+    let snapBlocked = OPDUpdateUIStateMachine.deriveSnapshot(status: stEsp, checkResult: resBuilderBlocked, phase: .blocked)
+    expect(snapBlocked.canInstallOssOnly, "Git main builder_not_ready with signed companions must enable ossOnly fallback")
+
+    // 4. Unsized --oss-only plan (no source item, all size == 0) must ALSO avoid "0 B"
+    let unsizedOssPlan = OPDDiffPlan(
+        items: [
+            OPDDiffPlanItem(id: "OPDTouchControl", kind: "companion", assetName: "OPDTouchControl.app.tar.zst", espRelpath: "/Applications/OPDTouchControl.app", size: 0, sha256: "aa", action: "download"),
+            OPDDiffPlanItem(id: "UniXNU.efi", kind: "component", assetName: "UniXNU.efi", espRelpath: "UniXNU.efi", size: 0, sha256: "bb", action: "skip_installed"),
+        ],
+        totalBytes: 0,
+        downloadBytes: 0,
+        reusedBytes: 0,
+        skippedCount: 1
+    )
+    let ossSummary = OPDUpdateUIStateMachine.diffSummaryText(unsizedOssPlan)
+    expect(!ossSummary.contains("0 B") && ossSummary.contains("1"), "unsized oss-only summary must avoid '0 B', got \(ossSummary)")
+}
+
 @main
 struct UpdateUIStateSwiftTestMain {
     static func main() {
         testBannerOrderingAndCanaryPromote()
         testPrimaryActionsAndBlockers()
         testLocalDropFilteringAndFormatting()
-        print("PASS: update_ui_state_swift_test (3/3 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format 100% GREEN)")
+        testGitMainChannelUIStates()
+        print("PASS: update_ui_state_swift_test (4/4 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, Git main early-adopter UI states 100% GREEN)")
     }
 }

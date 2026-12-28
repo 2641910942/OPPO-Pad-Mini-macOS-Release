@@ -263,7 +263,7 @@ bash scripts/boot_macos.sh
    ```bash
    # 在平板 macOS 终端中执行（首次安装约需几分钟）
    xcode-select --install
-   brew install python@3.12 llvm lld dtc
+   brew install python@3.12 llvm lld dtc zstd
    ```
 
    **首次初始化**时，除固件外还需提供[构建指南第 4 步](BUILD_FROM_SOURCE.md)中的 GPU 插件、信任缓存和一份与本机容量匹配的 Data 成品。请将示例目录改为自己的实际路径。使用 96 或 128 GiB 种子时，需安装支持该容量的构建助手。
@@ -282,11 +282,20 @@ bash scripts/boot_macos.sh
    ```
    在初始化输出中确认 `"ready": true`。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在。
 
-### 3.2 日常一键在线双槽升级
+### 3.2 日常一键在线双槽升级（稳定版 Release / 尝鲜版 Git `main`）
 
-以后每次发布新版本，只需：
-1. 打开 **「OPPO Pad 控制中心 → 系统更新」** 点击 **「检查更新」**（或终端运行 `sudo opd-updater stage-next --release <tag>`）；
-2. 平板会从 GitHub Release 下载几 MB 的 **Ed25519 已验签纯开源源码包**（`opd2515-<tag>-src.tar.gz`），使用 8 核 Oryon 在本机完成增量编译 + 纯 Python `XnuPrelink`，并经租约保护写入 `p17` `macos-next` 槽位后自动回锁只读；
+以后每次更新，可在 **「OPPO Pad 控制中心 → 系统更新」** 按需切换两个在线频道：
+
+- **稳定版（`stable` · 默认）**：仅跟踪正式 GitHub Release（`vX.Y.Z`），下载经过 **Ed25519 官方私钥验签** 的清单与纯开源源码包（`opd2515-<tag>-src.tar.gz`），适合追求稳妥的日常用户。
+- **尝鲜版（`prerelease` · Git `main` 实时构建）**：无需等待正式发版，直接跟踪仓库 `main` 分支最新提交（显示为 `git-<8位SHA>`）。点击 **「检查更新」**（或终端运行 `opd-updater check --channel prerelease` / `sudo opd-updater stage-next --channel prerelease`）后：
+  - 平板会实时拉取对应不可变提交的 GitHub 源码归档并在 8 核 Oryon 本机增量编译内核 + 自动按该提交 `scripts/setup_build.sh` 同步 `UniXNU` 子模块；
+  - 随行套件与 EFI 严格锁定同提交 `releases/SHA256SUMS.txt` 校验和，且随行套件仍然强制通过 **Developer ID Team `NCZGHKR266`** 代码签名验证（未配本机编译环境时也可点击 **「仅更新开源随行套件」** 尝鲜最新套件；解压 `.tar.zst` 随行套件需本机已装 `brew install zstd`）；
+  - 遇到 `api.github.com` 匿名限流时会自动降级至 Git Smart HTTP（`info/refs?service=git-upload-pack`）解析 `main` 最新提交，无匿名 60 次/小时配额限制；
+  - 随时可在控制中心切回 **「稳定版 (Release)」** 并一键升级至下一个正式版。
+
+升级全流程如下（稳定版与尝鲜版共享同一套双槽安全护栏）：
+1. 打开 **「OPPO Pad 控制中心 → 系统更新」** 选择频道并点击 **「检查更新」**（或终端运行 `sudo opd-updater stage-next --release <tag>` / `sudo opd-updater stage-next --channel prerelease`）；
+2. 平板在本机完成增量编译 + 纯 Python `XnuPrelink`，并经租约保护写入 `p17` `macos-next` 槽位后自动回锁只读；
 3. 点击 **「立即重启并试飞 Next 槽位」**（若 2 次未成功进入桌面，或在开机 180 秒内崩溃、卡死，`UniXNU.efi` Boot Guard 自动回退 `macos-stable`）；
 4. 进桌面体验稳定后，点击 **「晋升至 Stable」**（或 `sudo opd-updater promote-stable`）即可完成双槽同步！
 

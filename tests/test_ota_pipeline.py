@@ -818,6 +818,305 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
             srv.shutdown()
             srv.server_close()
 
+    def test_git_main_prerelease_ota_e2e(self) -> None:
+        """Closed-loop test for Early-Adopter (`--channel prerelease`) live Git `main` OTA:
+        - Resolves latest 40-hex commit via Commits API AND falls back to Git Smart HTTP
+          `info/refs?service=git-upload-pack` on HTTP 403 rate-limit.
+        - Fetches `scripts/setup_build.sh`, `releases/SHA256SUMS.txt`, raw EFIs, real `.tar.zst`
+          companion kits, and a GitHub-style top-level-wrapped `<commit>.tar.gz` archive.
+        - Runs `stage-next --channel prerelease` (without `--release`), writes `macos-next` slot,
+          and verifies `commit-pending` extracts `.tar.zst` even under launchd minimal `PATH`.
+        - Verifies idempotent re-check reports `updateAvailable == False` once on `git-<8hex>`.
+        """
+        import http.server
+        import io
+        import tarfile
+        import threading
+
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import prepare_runtime_inputs as pri
+
+        work = self.td / "git-main-e2e"
+        work.mkdir()
+
+        commit_sha = "14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910"
+        short_sha = commit_sha[:8]
+        # Real repository scripts/setup_build.sh uses 7-hex short SHA (e.g. "cfc16f5")!
+        unixnu_sha = "cfc16f5"
+        hdrs = [
+            bytes(pri.vroot_content_prefix_for_window(w)) + bytes([0x77]) * 32 + struct.pack("<Q", 1) + bytes([0x55]) * 384
+            for w in pri.PINNED_ROOT_WINDOWS
+        ]
+        cursor = 32 + 16 * len(hdrs)
+        tbl = bytearray()
+        for h in hdrs:
+            tbl += struct.pack("<QQ", cursor, len(h))
+            cursor += len(h)
+        local_vroot_bytes = struct.pack("<8sQQQ", b"VROOTB01", 1, len(hdrs), cursor) + bytes(tbl) + b"".join(hdrs)
+        local_vroot_sha = sha256_bytes(local_vroot_bytes)
+
+        # Build a real `.tar.zst` companion fixture (`opd-hw-check`) so we also prove
+        # `tarEnvForArchive` extracts `.tar.zst` cleanly under minimal launchd PATH!
+        zstd_bin = shutil.which("zstd") or "/opt/homebrew/bin/zstd"
+        self.assertTrue(os.path.isfile(zstd_bin), f"zstd required for .tar.zst test ({zstd_bin})")
+        hw_check_bin = work / "opd-hw-check"
+        hw_check_bin.write_bytes(b"#!/bin/sh\necho OPD_GIT_MAIN_HW_CHECK\n")
+        hw_check_bin.chmod(0o755)
+        hw_check_zst = work / "opd-hw-check.tar.zst"
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            tf.add(hw_check_bin, arcname="opd-hw-check")
+        hw_check_zst.write_bytes(
+            subprocess.check_output([zstd_bin, "-q", "-c"], input=tar_buf.getvalue())
+        )
+        hw_check_zst_sha = sha256_bytes(hw_check_zst.read_bytes())
+
+        efi_unixnu = b"UNIXNU_EFI_GIT_MAIN" * 64
+        efi_darwin = b"DARWINBOOT_GIT_MAIN" * 64
+        # Include an optional companion (OPDUnlock) that is NOT installed on disk to prove
+        # post-upgrade re-check does NOT enter an infinite updateAvailable loop!
+        unlock_zst = work / "OPDUnlock-kit.tar.zst"
+        unlock_zst.write_bytes(hw_check_zst.read_bytes())
+        sums_text = (
+            f"{sha256_bytes(efi_unixnu)}  efi/UniXNU.efi\n"
+            f"{sha256_bytes(efi_darwin)}  efi/DarwinBoot.efi\n"
+            f"{hw_check_zst_sha}  companion/opd-hw-check.tar.zst\n"
+            f"{hw_check_zst_sha}  companion/OPDUnlock-kit.tar.zst\n"
+        ).encode("utf-8")
+        setup_text = f'#!/usr/bin/env bash\nUNIXNU_COMMIT="{unixnu_sha}"\n'.encode("utf-8")
+
+        # GitHub archive tarball with top-level `OPPO-Pad-Mini-macOS-Release-<sha>/` wrapper
+        gh_archive = work / f"{commit_sha}.tar.gz"
+        wrap = f"OPPO-Pad-Mini-macOS-Release-{commit_sha}"
+        with tarfile.open(gh_archive, "w:gz") as tf:
+            for rel, data in (
+                (f"{wrap}/LICENSE", b"BSD-2-Clause-Patent\n"),
+                (f"{wrap}/board/opd2515/board.toml", b'[board]\nname = "opd2515"\n'),
+                (f"{wrap}/scripts/setup_build.sh", setup_text),
+            ):
+                info = tarfile.TarInfo(rel)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        gh_archive_bytes = gh_archive.read_bytes()
+
+        # pkt-line wire response for Git Smart HTTP fallback
+        def pkt(body: bytes) -> bytes:
+            return f"{len(body) + 4:04x}".encode("ascii") + body
+
+        info_refs_bytes = (
+            pkt(b"# service=git-upload-pack\n")
+            + b"0000"
+            + pkt(f"{commit_sha} refs/heads/main\x00multi_ack thin-pack\n".encode("ascii"))
+            + b"0000"
+        )
+
+        # Mock HTTP server supporting normal API mode, 403 rate-limit mode, mismatched SHA, broken setup_build.sh, and empty-artifact SHA256SUMS.txt
+        state_box = {"rate_limit": False, "spoof_sha": "", "bad_setup": False, "only_license_sums": False}
+
+        class GitMainHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/commits/main" or self.path == f"/commits/{commit_sha}":
+                    if state_box["rate_limit"]:
+                        body = b'{"message":"API rate limit exceeded"}'
+                        self.send_response(403)
+                        self.send_header("X-RateLimit-Limit", "60")
+                        self.send_header("X-RateLimit-Remaining", "0")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = json.dumps({
+                        "sha": state_box["spoof_sha"] or commit_sha,
+                        "commit": {
+                            "message": "feat: git main early adopter test",
+                            "committer": {"date": "2026-12-27T12:00:00Z"},
+                        },
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/info/refs?service=git-upload-pack":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-git-upload-pack-advertisement")
+                    self.send_header("Content-Length", str(len(info_refs_bytes)))
+                    self.end_headers()
+                    self.wfile.write(info_refs_bytes)
+                    return
+
+                routes = {
+                    f"/raw/{commit_sha}/scripts/setup_build.sh": b"#!/usr/bin/env bash\n# no commit\n" if state_box["bad_setup"] else setup_text,
+                    f"/raw/{commit_sha}/releases/SHA256SUMS.txt": (
+                        f"{sha256_bytes(b'BSD')}  LICENSE\n".encode("utf-8")
+                        if state_box["only_license_sums"]
+                        else sums_text
+                    ),
+                    f"/raw/{commit_sha}/releases/efi/UniXNU.efi": efi_unixnu,
+                    f"/raw/{commit_sha}/releases/efi/DarwinBoot.efi": efi_darwin,
+                    f"/raw/{commit_sha}/releases/companion/opd-hw-check.tar.zst": hw_check_zst.read_bytes(),
+                    f"/raw/{commit_sha}/releases/companion/OPDUnlock-kit.tar.zst": unlock_zst.read_bytes(),
+                    f"/archive/{commit_sha}.tar.gz": gh_archive_bytes,
+                }
+                if self.path in routes:
+                    data = routes[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitMainHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{srv.server_port}"
+
+        # Synthetic locally built boot.img + FAT32 ESP image
+        new_kernel = b"GIT_MAIN_KERNEL_" * 2048
+        new_adt = b"GIT_MAIN_ADT_" * 64
+        mock_boot_src = work / "mock-git-main-boot.img"
+        make_synthetic_boot_img(
+            mock_boot_src,
+            {
+                "kernel.macho": new_kernel,
+                "kernel.macho.adt": new_adt,
+                "kernel.macho.vroot": local_vroot_bytes,
+                "kernel.macho.trustcache": b"TC_GIT_MAIN" * 64,
+                "kernel.macho.gpuaddon": b"GPU_GIT_MAIN" * 128,
+            },
+            kernel_args="rootdev=md0 armcpu-edge=1 gpuprobe=215",
+        )
+
+        esp_dir = work / "mock-esp-dir"
+        (esp_dir / "EFI/UniXNU/Payloads").mkdir(parents=True)
+        (esp_dir / "EFI/UniXNU/Drivers").mkdir(parents=True)
+        (esp_dir / "installed/Users/macos/bin").mkdir(parents=True)
+        (esp_dir / "installed/Users/macos/bin/opd-hw-check").write_bytes(b"#!/bin/sh\necho OLD_HW_CHECK\n")
+        (esp_dir / "EFI/UniXNU/unixnu.toml").write_bytes(TMPL_TOML.read_bytes())
+        (esp_dir / "EFI/UniXNU/UniXNU.efi").write_bytes(b"OLD_EFI")
+        (esp_dir / "EFI/UniXNU/Drivers/DarwinBoot.efi").write_bytes(b"OLD_DB")
+        (esp_dir / "EFI/UniXNU/Payloads/kernel-stable.macho").write_bytes(b"OLD_STABLE_K")
+        (esp_dir / "EFI/UniXNU/Payloads/kernel-stable.macho.vroot").write_bytes(local_vroot_bytes)
+
+        builder_ws = work / "builder-ws"
+        builder_ws.mkdir()
+        (builder_ws / ".mock-builder-ready").write_text("ready\n", encoding="utf-8")
+
+        env = {
+            "OPD_OTA_GIT_MAIN_API": f"{base_url}/commits",
+            "OPD_OTA_GIT_MAIN_INFO_REFS": f"{base_url}/info/refs?service=git-upload-pack",
+            "OPD_OTA_GIT_MAIN_RAW_BASE": f"{base_url}/raw",
+            "OPD_OTA_GIT_MAIN_ARCHIVE_BASE": f"{base_url}/archive",
+            "OPD_OTA_SUPPORT_DIR": str(work / "support"),
+            "OPD_OTA_MOCK_ESP_DIR": str(esp_dir),
+            "OPD_OTA_MOCK_EFI_VERSION": "0x3d,0x3e-74ed59f",
+            "OPD_OTA_ALLOW_ADHOC_TEST": "1",
+            "OPD_OTA_BUILDER_ROOT": str(builder_ws),
+            "OPD_OTA_BUILDER_SCRIPT": str(RELEASE_ROOT / "scripts" / "ota_local_build.py"),
+            "OPD_OTA_BUILDER_MOCK_CMD": f'cp "{mock_boot_src}" "$OPD_OTA_OUT_IMG"',
+            "OPD_OTA_MOCK_BUILD_INFO": (
+                f"release=v0.5.3 git=0000aaaa abi=v1 boot=esp "
+                f"vroot={local_vroot_sha} vroot_content={pri.PINNED_ROOT_CONTENT_SHA256} esp_found=1 esp_rw=0"
+            ),
+            "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
+        }
+        try:
+            # 1. Normal `check --channel prerelease` resolves commit + builds manifest
+            rc, res = self._run_updater(["check", "--channel", "prerelease", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["data"]["source"], "github_git_main")
+            self.assertEqual(res["data"]["releaseTag"], commit_sha)
+            self.assertFalse(res["data"]["signatureVerified"])
+            self.assertTrue(res["data"]["updateAvailable"])
+            self.assertTrue(res["data"]["canInstall"], res)
+            self.assertEqual(res["data"]["manifest"]["release"], f"git-{short_sha}")
+            self.assertEqual(res["data"]["manifest"]["source_build"]["unixnu_commit"], unixnu_sha)
+
+            # 2. HTTP 403 rate-limit MUST transparently fall back to Git Smart HTTP info/refs (for main)
+            #    AND directly use pinned 40-hex commit (for --release <40-hex>, the exact stageUpdate path)!
+            state_box["rate_limit"] = True
+            rc, res_rl = self._run_updater(["check", "--channel", "prerelease", "--json"], env)
+            self.assertEqual(rc, 0, res_rl)
+            self.assertEqual(res_rl["data"]["releaseTag"], commit_sha)
+            self.assertTrue(res_rl["data"]["canInstall"])
+            rc, res_rl_pin = self._run_updater(["check", "--channel", "prerelease", "--release", commit_sha, "--json"], env)
+            self.assertEqual(rc, 0, res_rl_pin)
+            self.assertEqual(res_rl_pin["data"]["releaseTag"], commit_sha)
+            state_box["rate_limit"] = False
+
+            # 2b. Pinned 40-hex ref MUST reject mismatched resp.sha from Commits API!
+            state_box["spoof_sha"] = "f" * 40
+            rc, res_spoof = self._run_updater(["check", "--channel", "prerelease", "--release", commit_sha, "--json"], env)
+            self.assertNotEqual(rc, 0, res_spoof)
+            state_box["spoof_sha"] = ""
+
+            # 2c. Missing/unparseable UNIXNU_COMMIT in setup_build.sh MUST fail closed!
+            state_box["bad_setup"] = True
+            rc, res_bad_setup = self._run_updater(["check", "--channel", "prerelease", "--json"], env)
+            self.assertNotEqual(rc, 0, res_bad_setup)
+            state_box["bad_setup"] = False
+
+            # 2d. SHA256SUMS.txt containing only non-artifact entries (e.g. LICENSE) MUST fail closed!
+            state_box["only_license_sums"] = True
+            rc, res_empty_sums = self._run_updater(["check", "--channel", "prerelease", "--json"], env)
+            self.assertNotEqual(rc, 0, res_empty_sums)
+            state_box["only_license_sums"] = False
+
+            # 2e. `--oss-only` on Git main updates EFI + installed `.tar.zst` companion without touching kernel-next!
+            oss_env = dict(env)
+            oss_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+            rc, res_oss = self._run_updater(["stage-next", "--channel", "prerelease", "--oss-only", "--json"], oss_env)
+            self.assertEqual(rc, 0, res_oss)
+            self.assertFalse((esp_dir / "EFI/UniXNU/Payloads/kernel-next.macho").exists())
+            self.assertEqual((esp_dir / "EFI/UniXNU/UniXNU.efi").read_bytes(), efi_unixnu)
+            self.assertIn(b"OPD_GIT_MAIN_HW_CHECK", (esp_dir / "installed/Users/macos/bin/opd-hw-check").read_bytes())
+            # Reset mock files so step 3+4 verify full kernel + deferred companion commit path cleanly
+            (esp_dir / "EFI/UniXNU/UniXNU.efi").write_bytes(b"OLD_EFI")
+            (esp_dir / "EFI/UniXNU/Drivers/DarwinBoot.efi").write_bytes(b"OLD_DB")
+            (esp_dir / "installed/Users/macos/bin/opd-hw-check").write_bytes(b"#!/bin/sh\necho OLD_HW_CHECK\n")
+            shutil.rmtree(work / "support", ignore_errors=True)
+
+            # 3. `stage-next --channel prerelease` (NO --release required!) builds & writes next slot
+            rc, staged = self._run_updater(["stage-next", "--channel", "prerelease", "--json"], env)
+            self.assertEqual(rc, 0, staged)
+            self.assertEqual(staged["data"]["defaultEntry"], "macos-next")
+            self.assertEqual((esp_dir / "EFI/UniXNU/Payloads/kernel-next.macho").read_bytes(), new_kernel)
+            self.assertEqual((esp_dir / "EFI/UniXNU/UniXNU.efi").read_bytes(), efi_unixnu)
+            self.assertEqual((esp_dir / "EFI/UniXNU/Drivers/DarwinBoot.efi").read_bytes(), efi_darwin)
+
+            # 4. Simulate reboot into git-<8hex> next slot & run `commit-pending` under minimal launchd PATH!
+            booted_env = dict(env)
+            booted_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+            booted_env["OPD_OTA_MOCK_BUILD_INFO"] = (
+                f"release=git-{short_sha} git={short_sha} abi=v1 boot=esp "
+                f"vroot={local_vroot_sha} vroot_content={pri.PINNED_ROOT_CONTENT_SHA256} esp_found=1 esp_rw=0"
+            )
+            booted_env["OPD_OTA_MOCK_BOOT_GUARD"] = (
+                "sdam=1 sz=0x04 wr=1 state=valid slot=next pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=1 raw=0x0"
+            )
+            r_commit = subprocess.run(
+                [str(self.bin_path), "commit-pending", "--json"],
+                env=booted_env, capture_output=True, text=True,
+            )
+            self.assertEqual(r_commit.returncode, 0, r_commit.stdout + r_commit.stderr)
+            self.assertIn(b"OPD_GIT_MAIN_HW_CHECK", (esp_dir / "installed/Users/macos/bin/opd-hw-check").read_bytes())
+
+            # 5. Re-checking after boot + commit MUST report updateAvailable == False (idempotent!)
+            rc, res_after = self._run_updater(["check", "--channel", "prerelease", "--json"], booted_env)
+            self.assertEqual(rc, 0, res_after)
+            self.assertFalse(res_after["data"]["updateAvailable"], res_after)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

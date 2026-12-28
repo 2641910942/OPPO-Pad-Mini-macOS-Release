@@ -1402,6 +1402,34 @@ def cmd_build_root_policies(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ota_gpu_tar_env(
+    camera_kit: Path,
+    unixnu_dir: Path,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    tar_env = dict(os.environ if base_env is None else base_env)
+    if str(camera_kit).lower().endswith(".zst"):
+        # Under launchd (opd-updaterd), PATH omits Homebrew/toolchain bins, causing /usr/bin/tar
+        # to fail with `unable to run program "zstd -d -qq"` on `.tar.zst` companion kits.
+        ws_from_unixnu = unixnu_dir.resolve().parent.parent
+        raw_env_ws = tar_env.get("OPD_OTA_BUILDER_ROOT", "").strip()
+        ws_from_env = Path(raw_env_ws).resolve() if raw_env_ws else Path("/Library/Application Support/OPDUpdater/builder")
+        extra_bins = [
+            str(ws_from_unixnu / "work/toolchain/bin"),
+            str(ws_from_unixnu / "toolchain/bin"),
+            str(ws_from_env / "work/toolchain/bin"),
+            str(ws_from_env / "toolchain/bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+        cur_path = tar_env.get("PATH", "")
+        abs_existing = [p.strip() for p in cur_path.split(":") if os.path.isabs(p.strip())]
+        if not abs_existing:
+            abs_existing = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        tar_env["PATH"] = ":".join(dict.fromkeys(extra_bins + abs_existing))
+    return tar_env
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--unixnu", type=Path, default=DEFAULT_UNIXNU, help="Path to work/UniXNU checkout")
@@ -1446,8 +1474,9 @@ def main() -> int:
             work = Path(td)
             camera = None
             if args.camera_kit:
+                tar_env = _ota_gpu_tar_env(args.camera_kit, args.unixnu)
                 subprocess.run(["/usr/bin/tar", "-xf", str(args.camera_kit), "-C", td,
-                                "OPDCamera.systemextension"], check=True)
+                                "OPDCamera.systemextension"], env=tar_env, check=True)
                 extension = work / "OPDCamera.systemextension"
                 subprocess.run(["codesign", "--verify", "--strict", str(extension)], check=True)
                 camera = extension / "Contents/MacOS/OPDCamera"

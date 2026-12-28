@@ -765,6 +765,198 @@ private func testFileHashReleasesChunks() {
     expect(before > 0 && after < before + (32 << 20), "hashing 128 MB kept \((after &- before) >> 20) MB")
 }
 
+private func testGitMainEarlyAdopterHelpers() {
+    // 1. Strict 40-hex commit & 64-hex sha256 validators
+    let commitA = "14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910"
+    let commitB = "abcdef0123456789abcdef0123456789abcdef01"
+    expect(OPDGitMainHelper.isValidCommitSha(commitA), "40-hex commit must be valid")
+    expect(!OPDGitMainHelper.isValidCommitSha("14d30f5a"), "8-hex short sha rejected")
+    expect(!OPDGitMainHelper.isValidCommitSha(commitA.uppercased()), "uppercase commit rejected by strict validator")
+    expect(!OPDGitMainHelper.isValidCommitSha(String(repeating: "z", count: 40)), "non-hex rejected")
+
+    let shaGood1 = String(repeating: "a", count: 64)
+    let shaGood2 = String(repeating: "b", count: 64)
+    let shaGood3 = String(repeating: "c", count: 64)
+    expect(OPDGitMainHelper.isValidSha256(shaGood1), "64-hex sha256 valid")
+    expect(!OPDGitMainHelper.isValidSha256("abcd"), "short sha256 rejected")
+
+    // 2. normalizeGitMainRef: routes main/git-main/40-hex/git-<40-hex> to Git main, explicit release tags to nil
+    expect(OPDGitMainHelper.normalizeGitMainRef(nil) == "main", "nil ref -> main")
+    expect(OPDGitMainHelper.normalizeGitMainRef("") == "main", "empty ref -> main")
+    expect(OPDGitMainHelper.normalizeGitMainRef("  main ") == "main", "main -> main")
+    expect(OPDGitMainHelper.normalizeGitMainRef("git-main") == "main", "git-main -> main")
+    expect(OPDGitMainHelper.normalizeGitMainRef("refs/heads/main") == "main", "refs/heads/main -> main")
+    expect(OPDGitMainHelper.normalizeGitMainRef(commitA.uppercased()) == commitA, "40-hex normalized to lowercase")
+    expect(OPDGitMainHelper.normalizeGitMainRef("git-\(commitA)") == commitA, "git-<40-hex> normalized")
+    expect(OPDGitMainHelper.normalizeGitMainRef("v0.5.4-rc1") == nil, "explicit semver prerelease tag must return nil to hit GitHub Releases")
+    expect(OPDGitMainHelper.normalizeGitMainRef("git-14d30f5a") == nil, "ambiguous short git-<8hex> must return nil")
+
+    // 3. Git Smart HTTP pkt-line parser (independent RFC / Git HTTP protocol wire vector)
+    func pktLine(_ body: [UInt8]) -> [UInt8] {
+        let len = body.count + 4
+        let hdr = String(format: "%04x", len)
+        return Array(hdr.utf8) + body
+    }
+    var wire: [UInt8] = []
+    wire += pktLine(Array("# service=git-upload-pack\n".utf8))
+    wire += Array("0000".utf8)
+    wire += pktLine(Array("\(commitB) HEAD".utf8) + [0] + Array("multi_ack thin-pack symref=HEAD:refs/heads/main\n".utf8))
+    wire += pktLine(Array("\(commitA) refs/heads/main\n".utf8))
+    wire += pktLine(Array("\(commitB) refs/tags/v0.5.3\n".utf8))
+    wire += Array("0000".utf8)
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data(wire)) == commitA, "must extract refs/heads/main from pkt-line wire")
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data(wire), refName: "refs/heads/other") == nil, "missing ref must return nil")
+
+    // First line directly advertises refs/heads/main with NUL capabilities
+    var wireMainFirst: [UInt8] = []
+    wireMainFirst += pktLine(Array("# service=git-upload-pack\n".utf8))
+    wireMainFirst += Array("0000".utf8)
+    wireMainFirst += pktLine(Array("\(commitA) refs/heads/main".utf8) + [0] + Array("side-band-64k\n".utf8))
+    wireMainFirst += Array("0000".utf8)
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data(wireMainFirst)) == commitA, "must strip NUL capabilities on refs/heads/main line")
+
+    // Malformed / truncated / non-strict-hex pkt-line must fail closed with nil
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data("zzzz".utf8)) == nil, "non-hex length rejected")
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data("+004".utf8)) == nil, "leading '+' length rejected")
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data("00ffshort".utf8)) == nil, "truncated packet rejected")
+    expect(OPDGitMainHelper.parseGitUploadPackRef(Data("0002".utf8)) == nil, "len < 4 rejected")
+
+    // 4. parseUnixnuCommit (real 7-hex scripts/setup_build.sh format + 40-hex + invalid) & parseReleaseChecksums
+    let setupShort = """
+    #!/usr/bin/env bash
+    # UNIXNU_COMMIT=0000000
+    UNIXNU_COMMIT="cfc16f5"  # real repo 7-hex pin
+    """
+    expect(OPDGitMainHelper.parseUnixnuCommit(fromSetupBuild: setupShort) == "cfc16f5", "must parse real 7-hex UNIXNU_COMMIT from setup_build.sh")
+    let setupScript = """
+    #!/usr/bin/env bash
+    # UNIXNU_COMMIT=0000000000000000000000000000000000000000
+    UNIXNU_COMMIT="\(commitB.uppercased())"  # pinned UniXNU opd2515
+    """
+    expect(OPDGitMainHelper.parseUnixnuCommit(fromSetupBuild: setupScript) == commitB, "must parse quoted 40-hex UNIXNU_COMMIT ignoring comments")
+    expect(OPDGitMainHelper.parseUnixnuCommit(fromSetupBuild: "UNIXNU_COMMIT=abc123\n") == "", "6-hex too-short UNIXNU_COMMIT rejected")
+    expect(OPDGitMainHelper.parseUnixnuCommit(fromSetupBuild: "UNIXNU_COMMIT=notasha\n") == "", "invalid UNIXNU_COMMIT returns empty")
+
+    let sumsTxt = """
+    # comment
+    \(shaGood1)  efi/UniXNU.efi
+    \(shaGood2) *./efi/DarwinBoot.efi
+    \(shaGood3)  companion/OPDTouchControl.app.tar.zst
+    \(shaGood1)  ../escape.bin
+    badhash  companion/opd-hw-check.tar.zst
+    """
+    let parsedSums = OPDGitMainHelper.parseReleaseChecksums(sumsTxt)
+    expect(parsedSums["efi/UniXNU.efi"] == shaGood1, "efi/UniXNU.efi checksum parsed")
+    expect(parsedSums["efi/DarwinBoot.efi"] == shaGood2, "leading *./ stripped")
+    expect(parsedSums["companion/OPDTouchControl.app.tar.zst"] == shaGood3, "companion checksum parsed")
+    expect(parsedSums["../escape.bin"] == nil, "path traversal entry rejected")
+    expect(parsedSums["companion/opd-hw-check.tar.zst"] == nil, "invalid sha256 entry rejected")
+
+    // 5. buildManifest produces compliant schema v2 source_build manifest with Team NCZGHKR266 companions
+    let fullSums: [String: String] = [
+        "efi/UniXNU.efi": shaGood1,
+        "efi/DarwinBoot.efi": shaGood2,
+        "companion/OPDTouchControl.app.tar.zst": shaGood3,
+        "companion/OPDPenBridge-kit.tar.zst": shaGood1,
+        "companion/OPDCamera-kit.tar.zst": shaGood2,
+        "companion/OPDUnlock-kit.tar.zst": shaGood3,
+        "companion/opd-hw-check.tar.zst": shaGood1,
+    ]
+    let built = OPDGitMainHelper.buildManifest(
+        commit: commitA,
+        publishedAt: "2026-12-27T12:00:00Z",
+        commitMessage: "feat: test early adopter\n\nbody line",
+        unixnuCommit: commitB,
+        checksums: fullSums
+    )
+    expect(built != nil, "buildManifest must succeed for valid commit")
+    let (m, urls) = built!
+    expect(m.schemaVersion == 2 && m.otaMode == "source_build", "schema v2 source_build")
+    expect(m.release == "git-14d30f5a" && m.channel == "prerelease" && m.gitSha == "14d30f5a", "git-<8hex> release metadata")
+    expect(m.requiredRootContentSha256 == OPDUpdaterConstants.pinned26C5035rRootContentSha256, "pins 26C5035r VROOTC01")
+    expect(m.minEfiVersion == OPDUpdaterConstants.pinnedMinEfiVersion, "Git main manifest MUST pin SDAM Boot Guard minEfiVersion")
+    expect(m.sourceBuild?.commit == commitA && m.sourceBuild?.unixnuCommit == commitB, "sourceBuild commit + unixnuCommit wired")
+
+    // 5b. OPDBreakingGate MUST block Git main manifest on older EFI without SDAM Boot Guard (efiVersion == "")
+    let validEspBuild = OPDBuildInfo(
+        release: "v0.5.3", git: "deadbeef", abi: "v1", boot: "esp",
+        vroot: "any", vrootContent: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+        espFound: true, espRw: false
+    )
+    let efiBlockers = OPDBreakingGate.evaluate(
+        manifest: m,
+        buildInfo: validEspBuild,
+        efiVersion: "",
+        firmwareVerifier: { _ in (true, true) }
+    )
+    expect(efiBlockers.contains(where: { $0.code == .efiVersionTooOld }),
+           "Git main manifest must block outdated/missing SDAM EFI with .efiVersionTooOld, got \(efiBlockers)")
+    let ossOnlyBlockers = OPDBreakingGate.evaluate(
+        manifest: m,
+        buildInfo: validEspBuild,
+        efiVersion: "",
+        firmwareVerifier: { _ in (true, true) },
+        ossOnly: true
+    )
+    expect(ossOnlyBlockers.isEmpty,
+           "ossOnly fallback on ESP boot with older EFI must pass (updates EFI + companions without staging kernel), got \(ossOnlyBlockers)")
+
+    // 5c. buildZstdPath hygiene: never emit empty/trailing-colon or relative `.` entries under root
+    let pEmpty = OPDGitMainHelper.buildZstdPath(zstdDir: "/opt/homebrew/bin", existingPath: "")
+    expect(pEmpty == "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", "empty PATH must fall back cleanly without trailing colon: \(pEmpty)")
+    let pRel = OPDGitMainHelper.buildZstdPath(zstdDir: "/opt/homebrew/bin", existingPath: ".:./bin::/usr/bin:/opt/homebrew/bin")
+    expect(pRel == "/opt/homebrew/bin:/usr/bin", "relative & duplicate PATH entries must be stripped: \(pRel)")
+    expect(m.components.count == 2 && m.components[1].espRelpath == "Drivers/DarwinBoot.efi", "both EFIs wired with Drivers/DarwinBoot.efi")
+    expect(m.companions.count == 5 && m.companions.allSatisfy { $0.teamId == OPDUpdaterConstants.expectedTeamID }, "all 5 companions pinned to Team NCZGHKR266")
+    expect(urls["opd2515-git-14d30f5a-src.tar.gz"] == "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/archive/\(commitA).tar.gz", "GitHub archive URL")
+    expect(urls["OPDTouchControl.app.tar.zst"] == "https://raw.githubusercontent.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/\(commitA)/releases/companion/OPDTouchControl.app.tar.zst", "raw companion URL")
+
+    // 6. hasUpdate across all Stable <-> git-<8hex> transitions (no false downgrade, no empty-prefix bug!)
+    let emptyDiff = OPDDiffPlan(items: [], totalBytes: 0, downloadBytes: 0, reusedBytes: 0, skippedCount: 0)
+    let matchedCompHashes: [String: String] = Dictionary(uniqueKeysWithValues: m.companions.map { ($0.id, $0.sha256) })
+
+    // 6a. Stable v0.5.3 -> Git main (different commit): MUST offer update (previously SemVer string-compared "g" < "v"!)
+    let onStableOld = OPDBuildInfo(release: "v0.5.3", git: "deadbeef", abi: "v1", boot: "esp", espFound: true)
+    expect(m.hasUpdate(for: onStableOld, diff: emptyDiff, installedCompanionHashes: matchedCompHashes), "Stable -> newer Git main must report updateAvailable=true")
+
+    // 6a2. Stable v0.5.3 ALREADY AT the exact same commit as main HEAD: MUST report up-to-date (no unnecessary rebuild!)
+    let onStableSameSha = OPDBuildInfo(release: "v0.5.3", git: "14d30f5a", abi: "v1", boot: "esp", espFound: true)
+    let diffOnSameSha = OPDDiffPlanner.plan(manifest: m, installedEspHashes: [:], installedCompanionHashes: ["OPDTouchControl": shaGood3])
+    expect(!m.hasUpdate(for: onStableSameSha, diff: diffOnSameSha, installedCompanionHashes: ["OPDTouchControl": shaGood3]),
+           "Stable v0.5.3 already at main HEAD commit must report up-to-date for git-<same>")
+
+    // 6b. Same Git main commit + REAL OPDDiffPlanner with uninstalled optional kits & unprivileged empty ESP hashes:
+    //     MUST STILL be up-to-date (no infinite re-offer loop when OPDUnlock/OPDCamera/OPDPenBridge/opd-hw-check are absent!)
+    let onSameGit = OPDBuildInfo(release: "git-14d30f5a", git: "14D30F5A", abi: "v1", boot: "esp", espFound: true)
+    let onlyTouchInstalled: [String: String] = ["OPDTouchControl": shaGood3]
+    let realDiffUnprivileged = OPDDiffPlanner.plan(
+        manifest: m,
+        installedEspHashes: [:],
+        installedCompanionHashes: onlyTouchInstalled
+    )
+    expect(!m.hasUpdate(for: onSameGit, diff: realDiffUnprivileged, installedCompanionHashes: onlyTouchInstalled),
+           "same git-<8hex> (even with uppercase build.git, uninstalled optional kits, and empty ESP hashes) must report up-to-date")
+
+    // 6c. Older Git main commit -> Newer Git main commit: MUST offer update
+    let onOlderGit = OPDBuildInfo(release: "git-00001111", git: "00001111", abi: "v1", boot: "esp", espFound: true)
+    expect(m.hasUpdate(for: onOlderGit, diff: emptyDiff, installedCompanionHashes: matchedCompHashes), "older git-<8hex> -> newer git-<8hex> must report updateAvailable=true")
+
+    // 6d. Empty or "unknown" build.git MUST NOT match via Swift hasPrefix("") == true
+    let onUnknownGit = OPDBuildInfo(release: "v0.5.3", git: "", abi: "v1", boot: "esp", espFound: true)
+    expect(m.hasUpdate(for: onUnknownGit, diff: emptyDiff, installedCompanionHashes: matchedCompHashes), "empty build.git must not falsely match manifest.gitSha")
+    let onUnknownLiteral = OPDBuildInfo(release: "v0.5.3", git: "unknown", abi: "v1", boot: "esp", espFound: true)
+    expect(m.hasUpdate(for: onUnknownLiteral, diff: emptyDiff, installedCompanionHashes: matchedCompHashes), "unknown build.git must not falsely match")
+
+    // 6e. Git main -> Official Stable release (switching back to Stable): MUST offer update when commit differs
+    let stableManifest = OPDOtaManifest(schemaVersion: 2, otaMode: "source_build", release: "v0.5.4", channel: "stable", gitSha: "99887766")
+    expect(stableManifest.hasUpdate(for: onSameGit, diff: emptyDiff, installedCompanionHashes: [:]), "Git main -> Stable release with different SHA must allow switching back")
+
+    // 6f. Stable v0.5.4 -> older Stable v0.5.3: MUST STILL block SemVer downgrade (#240 regression guard)
+    let olderStableManifest = OPDOtaManifest(schemaVersion: 2, otaMode: "source_build", release: "v0.5.3", channel: "stable", gitSha: "11223344")
+    let onNewerStable = OPDBuildInfo(release: "v0.5.4", git: "99887766", abi: "v1", boot: "esp", espFound: true)
+    expect(!olderStableManifest.hasUpdate(for: onNewerStable, diff: emptyDiff, installedCompanionHashes: [:]), "SemVer downgrade v0.5.4 -> v0.5.3 must still return false")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -778,6 +970,7 @@ struct OtaUpdaterSwiftTestMain {
         testVrootContentDigestAndLocalOwnerKeyCompatibility()
         testGitHubRateLimitAndDirectReleaseFallback()
         testFileHashReleasesChunks()
-        print("PASS: ota_updater_swift_test (10/10 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory 100% GREEN)")
+        testGitMainEarlyAdopterHelpers()
+        print("PASS: ota_updater_swift_test (11/11 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel 100% GREEN)")
     }
 }

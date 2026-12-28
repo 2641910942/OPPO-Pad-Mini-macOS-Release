@@ -11,7 +11,8 @@ import Foundation
 public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
-    public static let updaterVersion = "2.1.0"
+    public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
+    public static let updaterVersion = "2.2.0"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -27,6 +28,8 @@ public enum OPDUpdaterConstants {
     public static let defaultPublicKeyHex = "04b9d0d688a26abfcf2045794579697050623766800efe10643abd02779ecf1c"
     // Canonical VROOTC01 content digest for pinned macOS 27.3 (26C5035r) OS/SystemOS/App root windows
     public static let pinned26C5035rRootContentSha256 = "01a067531ff2fc3c200718373aabdefb1c64642859e50afa8cb9661c74a3dfd1"
+    // Minimum UniXNU.efi / SDAM Boot Guard capability required for safe dual-slot OTA
+    public static let pinnedMinEfiVersion = "0x3d,0x3e-74ed59f"
     // Known maintainer-signed VROOTB01 bundle SHA-256 published in legacy v0.5.0/v0.5.1 manifests,
     // cryptographically proven to carry pinned26C5035rRootContentSha256
     public static let pinnedOfficial26C5035rVrootSha256 = "51a95d311f3d4174cb2aed739a45c3eb466b995d8d89a98d4fe26f65f3f1d620"
@@ -260,20 +263,40 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
     }
 
     func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
-        if build.release != "unknown" {
-            // An older release is never an update, although its revision differs as well. "unknown" names no revision.
+        let target = ((gitSha.isEmpty || gitSha == "unknown") ? (sourceBuild?.commit ?? "") : gitSha)
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let curGit = build.git.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let gitMatchesTarget = !target.isEmpty && target != "unknown" &&
+            !curGit.isEmpty && curGit != "unknown" &&
+            (curGit.hasPrefix(target) || target.hasPrefix(curGit))
+
+        if build.release != "unknown",
+           OPDSemVer.parse(release) != nil,
+           OPDSemVer.parse(build.release) != nil {
+            // An older SemVer release is never an update, although its revision differs as well.
             let order = OPDSemVer.compare(release, build.release)
-            return order > 0 || (order == 0 && !gitSha.isEmpty && gitSha != "unknown" && !build.git.hasPrefix(gitSha))
+            if order != 0 { return order > 0 }
+            if !target.isEmpty && target != "unknown" {
+                return !gitMatchesTarget
+            }
+            return false
         }
 
-        // "unknown" has no version ordering. A signed release may still differ
-        // by source revision or by an independently repackaged component.
-        let target = gitSha.isEmpty || gitSha == "unknown" ? (sourceBuild?.commit ?? "") : gitSha
-        if !target.isEmpty && target != "unknown" && !build.git.hasPrefix(target) && !target.hasPrefix(build.git) {
-            return true
+        // Non-SemVer revisions (e.g. Git `main` early-adopter `git-<sha>` or `unknown`):
+        // if commit differs (or running commit is unknown), always offer the target revision.
+        if !target.isEmpty && target != "unknown" {
+            if !gitMatchesTarget { return true }
+            // Same immutable non-SemVer release (e.g. `git-14d30f5a` == `git-14d30f5a`), OR a
+            // tagged Stable build already running the exact commit that `git-<sha>` points to,
+            // is already up to date (prevents unnecessary rebuilds & infinite re-offer when
+            // optional kits are not installed or unprivileged `check` cannot read ESP hashes).
+            if build.release != "unknown" &&
+                (build.release.lowercased() == release.lowercased() || release.lowercased().hasPrefix("git-")) {
+                return false
+            }
         }
-        // The planner always downloads source. Neither that nor a required
-        // re-download of an identical companion proves a change.
+        // Tagless `unknown` builds fall back to checking whether EFI components or installed
+        // companions changed.
         return diff.items.contains { item in
             guard item.action == "download" else { return false }
             return item.kind == "component" ||
@@ -967,7 +990,8 @@ public enum OPDBreakingGate {
             }
         }
 
-        if !skipEspGates && !efiSatisfies(current: efiVersion, required: manifest.minEfiVersion) {
+        let stagesKernel = !ossOnly || manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") })
+        if stagesKernel && !skipEspGates && !efiSatisfies(current: efiVersion, required: manifest.minEfiVersion) {
             blockers.append(OPDGateBlocker(
                 code: .efiVersionTooOld,
                 title: OPDL10n.s(en: "UEFI / efisp boot version is too low (requires \(manifest.minEfiVersion))", zh: "UEFI / efisp 引导版本过低 (需 \(manifest.minEfiVersion))"),
@@ -1646,5 +1670,356 @@ public enum OPDGitHubReleaseHelper {
             }
         }
         return urls
+    }
+}
+
+// MARK: - Git `main` Early-Adopter Channel Helpers (Zero Cloud Secrets)
+
+public enum OPDGitMainHelper {
+    public static let sourceKind = "github_git_main"
+    public static let defaultBranch = "main"
+
+    public static func isOnlineSource(_ source: String) -> Bool {
+        source == "github_releases" || source == sourceKind
+    }
+
+    public static func isValidCommitSha(_ sha: String) -> Bool {
+        guard sha.count == 40 else { return false }
+        for scalar in sha.unicodeScalars {
+            let v = scalar.value
+            let isDigit = (v >= 0x30 && v <= 0x39)
+            let isLowerHex = (v >= 0x61 && v <= 0x66)
+            if !isDigit && !isLowerHex { return false }
+        }
+        return true
+    }
+
+    public static func isValidShortOrFullCommitSha(_ sha: String) -> Bool {
+        guard sha.count >= 7 && sha.count <= 40 else { return false }
+        for scalar in sha.unicodeScalars {
+            let v = scalar.value
+            let isDigit = (v >= 0x30 && v <= 0x39)
+            let isLowerHex = (v >= 0x61 && v <= 0x66)
+            if !isDigit && !isLowerHex { return false }
+        }
+        return true
+    }
+
+    public static func isValidSha256(_ sha: String) -> Bool {
+        guard sha.count == 64 else { return false }
+        for scalar in sha.unicodeScalars {
+            let v = scalar.value
+            let isDigit = (v >= 0x30 && v <= 0x39)
+            let isLowerHex = (v >= 0x61 && v <= 0x66)
+            if !isDigit && !isLowerHex { return false }
+        }
+        return true
+    }
+
+    /// Normalize a prerelease target ref for Git `main` tracking.
+    /// Returns "main" or a strict 40-char lowercase hex commit SHA, or nil when the caller
+    /// explicitly asked for a GitHub Release tag such as "v0.5.4-rc1".
+    public static func normalizeGitMainRef(_ ref: String?) -> String? {
+        guard let raw = ref?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return defaultBranch
+        }
+        let lower = raw.lowercased()
+        if lower == "main" || lower == "git-main" || lower == "refs/heads/main" {
+            return defaultBranch
+        }
+        if isValidCommitSha(lower) {
+            return lower
+        }
+        if lower.hasPrefix("git-") {
+            let suffix = String(lower.dropFirst(4))
+            if isValidCommitSha(suffix) {
+                return suffix
+            }
+        }
+        return nil
+    }
+
+    public static func infoRefsURL(repo: String = OPDUpdaterConstants.githubRepo) -> String {
+        "https://github.com/\(repo).git/info/refs?service=git-upload-pack"
+    }
+
+    /// Parse Git Smart HTTP `info/refs?service=git-upload-pack` pkt-line response and
+    /// extract the 40-hex commit SHA for `refName` (default `refs/heads/main`).
+    public static func parseGitUploadPackRef(_ data: Data, refName: String = "refs/heads/main") -> String? {
+        let bytes = [UInt8](data)
+        var pos = 0
+        while pos + 4 <= bytes.count {
+            let lenSlice = bytes[pos..<(pos + 4)]
+            let isStrictHex = lenSlice.allSatisfy { b in
+                (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")) ||
+                (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "f")) ||
+                (b >= UInt8(ascii: "A") && b <= UInt8(ascii: "F"))
+            }
+            guard isStrictHex,
+                  let lenStr = String(bytes: lenSlice, encoding: .ascii),
+                  let pktLen = Int(lenStr, radix: 16) else {
+                return nil
+            }
+            if pktLen == 0 {
+                pos += 4
+                continue
+            }
+            guard pktLen >= 4, pos + pktLen <= bytes.count else {
+                return nil
+            }
+            let payloadBytes = Array(bytes[(pos + 4)..<(pos + pktLen)])
+            pos += pktLen
+            // Strip optional NUL-delimited capabilities suffix on the first advertisement line
+            let cleanBytes: [UInt8]
+            if let nulIdx = payloadBytes.firstIndex(of: 0) {
+                cleanBytes = Array(payloadBytes[..<nulIdx])
+            } else {
+                cleanBytes = payloadBytes
+            }
+            guard var line = String(bytes: cleanBytes, encoding: .utf8) else { continue }
+            while line.hasSuffix("\n") || line.hasSuffix("\r") { line.removeLast() }
+            if line.hasPrefix("#") { continue }
+            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2 else { continue }
+            let sha = String(parts[0]).lowercased()
+            let name = String(parts[1])
+            if name == refName && isValidCommitSha(sha) {
+                return sha
+            }
+        }
+        return nil
+    }
+
+    /// Extract 7..40-hex `UNIXNU_COMMIT` from `scripts/setup_build.sh`.
+    public static func parseUnixnuCommit(fromSetupBuild content: String) -> String {
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            guard line.hasPrefix("UNIXNU_COMMIT=") else { continue }
+            var val = String(line.dropFirst("UNIXNU_COMMIT=".count))
+            if let hashIdx = val.firstIndex(of: "#") {
+                val = String(val[..<hashIdx])
+            }
+            val = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+                if val.count >= 2 {
+                    val = String(val.dropFirst().dropLast())
+                }
+            }
+            let lower = val.lowercased()
+            if isValidShortOrFullCommitSha(lower) {
+                return lower
+            }
+        }
+        return ""
+    }
+
+    /// Parse `releases/SHA256SUMS.txt` (`<64-hex>  <relpath>`) into a relpath -> lowercase sha256 map.
+    public static func parseReleaseChecksums(_ content: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2 else { continue }
+            let sha = String(parts[0]).lowercased()
+            var rel = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            if rel.hasPrefix("*") { rel.removeFirst() }
+            if rel.hasPrefix("./") { rel = String(rel.dropFirst(2)) }
+            guard isValidSha256(sha),
+                  !rel.isEmpty,
+                  !rel.hasPrefix("/"),
+                  !rel.contains(".."),
+                  !rel.contains("\\") else {
+                continue
+            }
+            result[rel] = sha
+        }
+        return result
+    }
+
+    public static func rawFileURL(
+        repo: String = OPDUpdaterConstants.githubRepo,
+        commit: String,
+        relpath: String,
+        baseOverride: String? = nil
+    ) -> String? {
+        let sha = commit.lowercased()
+        guard isValidCommitSha(sha),
+              !relpath.isEmpty,
+              !relpath.hasPrefix("/"),
+              !relpath.contains(".."),
+              !relpath.contains("\\"),
+              !relpath.contains("?"),
+              !relpath.contains("#") else {
+            return nil
+        }
+        if let custom = baseOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            let trimmed = custom.hasSuffix("/") ? String(custom.dropLast()) : custom
+            return "\(trimmed)/\(sha)/\(relpath)"
+        }
+        return "https://raw.githubusercontent.com/\(repo)/\(sha)/\(relpath)"
+    }
+
+    public static func sourceArchiveURL(
+        repo: String = OPDUpdaterConstants.githubRepo,
+        commit: String,
+        baseOverride: String? = nil
+    ) -> String? {
+        let sha = commit.lowercased()
+        guard isValidCommitSha(sha) else { return nil }
+        if let custom = baseOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            let trimmed = custom.hasSuffix("/") ? String(custom.dropLast()) : custom
+            return "\(trimmed)/\(sha).tar.gz"
+        }
+        return "https://github.com/\(repo)/archive/\(sha).tar.gz"
+    }
+
+    private struct CompanionSpec {
+        let id: String
+        let bundleId: String
+        let installPath: String
+        let assetName: String
+        let checksumKey: String
+    }
+
+    private static let canonicalCompanions: [CompanionSpec] = [
+        CompanionSpec(id: "OPDTouchControl", bundleId: "org.unixnu.OPDTouchControl", installPath: "/Applications/OPDTouchControl.app", assetName: "OPDTouchControl.app.tar.zst", checksumKey: "companion/OPDTouchControl.app.tar.zst"),
+        CompanionSpec(id: "OPDPenBridge", bundleId: "org.unixnu.opd-pen-bridge", installPath: "/Applications/OPDPenBridge.app", assetName: "OPDPenBridge-kit.tar.zst", checksumKey: "companion/OPDPenBridge-kit.tar.zst"),
+        CompanionSpec(id: "OPDCamera", bundleId: "org.unixnu.opd-camera", installPath: "~/Library/OPDCamera/OPDCamera.systemextension", assetName: "OPDCamera-kit.tar.zst", checksumKey: "companion/OPDCamera-kit.tar.zst"),
+        CompanionSpec(id: "OPDUnlock", bundleId: "org.unixnu.OPDUnlockPlugin", installPath: "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle", assetName: "OPDUnlock-kit.tar.zst", checksumKey: "companion/OPDUnlock-kit.tar.zst"),
+        CompanionSpec(id: "opd-hw-check", bundleId: "opd-hw-check", installPath: "~/bin/opd-hw-check", assetName: "opd-hw-check.tar.zst", checksumKey: "companion/opd-hw-check.tar.zst"),
+    ]
+
+    /// Assemble a compliant `source_build` manifest targeting an immutable 40-hex `main` commit.
+    /// Kernel payloads are compiled locally on-device into `macos-next`; EFI loaders and
+    /// companion kits are pinned to `releases/SHA256SUMS.txt` at the same commit and
+    /// remain strictly verified against Developer ID Team `NCZGHKR266`.
+    public static func buildManifest(
+        commit: String,
+        publishedAt: String,
+        commitMessage: String,
+        unixnuCommit: String,
+        checksums: [String: String],
+        repo: String = OPDUpdaterConstants.githubRepo,
+        rawBaseOverride: String? = nil,
+        archiveBaseOverride: String? = nil
+    ) -> (manifest: OPDOtaManifest, assetUrls: [String: String])? {
+        let sha = commit.lowercased()
+        guard isValidCommitSha(sha),
+              let archiveURL = sourceArchiveURL(repo: repo, commit: sha, baseOverride: archiveBaseOverride) else {
+            return nil
+        }
+        let shortSha = String(sha.prefix(8))
+        let releaseName = "git-\(shortSha)"
+        let srcAsset = "opd2515-\(releaseName)-src.tar.gz"
+        var assetUrls: [String: String] = [srcAsset: archiveURL]
+
+        var components: [OPDOtaComponent] = []
+        let efiSpecs: [(id: String, espRel: String, asset: String, key: String)] = [
+            ("UniXNU.efi", "UniXNU.efi", "opd2515-\(releaseName)-UniXNU.efi", "efi/UniXNU.efi"),
+            ("DarwinBoot.efi", "Drivers/DarwinBoot.efi", "opd2515-\(releaseName)-DarwinBoot.efi", "efi/DarwinBoot.efi"),
+        ]
+        for efi in efiSpecs {
+            if let digest = checksums[efi.key],
+               let url = rawFileURL(repo: repo, commit: sha, relpath: "releases/\(efi.key)", baseOverride: rawBaseOverride) {
+                components.append(OPDOtaComponent(
+                    id: efi.id,
+                    espRelpath: efi.espRel,
+                    stableRelpath: efi.espRel,
+                    assetName: efi.asset,
+                    size: 0,
+                    sha256: digest,
+                    required: false
+                ))
+                assetUrls[efi.asset] = url
+            }
+        }
+
+        var companions: [OPDOtaCompanion] = []
+        for spec in canonicalCompanions {
+            if let digest = checksums[spec.checksumKey],
+               let url = rawFileURL(repo: repo, commit: sha, relpath: "releases/\(spec.checksumKey)", baseOverride: rawBaseOverride) {
+                companions.append(OPDOtaCompanion(
+                    id: spec.id,
+                    bundleId: spec.bundleId,
+                    installPath: spec.installPath,
+                    assetName: spec.assetName,
+                    size: 0,
+                    sha256: digest,
+                    teamId: OPDUpdaterConstants.expectedTeamID
+                ))
+                assetUrls[spec.assetName] = url
+            }
+        }
+
+        let cleanMsg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subject = cleanMsg.components(separatedBy: .newlines).first ?? ""
+        let header = OPDL10n.s(
+            en: "Early-Adopter Git `main` snapshot (`\(shortSha)`): compiles kernel locally into `macos-next` with Boot Guard auto-rollback; companion kits use the latest Team \(OPDUpdaterConstants.expectedTeamID)-signed packages committed on `main`.",
+            zh: "尝鲜版 Git `main` 实时构建（`\(shortSha)`）：本机增量编译写入 `macos-next` 双槽并受 Boot Guard 自动回滚保护；随行套件采用 `main` 最新提交的官方签名包（Team \(OPDUpdaterConstants.expectedTeamID)）。"
+        )
+        let changelog = subject.isEmpty ? header : "\(subject)\n\n\(header)"
+
+        let sb = OPDOtaSourceBuild(
+            repoUrl: "https://github.com/\(repo).git",
+            ref: defaultBranch,
+            commit: sha,
+            sourceTarballAsset: srcAsset,
+            sourceTarballSha256: "",
+            sourceTarballSize: 0,
+            unixnuForkUrl: "https://github.com/GuangYiDing/UniXNU.git",
+            unixnuCommit: unixnuCommit,
+            kernelArgs: "",
+            requiresLocalFirmwarePins: [
+                "board/opd2515/configs/gpu-firmware.pins",
+                "board/opd2515/configs/wifi-bdf.pins",
+            ]
+        )
+
+        let manifest = OPDOtaManifest(
+            schemaVersion: 2,
+            otaMode: "source_build",
+            release: releaseName,
+            channel: OPDOtaChannel.prerelease.rawValue,
+            publishedAt: publishedAt,
+            gitSha: shortSha,
+            abiEpoch: OPDUpdaterConstants.currentAbiEpoch,
+            breakingLevel: OPDBreakingLevel.none.rawValue,
+            minUpdaterVersion: "2.2.0",
+            minEfiVersion: OPDUpdaterConstants.pinnedMinEfiVersion,
+            requiredRootVrootSha256: "",
+            requiredRootContentSha256: OPDUpdaterConstants.pinned26C5035rRootContentSha256,
+            requiredFirmware: [],
+            kernelArgs: "",
+            changelogMd: changelog,
+            components: components,
+            companions: companions,
+            sourceBuild: sb
+        )
+        return (manifest, assetUrls)
+    }
+
+    /// Build a sanitized absolute-only `PATH` placing `zstdDir` first for `/usr/bin/tar` `.tar.zst`
+    /// extraction under root / `launchd` (never emits empty or relative `.` entries).
+    public static func buildZstdPath(zstdDir: String, existingPath: String?) -> String {
+        let defaultFallback = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        var out: [String] = []
+        var seen: Set<String> = []
+        func appendAbs(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("/"), !seen.contains(trimmed) else { return }
+            seen.insert(trimmed)
+            out.append(trimmed)
+        }
+        appendAbs(zstdDir)
+        let rawParts = (existingPath ?? "").split(separator: ":").map(String.init)
+        let absExisting = rawParts.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") }
+        if absExisting.isEmpty {
+            for d in defaultFallback { appendAbs(d) }
+        } else {
+            for d in absExisting { appendAbs(d) }
+        }
+        return out.joined(separator: ":")
     }
 }

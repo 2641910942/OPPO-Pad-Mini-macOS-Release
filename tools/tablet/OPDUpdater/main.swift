@@ -28,8 +28,8 @@ private func usage() {
 
     Commands:
       status [--json]
-      check [--channel stable|prerelease] [--local <path>] [--oss-only] [--json]
-      stage-next (--release <tag> | --local <path>) [--channel stable|prerelease] [--oss-only] [--json] [--progress-ndjson]
+      check [--channel stable|prerelease] [--release <tag|commit>] [--local <path>] [--oss-only] [--json]
+      stage-next (--release <tag|commit> | --local <path> | --channel prerelease) [--channel stable|prerelease] [--oss-only] [--json] [--progress-ndjson]
       commit-pending [--json]
       promote-stable [--json]
       rollback [--json]
@@ -81,7 +81,8 @@ struct OPDUpdaterCLI {
                 if wantJSON {
                     printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: res))
                 } else {
-                    print("release=\(res.manifest.release) source=\(res.source) sig=\(res.signatureVerified ? "OK" : "UNVERIFIED") can_install=\(res.canInstall ? 1 : 0) download=\(res.diffPlan.downloadBytes) B reused=\(res.diffPlan.reusedBytes) B blockers=\(res.blockers.count)")
+                    let sigLabel = res.signatureVerified ? "OK" : (res.source == OPDGitMainHelper.sourceKind ? "GIT_MAIN" : "UNVERIFIED")
+                    print("release=\(res.manifest.release) source=\(res.source) sig=\(sigLabel) can_install=\(res.canInstall ? 1 : 0) download=\(res.diffPlan.downloadBytes) B reused=\(res.diffPlan.reusedBytes) B blockers=\(res.blockers.count)")
                     for b in res.blockers {
                         print("  BLOCKER [\(b.code.rawValue)] \(b.title): \(b.detail)")
                     }
@@ -90,8 +91,8 @@ struct OPDUpdaterCLI {
             case "stage-next":
                 let rel = flagValue("--release")
                 let loc = flagValue("--local")
-                if rel == nil && loc == nil {
-                    throw OPDUpdaterSysError.stateInvalid("stage-next requires --release <tag> or --local <path>")
+                if rel == nil && loc == nil && channel != .prerelease {
+                    throw OPDUpdaterSysError.stateInvalid("stage-next requires --release <tag> or --local <path> (or --channel prerelease for Git main)")
                 }
                 let st = try OPDUpdaterEngine.stageNext(channel: channel, releaseTag: rel, localPath: loc, ossOnly: rest.contains("--oss-only")) { ev in
                     if wantProgress {

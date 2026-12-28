@@ -94,6 +94,45 @@ public enum OPDUpdateUIStateMachine {
     }
 
     public static func diffSummaryText(_ plan: OPDDiffPlan) -> String {
+        let dlItems = plan.items.filter { $0.action == "download" }
+        let hasUnsizedDownloads = plan.downloadBytes == 0 && !dlItems.isEmpty && dlItems.allSatisfy { $0.size == 0 }
+        if hasUnsizedDownloads {
+            let hasSource = dlItems.contains(where: { $0.kind == "source" })
+            if hasSource {
+                if plan.skippedCount > 0 {
+                    return OPDL10n.s(
+                        en: "Downloads Git main source archive for local build (\(plan.skippedCount) unchanged components skipped)",
+                        zh: "将拉取 Git main 源码包并在本机增量编译（已跳过 \(plan.skippedCount) 项未变组件）"
+                    )
+                }
+                return OPDL10n.s(
+                    en: "Downloads Git main source archive and companion kits for local build (\(plan.items.count) items)",
+                    zh: "将拉取 Git main 源码包与随行套件并在本机增量编译（共 \(plan.items.count) 项）"
+                )
+            }
+            if plan.skippedCount > 0 {
+                return OPDL10n.s(
+                    en: "Downloads \(dlItems.count) open-source component(s) from Git main (\(plan.skippedCount) unchanged skipped)",
+                    zh: "将从 Git main 拉取 \(dlItems.count) 项开源组件（已跳过 \(plan.skippedCount) 项未变组件）"
+                )
+            }
+            return OPDL10n.s(
+                en: "Downloads \(dlItems.count) open-source component(s) from Git main",
+                zh: "将从 Git main 拉取 \(dlItems.count) 项开源组件"
+            )
+        }
+        if dlItems.isEmpty && plan.downloadBytes == 0 && plan.reusedBytes == 0 {
+            if plan.skippedCount > 0 {
+                return OPDL10n.s(
+                    en: "All components are consistent with local ones (\(plan.skippedCount) unchanged skipped, no download required)",
+                    zh: "全部组件均与本地一致（已跳过 \(plan.skippedCount) 项未变组件，无需下载）"
+                )
+            }
+            return OPDL10n.s(
+                en: "All components are already up to date (no download required)",
+                zh: "全部组件均已是最新（无需下载）"
+            )
+        }
         if plan.downloadBytes == 0 && plan.reusedBytes > 0 {
             return OPDL10n.s(en: "All \(plan.items.count) components are consistent with local ones (reusable \(formatBytes(plan.reusedBytes)), no need to download)", zh: "全部 \(plan.items.count) 个组件均与本地一致（可复用 \(formatBytes(plan.reusedBytes))，无需下载）")
         }
@@ -191,12 +230,24 @@ public enum OPDUpdateUIStateMachine {
         }
 
         let blockerCards = (checkResult?.blockers ?? []).map(mapBlocker)
-        let diffSummary = checkResult.map { diffSummaryText($0.diffPlan) } ?? ""
+        let isOnlineUpToDate: Bool = {
+            if case .upToDate = phase { return true }
+            if let res = checkResult, OPDGitMainHelper.isOnlineSource(res.source), !res.updateAvailable, res.blockers.isEmpty {
+                return true
+            }
+            return false
+        }()
+        let diffSummary: String = {
+            if isOnlineUpToDate {
+                return OPDL10n.s(en: "Already up to date (no download required)", zh: "当前已是最新版本（无需下载）")
+            }
+            return checkResult.map { diffSummaryText($0.diffPlan) } ?? ""
+        }()
 
         let primary: OPDUpdatePrimaryAction
         switch phase {
         case .checking:
-            primary = .busy(label: OPDL10n.s(en: "Checking GitHub Releases…", zh: "正在检查 GitHub Releases…"))
+            primary = .busy(label: OPDL10n.s(en: "Checking for updates…", zh: "正在检查更新…"))
         case .staging(_, let msg, _, _, _):
             primary = .busy(label: msg)
         case .promoting:
@@ -207,13 +258,14 @@ public enum OPDUpdateUIStateMachine {
             primary = .rebootToTryCanary(release: rel)
         default:
             if let res = checkResult {
+                let isOnline = OPDGitMainHelper.isOnlineSource(res.source)
                 if !res.blockers.isEmpty {
                     primary = .blocked(reason: res.blockers[0].title)
-                } else if res.updateAvailable || res.source != "github_releases" {
+                } else if res.updateAvailable || !isOnline {
                     primary = .installUpdate(
                         release: res.manifest.release,
                         downloadBytes: res.diffPlan.downloadBytes,
-                        isLocal: res.source != "github_releases"
+                        isLocal: !isOnline
                     )
                 } else {
                     primary = .checkNow
@@ -240,8 +292,7 @@ public enum OPDUpdateUIStateMachine {
         var ossOnlyBytes: UInt64 = 0
         if let res = checkResult,
            !res.blockers.isEmpty,
-           res.source == "github_releases",
-           res.signatureVerified,
+           (res.source == "github_releases" && res.signatureVerified) || res.source == OPDGitMainHelper.sourceKind,
            !res.manifest.companions.isEmpty,
            res.blockers.allSatisfy({ ossFallbackAllowedCodes.contains($0.code) }) {
             canInstallOssOnly = true

@@ -564,5 +564,156 @@ class KernelcacheSelectionTests(unittest.TestCase):
                            target_entry="Firmware/kernelcache.release.mac17j")
 
 
+class SafeExtractTarballTests(unittest.TestCase):
+    def _make_tar(self, path: Path, files: dict[str, bytes]) -> None:
+        with tarfile.open(path, "w:gz") as tf:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+    def test_github_archive_wrapper_clean_extracts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tar = root / "gh-main.tar.gz"
+            prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a2b3c4d5e6f708192a3b4c5d6e7f80910"
+            self._make_tar(tar, {
+                f"{prefix}/LICENSE": b"BSD\n",
+                f"{prefix}/board/opd2515/board.toml": b"[board]\nname = \"opd2515\"\n",
+                f"{prefix}/scripts/setup_build.sh": b"#!/usr/bin/env bash\n",
+            })
+            dest = root / "out"
+            olb.safe_extract_tarball(tar, dest)
+            self.assertTrue((dest / prefix / "board/opd2515/board.toml").is_file())
+
+    def test_github_archive_wrapper_rejects_nested_forbidden_dirs(self) -> None:
+        for forbidden in ("inputs/gpu-firmware/gen80900_sqe.fw", "work/UniXNU/x", "out/boot.img", "capture/dump.bin", ".git/HEAD"):
+            with self.subTest(forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "bad-gh.tar.gz"
+                prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+                self._make_tar(tar, {
+                    f"{prefix}/LICENSE": b"BSD\n",
+                    f"{prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_top_level_dotfile_decoy_cannot_bypass_nested_forbidden_dirs(self) -> None:
+        for forbidden in (".git/HEAD", "capture/dump.bin", "inputs/gpu-firmware/gen80900_sqe.fw"):
+            with self.subTest(forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "decoy-gh.tar.gz"
+                prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+                self._make_tar(tar, {
+                    ".decoy": b"x",
+                    f"{prefix}/LICENSE": b"BSD\n",
+                    f"{prefix}/board/opd2515/board.toml": b"[board]\n",
+                    f"{prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_hardlink_decoy_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tar = root / "hardlink-decoy.tar.gz"
+            prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+            with tarfile.open(tar, "w:gz") as tf:
+                lic = tarfile.TarInfo(f"{prefix}/LICENSE")
+                lic.size = 4
+                tf.addfile(lic, io.BytesIO(b"BSD\n"))
+                lnk = tarfile.TarInfo("decoy")
+                lnk.type = tarfile.LNKTYPE
+                lnk.linkname = f"{prefix}/LICENSE"
+                tf.addfile(lnk)
+                bad = tarfile.TarInfo(f"{prefix}/.git/HEAD")
+                bad.size = 4
+                tf.addfile(bad, io.BytesIO(b"ref\n"))
+            with self.assertRaisesRegex(ValueError, "Unsupported tar entry type"):
+                olb.safe_extract_tarball(tar, root / "out")
+
+    def test_symlink_chain_and_forbidden_bypass_are_rejected(self) -> None:
+        cases = (
+            ("chain-escape", [("wrapper/s1", ".."), ("wrapper/s1/s2", "..")]),
+            ("forbidden-bypass", [("wrapper/sub", "."), ("wrapper/sub/inputs/evil", None)]),
+        )
+        for label, entries in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / f"{label}.tar.gz"
+                with tarfile.open(tar, "w:gz") as tf:
+                    for name, linktarget in entries:
+                        ti = tarfile.TarInfo(name)
+                        if linktarget is not None:
+                            ti.type = tarfile.SYMTYPE
+                            ti.linkname = linktarget
+                            tf.addfile(ti)
+                        else:
+                            ti.size = 4
+                            tf.addfile(ti, io.BytesIO(b"evil"))
+                with self.assertRaisesRegex(ValueError, "Unsupported tar entry type"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_case_variant_forbidden_dirs_and_raw_dotdot_or_backslash_are_rejected(self) -> None:
+        for forbidden in (".GIT/HEAD", ".Git/config", "Inputs/gpu-firmware/gen80900_sqe.fw", "Capture/dump.bin"):
+            with self.subTest(forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "case-bad.tar.gz"
+                prefix = "OPPO-Pad-Mini-macOS-Release-14d30f5a"
+                self._make_tar(tar, {
+                    f"{prefix}/LICENSE": b"BSD\n",
+                    f"{prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+        for traversal in ("wrapper/foo/../bar", "wrapper\\evil.txt"):
+            with self.subTest(traversal=traversal), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "raw-bad.tar.gz"
+                self._make_tar(tar, {traversal: b"nope"})
+                with self.assertRaisesRegex(ValueError, "Tar-slip path traversal"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+        for variant_prefix, forbidden in (
+            ("repo-14d30f5a", ".git/config"),
+            ("REPO-14D30F5A", "inputs/gpu-firmware/gen80900_sqe.fw"),
+            ("repo-14d30f5a", "capture/dump.bin"),
+        ):
+            with self.subTest(variant_prefix=variant_prefix, forbidden=forbidden), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar = root / "case-wrapper-bad.tar.gz"
+                self._make_tar(tar, {
+                    "Repo-14d30f5a/LICENSE": b"BSD\n",
+                    "Repo-14d30f5a/board/opd2515/board.toml": b"[board]\n",
+                    f"{variant_prefix}/{forbidden}": b"nope",
+                })
+                with self.assertRaisesRegex(ValueError, "Forbidden directory"):
+                    olb.safe_extract_tarball(tar, root / "out")
+
+    def test_ota_gpu_tar_env_handles_empty_builder_root_and_custom_unixnu(self) -> None:
+        import prepare_runtime_inputs as pri
+
+        with tempfile.TemporaryDirectory() as td:
+            custom_ws = Path(td) / "custom-builder"
+            unixnu_dir = custom_ws / "work" / "UniXNU"
+            unixnu_dir.mkdir(parents=True)
+            for raw_path in ("", ".:./bin::/usr/bin", "/usr/bin:/bin"):
+                with self.subTest(raw_path=raw_path):
+                    env = pri._ota_gpu_tar_env(
+                        Path("OPDCamera-kit.tar.zst"),
+                        unixnu_dir,
+                        base_env={"PATH": raw_path, "OPD_OTA_BUILDER_ROOT": ""},
+                    )
+                    parts = env["PATH"].split(":")
+                    for p in parts:
+                        self.assertTrue(os.path.isabs(p), f"PATH must not contain relative entry: {p!r}")
+                    self.assertIn(str(custom_ws.resolve() / "toolchain/bin"), parts)
+                    self.assertIn("/Library/Application Support/OPDUpdater/builder/toolchain/bin", parts)
+                    self.assertIn("/opt/homebrew/bin", parts)
+                    self.assertIn("/usr/bin", parts)
+
+
 if __name__ == "__main__":
     unittest.main()

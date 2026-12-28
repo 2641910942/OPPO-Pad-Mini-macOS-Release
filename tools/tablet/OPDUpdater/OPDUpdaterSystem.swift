@@ -83,8 +83,8 @@ public enum OPDProcessRunner {
         )
     }
 
-    public static func check(_ executable: String, _ args: [String]) throws -> String {
-        let res = try run(executable, args)
+    public static func check(_ executable: String, _ args: [String], env: [String: String]? = nil) throws -> String {
+        let res = try run(executable, args, env: env)
         if res.exitCode != 0 {
             throw OPDUpdaterSysError.commandFailed(
                 ([executable] + args).joined(separator: " "),
@@ -610,6 +610,125 @@ public final class OPDGitHubReleaseClient {
         var urls: [String: String] = [:]
         for a in rel.assets { urls[a.name] = a.browserDownloadUrl }
         return (rel.tagName, mData, sData, urls)
+    }
+
+    private struct GHCommitPerson: Codable {
+        let date: String?
+    }
+    private struct GHCommitBody: Codable {
+        let message: String?
+        let committer: GHCommitPerson?
+        let author: GHCommitPerson?
+    }
+    private struct GHCommitResponse: Codable {
+        let sha: String
+        let commit: GHCommitBody?
+    }
+
+    /// Resolve a Git `main` commit (or explicit 40-hex commit SHA) and assemble a compliant
+    /// `source_build` manifest pinned to that exact commit, using Git Smart HTTP `info/refs`
+    /// fallback if anonymous `api.github.com` is rate-limited.
+    public static func fetchGitMain(
+        ref: String = OPDGitMainHelper.defaultBranch
+    ) throws -> (commit: String, manifest: OPDOtaManifest, assetUrls: [String: String]) {
+        let normalizedRef = ref.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalizedRef == OPDGitMainHelper.defaultBranch || OPDGitMainHelper.isValidCommitSha(normalizedRef) else {
+            throw OPDUpdaterSysError.invalidPackage("Invalid Git main ref '\(ref)' (expected 'main' or 40-hex commit SHA)")
+        }
+        let env = ProcessInfo.processInfo.environment
+        let repo = OPDUpdaterConstants.githubRepo
+        let customCommitsAPI = env["OPD_OTA_GIT_MAIN_API"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customInfoRefs = env["OPD_OTA_GIT_MAIN_INFO_REFS"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBaseOverride = env["OPD_OTA_GIT_MAIN_RAW_BASE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let archiveBaseOverride = env["OPD_OTA_GIT_MAIN_ARCHIVE_BASE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let commitsBase = (customCommitsAPI != nil && !customCommitsAPI!.isEmpty)
+            ? (customCommitsAPI!.hasSuffix("/") ? String(customCommitsAPI!.dropLast()) : customCommitsAPI!)
+            : OPDUpdaterConstants.githubCommitsAPI
+
+        guard let commitURL = URL(string: "\(commitsBase)/\(normalizedRef)") else {
+            throw OPDUpdaterSysError.networkFailed("Invalid GitHub Commits API URL for ref \(normalizedRef)")
+        }
+
+        var resolvedSha = ""
+        var publishedAt = ""
+        var commitMessage = ""
+
+        do {
+            let raw = try fetchBytesSync(url: commitURL, headers: OPDGitHubReleaseHelper.apiHeaders(env: env))
+            let resp = try JSONDecoder().decode(GHCommitResponse.self, from: raw)
+            resolvedSha = resp.sha.lowercased()
+            publishedAt = resp.commit?.committer?.date ?? resp.commit?.author?.date ?? ""
+            commitMessage = resp.commit?.message ?? ""
+        } catch let err as OPDUpdaterSysError {
+            if case .rateLimited = err {
+                if OPDGitMainHelper.isValidCommitSha(normalizedRef) {
+                    resolvedSha = normalizedRef
+                } else if normalizedRef == OPDGitMainHelper.defaultBranch {
+                    let refsUrlStr = (customInfoRefs != nil && !customInfoRefs!.isEmpty)
+                        ? customInfoRefs!
+                        : OPDGitMainHelper.infoRefsURL(repo: repo)
+                    guard let refsURL = URL(string: refsUrlStr) else { throw err }
+                    let refsData = try fetchBytesSync(url: refsURL)
+                    guard let parsed = OPDGitMainHelper.parseGitUploadPackRef(refsData, refName: "refs/heads/\(normalizedRef)") else {
+                        throw OPDUpdaterSysError.networkFailed("Git info/refs did not advertise refs/heads/\(normalizedRef)")
+                    }
+                    resolvedSha = parsed
+                } else {
+                    throw err
+                }
+            } else {
+                throw err
+            }
+        }
+
+        guard OPDGitMainHelper.isValidCommitSha(resolvedSha) else {
+            throw OPDUpdaterSysError.invalidPackage("GitHub returned invalid commit SHA '\(resolvedSha)' for ref \(normalizedRef)")
+        }
+        if OPDGitMainHelper.isValidCommitSha(normalizedRef) && resolvedSha != normalizedRef {
+            throw OPDUpdaterSysError.invalidPackage("GitHub returned commit '\(resolvedSha)' instead of requested '\(normalizedRef)'")
+        }
+
+        // Fetch setup_build.sh (for UNIXNU_COMMIT) and releases/SHA256SUMS.txt pinned to this exact commit.
+        guard let setupUrlStr = OPDGitMainHelper.rawFileURL(
+            repo: repo, commit: resolvedSha, relpath: "scripts/setup_build.sh", baseOverride: rawBaseOverride
+        ), let setupURL = URL(string: setupUrlStr),
+              let sumsUrlStr = OPDGitMainHelper.rawFileURL(
+                  repo: repo, commit: resolvedSha, relpath: "releases/SHA256SUMS.txt", baseOverride: rawBaseOverride
+              ), let sumsURL = URL(string: sumsUrlStr) else {
+            throw OPDUpdaterSysError.invalidPackage("Failed to construct raw file URLs for commit \(resolvedSha)")
+        }
+
+        let setupData = try fetchBytesSync(url: setupURL)
+        let sumsData = try fetchBytesSync(url: sumsURL)
+        let setupText = String(data: setupData, encoding: .utf8) ?? ""
+        let sumsText = String(data: sumsData, encoding: .utf8) ?? ""
+
+        let unixnuCommit = OPDGitMainHelper.parseUnixnuCommit(fromSetupBuild: setupText)
+        guard !unixnuCommit.isEmpty else {
+            throw OPDUpdaterSysError.invalidPackage("scripts/setup_build.sh at \(resolvedSha.prefix(8)) had no valid UNIXNU_COMMIT")
+        }
+        let checksums = OPDGitMainHelper.parseReleaseChecksums(sumsText)
+        guard !checksums.isEmpty else {
+            throw OPDUpdaterSysError.invalidPackage("releases/SHA256SUMS.txt at \(resolvedSha.prefix(8)) had no valid SHA-256 entries")
+        }
+
+        guard let built = OPDGitMainHelper.buildManifest(
+            commit: resolvedSha,
+            publishedAt: publishedAt,
+            commitMessage: commitMessage,
+            unixnuCommit: unixnuCommit,
+            checksums: checksums,
+            repo: repo,
+            rawBaseOverride: rawBaseOverride,
+            archiveBaseOverride: archiveBaseOverride
+        ) else {
+            throw OPDUpdaterSysError.invalidPackage("Failed to assemble Git main manifest for \(resolvedSha)")
+        }
+        guard !built.manifest.components.isEmpty && !built.manifest.companions.isEmpty else {
+            throw OPDUpdaterSysError.invalidPackage("releases/SHA256SUMS.txt at \(resolvedSha.prefix(8)) is missing required EFI or companion entries")
+        }
+        return (resolvedSha, built.manifest, built.assetUrls)
     }
 }
 
@@ -1196,6 +1315,41 @@ public final class OPDUpdaterEngine {
             )
         }
 
+        if channel == .prerelease, let gitRef = OPDGitMainHelper.normalizeGitMainRef(exactTag) {
+            let fetched = try OPDGitHubReleaseClient.fetchGitMain(ref: gitRef)
+            let manifest = fetched.manifest
+            let blockers = OPDBreakingGate.evaluate(
+                manifest: manifest,
+                buildInfo: st.buildInfo,
+                efiVersion: st.efiVersion,
+                firmwareVerifier: verifyFirmware,
+                builderVerifier: OPDLocalBuilderBridge.checkBuilder,
+                ossOnly: ossOnly,
+                rootContentDigestProvider: rootContentProvider
+            )
+            let includeComps = !ossOnly || (st.buildInfo.boot == "esp" && st.buildInfo.espFound)
+            let diff = OPDDiffPlanner.plan(
+                manifest: manifest,
+                installedEspHashes: st.installedComponentSha256,
+                installedCompanionHashes: state.installedCompanionSha256,
+                ossOnly: ossOnly,
+                includeComponents: includeComps
+            )
+            return OPDCheckResult(
+                source: OPDGitMainHelper.sourceKind,
+                releaseTag: fetched.commit,
+                signatureVerified: false,
+                updateAvailable: manifest.hasUpdate(
+                    for: st.buildInfo, diff: diff, installedCompanionHashes: state.installedCompanionSha256
+                ),
+                canInstall: blockers.isEmpty,
+                manifest: manifest,
+                blockers: blockers,
+                diffPlan: diff,
+                assetUrls: fetched.assetUrls
+            )
+        }
+
         let fetched = try OPDGitHubReleaseClient.fetchRelease(channel: channel, exactTag: exactTag)
         guard OPDOtaCrypto.verifyEd25519(manifestData: fetched.manifestData, signatureData: fetched.sigData, publicKeyHex: OPDSystemProbe.publicKeyHex) else {
             throw OPDUpdaterSysError.signatureInvalid("GitHub Release \(fetched.tag) manifest.json.sig rejected by embedded Ed25519 public key")
@@ -1293,40 +1447,76 @@ public final class OPDUpdaterEngine {
         var fetchedAssets: [String: URL] = [:]
         let toDownload = checkRes.diffPlan.items.filter { $0.action == "download" }
         var bytesDone: UInt64 = 0
-        let totalDl = max(checkRes.diffPlan.downloadBytes, 1)
+        let hasKnownTotal = checkRes.diffPlan.downloadBytes > 0
+        let totalDl = checkRes.diffPlan.downloadBytes
+        let dlSpan: Double = (!ossOnly && manifest.sourceBuild != nil) ? 0.14 : 0.50
+        let itemCount = max(toDownload.count, 1)
 
-        for item in toDownload {
+        // Pre-flight zstd availability before mutating p17 only when a `.tar.zst` asset is queued for download
+        if let zstItem = toDownload.first(where: { $0.assetName.lowercased().hasSuffix(".zst") }) {
+            _ = try tarEnvForArchive(URL(fileURLWithPath: zstItem.assetName))
+        }
+
+        for (idx, item) in toDownload.enumerated() {
+            let baseFrac = hasKnownTotal
+                ? (0.10 + dlSpan * min(1.0, Double(bytesDone) / Double(totalDl)))
+                : (0.10 + dlSpan * (Double(idx) / Double(itemCount)))
+            let itemSpan = dlSpan / Double(itemCount)
             onProgress?(OPDProgressEvent(
                 stage: "download",
                 message: OPDL10n.s(en: "Fetching \(item.id)…", zh: "获取 \(item.id)…"),
-                fraction: 0.10 + 0.50 * (Double(bytesDone) / Double(totalDl)),
+                fraction: baseFrac,
                 bytesDone: bytesDone,
-                bytesTotal: totalDl
+                bytesTotal: hasKnownTotal ? totalDl : 0
             ))
             let dst = dlDir.appendingPathComponent(item.assetName)
             if let lp = localPkg, let src = lp.assetLocalURLs[item.assetName] {
                 try FileManager.default.copyItem(at: src, to: dst)
             } else if let urlStr = checkRes.assetUrls[item.assetName], let url = URL(string: urlStr) {
-                try OPDGitHubReleaseClient.downloadFileSync(url: url, to: dst, expectedSize: item.size) { cur, _ in
+                try OPDGitHubReleaseClient.downloadFileSync(url: url, to: dst, expectedSize: item.size) { cur, expected in
                     let tot = bytesDone &+ cur
+                    let frac: Double
+                    if hasKnownTotal {
+                        frac = 0.10 + dlSpan * min(1.0, Double(tot) / Double(totalDl))
+                    } else {
+                        let sub = expected > 0 ? min(1.0, Double(cur) / Double(expected)) : 0.5
+                        frac = baseFrac + itemSpan * sub
+                    }
                     onProgress?(OPDProgressEvent(
                         stage: "download",
                         message: OPDL10n.s(en: "Download \(item.id)…", zh: "下载 \(item.id)…"),
-                        fraction: 0.10 + 0.50 * min(1.0, Double(tot) / Double(totalDl)),
+                        fraction: frac,
                         bytesDone: tot,
-                        bytesTotal: totalDl
+                        bytesTotal: hasKnownTotal ? totalDl : 0
                     ))
                 }
             } else {
                 throw OPDUpdaterSysError.invalidPackage("Missing asset \(item.assetName) in release \(manifest.release)")
             }
 
-            let actualSha = try OPDOtaCrypto.sha256Hex(fileURL: dst)
-            guard actualSha.lowercased() == item.sha256.lowercased() else {
-                throw OPDUpdaterSysError.hashMismatch(item.assetName, expected: item.sha256, actual: actualSha)
+            if item.kind == "source", checkRes.source == OPDGitMainHelper.sourceKind, item.sha256.isEmpty {
+                // Live GitHub commit archive tarball pinned to an immutable 40-hex commit over HTTPS:
+                // verify gzip magic & non-empty payload; ota_local_build.py enforces safe_extract_tarball
+                // and Gate A binary audit before anything can touch p17.
+                let fh = try FileHandle(forReadingFrom: dst)
+                defer { try? fh.close() }
+                let head = try fh.read(upToCount: 2) ?? Data()
+                guard head.count == 2, head[0] == 0x1f, head[1] == 0x8b else {
+                    throw OPDUpdaterSysError.invalidPackage("Downloaded Git main archive \(item.assetName) is not a valid gzip tarball")
+                }
+            } else {
+                let actualSha = try OPDOtaCrypto.sha256Hex(fileURL: dst)
+                guard actualSha.lowercased() == item.sha256.lowercased() else {
+                    throw OPDUpdaterSysError.hashMismatch(item.assetName, expected: item.sha256, actual: actualSha)
+                }
             }
             fetchedAssets[item.assetName] = dst
-            bytesDone &+= item.size
+            if hasKnownTotal {
+                bytesDone &+= item.size
+            } else if let attrs = try? FileManager.default.attributesOfItem(atPath: dst.path),
+                      let sz = (attrs[.size] as? NSNumber)?.uint64Value {
+                bytesDone &+= sz
+            }
         }
 
         let curSt = status()
@@ -1592,6 +1782,32 @@ public final class OPDUpdaterEngine {
         if let traversalError { throw traversalError }
     }
 
+    private static func tarEnvForArchive(_ archive: URL) throws -> [String: String]? {
+        guard archive.path.lowercased().hasSuffix(".zst") else { return nil }
+        let fm = FileManager.default
+        var candidates: [String] = []
+        let wsURL = OPDLocalBuilderBridge.workspaceURL
+        candidates.append(wsURL.appendingPathComponent("work/toolchain/bin/zstd").path)
+        candidates.append(wsURL.appendingPathComponent("toolchain/bin/zstd").path)
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/zstd",
+            "/usr/local/bin/zstd",
+            "/usr/bin/zstd",
+        ])
+        let rawPath = ProcessInfo.processInfo.environment["PATH"]
+        for dir in (rawPath ?? "").split(separator: ":").map(String.init) where dir.hasPrefix("/") {
+            candidates.append(URL(fileURLWithPath: dir).appendingPathComponent("zstd").path)
+        }
+        guard let zstdPath = candidates.first(where: { path in
+            var isDir: ObjCBool = false
+            return fm.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue && fm.isExecutableFile(atPath: path)
+        }) else {
+            throw OPDUpdaterSysError.invalidPackage("Extracting \(archive.lastPathComponent) requires zstd (install via `brew install zstd`)")
+        }
+        let zstdDir = URL(fileURLWithPath: zstdPath).deletingLastPathComponent().path
+        return ["PATH": OPDGitMainHelper.buildZstdPath(zstdDir: zstdDir, existingPath: rawPath)]
+    }
+
     public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false) throws -> [String: String] {
         let fm = FileManager.default
         let isolated = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
@@ -1618,7 +1834,7 @@ public final class OPDUpdaterEngine {
             }
             let stage = scratch.appendingPathComponent(UUID().uuidString)
             try fm.createDirectory(at: stage, withIntermediateDirectories: false)
-            _ = try OPDProcessRunner.check("/usr/bin/tar", ["-xf", archive.path, "-C", stage.path])
+            _ = try OPDProcessRunner.check("/usr/bin/tar", ["-xf", archive.path, "-C", stage.path], env: try tarEnvForArchive(archive))
             let team = app.teamId.isEmpty ? OPDUpdaterConstants.expectedTeamID : app.teamId
             for member in members {
                 let source = stage.appendingPathComponent(member.name)
@@ -2038,9 +2254,10 @@ public final class OPDUpdaterDaemon {
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "check":
                 let ch = OPDOtaChannel(rawValue: (obj["channel"] as? String) ?? "stable") ?? .stable
+                let rel = obj["release"] as? String
                 let localPath = obj["localPath"] as? String
                 let ossOnly = (obj["ossOnly"] as? Bool) ?? false
-                let res = try OPDUpdaterEngine.check(channel: ch, localPath: localPath, ossOnly: ossOnly)
+                let res = try OPDUpdaterEngine.check(channel: ch, localPath: localPath, exactTag: rel, ossOnly: ossOnly)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: res)))
             case "stage-next":
                 let ch = OPDOtaChannel(rawValue: (obj["channel"] as? String) ?? "stable") ?? .stable

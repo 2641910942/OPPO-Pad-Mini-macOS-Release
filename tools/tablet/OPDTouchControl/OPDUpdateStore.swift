@@ -125,6 +125,13 @@ final class OPDUpdateStore: ObservableObject {
     @Published var channel: OPDOtaChannel {
         didSet {
             UserDefaults.standard.set(channel.rawValue, forKey: Self.channelKey)
+            let isStaged: Bool
+            if case .stagedReadyToReboot = phase { isStaged = true } else { isStaged = false }
+            if oldValue != channel && !phase.isBusy && !isStaged && localPackagePath == nil {
+                checkResult = nil
+                infoMessage = nil
+                phase = .idle
+            }
         }
     }
     @Published var status: OPDUpdaterStatus = OPDUpdaterStatus()
@@ -262,7 +269,7 @@ final class OPDUpdateStore: ObservableObject {
                 self.lastCheckedAt = Date()
                 if !res.blockers.isEmpty {
                     self.phase = .blocked
-                } else if res.updateAvailable || res.source != "github_releases" {
+                } else if res.updateAvailable || !OPDGitMainHelper.isOnlineSource(res.source) {
                     self.phase = .available
                 } else {
                     self.phase = .upToDate
@@ -286,7 +293,8 @@ final class OPDUpdateStore: ObservableObject {
         let initTotal = ossOnly ? res.manifest.companions.reduce(0) { $0 &+ $1.size } : res.diffPlan.downloadBytes
         phase = .staging(stage: "init", message: ossOnly ? OPDL10n.s(en: "Getting ready to update the open source companion suite…", zh: "准备更新开源随行套件…") : OPDL10n.s(en: "Preparing for update tasks…", zh: "准备更新任务…"), fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
 
-        var req: [String: Any] = ["cmd": "stage-next", "channel": channel.rawValue]
+        let reqChannel = OPDOtaChannel(rawValue: res.manifest.channel)?.rawValue ?? channel.rawValue
+        var req: [String: Any] = ["cmd": "stage-next", "channel": reqChannel]
         if ossOnly {
             req["ossOnly"] = true
         }

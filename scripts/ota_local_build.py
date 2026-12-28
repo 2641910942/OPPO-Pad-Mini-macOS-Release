@@ -612,40 +612,58 @@ def safe_extract_tarball(tar_path: Path, dst_dir: Path) -> None:
     dst_root.mkdir(parents=True, exist_ok=True)
     with tarfile.open(tar_path, "r:*") as tf:
         members = tf.getmembers()
+        validated: list[tuple[tarfile.TarInfo, str]] = []
         for m in members:
-            norm = os.path.normpath(m.name).replace("\\", "/")
-            if norm.startswith("/") or norm == ".." or norm.startswith("../") or "/../" in norm:
-                raise ValueError(f"Tar-slip path traversal rejected: {m.name}")
             if m.isdev() or m.isfifo():
                 raise ValueError(f"Special device/FIFO entry rejected: {m.name}")
-            for fp in FORBIDDEN_TAR_PREFIXES:
-                if norm == fp.rstrip("/") or norm.startswith(fp):
+            if m.islnk() or m.issym() or not (m.isdir() or m.isfile()):
+                raise ValueError(f"Unsupported tar entry type rejected: {m.name}")
+            if "\\" in m.name or ".." in m.name.split("/") or m.name.startswith("/"):
+                raise ValueError(f"Tar-slip path traversal rejected: {m.name}")
+            norm = os.path.normpath(m.name)
+            if norm.startswith("/") or norm == ".." or norm.startswith("../") or "/../" in norm:
+                raise ValueError(f"Tar-slip path traversal rejected: {m.name}")
+            validated.append((m, norm))
+        top_levels = {
+            norm.split("/", 1)[0]
+            for _, norm in validated
+            if norm not in ("", ".")
+        }
+        # Match build_from_source_tarball's wrapper selection (which ignores top-level dotfiles
+        # and collapses case-variant directory names on macOS case-insensitive APFS).
+        non_dot_tops_lower = {t.lower() for t in top_levels if not t.startswith(".")}
+        single_wrapper_lower = next(iter(non_dot_tops_lower)) if len(non_dot_tops_lower) == 1 else None
+        forbidden_lower = tuple(fp.lower() for fp in FORBIDDEN_TAR_PREFIXES)
+        for m, norm in validated:
+            norm_l = norm.lower()
+            inner_l = (
+                norm_l[len(single_wrapper_lower) + 1 :]
+                if (single_wrapper_lower and norm_l.startswith(single_wrapper_lower + "/"))
+                else None
+            )
+            for fp in forbidden_lower:
+                fp_root = fp.rstrip("/")
+                if norm_l == fp_root or norm_l.startswith(fp):
+                    raise ValueError(f"Forbidden directory inside source tarball: {m.name}")
+                if inner_l is not None and (inner_l == fp_root or inner_l.startswith(fp)):
                     raise ValueError(f"Forbidden directory inside source tarball: {m.name}")
             target = (dst_root / norm).resolve()
             if target != dst_root and dst_root not in target.parents:
                 raise ValueError(f"Target escapes extraction root: {m.name}")
-            if m.issym() or m.islnk():
-                link_target = (target.parent / m.linkname).resolve() if not os.path.isabs(m.linkname) else Path(m.linkname).resolve()
-                if link_target != dst_root and dst_root not in link_target.parents:
-                    raise ValueError(f"Symlink escapes extraction root: {m.name} -> {m.linkname}")
-        # Extract one-by-one without trusting arbitrary setuid/setgid bits
-        for m in members:
+        # Extract strictly to the validated normalized path without trusting setuid/setgid bits
+        for m, norm in validated:
+            if norm in ("", "."):
+                continue
+            dest = dst_root / norm
             if m.isdir():
-                (dst_root / m.name).mkdir(parents=True, exist_ok=True)
+                dest.mkdir(parents=True, exist_ok=True)
             elif m.isfile():
-                dest = dst_root / m.name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 src_f = tf.extractfile(m)
                 if src_f is not None:
                     with src_f, dest.open("wb") as out_f:
                         shutil.copyfileobj(src_f, out_f)
                     os.chmod(dest, m.mode & 0o755)
-            elif m.issym():
-                dest = dst_root / m.name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if dest.exists() or dest.is_symlink():
-                    dest.unlink()
-                os.symlink(m.linkname, dest)
 
 
 def extract_payloads_from_fat32(payload_img: Path, out_dir: Path, scripts_dir: Path | None = None) -> tuple[str, list[dict[str, Any]]]:
