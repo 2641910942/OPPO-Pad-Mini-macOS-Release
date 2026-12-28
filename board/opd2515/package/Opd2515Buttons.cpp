@@ -835,7 +835,7 @@ int opd2515BtnUsbconCmd(const char *line) {
     if (strcmp(arg, "swap 0") == 0) { gBtn.swapVol = 0u; sm8845_usbcon_printf("\r\n[btn] swap=0\r\n"); return 1; }
     if (strcmp(arg, "dynvol 1") == 0) {
         gBtn.dynamicVol = 1u;
-        gBtn.swapVol = (gBtn.displayRot == 2u || gBtn.displayRot == 3u) ? 1u : 0u;
+        gBtn.swapVol = opd2515_buttons::dynamicVolumeKeySwap(gBtn.displayRot, true);
         sm8845_usbcon_printf("\r\n[btn] dynVol=1 rot=%u swap=%u\r\n", gBtn.displayRot * 90u, gBtn.swapVol);
         return 1;
     }
@@ -971,12 +971,10 @@ extern "C" void opd2515_buttons_set_display_rotation(uint32_t rot, int dynamicVo
         __atomic_store_n(&gBtn.dynamicVol, dynamicVol ? 1u : 0u, __ATOMIC_RELEASE);
     }
     uint32_t dyn = __atomic_load_n(&gBtn.dynamicVol, __ATOMIC_ACQUIRE);
-    // R0/R2.3 hardware-proven OPD2515 volume key geometry:
-    //   0°   (Vol+ up, Vol- down)     -> swap=0
-    //   90°  (Vol+ right, Vol- left)  -> swap=0
-    //   180° (Vol+ down, Vol- up)     -> swap=1
-    //   270° (Vol+ left, Vol- right)  -> swap=1
-    uint32_t sw = (dyn && (r == 2u || r == 3u)) ? 1u : 0u;
+    // Dynamic volume-key orientation policy (CGDisplayRotation quarter turns):
+    // keep the upper/right key as Vol+ by swapping raw Vol+/Vol- on 90°/180° only.
+    // 0°/270° are pass-through; see opd2515_buttons::dynamicVolumeKeySwap().
+    uint32_t sw = opd2515_buttons::dynamicVolumeKeySwap(r, dyn != 0u);
     __atomic_store_n(&gBtn.swapVol, sw, __ATOMIC_RELEASE);
 }
 

@@ -142,4 +142,13 @@ inline uint32_t recommendedButtonPollMs(bool debouncing,
     return 25u;
 }
 
+// Dynamic volume-key orientation policy (CGDisplayRotation quarter turns).
+// Keep the upper/right key as Vol+ by swapping raw Vol+/Vol- on 90° and 180° only;
+// 0° and 270° are pass-through. Hardware-verified geometry on OPD2515:
+//   0° -> 0, 90° -> 1, 180° -> 1, 270° -> 0.
+inline uint32_t dynamicVolumeKeySwap(uint32_t rot, bool enabled) {
+    const uint32_t r = rot & 3u;
+    return (enabled && (r == 1u || r == 2u)) ? 1u : 0u;
+}
+
 } // namespace opd2515_buttons

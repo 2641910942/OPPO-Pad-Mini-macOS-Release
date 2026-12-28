@@ -103,6 +103,20 @@ int main() {
         assert(recommendedButtonPollMs(false, false, false, false) == 25u);
     }
 
-    std::puts("PASS: buttons_host_test (default-off, screenOff guard, atomic-snapshot long-press, combo cancel, bounds, 25ms poll ASan+UBSan)");
+    // 6. Dynamic volume-key orientation: swap raw Vol+/Vol- on 90°/180° only (0°/270° pass-through)
+    {
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            assert(dynamicVolumeKeySwap(r, false) == 0u);
+        }
+        assert(dynamicVolumeKeySwap(0u, true) == 0u); // 0°: upper key is raw Vol+
+        assert(dynamicVolumeKeySwap(1u, true) == 1u); // 90°: right key is raw Vol-
+        assert(dynamicVolumeKeySwap(2u, true) == 1u); // 180°: upper key is raw Vol-
+        assert(dynamicVolumeKeySwap(3u, true) == 0u); // 270°: right key is raw Vol+
+        // Out-of-range quarter turns are masked to the low two bits.
+        assert(dynamicVolumeKeySwap(5u, true) == 1u); // 5 & 3 = 1 (90°)
+        assert(dynamicVolumeKeySwap(7u, true) == 0u); // 7 & 3 = 3 (270°)
+    }
+
+    std::puts("PASS: buttons_host_test (default-off, screenOff guard, atomic-snapshot long-press, combo cancel, bounds, 25ms poll, dynamic volume-key orientation 90°/180° ASan+UBSan)");
     return 0;
 }
