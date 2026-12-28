@@ -9,7 +9,7 @@
 //   - apps-SMMU:    1 shared 4 KiB live CB (ArmSmmu4KLive) in [8..77], ACTLR=0x103,
 //                   4 NS SIDs {0x1940, 0x1943, 0x1944, 0x1a20} in SMRs >= 10
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
-//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1]
+//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1]
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -48,7 +48,7 @@ extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messa
 extern volatile uint32_t iris_media_stats[16];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
-extern volatile uint32_t vt_host_keep;
+extern volatile uint32_t vt_host_anew, vt_host_keep;
 extern vtwire::KeepCounts *vt_host_kept;
 extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large;
 extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
@@ -1173,6 +1173,13 @@ static int parseVideoCmd(const char *line) {
         dispatchVideo(kCmdStatus); return 1;
     }
     if (strcmp(line, "video vt on") == 0)     { dispatchVideo(kCmdVtOn);   return 1; }
+    if (strncmp(line, "video anew", 10) == 0) {   // video anew [0|1]: a jump after a drain gets a new decoder session (VtHost.cpp, beginsAnew)
+        const char *a = line + 10;
+        while (*a == ' ') ++a;
+        if ((*a == '0' || *a == '1') && !a[1]) vt_host_anew = static_cast<uint32_t>(*a - '0');
+        sm8845_usbcon_printf("\r\n[video] a new session at a jump: %s\r\n", vt_host_anew ? "on" : "off");
+        return 1;
+    }
     if (strncmp(line, "video keep", 10) == 0) {   // video keep [0|1]: the pool's surfaces stay ready between pictures; from the next session on
         const char *a = line + 10;
         while (*a == ' ') ++a;

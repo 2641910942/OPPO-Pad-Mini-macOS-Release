@@ -73,6 +73,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+volatile uint32_t vt_host_anew = 1;   // video anew: a jump after a drain gets a new device session (beginsAnew)
 volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay ready for the device (VtKeep.h); 0: made ready for each picture
 KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
@@ -508,6 +509,7 @@ struct Session {
     // evict: makeRoom (or a device error) asks the worker to let the device session go as when idle; resync: frames are
     // dropped until a sync sample, which (re)starts the device session if it was let go.
     bool evict = false, resync = false;
+    bool drained = false;           // a drain has ended, the decoder is told to go on with the next frame (goOn)
     uint64_t evictDrainUntil = 0;   // evicted with frames inside the codec: drained first, till then (evictNow)
     bool idleDrained = false;   // drained for having been given nothing for IdleDrainMs, since the last frame given
     // Decode order (the device's display delay 0, set at startSession): a frame out for every one given, as soon as it is
@@ -1777,12 +1779,25 @@ __attribute__((noinline)) void answerFinish(Session *s) {
     replyFinish(s);
 }
 
-// A drain's end (its LAST buffer, or EOS): the decoder takes frames again.
+// The first frame after a drain: the decoder takes frames again (the lock held, let go for the command). Not at the drain's end already:
+// most often the session is let go then, or begins anew (beginsAnew).
+__attribute__((noinline)) bool goOn(Session *s) {
+    if (!s->drained || s->inputHead == s->inputTail) return false;
+    s->drained = false;
+    IOLockUnlock(s->lock);
+    const int r = decoderCommand(s, DecCmdStart);
+    if (r) failed(56, r);
+    IOLockLock(s->lock);
+    return true;
+}
+
+// A drain's end (its LAST buffer, or EOS): the decoder takes frames again (goOn).
 __attribute__((noinline)) void endDrain(Session *s) {
     int64_t *gone = static_cast<int64_t *>(IOMallocData(64 * sizeof(int64_t)));
     IOLockLock(s->lock);
-    const bool draining = s->draining;
+    const bool draining = s->draining;   // not a second time: EOS follows LAST
     s->draining = false;
+    if (draining) s->drained = true;
     unsigned goneCount = 0;
     if (draining) {
         for (unsigned i = 0; i < s->outstandingCount;) {
@@ -1796,12 +1811,9 @@ __attribute__((noinline)) void endDrain(Session *s) {
         s->pendingFrames = s->inputHead - s->inputTail;
     }
     IOLockUnlock(s->lock);
+    IOLockWakeup(s->lock, &s->drained, false);
     for (unsigned i = 0; i < goneCount; ++i) handOverDropped(s, gone[i]);
     if (gone) IOFreeData(gone, 64 * sizeof(int64_t));
-    if (draining) {
-        const int r = decoderCommand(s, DecCmdStart);
-        if (r) failed(56, r);
-    }
 }
 
 // Whether the session has nothing to do: no frame waiting to be fed, no dfin, no event. Frames may still be inside the codec,
@@ -1859,7 +1871,7 @@ void workerMain(void *argument, wait_result_t) {
         IOLockLock(s->lock);
         for (;;) {
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
-            if (feedInput(s)) continue;
+            if (goOn(s) || feedInput(s)) continue;
             answerFinish(s);
             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
             if (s->kept.idleBytes() && idleSince(s->lastInputAt, IdleCloseMs)) {   // paused: only what the slots hold stays wired
@@ -1915,6 +1927,7 @@ void workerMain(void *argument, wait_result_t) {
                 IOLockLock(s->lock);
             }
             s->pendingFrames = 0;
+            s->drained = false;
             s->idleClosed = true;
             s->resync = true;
             s->evict = false;
@@ -3012,7 +3025,7 @@ void teardown(Session *s, bool ending) {
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
-    s->finishWanted = s->draining = s->encFailed = s->deviceFailed = false;
+    s->finishWanted = s->draining = s->drained = s->encFailed = s->deviceFailed = false;
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);
         if (s->surfaces) {
@@ -3651,6 +3664,39 @@ int refuseFrame(Session *s, int64_t frame, int32_t error) {
     return error;
 }
 
+// Whether a sync sample comes after a drain, into a device session still open: it gets a new one, like every jump that comes after the
+// worker has let the old one go (workerMain; that takes it a few milliseconds, and most players are slower). Told to go on instead
+// (DEC_CMD_START), the firmware keeps the motion vector buffers of the pictures that were references when the drain ended. It has 7 of them
+// for 1080p HEVC: with two gone the sixth picture waited for one for ever, and the film stood still ("No colmv buffer available" in its
+// log). A drain under way is waited for first, no longer than an evicted session's, and not while the worker waits for the guest: its answer
+// comes on this thread. One that does not end by then may never end (the firmware says nothing any more), and no frame is fed till it does:
+// the worker lets the device session go at once then, as an evicted one's, with what is still inside handed over as dropped. Without its
+// start message a session cannot begin anew (keepStartMessage had no memory).
+__attribute__((noinline)) bool beginsAnew(Session *s) {
+    if (!vt_host_anew) return false;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(EvictDrainMs, kMillisecondScale, &deadline);
+    IOLockLock(s->lock);
+    while (s->draining && s->workerRunning && !s->stopping && (!s->awaitedRequest || s->replied) && mach_absolute_time() < deadline) {
+        AbsoluteTime soon;   // who else ends a drain wakes nobody
+        clock_interval_to_deadline(20, kMillisecondScale, &soon);
+        IOLockSleepDeadline(s->lock, &s->drained, soon < deadline ? soon : deadline, THREAD_UNINT);
+    }
+    if (s->draining && s->workerRunning && !s->stopping) {
+        s->evict = true;
+        s->evictDrainUntil = mach_absolute_time();   // it had its time to drain (evictNow)
+        IOLockWakeup(s->lock, &s->events, false);
+        IOLockWakeup(s->lock, &s->replied, false);
+        while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
+        IOLockUnlock(s->lock);
+        return true;
+    }
+    const bool anew = s->startMessage && s->drained && !s->idleClosed && s->inputHead == s->inputTail && !s->outstandingCount && s->lastInputAt >= s->resumeAfter;
+    if (anew) s->idleClosed = s->resync = true;
+    IOLockUnlock(s->lock);
+    return anew;
+}
+
 int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     IOLockLock(s->lock);   // the worker's idle close reads them
     s->lastInputAt = mach_absolute_time();
@@ -3667,6 +3713,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         return named ? refuseFrame(s, frame, -12902) : -12902;
     }
     const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    if (sync) beginsAnew(s);
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
