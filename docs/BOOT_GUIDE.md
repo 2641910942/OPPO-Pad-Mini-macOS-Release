@@ -25,9 +25,9 @@ bash scripts/check_prereqs.sh
 
 > 也可以直接把项目交给支持 `AGENTS.md` 的 AI 助手（Claude Code / Codex / Cursor / Antigravity / T3 Code），发送 `README.md` 中的一句话提示词让 AI 自动帮你体检并安全引导！
 
-> **极其重要：我们仅支持 GBL Fastboot，不支持 Android 原厂 Fastboot！**
-> - **支持**：**GBL Fastboot**（`fastboot getvar product` 返回 `canoe`，支持直接引导 AArch64 `UniXNU.efi` 启动镜像）。
-> - **不支持**：**Android 原厂 ABL Fastboot**（通过 `adb reboot bootloader` 或「电源键 + 音量下键」进入），原厂 Fastboot 无法引导本镜像，请勿混淆！
+> **极其重要：我们仅支持 GBL SuperFb Fastboot，不支持 Android 原厂/旧签名 ABL Fastboot！**
+> - **支持**：**GBL SuperFb Fastboot**（通过 `Vol+ + 电源` → `Boot Menu` → `Enter Fastboot` 进入：`product=canoe` 且**不返回** `current-slot` / `unlocked` / `is-userspace`）。
+> - **不支持（高危陷阱，参见 #118）**：通过 `adb reboot bootloader` 或「电源键 + 音量下键」进入的是 **Android ABL Fastboot**——已刷 `abl-original-signed.img` 的设备在此模式下**同样会返回 `product=canoe`**，但会同时返回 `current-slot` 与 `unlocked`！在此状态下强行 `fastboot boot` 无法启动 `UniXNU.efi`，还可能触发 A/B 切槽掉入 `900E`！请务必通过 `scripts/boot_macos.sh` 或 `python3 scripts/fastboot_guard.py probe` 核验。
 
 ### 如何进入 GBL Fastboot（分步操作指南）
 
@@ -38,10 +38,10 @@ bash scripts/check_prereqs.sh
 3. **选中 `Enter Fastboot`**：
    - 屏幕出现 **`Boot Menu`** 后，使用 **音量上 / 下键** 移动光标至 **`Enter Fastboot`**，按 **电源键** 确认。
    - 屏幕切换为黑底白字 **`FASTBOOT MODE`**，此时用 USB-C 数据线连接电脑。
-4. **电脑端核验确认为 GBL Fastboot**：
+4. **电脑端核验确认为真正的 GBL SuperFb Fastboot**：
    ```bash
-   fastboot devices            # 应看到设备序列号
-   fastboot getvar product     # 必须返回 canoe（否则不是 GBL Fastboot！）
+   python3 scripts/fastboot_guard.py probe
+   # 必须确认 product=canoe 且不存在 current-slot / unlocked / is-userspace
    ```
    > 若平板已在运行本版 macOS，可直接点桌面菜单栏 `OPDTouchControl.app` 底部「GBL Fastboot」按钮，或在串口执行 `reboot gbl`（约 7 秒免按键直进 `FASTBOOT MODE`）。
 
@@ -85,9 +85,8 @@ bash scripts/boot_macos.sh
 # 1. 校验仓库内开源 EFI 与随行套件 SHA-256
 (cd releases && shasum -a 256 -c SHA256SUMS.txt)
 
-# 2. 确认处于 GBL Fastboot 且设备在线（避免命令死等）
-fastboot devices
-fastboot getvar product   # 应返回 canoe
+# 2. 确认处于真正的 GBL SuperFb Fastboot（严禁仅凭 product=canoe 判断，必须排除 current-slot / unlocked！）
+python3 scripts/fastboot_guard.py probe
 
 # 3. 纯内存临时启动本地构建的镜像（严禁使用 fastboot flash！）
 fastboot boot out/opd2515-stage6b.img

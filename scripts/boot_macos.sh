@@ -3,7 +3,8 @@
 #
 # Safety guarantees:
 #   - Boots a locally built boot.img (default: out/opd2515-stage6b.img or --image FILE).
-#   - Probes `fastboot devices` & `fastboot getvar product == canoe` before sending anything.
+#   - Probes GBL SuperFb Fastboot (`product == canoe` AND no Android ABL/fastbootd
+#     variables such as `current-slot`/`unlocked`/`is-userspace`) via fastboot_guard.py.
 #   - Strictly runs `fastboot boot` (RAM-only). NEVER flashes/erases any partition!
 #   - Optional `--seed <file.dbr[.zst]>` swaps the scratch-data.img seed in a temporary
 #     copy (e.g. 96 GiB / 128 GiB seed for 256 GB models).
@@ -190,6 +191,10 @@ if ! command -v fastboot >/dev/null 2>&1; then
     echo "ERROR: fastboot not found in PATH. Install Android Platform-Tools first." >&2
     exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 not found in PATH (required for GBL vs ABL Fastboot verification)." >&2
+    exit 1
+fi
 
 # Only bound read-only probes. The boot image transfer has no such deadline.
 probe_fastboot() {
@@ -212,11 +217,30 @@ except subprocess.TimeoutExpired:
 }
 
 echo "[3/4] Checking GBL Fastboot device readiness..."
-if ! DEVS=$(probe_fastboot devices | awk 'NF >= 2'); then
-    echo "ERROR: fastboot devices failed or timed out (4s)." >&2
-    exit 1
-fi
-if [[ -z "$DEVS" ]]; then
+FB_PROBE_JSON=$(python3 "${REPO_DIR}/scripts/fastboot_guard.py" probe --timeout 4.0 --json) || true
+eval "$(python3 - "$FB_PROBE_JSON" <<'PY'
+import json, shlex, sys
+try:
+    data = json.loads(sys.argv[1])
+    if not isinstance(data, dict):
+        raise TypeError("expected JSON object")
+except Exception:
+    data = {"ok": False, "status": "probe_error", "devices": [], "product": "", "abl_markers": {}, "message": "fastboot_guard probe failed to return valid JSON"}
+devs = " | ".join(data.get("devices") or [])
+markers = ", ".join(f"{k}={v}" for k, v in (data.get("abl_markers") or {}).items())
+for k, v in (
+    ("FB_OK", "1" if data.get("ok") else "0"),
+    ("FB_STATUS", str(data.get("status") or "probe_error")),
+    ("FB_DEVS", devs),
+    ("FB_PROD", str(data.get("product") or "")),
+    ("FB_MARKERS", markers),
+    ("FB_MSG", str(data.get("message") or "")),
+):
+    print(f"{k}={shlex.quote(v)}")
+PY
+)"
+
+if [[ "$FB_STATUS" == "no_device" ]]; then
     echo "ERROR: No GBL Fastboot device detected." >&2
     echo "  How to enter GBL Fastboot (stock Android ABL Fastboot is NOT supported):" >&2
     echo "    1. Power off your OPPO Pad Mini." >&2
@@ -225,21 +249,31 @@ if [[ -z "$DEVS" ]]; then
     echo "    4. When 'FASTBOOT MODE' appears, connect USB-C and re-run this script." >&2
     exit 1
 fi
-echo "  Detected: $DEVS"
 
-if ! PROD=$(probe_fastboot getvar product 2>&1 | awk '
-    sub(/^[[:space:]]*(\(bootloader\)[[:space:]]+)?product:[[:space:]]*/, "") {
-        sub(/[[:space:]]+$/, ""); print
-    }'); then
-    echo "ERROR: fastboot getvar product failed or timed out (4s). Check the USB connection." >&2
+if [[ -n "$FB_DEVS" ]]; then
+    echo "  Detected: $FB_DEVS"
+fi
+if [[ -n "$FB_PROD" ]]; then
+    echo "  Fastboot product: $FB_PROD"
+fi
+
+if [[ "$FB_OK" != "1" ]]; then
+    if [[ "$FB_STATUS" == "abl_fastboot" ]]; then
+        echo "ERROR: Refusing to boot — detected Android ABL Fastboot (${FB_MARKERS}) despite product=${FB_PROD}!" >&2
+        echo "  GBL SuperFb (BDS.efi) NEVER publishes current-slot/unlocked/is-userspace." >&2
+        echo "  Sending 'fastboot boot' to Android ABL Fastboot fails to launch UniXNU.efi and can trigger A/B slot failover into a 900E crashdump loop (Issue #118)." >&2
+        echo "  How to enter real GBL Fastboot:" >&2
+        echo "    1. Do NOT use ADB bootloader reboot or Power + Vol-." >&2
+        echo "    2. Power off -> hold Volume Up (Vol+) + Power -> release at 'Entering Boot Menu' -> wait 3s -> select 'Enter Fastboot'." >&2
+    elif [[ "$FB_STATUS" == "fastbootd" ]]; then
+        echo "ERROR: Refusing to boot — detected Android userspace fastbootd (${FB_MARKERS}), NOT GBL Fastboot!" >&2
+        echo "  Power off -> hold Volume Up (Vol+) + Power -> Boot Menu -> Enter Fastboot." >&2
+    else
+        echo "ERROR: ${FB_MSG}" >&2
+    fi
     exit 1
 fi
-echo "  Fastboot product: ${PROD:-unknown}"
-if [[ "${PROD}" != "canoe" ]]; then
-    echo "ERROR: Expected GBL Fastboot (product=canoe), got '${PROD:-unknown}'!" >&2
-    echo "  Stock Android ABL Fastboot is NOT supported. Please enter GBL Fastboot via Boot Menu -> Enter Fastboot." >&2
-    exit 1
-fi
+echo "  GBL SuperFb verified: no Android ABL/fastbootd markers (current-slot/unlocked/is-userspace absent)"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[4/4] Dry-run OK. Command that would run:"
@@ -258,6 +292,20 @@ else
     echo "[4/4] Booting macOS 27.3 in RAM (zero writes to boot_a/efisp/GPT)..."
 fi
 fastboot boot "$BOOT_IMG"
+
+POST_BOOT_CHECK_SEC="${OPD_POST_BOOT_CHECK_SEC:-2.5}"
+if [[ "$POST_BOOT_CHECK_SEC" != "0" ]]; then
+    sleep "$POST_BOOT_CHECK_SEC"
+    STILL_FB=$(probe_fastboot devices 2>/dev/null | awk -v target="${ANDROID_SERIAL:-}" 'NF >= 2 && (target == "" || $1 == target)' || true)
+    if [[ -n "$STILL_FB" ]]; then
+        echo "" >&2
+        echo "ERROR: Device is STILL enumerated in Fastboot (${STILL_FB}) ${POST_BOOT_CHECK_SEC}s after 'fastboot boot' returned OKAY!" >&2
+        echo "  Real GBL SuperFb immediately disconnects USB Fastboot upon launching UniXNU.efi." >&2
+        echo "  STOP HERE: do NOT blindly repeat '--init-data' or repeatedly force-reboot (risk of A/B slot failover to 900E)." >&2
+        echo "  Verify you entered GBL Fastboot (Vol+ + Power -> Boot Menu -> Enter Fastboot) and check the boot image integrity." >&2
+        exit 1
+    fi
+fi
 
 if [[ "$LOG_CAPTURE" -eq 1 ]]; then
     if [[ -z "$LOG_FILE" ]]; then

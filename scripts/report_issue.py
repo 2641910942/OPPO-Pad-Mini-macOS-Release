@@ -44,6 +44,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import fastboot_guard  # noqa: E402
 
 import collect_logs  # noqa: E402
 
@@ -277,20 +278,34 @@ def run_local_triage(files: dict[str, str], manifest: dict[str, Any]) -> list[di
     findings: list[dict[str, Any]] = []
     meta = manifest.get("meta") if isinstance(manifest.get("meta"), dict) else {}
 
-    # 1. Wrong Fastboot mode (stock Android ABL instead of GBL canoe)
-    prod = str(meta.get("fastboot_product") or "")
-    if not prod and "fastboot-getvar.txt" in files:
-        m = re.search(r"product:\s*(\S+)", files["fastboot-getvar.txt"])
-        if m:
-            prod = m.group(1).strip()
-    if prod and prod != "canoe":
+    # 1. Wrong Fastboot mode (stock Android ABL / fastbootd instead of GBL SuperFb)
+    fb_getvar_text = files.get("fastboot-getvar.txt", "")
+    fb_cls = fastboot_guard.classify_getvar_all_text(
+        fb_getvar_text, explicit_product=str(meta.get("fastboot_product") or "")
+    )
+    if fb_cls["mode"] == "wrong_product":
         findings.append(
             {
                 "code": "abl_fastboot",
                 "severity": "blocker",
                 "suppress_new_issue": True,
-                "summary": f"Fastboot product 为 `{prod}` 而非 `canoe`（误进了原厂 Android ABL Fastboot）。",
+                "summary": f"Fastboot product 为 `{fb_cls['product']}` 而非 `canoe`（误进了原厂 Android ABL Fastboot）。",
                 "remediation": "不要使用原厂 ABL Fastboot 入口或「音量下+电源键」；请关机后按住「音量上键 + 电源键」看到 Entering Boot Menu 松手，在 Boot Menu 选中 Enter Fastboot。",
+            }
+        )
+    elif fb_cls["mode"] in ("abl_fastboot", "fastbootd"):
+        marker_str = ", ".join(f"{k}={v}" for k, v in fb_cls["abl_markers"].items())
+        mode_label = "Android userspace fastbootd" if fb_cls["mode"] == "fastbootd" else "Android 原厂/旧签名 ABL Fastboot"
+        findings.append(
+            {
+                "code": "abl_fastboot",
+                "severity": "blocker",
+                "suppress_new_issue": True,
+                "summary": (
+                    f"Fastboot 虽然返回了 product=`{fb_cls['product'] or 'canoe'}`，但检测到 `{marker_str}`，"
+                    f"实际处于 {mode_label} 而非 GBL SuperFb Fastboot（#118 假阳性特征）。"
+                ),
+                "remediation": "GBL SuperFb (BDS.efi) 绝不发布 current-slot/unlocked/is-userspace；严禁在此模式下执行 fastboot boot（易触发切槽掉入 900E）。请关机后按住「音量上键 + 电源键」看到 Entering Boot Menu 松手，选 Enter Fastboot。",
             }
         )
 

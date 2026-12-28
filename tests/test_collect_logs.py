@@ -344,6 +344,40 @@ sysctl() { echo "call sysctl $# $*"; }
         self.assertIn("eventMessage CONTAINS", collect_logs.UNIFIED_LOG_PREDICATE)
         self.assertIn("NativeAdrenoMetal", collect_logs.GPU_METAL_LOG_PREDICATE)
 
+    def test_collect_fastboot_and_triage_flags_detect_canoe_abl_false_positive_and_failed_getvar_all(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = Path(td)
+            # Case 1: Issue #118 ABL Fastboot (product=canoe + current-slot=b + unlocked=yes)
+            def fake_abl(cmd, timeout=8.0):
+                if cmd == ["fastboot", "devices"]:
+                    return 0, "dev1\tfastboot\n", ""
+                if cmd == ["fastboot", "getvar", "product"]:
+                    return 0, "", "product: canoe\n"
+                if cmd == ["fastboot", "getvar", "all"]:
+                    return 0, "", "(bootloader) product: canoe\n(bootloader) current-slot: b\n(bootloader) unlocked: yes\n"
+                return 1, "", ""
+
+            with patch.object(collect_logs, "run_cmd", side_effect=fake_abl):
+                info = collect_logs.collect_fastboot(stage)
+            self.assertEqual(info["fastboot_product"], "canoe")
+            self.assertEqual(info["fastboot_mode"], "abl_fastboot")
+            flags = collect_logs._extract_triage_flags("fastboot", info, stage)
+            self.assertTrue(any("ABL" in f for f in flags), flags)
+
+            # Case 2: Failed `fastboot getvar all` must NOT certify mode as `gbl`
+            def fake_failed_all(cmd, timeout=8.0):
+                if cmd == ["fastboot", "devices"]:
+                    return 0, "dev1\tfastboot\n", ""
+                if cmd == ["fastboot", "getvar", "product"]:
+                    return 0, "", "product: canoe\n"
+                if cmd == ["fastboot", "getvar", "all"]:
+                    return 1, "", "product: canoe\n"
+                return 1, "", ""
+
+            with patch.object(collect_logs, "run_cmd", side_effect=fake_failed_all):
+                info_fail = collect_logs.collect_fastboot(stage)
+            self.assertEqual(info_fail["fastboot_mode"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

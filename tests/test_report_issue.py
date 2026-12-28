@@ -371,6 +371,21 @@ class ReportIssueTests(unittest.TestCase):
         self.assertIn("abl_fastboot", codes)
         self.assertTrue(any(f["suppress_new_issue"] for f in triage))
 
+    def test_triage_detects_issue_118_canoe_abl_false_positive(self) -> None:
+        files = {
+            "SUMMARY.md": "# OPD2515 诊断摘要",
+            "fastboot-getvar.txt": (
+                "(bootloader) product: canoe\n"
+                "(bootloader) current-slot: b\n"
+                "(bootloader) unlocked: yes\n"
+            ),
+        }
+        triage = report_issue.run_local_triage(files, {"meta": {"fastboot_product": "canoe"}})
+        abl = [f for f in triage if f["code"] == "abl_fastboot"]
+        self.assertEqual(len(abl), 1)
+        self.assertTrue(abl[0]["suppress_new_issue"])
+        self.assertIn("current-slot=b", abl[0]["summary"])
+
     def test_triage_detects_build_pins_mismatch_and_dirty_build(self) -> None:
         files = {
             "SUMMARY.md": "# OPD2515 诊断摘要",

@@ -170,7 +170,7 @@ bash scripts/build_and_audit.sh --pack-and-audit-only
 
 > 说明：公开克隆不含私有原厂 `.ko` 转储（`capture/`），`scripts/preflight_audit.py` 会自动跳过 `.ko` 汇编逐条比对（也可显式传 `--public`），仍完整执行 Gate A（栈帧/弱符号/Gunyah EL2 `ISV=1`）、Gate B（源码契约 + Layer 1 不变量 + 编译期 `.pins` + 零静默审计）、Gate C（全部 40 项同源单测）与 Gate D（镜像大小与 SHA-256）。
 
-编译通过后，进入 **GBL Fastboot**（`fastboot getvar product` 必须返回 `canoe`），纯内存临时启动测试：
+编译通过后，进入 **GBL SuperFb Fastboot**（用 `python3 scripts/fastboot_guard.py probe` 确认为 `product=canoe` 且不含 `current-slot`/`unlocked`——严禁使用 `adb reboot bootloader`，见 #118），纯内存临时启动测试：
 
 ```bash
 bash scripts/boot_macos.sh

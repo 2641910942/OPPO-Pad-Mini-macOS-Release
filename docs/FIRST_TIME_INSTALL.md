@@ -73,13 +73,15 @@ cd OPPO-Pad-Mini-macOS-Release
 > **完整实机验证教程**：如果你的 OPPO Pad Mini 还在高版本 ColorOS 17（如 `17.0.1.201` / `17.0.0.104`）且未解锁 BL、未 Root，请先查阅现状说明并按手册完成：  
 > **[docs/UNLOCK_AND_ROOT_GUIDE.md · 降级至 16.0.8.310 → GBL 部署 → 解锁 BL → KernelSU 3.3.0 LKM 永久 Root](UNLOCK_AND_ROOT_GUIDE.md)**
 
-进入第 2 步前，必须同时通过以下 3 项验收：
+进入第 2 步前，必须同时通过以下 4 项验收：
 1. `adb shell getprop ro.product.model` 含 `OPD2515`；
 2. `adb shell getprop ro.boot.flash.locked` 返回 `0` 且 `adb shell su -c id` 返回 `uid=0(root)`；
-3. 关机后按住「音量上键（Vol+）」+「电源键」→ 看到 **`Entering Boot Menu`** 立即松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键 → 显示 **`FASTBOOT MODE`**，电脑端确认：
+3. **强烈推荐已完成双槽 GBL 保底**（[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 阶段 5.4）：运行 `bash scripts/check_prereqs.sh` 确认 `abl_a` 与 `abl_b` 均已同步 `abl-original-signed.img`（消除降级后单槽毒丸，避免意外切槽掉入 `05C6:900E` 死砖）；
+4. 关机后按住「音量上键（Vol+）」+「电源键」→ 看到 **`Entering Boot Menu`** 立即松手等 3 秒 → 选 **`Enter Fastboot`** 按电源键 → 显示 **`FASTBOOT MODE`**，电脑端确认处于**真正的 GBL SuperFb Fastboot**（**严禁使用 `adb reboot bootloader`**——`abl-original-signed.img` 的原厂 ABL Fastboot 也会返回 `product=canoe`，必须用脚本排除 `current-slot`/`unlocked`/`is-userspace` 假阳性！）：
    ```bash
-   fastboot devices
-   fastboot getvar product    # 必须返回 canoe！（严禁使用原厂 Android ABL Fastboot）
+   python3 scripts/fastboot_guard.py probe
+   # 必须输出 Confirmed GBL SuperFb Fastboot (product=canoe, no Android ABL/fastbootd markers)
+   # 若返回 current-slot / unlocked，说明误进了 Android ABL Fastboot，严禁执行 fastboot boot！
    ```
 验证通过后正常重启回原厂 Android，继续第 2 步。
 
@@ -366,12 +368,12 @@ bash scripts/check_prereqs.sh --data-gib 128
 
 > **非常关键**：日常启动默认不带 `data-reset=1` 以防误清数据；**全新机器第一次启动必须加 `--init-data` 引导一次**，将 Data 种子写入 `p16 unixnu` 中段持久化存储。
 
-1. 进入 **GBL Fastboot**（`fastboot getvar product` 返回 `canoe`）。
+1. 进入 **GBL SuperFb Fastboot**（**绝不要用 `adb reboot bootloader` 或「电源键 + 音量下键」**；必须关机后按住「音量上键 + 电源键」→ 看到 `Entering Boot Menu` 松手等 3 秒 → 选 `Enter Fastboot`，并确认 `python3 scripts/fastboot_guard.py probe` 通过——仅看 `product=canoe` 会误把 ABL Fastboot 当成 GBL Fastboot，见 #118！）。
 2. 执行首次初始化启动命令：
    ```bash
    bash scripts/boot_macos.sh --init-data
    ```
-   按提示输入 `INIT-DATA` 确认。脚本会基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）。
+   按提示输入 `INIT-DATA` 确认。脚本会先通过 `fastboot_guard.py` 拦截误进的 ABL Fastboot / `fastbootd`，再基于本地构建的 `out/opd2515-stage6b.img` 在临时目录生成带 `data-reset=1` 的一次性镜像并执行 `fastboot boot`（绝不修改原镜像）；发送完成后会自动复检设备是否真正离开 Fastboot——**若设备仍停留在 Fastboot，必须立即停止，严禁重复执行 `--init-data` 或反复强制重启！**
 3. 约 20–30 秒后，平板自动亮屏进入 **原生 macOS 27.3 桌面**（初始账户与密码均为 **`macos`**），同时 `p16 unixnu` 中段持久化 `SHNGDATA` APFS Data 卷已建盘落盘！
 
 > **从第二次启动开始，绝对不要再加 `--init-data`！** 以后每次联机启动只需执行普通的 `bash scripts/boot_macos.sh`，你的所有 macOS 文件、App 和设置都会跨重启永久保留。

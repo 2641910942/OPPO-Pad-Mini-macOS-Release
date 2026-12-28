@@ -334,19 +334,15 @@ rb=$(dd if="$f" bs=1 skip=72 count=1 2>/dev/null | od -An -tu1 | tr -d " \n\t\r"
   return 1
 }
 
-get_fastboot_product() {
-  python3 -c '
-import subprocess, sys
-try:
-    r = subprocess.run(["fastboot", "getvar", "product"], capture_output=True, text=True, timeout=4.0)
-    for line in (r.stdout + "\n" + r.stderr).splitlines():
-        if "product:" in line:
-            print(line.split("product:", 1)[1].strip())
-            sys.exit(0)
-    sys.exit(1)
-except subprocess.TimeoutExpired:
-    sys.exit(3)
-'
+probe_gbl_fastboot_status() {
+  python3 - "$ROOT" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import fastboot_guard
+res = fastboot_guard.probe_gbl_fastboot(timeout=4.0, check_devices=False)
+print(res["status"])
+sys.exit(0 if res["ok"] else 1)
+PY
 }
 
 T_CYCLE=$SECONDS
@@ -500,21 +496,25 @@ fi
 # If we overlapped reboot gbl with pack+audit, wait for GBL Fastboot enumeration to finish
 # so boot_and_probe.sh does not hit a mid-reboot window where neither serial nor fastboot exists.
 if [[ "$DID_OVERLAP_REBOOT" -eq 1 ]]; then
-  echo "==> Waiting up to ${WAIT_FB}s for overlapped GBL Fastboot (product=canoe)..."
+  echo "==> Waiting up to ${WAIT_FB}s for overlapped GBL Fastboot (product=canoe, non-ABL)..."
   DEADLINE=$(( $(date +%s) + WAIT_FB ))
   READY=0
   while [[ $(date +%s) -lt $DEADLINE ]]; do
     FB_DEVS="$(fastboot devices 2>/dev/null | awk 'NF' || true)"
     if [[ -n "$FB_DEVS" ]]; then
-      if PROD="$(get_fastboot_product 2>/dev/null)" && [[ "$PROD" == "canoe" ]]; then
+      FB_ST="$(probe_gbl_fastboot_status 2>/dev/null || true)"
+      if [[ "$FB_ST" == "gbl_ok" ]]; then
         READY=1
         break
+      elif [[ "$FB_ST" == "abl_fastboot" || "$FB_ST" == "fastbootd" ]]; then
+        echo "ERROR: overlapped reboot landed in ${FB_ST} instead of GBL SuperFb Fastboot — aborting!" >&2
+        exit 3
       fi
     fi
     sleep 0.5
   done
   if [[ "$READY" -ne 1 ]]; then
-    echo "ERROR: timed out after ${WAIT_FB}s waiting for overlapped GBL Fastboot (product=canoe)" >&2
+    echo "ERROR: timed out after ${WAIT_FB}s waiting for overlapped GBL Fastboot (product=canoe, non-ABL)" >&2
     exit 3
   fi
 fi

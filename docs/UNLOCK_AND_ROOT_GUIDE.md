@@ -261,6 +261,62 @@ mkdir -p ksu-output
    确认返回 `uid=0(root) ... context=u:r:ksu:s0`、`Enforcing`、`ksud 3.3.0`，且**普通重启一次（不运行任何 `preload.so`）后依然保持 Root**！
 5. **务必立即关闭系统自动更新**：进入「设置 → 系统更新 → 右上角设置」，关闭自动下载与夜间自动安装，避免后台 OTA 覆写 `init_boot` 与 `abl`（如需日后升级 ColorOS，请勿直接点系统 OTA「立即重启」，应参考上游 `ByteJuno/OPPO-Pad-Mini-Root-Research` 的本地全量包+目标槽修补流程）。
 
+### 5.4 【强烈推荐】双槽 GBL 保底：消除降级后「单槽毒丸」（防意外切槽进 900E 死砖）
+
+> [!WARNING]
+> **为什么这一步能救命（参见 Issue #118 / #96）？**
+> - 从 ColorOS 17 降级到 `16.0.8.310(CN01)` 时，降级包只会写入当前活动槽（`_a` 或 `_b`）并覆写双槽共享的 `super` 分区；**另一侧非活动槽仍然残留着 ColorOS 17 的官方新版 `abl`、`boot`（`6.12.69`）与 `vbmeta`**。
+> - 如果只给当前活动槽刷了 `abl-original-signed.img`，一旦后续因误进 ABL Fastboot、启动失败或重试耗尽触发 A/B 自动切槽：
+>   1. 切到非活动槽后，官方 ColorOS 17 `abl` **不会加载 `BDS.efi`**，按「音量上键 + 电源键」彻底进不去 GBL 菜单；
+>   2. ColorOS 17 `vbmeta` 与 `.310` 的共享 `super` 校验失败，0.66 秒内核 panic → 看门狗 → **`05C6:900E` 无限循环**，因原厂封锁 USB Fastboot 且 9008 需 VIP 授权，只能送售后。
+> - **解法**：现在当前活动槽的 `abl-original-signed.img` 已在本机实测验稳、Bootloader 已解锁且 3.1 步已备份原厂 `abl_a.img`/`abl_b.img`，**将当前活动槽已验证的 `abl_<ACTIVE>` 原样同步到非活动槽 `abl_<OTHER>`**。
+> - 同步后即使未来任何原因意外切槽，**「音量上键 + 电源键」依然能进入 GBL Boot Menu**，且「音量下键 + 电源键」进入的 `abl-original-signed.img` Fastboot 支持 USB，可在电脑上 3 秒执行 `fastboot --set-active=<原健康槽位> && fastboot reboot` 直接切回健康槽（注：非活动槽里的旧 ColorOS 17 Android 仍不可直接启动，切勿主动切槽进旧 Android）。
+
+在**已完成 3.1 步 12 分区备份、4.3 步已解锁 BL、5.3 步永久 Root 正常**的普通开机 Android 下执行（命令内置自校验：仅当当前槽 `abl` 精确匹配 `1,048,576 B` + `0210487c...` 且目标槽大小严格等于 `1,048,576 B` 时才执行写入，并做回读校验）：
+
+```bash
+adb shell "su -c '
+set -eu
+EXPECT_SHA=0210487cbc59bdcdb03bb2ee61d9d80fffad8f2ccf35bc7d28d7d9569ad59802
+LOCKED=\$(getprop ro.boot.flash.locked)
+SLOT=\$(getprop ro.boot.slot_suffix)
+[ \"\$LOCKED\" = \"0\" ] || { echo \"ABORT: Bootloader not unlocked (locked=\$LOCKED)\"; exit 1; }
+case \"\$SLOT\" in
+  _a) ACT=a; OTH=b ;;
+  _b) ACT=b; OTH=a ;;
+  *)  echo \"ABORT: unexpected slot_suffix=\$SLOT\"; exit 1 ;;
+esac
+
+SZ_ACT=\$(blockdev --getsize64 /dev/block/by-name/abl_\$ACT)
+SZ_OTH=\$(blockdev --getsize64 /dev/block/by-name/abl_\$OTH)
+[ \"\$SZ_ACT\" = \"1048576\" ] && [ \"\$SZ_OTH\" = \"1048576\" ] || {
+  echo \"ABORT: unexpected abl size (abl_\$ACT=\$SZ_ACT, abl_\$OTH=\$SZ_OTH)\"; exit 1;
+}
+
+SHA_ACT=\$(sha256sum /dev/block/by-name/abl_\$ACT); SHA_ACT=\${SHA_ACT%% *}
+[ \"\$SHA_ACT\" = \"\$EXPECT_SHA\" ] || {
+  echo \"ABORT: active abl_\$ACT sha256=\$SHA_ACT != expected \$EXPECT_SHA\"; exit 1;
+}
+
+SHA_OTH=\$(sha256sum /dev/block/by-name/abl_\$OTH); SHA_OTH=\${SHA_OTH%% *}
+if [ \"\$SHA_OTH\" = \"\$EXPECT_SHA\" ]; then
+  echo \"ALREADY_OK: both abl_a and abl_b match \$EXPECT_SHA\"
+  exit 0
+fi
+
+dd if=/dev/block/by-name/abl_\$ACT of=/dev/block/by-name/abl_\$OTH bs=4096 count=256 conv=notrunc
+sync
+blockdev --flushbufs /dev/block/by-name/abl_\$OTH 2>/dev/null || true
+SHA_RB=\$(sha256sum /dev/block/by-name/abl_\$OTH); SHA_RB=\${SHA_RB%% *}
+[ \"\$SHA_RB\" = \"\$EXPECT_SHA\" ] || {
+  echo \"ERROR: readback mismatch on abl_\$OTH (\$SHA_RB)\"; exit 1;
+}
+echo \"DUAL_SLOT_GBL_ARMED: abl_\$ACT -> abl_\$OTH (\$SHA_RB)\"
+'"
+```
+
+看到 `DUAL_SLOT_GBL_ARMED`（或 `ALREADY_OK`）后，在宿主机运行 `bash scripts/check_prereqs.sh`，应看到 **`[PASS] 双槽 GBL 保底已就绪`**。
+
 ---
 
 ## 八、下一步：进入原生 macOS 27.3 安装流程

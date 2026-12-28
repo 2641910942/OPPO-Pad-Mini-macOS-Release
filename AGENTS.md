@@ -29,9 +29,10 @@
    - 严禁向内核 `.o` 静态嵌入 >16 KB 的固件/配置 blob（防 `XnuPrelink` `__DATA_CONST` 段重叠，见 `L-04`）；
    - 严禁令 `board/opd2515/board.toml` 内核 `boot-args` 总长 `>= 1,020 B`（`DarwinBoot` `CommandLine[1024]` 上限，见 `L-18`）；
    - 严禁在 `coreaudiod` 持有活跃音频流时直接执行 `rproc audio stop`（见 `L-19`）；严禁将动态 `sysctl` 挂到只读 `CTL_HW`（必须挂到 `kern.*`，见 `L-12`）；硬件/SMMU 卸载必须遵守「先停驱动/停帧、后清页表/复位硬件」两阶段屏障（见 `L-20`）。
-4. **绝不向非适配机型强行引导 & 严禁使用 ABL Fastboot**：
-   - 仅支持 **OPPO Pad Mini（`OPD2515` / `OP6548L1`，SM8845P `canoe`）** 与 **GBL Fastboot**（`fastboot getvar product` 必须返回 `canoe`）；**严禁**使用 `adb reboot bootloader`（只进原厂 ABL Fastboot）。
-   - 执行 `fastboot boot` 前必须短超时确认 `fastboot devices` 与 `product=canoe`，禁止死等 `< waiting for any device >`。
+4. **绝不向非适配机型强行引导 & 严禁使用 ABL Fastboot（警惕 `product=canoe` 假阳性与单槽毒丸）**：
+   - 仅支持 **OPPO Pad Mini（`OPD2515` / `OP6548L1`，SM8845P `canoe`）** 与 **GBL SuperFb Fastboot**；**严禁**使用 `adb reboot bootloader`（只进 Android ABL Fastboot）。
+   - **严禁仅凭 `fastboot getvar product == canoe` 判定为 GBL Fastboot**：刷入 `abl-original-signed.img` 后，Android ABL Fastboot **同样返回 `product=canoe`**，但会返回 `current-slot` / `unlocked` / `is-userspace`（GBL `BDS.efi` 绝不发布这些变量）。执行 `fastboot boot` 前必须通过 `scripts/fastboot_guard.py probe` / `scripts/check_prereqs.sh` / `scripts/boot_macos.sh` 短超时核验并硬拦截 ABL/`fastbootd`，禁止死等 `< waiting for any device >`；若 `fastboot boot` 返回 OKAY 后设备仍留在 Fastboot，必须立即停手，严禁盲目重试 `--init-data`。
+   - 降级后首次装机前必须用 `scripts/check_prereqs.sh` 体检双槽 `abl_a`/`abl_b`；若发现「单槽毒丸」（仅活动槽部署 GBL，非活动槽残留旧系统 `abl`/`vbmeta`），必须提醒用户先按 `docs/UNLOCK_AND_ROOT_GUIDE.md` 阶段 5.4 完成双槽 GBL 保底。
 5. **改盘 / 双系统部署前强制「只读体检 + 离线备份 + 用户二次确认」**：
    - 未经用户明确文字批准，绝不执行 `sgdisk`、`mkfs.fat` 或 `/mnt/vendor/persist/efisp/` 写入；新建 `p17 unixnu_esp` 的 GPT 分区类型**必须为 `0700`，严禁设为 `EF00`**。
 

@@ -44,10 +44,23 @@
   - 将本仓库导入你自己的 **GitHub Private（私有）仓库**，上传从自己平板提取的 5 个构建期固件（约 `150 KiB`），手动运行内置工作流 **`.github/workflows/private-personal-build.yml`** 即可在 `macos-26` Runner 上自动产出约 `90–110 MiB` 的压缩启动镜像供自己下载（或按小时租用云 Mac / 借用朋友的 Mac）；详见 **[docs/FIRST_TIME_INSTALL.md · 没有物理 Mac 的 0→1 装机方案](FIRST_TIME_INSTALL.md#没有物理-mac-的-01-装机方案windows--linux-用户必读)**。
   - 一旦首次进入平板 macOS 27.3 并配置双系统与 `sudo opd-updater init-builder`，后续所有升级均可直接在平板本机完成，再也不需要 Mac！
 
-### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >` 或报不支持？
-- 本项目**仅支持 GBL Fastboot**，**不支持** Android 原厂 Fastboot（不要用 `adb reboot bootloader` 或「电源键 + 音量下键」）。
+### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >`、报误进 ABL Fastboot 或发送后没有开机？
+- 本项目**仅支持 GBL SuperFb Fastboot**，**不支持** Android 原厂/旧签名 ABL Fastboot（严禁使用 `adb reboot bootloader` 或「电源键 + 音量下键」）。
+- **重要避坑（`product=canoe` 假阳性，见 #118）**：刷入 `abl-original-signed.img` 后，即使误用 `adb reboot bootloader` 进了 Android ABL Fastboot，`fastboot getvar product` **同样会返回 `canoe`**！真正的 GBL SuperFb Fastboot（`BDS.efi`）**绝不会发布 `current-slot`、`unlocked`、`is-userspace`**。请务必通过 `python3 scripts/fastboot_guard.py probe`、`bash scripts/check_prereqs.sh` 或 `bash scripts/boot_macos.sh` 自动鉴别，不要手工盲敲 `fastboot boot`。
 - 正确进入 GBL Fastboot 步骤：① 先关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 **`Entering Boot Menu`** 立刻松手等待 3 秒；③ 在 **`Boot Menu`** 中用音量键选 **`Enter Fastboot`** 按电源键确认；④ 待屏幕显示 **`FASTBOOT MODE`** 后再连接电脑。
-- 更换一根支持数据的 USB-C 线（避免纯充电线），并先执行 `fastboot devices` 与 `fastboot getvar product`（必须输出 `canoe`）。
+- **若 `fastboot boot` 返回 OKAY 后设备仍停留在 Fastboot**：立即停止，**严禁重复执行 `--init-data` 或反复强启**（易触发 A/B 自动切槽）。
+
+### Q1.5：降级后为什么会「单槽毒丸」变砖？已部署双槽 GBL 保底时若意外切槽怎么 3 秒自救？
+- 从 ColorOS 17 降级到 `16.0.8.310` 后，非活动槽仍残留 ColorOS 17 的官方新版 `abl` + `6.12.69` 内核 + `vbmeta`（与 `.310` 共享 `super` 不兼容）。若只给当前槽刷了 `abl-original-signed.img`，一旦意外切槽就会同时丢失 GBL 菜单并因 `dm-verity` panic 陷入 `05C6:900E` 无限循环。
+- **预防**：按 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 阶段 5.4** 将已验稳的活动槽 `abl` 镜像同步至非活动槽，并用 `bash scripts/check_prereqs.sh` 确认 `[PASS] 双槽 GBL 保底已就绪`。
+- **3 秒自救（已做双槽 GBL 保底后若意外切到旧槽）**：
+  1. 按住「音量上键 + 电源键」仍可正常进入 GBL Boot Menu（可直接启动 `macOS 27.3`）；
+  2. 如需切回原健康 Android 槽位，按住「音量下键 + 电源键」（或进 `Android Tools → Reboot Tools → Reboot to Bootloader`）进入 `abl-original-signed.img` 的 USB Fastboot，电脑端执行 `fastboot getvar current-slot` 核对当前槽位后切回健康槽（例如原健康槽为 `a`）：
+     ```bash
+     fastboot --set-active=a
+     fastboot reboot
+     ```
+     即可立即恢复正常开机。
 
 ### Q2：屏幕卡死或需要强制重启进入 GBL Fastboot 怎么办？
 - **优先软重启（如果串口或 SSH 在线）**：

@@ -251,10 +251,9 @@ bash scripts/check_prereqs.sh
 >   adb shell getprop ro.boot.flash.locked      # 0 表示已解锁
 >   adb shell su -c "ls -l /dev/block/by-name/unixnu /mnt/vendor/persist/efisp/BOOTENTRIES"
 >   ```
-> - **GBL Fastboot 态（仅支持 GBL Fastboot，不支持 Android 原厂 Fastboot，详细进入步骤见下方）**：
+> - **GBL Fastboot 态（仅支持 GBL SuperFb Fastboot，不支持 Android 原厂/旧签名 ABL Fastboot，详细进入步骤见下方）**：
 >   ```bash
->   fastboot devices                            # 应列出设备序列号
->   fastboot getvar product                     # 必须返回 canoe（确认为 GBL Fastboot，而非原厂 Android ABL！）
+>   python3 scripts/fastboot_guard.py probe     # 必须确认 product=canoe 且不存在 current-slot / unlocked / is-userspace！（仅看 product=canoe 无法区分误进的 ABL Fastboot，见 #118）
 >   ```
 
 ### 4. 如何进入 GBL Fastboot（详细分步指南）
@@ -268,8 +267,8 @@ bash scripts/check_prereqs.sh
 3. **在 Boot Menu 中选择 `Enter Fastboot`**：
    - 屏幕显示 **`Boot Menu`** 后，按 **音量上 / 下键** 移动光标选中 **`Enter Fastboot`**，按 **电源键** 确认。
    - 屏幕变为黑底白字 **`FASTBOOT MODE`**，即表示已成功进入 GBL Fastboot；此时用支持数据的 USB-C 数据线连接电脑。
-4. **电脑端核验确认为 GBL Fastboot**：
-   - 执行 `fastboot devices` 与 `fastboot getvar product`，确认返回 **`product: canoe`** 后再运行启动脚本。
+4. **电脑端核验确认为真正的 GBL SuperFb Fastboot**：
+   - 执行 `python3 scripts/fastboot_guard.py probe`（或 `bash scripts/check_prereqs.sh`），确认返回 **`product=canoe` 且不存在 `current-slot` / `unlocked` / `is-userspace`** 后再运行启动脚本（**注意**：误用 `adb reboot bootloader` 进入的 `abl-original-signed.img` 也会返回 `product=canoe`，必须用上述脚本排除假阳性）。
 
 > 若平板当前已在运行本版 macOS：无需手动按实体键，直接点击桌面菜单栏 `OPDTouchControl.app` 底部的 **「GBL Fastboot」** 按钮（带二次确认），或在 USB-C 串口输入 `reboot gbl` / SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=1`，约 7 秒自动直进 **`FASTBOOT MODE`**。
 

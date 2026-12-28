@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fastboot_guard
 from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
 
 REPO_DIR = Path(__file__).resolve().parents[1]
@@ -1605,14 +1606,21 @@ def collect_fastboot(stage: Path) -> dict[str, str]:
     lines = [l for l in devs.splitlines() if l.strip()]
     info["fastboot_count"] = str(len(lines))
     _, prod_out, prod_err = run_cmd(["fastboot", "getvar", "product"], timeout=4.0)
-    m = re.search(r"product:\s*(\S+)", prod_out + "\n" + prod_err)
-    if m:
-        info["fastboot_product"] = m.group(1).strip()
-    _, all_out, all_err = run_cmd(["fastboot", "getvar", "all"], timeout=6.0)
+    prod = fastboot_guard.parse_fastboot_var(prod_out + "\n" + prod_err, "product")
+    if prod:
+        info["fastboot_product"] = prod
+    all_rc, all_out, all_err = run_cmd(["fastboot", "getvar", "all"], timeout=6.0)
     # Strip serialno lines before saving
     filtered = "\n".join(
         l for l in (all_out + "\n" + all_err).splitlines() if "serialno" not in l.lower()
     )
+    cls = fastboot_guard.classify_getvar_all_text(
+        filtered, explicit_product=info.get("fastboot_product", "")
+    )
+    if all_rc != 0 and cls["mode"] == "gbl":
+        info["fastboot_mode"] = "unknown"
+    else:
+        info["fastboot_mode"] = str(cls["mode"])
     (stage / "fastboot-getvar.txt").write_text(sanitize_text(filtered), encoding="utf-8")
     return info
 
@@ -1672,8 +1680,13 @@ def serial_has_panic(serial: str) -> bool:
 def _extract_triage_flags(mode: str, meta: dict[str, str], stage: Path) -> list[str]:
     flags: list[str] = []
     prod = meta.get("fastboot_product")
+    fb_mode = meta.get("fastboot_mode")
     if prod and prod != "canoe":
         flags.append(f"Fastboot `product={prod}`（不是 `canoe`，误进了原厂 ABL Fastboot）")
+    elif fb_mode == "abl_fastboot":
+        flags.append("Fastboot 虽然返回 `product=canoe`，但存在 `current-slot`/`unlocked` 等 Android ABL 特征（误进原厂/旧签名 ABL Fastboot，非 GBL）")
+    elif fb_mode == "fastbootd":
+        flags.append("Fastboot 处于 Android userspace `fastbootd` 而非 GBL SuperFb Fastboot")
 
     serial_p = stage / "serial-console.log"
     serial = serial_p.read_text(encoding="utf-8", errors="replace") if serial_p.is_file() else ""

@@ -15,7 +15,8 @@
 #        overwrite sdam@7148 with fallback "other"=0x3e), writes sdam@7148=(old&1)|0x7a with read-back
 #        verify, and runs graceful `adb reboot` -> 0-button GBL Fastboot (NEVER `adb reboot bootloader`,
 #        which enters ABL Fastboot; falls back to plain `adb reboot` if root is unavailable).
-#   2. Verifies `fastboot getvar product` returns `canoe` within 4 seconds (no infinite wait).
+#   2. Verifies GBL SuperFb Fastboot (`product=canoe` AND no Android ABL/fastbootd
+#      markers via `fastboot_guard.py`) within 4 seconds (no infinite wait).
 #   3. Executes pure-memory `fastboot boot <img_path>` ONLY (NEVER flash/erase/format).
 #   4. Immediately attaches `scripts/usb_console.py` to capture boot logs & execute event-driven probes.
 #
@@ -266,21 +267,19 @@ fi
 # shellcheck disable=SC1091
 source "$ROOT/work/toolchain/env.sh"
 
-get_fastboot_product() {
-  python3 -c '
-import subprocess, sys
-try:
-    r = subprocess.run(["fastboot", "getvar", "product"], capture_output=True, text=True, timeout=4.0)
-    out = (r.stdout + "\n" + r.stderr)
-    for line in out.splitlines():
-        if "product:" in line:
-            print(line.split("product:", 1)[1].strip())
-            sys.exit(0)
-    sys.exit(1)
-except subprocess.TimeoutExpired:
-    print("TIMEOUT: fastboot getvar product exceeded 4s", file=sys.stderr)
-    sys.exit(3)
-'
+# Verify GBL SuperFb Fastboot (product=canoe AND no Android ABL/fastbootd markers).
+# Prints status token (`gbl_ok`, `abl_fastboot`, `fastbootd`, `wrong_product`, `timeout`, `probe_error`).
+probe_gbl_fastboot_status() {
+  python3 - "$ROOT" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import fastboot_guard
+res = fastboot_guard.probe_gbl_fastboot(timeout=4.0, check_devices=False)
+print(res["status"])
+if not res["ok"]:
+    print(res["message"], file=sys.stderr)
+sys.exit(0 if res["ok"] else 1)
+PY
 }
 
 find_serial_port() {
@@ -411,16 +410,21 @@ if [[ -z "$DEVS" && ( "$REBOOT_SERIAL" -eq 1 || -n "$REBOOT_SSH" || "$REBOOT_ADB
     exit 2
   fi
 
-  echo "==> Waiting up to ${WAIT_FB}s for GBL Fastboot (product=canoe)..."
+  echo "==> Waiting up to ${WAIT_FB}s for GBL Fastboot (product=canoe, non-ABL)..."
   DEADLINE=$(( $(date +%s) + WAIT_FB ))
-  PRODUCT=""
+  FB_STATUS=""
   while [[ $(date +%s) -lt $DEADLINE ]]; do
     DEVS="$(fastboot devices | awk 'NF')"
     if [[ -n "$DEVS" ]]; then
-      if PRODUCT="$(get_fastboot_product 2>/dev/null)" && [[ "$PRODUCT" == "canoe" ]]; then
+      if FB_STATUS="$(probe_gbl_fastboot_status 2>/dev/null)" && [[ "$FB_STATUS" == "gbl_ok" ]]; then
         break
       fi
-      PRODUCT=""
+      if [[ "$FB_STATUS" == "abl_fastboot" || "$FB_STATUS" == "fastbootd" ]]; then
+        echo "ERROR: detected ${FB_STATUS} instead of GBL SuperFb Fastboot during reboot wait — aborting!" >&2
+        probe_gbl_fastboot_status >/dev/null || true
+        exit 3
+      fi
+      FB_STATUS=""
     fi
     sleep 0.6
   done
@@ -437,17 +441,12 @@ if [[ -z "$DEVS" ]]; then
 fi
 echo "==> fastboot devices: $DEVS"
 
-# 4-second bounded getvar product verification (Python subprocess timeout avoids missing GNU timeout on macOS)
-PRODUCT="$(get_fastboot_product)" || {
-  echo "ERROR: fastboot getvar product failed or timed out (4s bound)" >&2
-  exit 3
-}
-
-if [[ "$PRODUCT" != "canoe" ]]; then
-  echo "ERROR: unexpected fastboot product='$PRODUCT' (expected 'canoe')" >&2
+# 4-second bounded GBL Fastboot verification (product=canoe AND no Android ABL/fastbootd markers)
+if ! probe_gbl_fastboot_status >/dev/null; then
+  echo "ERROR: GBL SuperFb Fastboot verification failed (refusing to boot Android ABL/fastbootd)" >&2
   exit 3
 fi
-echo "==> Verified product: $PRODUCT (memory-only fastboot boot)"
+echo "==> Verified GBL SuperFb Fastboot: product=canoe, non-ABL (memory-only fastboot boot)"
 
 fastboot boot "$IMG"
 if [[ -f "$ROOT/scripts/device_lease.py" ]]; then

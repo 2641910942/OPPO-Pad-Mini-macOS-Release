@@ -1512,7 +1512,9 @@ def gate_c_host_unit_test(
     if run_portable and collect_logs_test.is_file():
         jobs.append(
             lambda: _run_workspace_unittest(
-                "test_collect_logs", collect_logs_test, [ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
+                "test_collect_logs",
+                collect_logs_test,
+                [ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/fastboot_guard.py"],
             )
         )
 
@@ -1522,7 +1524,12 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_report_issue",
                 report_issue_test,
-                [ROOT / "scripts/report_issue.py", ROOT / "scripts/collect_logs.py", ROOT / "scripts/firmware_pins.py"],
+                [
+                    ROOT / "scripts/report_issue.py",
+                    ROOT / "scripts/collect_logs.py",
+                    ROOT / "scripts/firmware_pins.py",
+                    ROOT / "scripts/fastboot_guard.py",
+                ],
             )
         )
 
@@ -1689,8 +1696,11 @@ def gate_c_host_unit_test(
         ]),
         ("test_preflight_unittest", "tests/test_preflight_unittest.py", ["scripts/preflight_audit.py"]),
         ("test_fileset_layout_audit", "tests/test_fileset_layout_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_fastboot_guard", "tests/test_fastboot_guard.py", [
+            "scripts/fastboot_guard.py",
+        ]),
         ("test_check_prereqs", "tests/test_check_prereqs.py", [
-            "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py",
+            "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py", "scripts/fastboot_guard.py",
         ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_diag_airdrop", "tests/test_diag_airdrop.py", ["scripts/diag_airdrop.py"]),

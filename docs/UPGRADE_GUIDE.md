@@ -145,7 +145,7 @@ bash scripts/build_and_audit.sh
 
 #### 方式 1B（仅联机 `fastboot boot` 零写盘用户）
 
-进入 **GBL Fastboot**（`fastboot getvar product` 必须返回 `canoe`），直接运行（**绝不要加 `--init-data`！**）：
+进入 **GBL SuperFb Fastboot**（用 `python3 scripts/fastboot_guard.py probe` 确认为 `product=canoe` 且不含 `current-slot`/`unlocked`——严禁使用 `adb reboot bootloader`，见 #118），直接运行（**绝不要加 `--init-data`！**）：
 
 ```bash
 bash scripts/boot_macos.sh
