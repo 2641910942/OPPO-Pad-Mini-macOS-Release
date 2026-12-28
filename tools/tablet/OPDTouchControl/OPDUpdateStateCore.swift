@@ -79,6 +79,8 @@ public struct OPDUpdateUISnapshot: Equatable, Sendable {
     public var slotBadgeText: String
     public var bootModeText: String
     public var daemonNeedsUpgrade: Bool
+    public var canRunPrimaryInstall: Bool
+    public var canInitBuilder: Bool
     public var canInstallOssOnly: Bool
     public var ossOnlyBytes: UInt64
 }
@@ -205,12 +207,16 @@ public enum OPDUpdateUIStateMachine {
             banners.append(.autoRollbackDetected(rb))
         }
 
-        // 1.5. Outdated root LaunchDaemon (e.g. v1.0.0 daemon after upgrading OPDTouchControl to v2.0.0)
+        // 1.5. Missing or outdated root LaunchDaemon (fresh install has daemonReachable == false;
+        // older upgrade has updaterVersion < current). Only show the missing-daemon banner once
+        // real system status has been probed (non-empty raw buildInfo) so blank initial states stay quiet.
+        let daemonNotInstalled = !status.daemonReachable && !status.buildInfo.raw.isEmpty
         let daemonOutdated = status.daemonReachable &&
             OPDSemVer.compare(status.updaterVersion, OPDUpdaterConstants.updaterVersion) < 0
-        if daemonOutdated {
+        let daemonNeedsAction = daemonNotInstalled || daemonOutdated
+        if daemonNeedsAction {
             banners.append(.daemonNeedsUpgrade(
-                currentVersion: status.updaterVersion,
+                currentVersion: daemonNotInstalled ? "" : status.updaterVersion,
                 targetVersion: OPDUpdaterConstants.updaterVersion,
                 reachable: status.daemonReachable
             ))
@@ -287,6 +293,13 @@ public enum OPDUpdateUIStateMachine {
             ? OPDL10n.s(en: "Offline dual system (p17 unixnu_esp)", zh: "脱线双系统 (p17 unixnu_esp)")
             : OPDL10n.s(en: "Computer connection fastboot RAMDisk", zh: "电脑联机 fastboot RAMDisk")
 
+        let canInitBuilder: Bool = {
+            guard let res = checkResult, !res.blockers.isEmpty else { return false }
+            guard res.blockers.contains(where: { $0.code == .builderNotReady }) else { return false }
+            let initResolvable: Set<OPDBlockerCode> = [.builderNotReady]
+            return res.blockers.allSatisfy { initResolvable.contains($0.code) }
+        }()
+
         let ossFallbackAllowedCodes: Set<OPDBlockerCode> = [.builderNotReady, .ramdiskBoot, .espNotFound, .efiVersionTooOld]
         var canInstallOssOnly = false
         var ossOnlyBytes: UInt64 = 0
@@ -299,6 +312,15 @@ public enum OPDUpdateUIStateMachine {
             ossOnlyBytes = res.manifest.companions.reduce(0) { $0 &+ $1.size }
         }
 
+        let canRunPrimaryInstall: Bool = {
+            guard status.daemonReachable else { return false }
+            if let res = checkResult, daemonNeedsAction,
+               OPDSemVer.compare(status.updaterVersion, res.manifest.minUpdaterVersion) < 0 {
+                return false
+            }
+            return true
+        }()
+
         return OPDUpdateUISnapshot(
             banners: banners,
             primaryAction: primary,
@@ -306,7 +328,9 @@ public enum OPDUpdateUIStateMachine {
             diffSummary: diffSummary,
             slotBadgeText: slotBadge,
             bootModeText: bootMode,
-            daemonNeedsUpgrade: daemonOutdated,
+            daemonNeedsUpgrade: daemonNeedsAction,
+            canRunPrimaryInstall: canRunPrimaryInstall,
+            canInitBuilder: canInitBuilder,
             canInstallOssOnly: canInstallOssOnly,
             ossOnlyBytes: ossOnlyBytes
         )

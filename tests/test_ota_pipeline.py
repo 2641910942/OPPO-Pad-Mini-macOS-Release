@@ -1009,6 +1009,11 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         builder_ws = work / "builder-ws"
         builder_ws.mkdir()
         (builder_ws / ".mock-builder-ready").write_text("ready\n", encoding="utf-8")
+        # Ensure `<builder>/toolchain/bin/zstd` exists when host zstd lives outside /opt/homebrew/bin
+        # (e.g. ~/.homebrew/bin/zstd or self-hosted tablet toolchain).
+        ws_zstd = builder_ws / "toolchain" / "bin" / "zstd"
+        ws_zstd.parent.mkdir(parents=True, exist_ok=True)
+        ws_zstd.symlink_to(Path(zstd_bin).resolve())
 
         env = {
             "OPD_OTA_GIT_MAIN_API": f"{base_url}/commits",

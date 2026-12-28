@@ -46,7 +46,25 @@ import zlib
 from contextlib import ExitStack
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Never write root-owned __pycache__/*.pyc inside signed app bundles when invoked by opd-updaterd.
+sys.dont_write_bytecode = True
+
+
+def _add_ota_helper_search_path(script_dir: Path, app_ota_dir: Path) -> None:
+    sys.path.insert(0, str(script_dir))
+    # During v2.2.0 -> v2.2.1 transition, an older daemon copies prepare_runtime_inputs.py
+    # without newer sibling ota_toolchain.py; fall back to the copy bundled inside the app.
+    if (
+        not (script_dir / "firmware_pins.py").is_file()
+        or not (script_dir / "ota_toolchain.py").is_file()
+    ) and app_ota_dir.is_dir():
+        sys.path.insert(1, str(app_ota_dir))
+
+
+_add_ota_helper_search_path(
+    Path(__file__).resolve().parent,
+    Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+)
 from firmware_pins import describe_pins, fingerprint_file, matches_pin, read_pins
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -995,22 +1013,49 @@ def merge_gpu_addon(original: Path, rebuilt: Path, output: Path) -> None:
     validate_gpu_addon(output)
 
 
-def gpu_build_environment(environ: dict[str, str]) -> dict[str, str]:
-    """Check the build account, not the desktop user's interactive shell."""
+def gpu_build_environment(environ: dict[str, str], workspace: Path | None = None) -> dict[str, str]:
+    """Check the build account, prioritizing any self-contained OTA workspace toolchain."""
     env = dict(environ)
+    ws_bins: list[str] = []
+    if workspace is not None:
+        tc = workspace / "toolchain"
+        if (tc / "cargo" / "bin" / "cargo").is_file() and (tc / "rustup").is_dir():
+            env.setdefault("CARGO_HOME", str(tc / "cargo"))
+            env.setdefault("RUSTUP_HOME", str(tc / "rustup"))
+        for sub in (tc / "cargo/bin", tc / "bin", tc / "bison/bin", tc / "glslang/bin", tc / "python/bin"):
+            if sub.is_dir():
+                ws_bins.append(str(sub))
+        for d in sorted(tc.glob("LLVM-*/bin"), reverse=True):
+            ws_bins.append(str(d))
     home = Path(env.get("HOME") or Path.home())
     cargo_home = Path(env.get("CARGO_HOME") or home / ".cargo")
     env["CARGO_HOME"] = str(cargo_home)
     env["RUSTUP_HOME"] = env.get("RUSTUP_HOME") or str(home / ".rustup")
-    env["PATH"] = os.pathsep.join(filter(None, (
-        env.get("PATH"), str(cargo_home / "bin"), "/opt/homebrew/opt/rustup/bin",
-        "/opt/homebrew/opt/bison/bin", "/opt/homebrew/bin", "/usr/local/bin",
-    )))
+    # Place keg-only Homebrew bison ahead of system /usr/bin (stock macOS bison 2.3) while keeping
+    # workspace tools and any explicit non-system user PATH directories first.
+    system_dirs = {"/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+    env_parts = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
+    user_parts = [p for p in env_parts if p not in system_dirs]
+    sys_parts = [p for p in env_parts if p in system_dirs]
+    keg_bison_dirs = [
+        d for d in ("/opt/homebrew/opt/bison/bin", "/usr/local/opt/bison/bin")
+        if Path(d).is_dir()
+    ]
+    env["PATH"] = os.pathsep.join(dict.fromkeys(filter(None, (
+        *ws_bins,
+        *user_parts,
+        str(cargo_home / "bin"),
+        "/opt/homebrew/opt/rustup/bin",
+        *keg_bison_dirs,
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        *sys_parts,
+    ))))
     tools = ("rustup", "cargo", "rustc", "xcrun", "ninja", "bison", "glslangValidator",
              "glslc", "spirv-val", "llvm-as", "llvm-objcopy")
     missing = [name for name in tools if not shutil.which(name, path=env["PATH"])]
     hint = (f"GPU build account uid={os.geteuid()}, RUSTUP_HOME={env['RUSTUP_HOME']}. "
-            "Install Rust 1.98.0 with rust-src for that account and select full Xcode 27 "
+            "Install Rust 1.98.0 with rust-src for that account and select Command Line Tools or Xcode "
             "with the macOS 27 SDK. See docs/BUILD_FROM_SOURCE.md.")
     if missing:
         raise RuntimeError(f"Missing GPU tools: {', '.join(missing)}. {hint}")
@@ -1024,12 +1069,64 @@ def gpu_build_environment(environ: dict[str, str]) -> dict[str, str]:
     sdk = probe("xcrun", "--sdk", "macosx", "--show-sdk-version")
     if not sdk.split(".")[0].isdigit() or int(sdk.split(".")[0]) < 27:
         raise RuntimeError(f"Unsupported macOS SDK {sdk}. {hint}")
-    probe("xcrun", "--find", "xcodebuild")
+    bison_ver_out = probe("bison", "--version")
+    bison_m = re.search(r"\b(\d+)\.(\d+)", bison_ver_out)
+    if not bison_m or (int(bison_m.group(1)), int(bison_m.group(2))) < (3, 7):
+        raise RuntimeError(f"Bison >= 3.7 required (found: {bison_ver_out.splitlines()[0] if bison_ver_out else 'unknown'}). {hint}")
     probe("rustup", "which", "--toolchain", "1.98.0", "cargo")
     sysroot = Path(probe("rustc", "+1.98.0", "--print", "sysroot"))
     if not (sysroot / "lib/rustlib/src/rust/library/core/src/lib.rs").is_file():
         raise RuntimeError(f"Missing rust-src. {hint}")
     return env
+
+
+def _git_safe_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    try:
+        import ota_toolchain as otc
+        otc.propagate_system_proxy(env)
+    except Exception:
+        pass
+    try:
+        count = max(0, int(env.get("GIT_CONFIG_COUNT", "0") or "0"))
+    except ValueError:
+        count = 0
+    existing: dict[str, set[str]] = {}
+    for idx in range(count):
+        k = env.get(f"GIT_CONFIG_KEY_{idx}", "").lower()
+        v = env.get(f"GIT_CONFIG_VALUE_{idx}", "")
+        if k:
+            existing.setdefault(k, set()).add(v)
+    for key, val in (
+        ("safe.directory", "*"),
+        ("http.version", "HTTP/1.1"),
+        ("http.postBuffer", "524288000"),
+    ):
+        if key == "safe.directory":
+            if val in existing.get(key, set()):
+                continue
+        elif key.lower() in existing:
+            continue
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = val
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
+
+
+def _prune_broken_git_caches(cache_root: Path, env: dict[str, str]) -> None:
+    """Remove half-initialized git repos (no valid HEAD) left behind by an interrupted fetch."""
+    if not cache_root.is_dir():
+        return
+    for child in cache_root.iterdir():
+        if not child.is_dir() or not (child / ".git").exists():
+            continue
+        chk = subprocess.run(
+            ["git", "-C", str(child), "rev-parse", "--verify", "HEAD"],
+            env=env, capture_output=True, check=False,
+        )
+        if chk.returncode != 0:
+            shutil.rmtree(child, ignore_errors=True)
 
 
 def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path | None = None) -> tuple[Path, Path]:
@@ -1038,8 +1135,9 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
     addon = runtime / "opd2515-gpu-addon.bin"
     trust = runtime / "opd2515-owner-trust-gpu.bundle"
     validate_trust_bundle(trust)
+    git_env = _git_safe_env()
     revision = subprocess.check_output(
-        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True,
+        ["git", "-C", str(unixnu), "rev-parse", "HEAD:drivers/AdrenoMetal"], text=True, env=git_env,
     ).strip()
     # The OPDCameras earlier builds trusted (CAMERA_TRUST_RECORD) stay trusted, like in build-gpu-and-trust.
     try:
@@ -1058,17 +1156,50 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         if (built.get("component") != revision or built.get("target") != "macos27"
                 or not (plugin / "Shader Cache.app/Contents/MacOS/ShaderCacheRegister").is_file()):
             # UniXNU's Rust bridge builder uses hashlib.file_digest (Python 3.11+).
-            env = gpu_build_environment(dict(os.environ))
+            workspace = unixnu.resolve().parent.parent if unixnu.resolve().parent.name == "work" else None
+            try:
+                env = gpu_build_environment(git_env, workspace=workspace)
+            except RuntimeError as exc:
+                # Only auto-bootstrap into dedicated OTA builder workspaces (never a git repo checkout)
+                # and never waste time bootstrapping when the host macOS SDK itself is unsupported.
+                can_auto_bootstrap = (
+                    workspace is not None
+                    and not (workspace / ".git").exists()
+                    and ((workspace / "toolchain").is_dir() or os.environ.get("OPD_OTA_AUTO_GPU_BOOTSTRAP") == "1")
+                    and os.environ.get("OPD_OTA_NO_AUTO_GPU_BOOTSTRAP") != "1"
+                    and "Unsupported macOS SDK" not in str(exc)
+                )
+                if can_auto_bootstrap:
+                    import ota_toolchain as otc
+                    otc.bootstrap_gpu_toolchain(workspace)
+                    env = gpu_build_environment(_git_safe_env(otc.gpu_toolchain_env(workspace, git_env)), workspace=workspace)
+                else:
+                    raise
             python = sys.executable
             if sys.version_info < (3, 11):
-                candidates = ("python3.12", "python3.13", "python3.14", "python3.11", "python3.15")
-                python = next((path for name in candidates if (path := shutil.which(name, path=env["PATH"]))), None)
+                candidates = ("python3", "python3.12", "python3.13", "python3.14", "python3.11", "python3.15")
+                python = None
+                for name in candidates:
+                    cand = shutil.which(name, path=env["PATH"])
+                    if cand:
+                        ver = subprocess.run([cand, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"], check=False)
+                        if ver.returncode == 0:
+                            python = cand
+                            break
                 if not python:
                     raise RuntimeError("AdrenoMetal rebuild requires Python 3.11+ (see docs/BUILD_FROM_SOURCE.md)")
             print(f"Building AdrenoMetal {revision} for macos27", flush=True)
-            subprocess.run([python, "-c",
-                            "import runpy; runpy.run_path('scripts/build-boot-runtime.py')['build_plugin']('macos27')"],
-                           cwd=unixnu, env=env, check=True)
+            for attempt in range(1, 3):
+                _prune_broken_git_caches(unixnu / ".cache" / "gpu-reference", env)
+                try:
+                    subprocess.run([python, "-c",
+                                    "import runpy; runpy.run_path('scripts/build-boot-runtime.py')['build_plugin']('macos27')"],
+                                   cwd=unixnu, env=env, check=True)
+                    break
+                except subprocess.CalledProcessError:
+                    if attempt >= 2:
+                        raise
+                    _prune_broken_git_caches(unixnu / ".cache" / "gpu-reference", env)
         built = json.loads(metadata.read_bytes())
         if built.get("component") != revision or built.get("target") != "macos27":
             raise RuntimeError("AdrenoMetal build does not match the UniXNU gitlink")

@@ -27,6 +27,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -36,13 +37,17 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+# Never write root-owned __pycache__/*.pyc inside signed /Applications/OPDTouchControl.app bundles.
+sys.dont_write_bytecode = True
+
 def _add_firmware_pins_search_path(script_dir: Path, app_ota_dir: Path) -> None:
     sys.path.insert(0, str(script_dir))
-    # A v2.0.0 daemon initially copies ota_local_build.py without the new helper.
-    # During that transition, load the copy already included in the upgraded app.
-    if not (script_dir / "firmware_pins.py").is_file() and (
-        app_ota_dir / "firmware_pins.py"
-    ).is_file():
+    # An older daemon may copy ota_local_build.py before newer sibling helpers exist.
+    # During that transition, also fall back to the copies bundled inside the upgraded app.
+    if (
+        not (script_dir / "firmware_pins.py").is_file()
+        or not (script_dir / "ota_toolchain.py").is_file()
+    ) and app_ota_dir.is_dir():
         sys.path.insert(1, str(app_ota_dir))
 
 
@@ -51,6 +56,7 @@ _add_firmware_pins_search_path(
     Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
 )
 from firmware_pins import fingerprint_file, matches_pin, read_pins
+import ota_toolchain as otc
 
 DEFAULT_WORKSPACE = Path("/Library/Application Support/OPDUpdater/builder")
 DEFAULT_IPSW_URL = (
@@ -127,50 +133,41 @@ RUNTIME_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/runtime")
 ROOT_POLICY_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build/verified-root-26C5035r")
 PAYLOAD_IMG_REL = Path("out/opd2515/macos-27.3-26C5035r/opd2515_macos/payload/payload.img")
 IPSW_KC_REL = Path("out/ipsw/26C5035r/kernelcache.decompressed")
-REQUIRED_LLVM_TOOLS = ("clang", "lld-link", "llvm-lib", "llvm-rc", "llvm-objdump")
+
+
+def resolve_pins_dir(explicit: Path | None) -> Path | None:
+    """Locate gpu-firmware.pins and wifi-bdf.pins from explicit dir, bundled OTA dir, or repo configs."""
+    cands = [
+        explicit,
+        Path(__file__).resolve().parent,
+        Path(__file__).resolve().parent.parent / "board" / "opd2515" / "configs",
+        Path("/Applications/OPDTouchControl.app/Contents/Resources/ota"),
+        Path("/Library/Application Support/org.unixnu.OPDUpdater"),
+    ]
+    for d in cands:
+        if d is not None and (d / "gpu-firmware.pins").is_file() and (d / "wifi-bdf.pins").is_file():
+            return d
+    return explicit
 
 
 def discover_llvm_bin(workspace: Path) -> Path | None:
     """Locate an LLVM/LLD toolchain directory suitable for UniXNU CLANGPDB + kernel builds."""
-    cands: list[Path] = []
-    env_bin = os.environ.get("OPD_LLVM_BIN", "").strip() or os.environ.get("CLANG_BIN", "").strip()
-    if env_bin:
-        cands.append(Path(env_bin))
-    for base in (workspace / "work" / "toolchain", workspace / "toolchain"):
-        if base.is_dir():
-            for d in sorted(base.glob("LLVM-*/bin"), reverse=True):
-                cands.append(d)
-            if (base / "bin").is_dir():
-                cands.append(base / "bin")
-    cands.extend([
-        Path("/opt/homebrew/opt/llvm/bin"),
-        Path("/usr/local/opt/llvm/bin"),
-    ])
-    for d in cands:
-        if d.is_dir() and all((d / t).is_file() and os.access(d / t, os.X_OK) for t in REQUIRED_LLVM_TOOLS):
-            return d.resolve()
-    return None
+    return otc.discover_llvm_bin(workspace)
 
 
 def discover_dtc(workspace: Path) -> Path | None:
     """Locate Device Tree Compiler (`dtc`)."""
     env_dtc = os.environ.get("OPD_DTC_BIN", "").strip()
-    cands: list[Path] = []
     if env_dtc:
-        cands.append(Path(env_dtc))
-    cands.extend([
-        workspace / "work" / "toolchain" / "bin" / "dtc",
-        workspace / "toolchain" / "bin" / "dtc",
-        Path("/opt/homebrew/bin/dtc"),
-        Path("/usr/local/bin/dtc"),
-    ])
-    which_dtc = shutil.which("dtc")
-    if which_dtc:
-        cands.append(Path(which_dtc))
-    for p in cands:
+        p = Path(env_dtc)
         if p.is_file() and os.access(p, os.X_OK):
             return p.resolve()
-    return None
+    return otc.discover_tool(workspace, "dtc")
+
+
+def discover_python311(workspace: Path) -> Path | None:
+    """Locate Python >= 3.11 (required by UniXNU `import tomllib`)."""
+    return otc.discover_python311(workspace)
 
 
 def _import_builder_input(src: Path, dst: Path) -> None:
@@ -183,10 +180,14 @@ def _import_builder_input(src: Path, dst: Path) -> None:
         os.link(staged, dst)
 
 
+_SIZED_DBR_RE = re.compile(r"^data-([0-9]+)g\.dbr$")
+
+
 def _sized_data_seed(directory: Path) -> Path | None:
-    """Use the final seed produced by prepare_runtime_inputs, never guess between sizes."""
-    names = ("data-306g.dbr", "data-128g.dbr", "data-96g.dbr")
-    seeds = [directory / name for name in names if (directory / name).is_file()]
+    """Use the final sized data-<N>g.dbr seed produced by prepare_runtime_inputs/init-builder, never guess between sizes."""
+    if not directory.is_dir():
+        return None
+    seeds = sorted(p for p in directory.iterdir() if p.is_file() and _SIZED_DBR_RE.fullmatch(p.name))
     if len(seeds) > 1:
         raise ValueError(f"Multiple Data seeds in {directory}. Provide only the intended size.")
     return seeds[0] if seeds else None
@@ -334,17 +335,45 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
         }
 
     missing: list[str] = []
-    for tool_name in ("git", "python3"):
-        if not shutil.which(tool_name):
-            missing.append(f"toolchain:{tool_name}")
+    if not shutil.which("git"):
+        missing.append("toolchain:git")
+
+    py311_bin = discover_python311(workspace)
+    if py311_bin is None:
+        missing.append("toolchain:python3>=3.11")
 
     llvm_bin = discover_llvm_bin(workspace)
     if llvm_bin is None:
-        missing.append("toolchain:llvm-23(clang/lld-link/llvm-objdump)")
+        missing.append("toolchain:llvm-23(clang/lld-link/llvm-objdump/llvm-objcopy/llvm-as)")
 
     dtc_bin = discover_dtc(workspace)
     if dtc_bin is None:
         missing.append("toolchain:dtc")
+
+    cmake_bin = otc.discover_tool(workspace, "cmake")
+    if cmake_bin is None:
+        missing.append("toolchain:cmake")
+
+    ninja_bin = otc.discover_tool(workspace, "ninja")
+    if ninja_bin is None:
+        missing.append("toolchain:ninja")
+
+    mformat_bin = otc.discover_tool(workspace, "mformat")
+    mcopy_bin = otc.discover_tool(workspace, "mcopy")
+    if mformat_bin is None or mcopy_bin is None:
+        missing.append("toolchain:mtools(mformat/mcopy)")
+
+    if otc.discover_tool(workspace, "unifdef") is None:
+        missing.append("toolchain:unifdef")
+
+    clt_ok, _ = otc.has_clt_macos_sdk()
+    has_xcode = otc.has_full_xcode_iphoneos()
+    has_clt_shim = otc.has_clt_xnu_shim(workspace)
+    if not has_xcode and not (clt_ok and has_clt_shim):
+        if not clt_ok:
+            missing.append("toolchain:xcode-clt(CommandLineTools)")
+        else:
+            missing.append("toolchain:clt-xnu-sdk(iig+iphoneos-shim)")
 
     unixnu_cli = workspace / "work" / "UniXNU" / "unixnu"
     if not unixnu_cli.is_file():
@@ -357,7 +386,8 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
     if not any(p.is_file() for p in kc_candidates):
         missing.append("apple_cache:kernelcache.decompressed")
 
-    _, fw_missing = verify_workspace_firmware(workspace, pins_dir)
+    effective_pins = pins_dir if pins_dir is not None else resolve_pins_dir(None)
+    _, fw_missing = verify_workspace_firmware(workspace, effective_pins)
     missing.extend(fw_missing)
 
     try:
@@ -371,17 +401,19 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
 
     ready = len(missing) == 0
     if ready:
-        detail = f"本机合规构建环境就绪（{workspace} · LLVM={llvm_bin} · dtc={dtc_bin}）"
+        sdk_mode = "Xcode" if has_xcode else "CLT-XNU-Shim"
+        detail = f"本机合规构建环境就绪（{workspace} · Python={py311_bin} · LLVM={llvm_bin} · {sdk_mode}）"
         remediation = ""
     else:
         detail = "缺少本地增量构建所需依赖：" + ", ".join(missing[:6])
         remediation = (
-            f"在平板终端执行 `sudo opd-updater init-builder --workspace {shlex.quote(str(workspace))}` "
-            "以初始化本机 UniXNU 工作区、LLVM/dtc 工具链、Apple KernelCache、本机固件与 p17 运行时载荷（仅需执行一次）。"
+            "可在控制中心点击「一键初始化本机构建环境」，或在平板终端执行 "
+            f"`sudo opd-updater init-builder --workspace {shlex.quote(str(workspace))}` "
+            "以自动初始化免 Xcode 工具链、UniXNU 工作区、Apple KernelCache、本机固件与 p17 运行时载荷（仅需执行一次）。"
         )
         if any(item.startswith("runtime:") for item in missing):
             remediation += (
-                "请在上述命令后加 `--runtime-dir <目录>`（本机 GPU 插件、信任缓存和一份匹配容量的 Data 种子）"
+                "若 p17 未自动挂载，请在上述命令后加 `--runtime-dir <目录>`（本机 GPU 插件、信任缓存和一份匹配容量的 Data 种子）"
                 "或 `--esp-dir <目录>`（本机已有的 ESP 目录备份或只读挂载根目录）。"
                 "`--fw-dir` 只导入固件。"
             )
@@ -389,12 +421,23 @@ def check_builder(workspace: Path, pins_dir: Path | None) -> dict[str, Any]:
         "ready": ready,
         "workspace": str(workspace),
         "mock": False,
+        "python3_bin": str(py311_bin) if py311_bin else "",
         "llvm_bin": str(llvm_bin) if llvm_bin else "",
         "dtc_bin": str(dtc_bin) if dtc_bin else "",
+        "cmake_bin": str(cmake_bin) if cmake_bin else "",
+        "ninja_bin": str(ninja_bin) if ninja_bin else "",
+        "mformat_bin": str(mformat_bin) if mformat_bin else "",
+        "xcode_mode": "xcode" if has_xcode else ("clt-shim" if (clt_ok and has_clt_shim) else "missing"),
         "missing": missing,
         "detail": detail,
         "remediation": remediation,
     }
+
+
+def _apple_ssl_ctx() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+    return ctx
 
 
 def _http_range(
@@ -414,7 +457,7 @@ def _http_range(
             "User-Agent": "OPD2515-Updater/2.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=_apple_ssl_ctx()) as resp:
         # A server may ignore Range and return the entire multi-GB IPSW (HTTP 200).
         # Check the single-part 206 metadata before consuming any response bytes.
         if resp.status != 206:
@@ -450,7 +493,7 @@ def _http_content_length(url: str, timeout: int = 30) -> int:
         url, method="HEAD",
         headers={"Accept-Encoding": "identity", "User-Agent": "OPD2515-Updater/2.0"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=_apple_ssl_ctx()) as resp:
         cl = resp.headers.get("Content-Length", "").strip()
         if resp.status != 200 or not cl.isdecimal() or int(cl) <= 0:
             raise RuntimeError(f"Invalid IPSW HEAD response: status={resp.status}, Content-Length={cl!r}")
@@ -545,13 +588,19 @@ def fetch_apple_kernelcache(
     ipsw_url: str,
     expected_sha256: str,
     progress: bool = False,
+    progress_stage: str = "apple_cache",
+    frac_start: float = 0.0,
+    frac_end: float = 1.0,
 ) -> dict[str, Any]:
     if out_path.is_file():
         cur = sha256_file(out_path)
         if not expected_sha256 or cur == expected_sha256.lower():
             return {"path": str(out_path), "sha256": cur, "cached": True}
 
-    emit_progress(progress, "apple_cache", "从 Apple 官方 CDN 获取 26C5035r IPSW 目录…", 0.15)
+    def _p(msg: str, rel: float) -> None:
+        emit_progress(progress, progress_stage, msg, frac_start + (frac_end - frac_start) * rel)
+
+    _p("从 Apple 官方 CDN 获取 26C5035r IPSW 目录…", 0.15)
     total_len = _http_content_length(ipsw_url)
     tail_size = min(total_len, 256 * 1024)
     tail = _http_range(ipsw_url, total_len - tail_size, total_len - 1, total_length=total_len)
@@ -624,7 +673,7 @@ def fetch_apple_kernelcache(
     if kc_ent is None:
         raise RuntimeError(f"KernelCache entry not found in IPSW ({kc_relpath})")
 
-    emit_progress(progress, "apple_cache", f"下载 {kc_ent['name']} ({kc_ent['csize'] // (1024*1024)} MiB)…", 0.50)
+    _p(f"下载 {kc_ent['name']} ({kc_ent['csize'] // (1024*1024)} MiB)…", 0.50)
     im4p_raw = fetch_entry(kc_ent)
     payload = extract_im4p_payload(im4p_raw)
 
@@ -634,7 +683,7 @@ def fetch_apple_kernelcache(
         packed = td_p / "kc.lzfse"
         decoded = td_p / "kc.raw"
         packed.write_bytes(payload)
-        emit_progress(progress, "apple_cache", "使用 macOS 原生 compression_tool 解压 KernelCache…", 0.80)
+        _p("使用 macOS 原生 compression_tool 解压 KernelCache…", 0.80)
         subprocess.run(
             ["/usr/bin/compression_tool", "-decode", "-a", "lzfse", "-i", str(packed), "-o", str(decoded)],
             check=True,
@@ -656,7 +705,7 @@ def fetch_apple_kernelcache(
         tmp_out = out_path.with_suffix(".tmp")
         tmp_out.write_bytes(fat)
         tmp_out.replace(out_path)
-        emit_progress(progress, "apple_cache", "Apple 26C5035r KernelCache 校验通过并已缓存", 1.0)
+        _p("Apple 26C5035r KernelCache 校验通过并已缓存", 1.0)
         return {"path": str(out_path), "sha256": got_sha, "size": len(fat), "cached": False}
 
 
@@ -787,11 +836,12 @@ def ensure_defconfig(
     # SoC profile fragments and feed definitions without duplicating UniXNU's
     # profile resolution logic. The checkout revision covers upstream fragments.
     fingerprint = None
+    git_env = otc.git_safe_env(env)
     if (unixnu_dir / ".git").exists():
         revision = subprocess.run(["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
-                                  capture_output=True, text=True, check=False)
+                                  capture_output=True, text=True, check=False, env=git_env)
         status = subprocess.run(["git", "-C", str(unixnu_dir), "status", "--porcelain", "--untracked-files=no"],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, check=False, env=git_env)
         # A locally modified upstream profile is not described by its HEAD, so
         # do not cache such a checkout (or one whose state cannot be determined).
         head = revision.stdout.strip()
@@ -812,7 +862,7 @@ def ensure_defconfig(
     stamp.unlink(missing_ok=True)
     emit_progress(progress, "local_build", "配置 UniXNU defconfig 与驱动源码树…", 0.38)
     subprocess.run(["./unixnu", "defconfig", "opd2515_macos_defconfig"],
-                   cwd=str(unixnu_dir), env=env, check=True)
+                   cwd=str(unixnu_dir), env=git_env, check=True)
     if not config_path.is_file() or config_path.stat().st_size == 0:
         raise RuntimeError(f"UniXNU defconfig did not generate a nonempty .config ({config_path})")
     if fingerprint is not None:
@@ -892,23 +942,37 @@ def build_from_source_tarball(
         if dtc_bin is None:
             raise RuntimeError("Device Tree Compiler (dtc) not found")
 
+        py311_bin = discover_python311(workspace)
+        py_exec = str(py311_bin) if py311_bin else sys.executable
+
+        git_env = otc.git_safe_env(os.environ)
         unixnu_dir = workspace / "work" / "UniXNU"
         if unixnu_commit and (unixnu_dir / ".git").exists():
             cur_head = subprocess.run(
                 ["git", "-C", str(unixnu_dir), "rev-parse", "HEAD"],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, check=False, env=git_env,
             ).stdout.strip()
             if not cur_head.startswith(unixnu_commit):
                 emit_progress(progress, "local_build", f"同步 UniXNU 工作区至 {unixnu_commit[:8]}…", 0.34)
                 has_local = subprocess.run(
                     ["git", "-C", str(unixnu_dir), "rev-parse", "--verify", f"{unixnu_commit}^{{commit}}"],
-                    capture_output=True, check=False,
+                    capture_output=True, check=False, env=git_env,
                 ).returncode == 0
                 if not has_local:
-                    subprocess.run(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], check=True)
-                subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True)
+                    otc.run_git_resilient(["git", "-C", str(unixnu_dir), "fetch", "origin", "opd2515"], env=git_env)
+                    still_missing = subprocess.run(
+                        ["git", "-C", str(unixnu_dir), "rev-parse", "--verify", f"{unixnu_commit}^{{commit}}"],
+                        capture_output=True, check=False, env=git_env,
+                    ).returncode != 0
+                    if still_missing:
+                        if (unixnu_dir / ".git" / "shallow").is_file():
+                            otc.run_git_resilient(["git", "-C", str(unixnu_dir), "fetch", "--unshallow", "origin", "opd2515"], env=git_env)
+                        else:
+                            otc.run_git_resilient(["git", "-C", str(unixnu_dir), "fetch", "origin", unixnu_commit], env=git_env)
+                subprocess.run(["git", "-C", str(unixnu_dir), "checkout", unixnu_commit], check=True, env=git_env)
             # An interrupted checkout may already have moved HEAD without updating gitlinks.
-            subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], check=True)
+            subprocess.run(["git", "-C", str(unixnu_dir), "submodule", "sync", "--recursive"], check=True, env=git_env)
+            otc.run_git_resilient(["git", "-C", str(unixnu_dir), "submodule", "update", "--init", "--recursive"], env=git_env)
 
         # Ensure unixnu.local.toml points at this extracted src_root + detected LLVM + local runtime payloads,
         # and Apple 26C5035r kernelcache.decompressed is linked where UniXNU expects it.
@@ -918,11 +982,50 @@ def build_from_source_tarball(
         # Preserve existing verified-root-26C5035r owner key across OTA rebuilds (or create once if absent).
         ensure_workspace_root_policies(unixnu_dir, [src_root / "scripts"])
 
-        env = dict(os.environ)
+        env = otc.git_safe_env(os.environ)
         env.pop("SDKROOT", None)
         env["LC_ALL"] = "C"
-        path_parts = [str(llvm_bin), str(dtc_bin.parent), env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        # Build prioritized PATH placing Python 3.11+, workspace open-source tools, LLVM, dtc, and CLT shims first.
+        path_parts: list[str] = []
+        if py311_bin is not None:
+            if py311_bin.name == "python3":
+                path_parts.append(str(py311_bin.parent))
+            else:
+                # Homebrew versioned python3.12 without `python3` alias: expose a stable `python3` symlink in toolchain/bin
+                py_shim_dir = workspace / "toolchain" / "py-shim"
+                py_shim_dir.mkdir(parents=True, exist_ok=True)
+                py_link = py_shim_dir / "python3"
+                if not py_link.exists() or py_link.resolve() != py311_bin:
+                    py_link.unlink(missing_ok=True)
+                    py_link.symlink_to(py311_bin)
+                path_parts.append(str(py_shim_dir))
+
+        tc = workspace / "toolchain"
+        for extra in (
+            tc / "bin",
+            tc / "cmake" / "CMake.app" / "Contents" / "bin",
+            tc / "bison" / "bin",
+            tc / "glslang" / "bin",
+            llvm_bin,
+            dtc_bin.parent,
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+        ):
+            if extra.is_dir():
+                path_parts.append(str(extra))
+
+        # Activate CLT-only XNU SDK + iig + xcodebuild shim when present (avoids requiring 20 GB full Xcode)
+        if otc.has_clt_xnu_shim(workspace) and not otc.has_full_xcode_iphoneos():
+            shim = otc.clt_xnu_shim_paths(workspace)
+            env["UNIXNU_KERNEL_SDK"] = str(shim["sdk"])
+            env["UNIXNU_KERNEL_TOOLS"] = str(shim["tools_bin"])
+            path_parts.insert(0, str(shim["xcodebuild_bin"]))
+
+        path_parts.append(env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"))
         env["PATH"] = ":".join(dict.fromkeys(p for p in path_parts if p))
+        env = otc.gpu_toolchain_env(workspace, env)
         if release:
             env["OPD_BUILD_RELEASE"] = release
         if git_sha:
@@ -932,7 +1035,7 @@ def build_from_source_tarball(
         emit_progress(progress, "local_build", "核对图形驱动版本，按需重建 AdrenoMetal 与信任缓存…", 0.41)
         gpu_stage = out_dir.resolve() / "runtime"
         gpu_stage.mkdir(exist_ok=True)
-        gpu_args = [sys.executable, str(Path(__file__).with_name("prepare_runtime_inputs.py")),
+        gpu_args = [py_exec, "-B", str(Path(__file__).with_name("prepare_runtime_inputs.py")),
                     "--unixnu", str(unixnu_dir), "ota-gpu", "--stage", str(gpu_stage),
                     "--board", str(src_root / "board/opd2515")]
         if camera_kit:
@@ -941,7 +1044,53 @@ def build_from_source_tarball(
         drop_localized_version_stamp(unixnu_dir)
 
         emit_progress(progress, "local_build", "本机 8 核增量编译驱动并执行纯 Python XnuPrelink…", 0.45)
-        subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)
+
+        def _prune_broken_feeds() -> bool:
+            pruned = False
+            for base in (
+                unixnu_dir / "out" / "feeds",
+                unixnu_dir / RUNTIME_REL.parent / "tree" / ".cache",
+            ):
+                if not base.is_dir():
+                    continue
+                for child in base.iterdir():
+                    if not child.is_dir() or not (child / ".git").exists():
+                        continue
+                    chk = subprocess.run(
+                        ["git", "-C", str(child), "rev-parse", "--verify", "HEAD"],
+                        env=env, capture_output=True, check=False,
+                    )
+                    if chk.returncode != 0:
+                        shutil.rmtree(child, ignore_errors=True)
+                        pruned = True
+            return pruned
+
+        def _logs_show_transient_git_error(since_ts: float) -> bool:
+            logs_dir = unixnu_dir / RUNTIME_REL.parent / "logs"
+            if not logs_dir.is_dir():
+                return False
+            markers = ("SSL_ERROR_SYSCALL", "RPC failed", "early EOF", "Failed to connect", "HTTP2 framing")
+            for lf in logs_dir.glob("*.log"):
+                try:
+                    if lf.stat().st_mtime >= since_ts - 1.0:
+                        tail = lf.read_text(encoding="utf-8", errors="ignore")[-4096:]
+                        if any(m in tail for m in markers):
+                            return True
+                except OSError:
+                    continue
+            return False
+
+        _prune_broken_feeds()
+        for attempt in range(1, 4):
+            t_start = __import__("time").time()
+            try:
+                subprocess.run(["./unixnu", "kernel"], cwd=str(unixnu_dir), env=env, check=True)
+                break
+            except subprocess.CalledProcessError:
+                pruned = _prune_broken_feeds()
+                if attempt >= 3 or not (pruned or _logs_show_transient_git_error(t_start)):
+                    raise
+                emit_progress(progress, "local_build", f"上游开源内核源码拉取中断，自动重试（第 {attempt + 1}/3 次）…", 0.46)
         emit_progress(progress, "local_build", "打包 FAT32 载荷并执行 Gate A 二进制安全审计…", 0.56)
         subprocess.run(["./unixnu", "payload", "--gpu-addon", str(gpu_stage / "gpu.bin"),
                         "--owner-trust-cache", str(gpu_stage / "trust.bundle")],
@@ -950,7 +1099,7 @@ def build_from_source_tarball(
         audit_py = src_root / "scripts" / "preflight_audit.py"
         if audit_py.is_file():
             if "--gate-a-only" in audit_py.read_text(encoding="utf-8", errors="ignore"):
-                subprocess.run([sys.executable, str(audit_py), "--gate-a-only"], cwd=str(src_root), env=env, check=True)
+                subprocess.run([py_exec, "-B", str(audit_py), "--gate-a-only"], cwd=str(src_root), env=env, check=True)
             else:
                 # Backward-compatible Gate A invocation for earlier source tarballs (e.g. v0.5.0 / v0.5.1)
                 gate_a_cmd = (
@@ -960,7 +1109,7 @@ def build_from_source_tarball(
                     "errs = m.gate_a_binary_audit(); "
                     "sys.exit(1 if errs else 0)"
                 )
-                subprocess.run([sys.executable, "-c", gate_a_cmd], cwd=str(src_root), env=env, check=True)
+                subprocess.run([py_exec, "-B", "-c", gate_a_cmd], cwd=str(src_root), env=env, check=True)
 
         payload_img = unixnu_dir / PAYLOAD_IMG_REL
         if not payload_img.is_file():
@@ -990,10 +1139,23 @@ def init_builder(
     kc_pin: str,
     skip_clone: bool,
     skip_kernelcache: bool,
+    bootstrap_toolchain: bool = False,
+    progress: bool = False,
 ) -> dict[str, Any]:
+    def _prog(stage: str, msg: str, frac: float) -> None:
+        emit_progress(progress, stage, msg, frac)
+
+    _prog("init_builder", "初始化本机构建工作区目录…", 0.03)
     workspace.mkdir(parents=True, exist_ok=True)
     for sub in ("work", "inputs/gpu-firmware", "inputs/wifi-bdf", "out", "apple-cache"):
         (workspace / sub).mkdir(parents=True, exist_ok=True)
+
+    # Auto-detect read-only mounted p17 unixnu_esp when neither --esp-dir nor --runtime-dir was explicitly supplied.
+    effective_esp_dir = esp_dir
+    if effective_esp_dir is None and runtime_dir is None:
+        default_esp = Path("/Volumes/UNIXNU_ESP")
+        if (default_esp / "EFI" / "UniXNU" / "Payloads").is_dir():
+            effective_esp_dir = default_esp
 
     # Import user-extracted firmware if supplied or present in standard locations
     fw_sources = [d for d in (fw_dir, Path("/Users/macos/Library/Firmware"), repo_dir / "inputs" if repo_dir else None) if d and d.is_dir()]
@@ -1017,33 +1179,133 @@ def init_builder(
             if dst.is_file():
                 break
 
-    if not skip_clone and not (workspace / "work" / "UniXNU" / "unixnu").is_file():
-        if repo_dir and (repo_dir / "scripts" / "setup_build.sh").is_file():
-            subprocess.run(["bash", str(repo_dir / "scripts" / "setup_build.sh"), "--work-dir", str(workspace / "work")], check=True)
-        else:
-            subprocess.run(
-                ["git", "clone", "--branch", "opd2515", "--recurse-submodules",
-                 "https://github.com/GuangYiDing/UniXNU.git", str(workspace / "work" / "UniXNU")],
-                check=True,
+    # If any of the 5 build-time firmwares are missing OR fail pin verification and the user's own p17 ESP
+    # is available, extract/recover them verbatim from the device's own kernel-stable.macho (strictly verified).
+    pins_for_extract = resolve_pins_dir((repo_dir / "board" / "opd2515" / "configs") if repo_dir else None)
+    fw_ok_before_extract, _ = verify_workspace_firmware(workspace, pins_for_extract)
+    if effective_esp_dir is not None and not fw_ok_before_extract:
+        for rel_k in (
+            "EFI/UniXNU/Payloads/kernel-stable.macho",
+            "Payloads/kernel-stable.macho",
+            "EFI/UniXNU/Payloads/kernel-next.macho",
+            "Payloads/kernel-next.macho",
+        ):
+            k_cand = effective_esp_dir / rel_k
+            if k_cand.is_file():
+                _prog("init_builder", "从本机 p17 内核自动提取并校验 5 项构建期固件…", 0.06)
+                extracted_fw = otc.extract_firmwares_from_kernel(
+                    k_cand, workspace, pins_for_extract,
+                    read_pins_fn=read_pins, matches_pin_fn=matches_pin,
+                )
+                imported.extend(extracted_fw)
+                fw_ok_now, _ = verify_workspace_firmware(workspace, pins_for_extract)
+                if fw_ok_now:
+                    break
+
+    # Ensure Apple CLT (providing real /usr/bin/git + clang) BEFORE attempting git clone on a zero-CLT tablet.
+    if bootstrap_toolchain:
+        otc.ensure_clt_installed(progress=_prog)
+
+    git_env = otc.git_safe_env(os.environ)
+    unixnu_dst = workspace / "work" / "UniXNU"
+    if not skip_clone:
+        if not (unixnu_dst / "unixnu").is_file():
+            _prog("init_builder", "拉取开源 UniXNU 工作区与板级子模块…", 0.08)
+            if repo_dir and (repo_dir / "scripts" / "setup_build.sh").is_file():
+                subprocess.run(
+                    ["bash", str(repo_dir / "scripts" / "setup_build.sh"), "--work-dir", str(workspace / "work")],
+                    env=git_env,
+                    check=True,
+                )
+            else:
+                # Clone into a sibling temp dir, then backup-swap unixnu_dst so any pre-staged
+                # work/UniXNU/out/ (runtime payloads & RSA-3072 verified-root-26C5035r owner key)
+                # is NEVER lost even if clone or swap fails mid-flight.
+                clone_tmp = workspace / "work" / f".UniXNU.clone.{os.getpid()}"
+                backup_tmp = workspace / "work" / f".UniXNU.prev.{os.getpid()}"
+                swapped = False
+                moved_backup = False
+                try:
+                    otc.run_git_resilient(
+                        ["git", "clone", "--branch", "opd2515", "--depth", "50",
+                         "https://github.com/GuangYiDing/UniXNU.git", str(clone_tmp)],
+                        env=git_env,
+                        cleanup_dir=clone_tmp,
+                    )
+                    if unixnu_dst.exists():
+                        if backup_tmp.exists():
+                            shutil.rmtree(backup_tmp)
+                        os.replace(unixnu_dst, backup_tmp)
+                        moved_backup = True
+                    os.replace(clone_tmp, unixnu_dst)
+                    swapped = True
+                    if moved_backup:
+                        for preserve in ("out", "unixnu.local.toml"):
+                            prev = backup_tmp / preserve
+                            if prev.exists():
+                                target = unixnu_dst / preserve
+                                if target.exists():
+                                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                                shutil.move(str(prev), str(target))
+                        shutil.rmtree(backup_tmp, ignore_errors=True)
+                except Exception:
+                    if not swapped and moved_backup and backup_tmp.exists() and not unixnu_dst.exists():
+                        try:
+                            os.replace(backup_tmp, unixnu_dst)
+                        except OSError:
+                            pass
+                    if clone_tmp.exists():
+                        shutil.rmtree(clone_tmp, ignore_errors=True)
+                    raise
+        # Ensure ALL submodules are initialized even after a previously interrupted submodule fetch.
+        if (unixnu_dst / ".git").exists():
+            sub_st = subprocess.run(
+                ["git", "-C", str(unixnu_dst), "submodule", "status", "--recursive"],
+                env=git_env, capture_output=True, text=True, check=False,
             )
+            needs_submodules = sub_st.returncode != 0 or any(
+                line.startswith("-") for line in sub_st.stdout.splitlines()
+            )
+            if needs_submodules:
+                try:
+                    otc.run_git_resilient(
+                        ["git", "-C", str(unixnu_dst), "submodule", "update", "--init", "--recursive", "--depth", "1"],
+                        env=git_env,
+                    )
+                except subprocess.CalledProcessError:
+                    otc.run_git_resilient(
+                        ["git", "-C", str(unixnu_dst), "submodule", "update", "--init", "--recursive"],
+                        env=git_env,
+                    )
 
     # Import runtime payloads (gpu-addon, owner-trust-gpu, data seed) from --runtime-dir or mounted --esp-dir
     rt_dst = workspace / "work" / "UniXNU" / RUNTIME_REL
     rt_dst.mkdir(parents=True, exist_ok=True)
     imported_runtime: list[str] = []
-    # Reuse an installed seed. For a new workspace preserve the selected runtime filename.
+    # Reuse an installed seed. For a new workspace preserve the selected runtime filename or inspect DBRDISK1 header.
     seed = _sized_data_seed(rt_dst)
     if seed is None and runtime_dir is not None:
         seed = _sized_data_seed(runtime_dir)
-    data_entry = (seed.name, (seed.name,)) if seed else (
-        "data-306g.dbr", ("data-306g.dbr", "data-ram2g.dbr", "EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img")
-    )
+    if seed is not None:
+        data_entry = (seed.name, (seed.name,))
+    else:
+        esp_scratch_name = "data-306g.dbr"
+        if effective_esp_dir is not None:
+            for rel_s in ("EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img"):
+                sc = effective_esp_dir / rel_s
+                if sc.is_file():
+                    esp_scratch_name = otc.detect_dbr_seed_name(sc)
+                    break
+        data_entry = (
+            esp_scratch_name,
+            (esp_scratch_name, "data-306g.dbr", "data-ram2g.dbr", "EFI/UniXNU/Payloads/scratch-data.img", "Payloads/scratch-data.img"),
+        )
     rt_map = [
         ("opd2515-gpu-addon.bin", ("opd2515-gpu-addon.bin", "EFI/UniXNU/Payloads/kernel-stable.macho.gpuaddon", "Payloads/kernel-stable.macho.gpuaddon")),
         ("opd2515-owner-trust-gpu.bundle", ("opd2515-owner-trust-gpu.bundle", "EFI/UniXNU/Payloads/kernel-stable.macho.trustcache", "Payloads/kernel-stable.macho.trustcache")),
         data_entry,
     ]
-    rt_sources = [d for d in (runtime_dir, esp_dir) if d and d.is_dir()]
+    rt_sources = [d for d in (runtime_dir, effective_esp_dir) if d and d.is_dir()]
     for dst_name, rel_cands in rt_map:
         dst_p = rt_dst / dst_name
         if dst_p.is_file():
@@ -1073,10 +1335,22 @@ def init_builder(
     for warning in camera_warnings:
         print(f"WARNING: {warning}", file=sys.stderr)
 
+    toolchain_info: dict[str, str] | None = None
+    if bootstrap_toolchain:
+        toolchain_info = otc.bootstrap_kernel_toolchain(
+            workspace,
+            unixnu_dir=workspace / "work" / "UniXNU",
+            progress=_prog,
+        )
+
     kc_info: dict[str, Any] | None = None
     if not skip_kernelcache:
+        _prog("init_builder", "从 Apple 官方 CDN 拉取并校验 26C5035r KernelCache…", 0.82)
         kc_out = workspace / "apple-cache" / "kernelcache.decompressed"
-        kc_info = fetch_apple_kernelcache(out_path=kc_out, ipsw_url=ipsw_url, expected_sha256=kc_pin)
+        kc_info = fetch_apple_kernelcache(
+            out_path=kc_out, ipsw_url=ipsw_url, expected_sha256=kc_pin,
+            progress=progress, progress_stage="init_builder", frac_start=0.82, frac_end=0.98,
+        )
     ensure_kernelcache_link(workspace)
 
     llvm_bin = discover_llvm_bin(workspace)
@@ -1100,6 +1374,9 @@ def init_builder(
     status["imported_firmware"] = imported
     status["imported_runtime"] = imported_runtime
     status["camera_warnings"] = camera_warnings
+
+    if toolchain_info:
+        status["toolchain"] = toolchain_info
     if kc_info:
         status["kernelcache"] = kc_info
     if root_policy_info:
@@ -1107,6 +1384,7 @@ def init_builder(
             "trusted_key_sha256": root_policy_info.get("trusted_key_sha256", ""),
             "root_content_sha256": root_policy_info.get("root_content_sha256", ""),
         }
+    _prog("init_builder", "本机构建环境初始化完成。" if status.get("ready") else status.get("detail", ""), 1.0)
     return status
 
 
@@ -1135,6 +1413,8 @@ def main() -> int:
     p_init.add_argument("--pin", default=DEFAULT_KERNELCACHE_PIN)
     p_init.add_argument("--skip-clone", action="store_true")
     p_init.add_argument("--skip-kernelcache", action="store_true")
+    p_init.add_argument("--skip-toolchain", action="store_true", help="Skip self-contained open-source toolchain bootstrap")
+    p_init.add_argument("--progress-ndjson", action="store_true")
     p_init.add_argument("--json", action="store_true")
 
     p_bld = sub.add_parser("build", help="Extract verified source tarball and build local ESP kernel payloads")
@@ -1179,8 +1459,10 @@ def main() -> int:
             kc_pin=args.pin,
             skip_clone=args.skip_clone,
             skip_kernelcache=args.skip_kernelcache,
+            bootstrap_toolchain=not args.skip_toolchain,
+            progress=args.progress_ndjson,
         )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print(json.dumps(res, ensure_ascii=False, indent=None if args.progress_ndjson else 2))
         return 0 if res["ready"] else 1
 
     if args.cmd == "build":

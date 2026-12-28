@@ -479,7 +479,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
 
 确认上述全部功能运行稳定后：
 1. 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)**（约 5 分钟）从 `p16` 尾部收缩 `512 MiB` 建 `p17 unixnu_esp`，实现拔掉电脑线随时切换 Android ↔ macOS；
-2. 脱线双系统就绪后，可在平板终端执行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`，未来版本更新即可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 中完成**免电脑本机增量编译双槽 OTA**！
+2. 脱线双系统就绪后，在平板打开 **「OPPO Pad 控制中心 → 系统更新」** 依次点击 **「一键安装守护进程」** 与 **「一键初始化本机构建环境」**（免 Homebrew、免 Xcode、免手动拷固件，或终端执行 `sudo opd-updater init-builder`），未来版本更新即可直接在平板完成**免电脑本机增量编译双槽 OTA**！
 
 ---
 
@@ -528,7 +528,7 @@ scp -r /tmp/opd-unlock "$TABLET:/tmp/opd-unlock"
      - 只把生成的 `out/opd2515-stage6b.img`（压缩后 ~100 MiB）传回本地 Windows/Linux 即可。
 3. **回到本地 Windows / Linux 完成第 6、7 步**：
    - 进 GBL Fastboot 执行首次 `bash scripts/boot_macos.sh --init-data`（Windows 可直接执行 `fastboot boot` 配合 `scripts/patch_bootimg_args.py` 生成的临时初始化镜像），进入 macOS 27.3 桌面。
-   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板终端运行一次 `sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware`——**此后所有升级都在平板本机完成，彻底无需 Mac！**
+   - 按 **[docs/DUALBOOT_GUIDE.md](DUALBOOT_GUIDE.md)** 部署脱线双系统，并在平板 **「OPPO Pad 控制中心 → 系统更新」** 一键安装守护进程并点击 **「一键初始化本机构建环境」**（或终端运行 `sudo opd-updater init-builder`，免 Homebrew / 免 Xcode / 免手动拷固件）——**此后所有升级都在平板本机完成，彻底无需 Mac！**
 
 ---
 

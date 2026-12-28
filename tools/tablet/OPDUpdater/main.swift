@@ -33,7 +33,7 @@ private func usage() {
       commit-pending [--json]
       promote-stable [--json]
       rollback [--json]
-      init-builder [--workspace <dir>] [--repo-dir <dir>] [--fw-dir <dir>] [--esp-dir <dir>] [--runtime-dir <dir>] [--skip-clone] [--skip-kernelcache] [--json]
+      init-builder [--workspace <dir>] [--repo-dir <dir>] [--fw-dir <dir>] [--esp-dir <dir>] [--runtime-dir <dir>] [--skip-clone] [--skip-kernelcache] [--skip-toolchain] [--progress-ndjson] [--json]
       install-daemon [--app <path>] [--json]
       update-companions --from <dir> [--json]
       daemon [--socket <path>]
@@ -133,16 +133,30 @@ struct OPDUpdaterCLI {
                 }
 
             case "init-builder":
-                let out = try OPDLocalBuilderBridge.initBuilder(
-                    workspace: flagValue("--workspace"),
-                    repoDir: flagValue("--repo-dir"),
-                    fwDir: flagValue("--fw-dir"),
-                    espDir: flagValue("--esp-dir"),
-                    runtimeDir: flagValue("--runtime-dir"),
-                    skipClone: rest.contains("--skip-clone"),
-                    skipKernelCache: rest.contains("--skip-kernelcache")
-                )
-                if wantJSON {
+                let explicitEsp = flagValue("--esp-dir")
+                let explicitRt = flagValue("--runtime-dir")
+                let runInit: (String?) throws -> String = { resolvedEsp in
+                    try OPDLocalBuilderBridge.initBuilder(
+                        workspace: flagValue("--workspace"),
+                        repoDir: flagValue("--repo-dir"),
+                        fwDir: flagValue("--fw-dir"),
+                        espDir: resolvedEsp,
+                        runtimeDir: explicitRt,
+                        skipClone: rest.contains("--skip-clone"),
+                        skipKernelCache: rest.contains("--skip-kernelcache"),
+                        skipToolchain: rest.contains("--skip-toolchain"),
+                        onProgress: wantProgress ? { ev in printNDJSON(ev) } : nil
+                    )
+                }
+                let out: String
+                if (explicitEsp == nil || explicitEsp!.isEmpty) && (explicitRt == nil || explicitRt!.isEmpty) && OPDSystemProbe.findEspBsdDevice() != nil {
+                    out = try OPDEspMountSession.withMountedESP(writable: false) { mnt in
+                        try runInit(mnt.path)
+                    }
+                } else {
+                    out = try runInit(explicitEsp)
+                }
+                if wantJSON || wantProgress {
                     print(out)
                 } else {
                     print("Builder initialized:\n\(out)")

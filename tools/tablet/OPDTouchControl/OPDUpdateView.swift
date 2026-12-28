@@ -72,8 +72,17 @@ struct OPDUpdateView: View {
                         .foregroundStyle(bg.tripped ? .orange : (bg.confirmed ? .green : .secondary))
                 }
                 LabeledContent(OPDL10n.s(en: "Background update guard", zh: "后台更新守护")) {
-                    Text(updateStore.status.daemonReachable ? OPDL10n.s(en: "opd-updaterd online (password-free signature verification)", zh: "opd-updaterd 在线（免密签名校验）") : OPDL10n.s(en: "Not connected (read-only inspection possible)", zh: "未连接（仅可只读检查）"))
-                        .foregroundStyle(updateStore.status.daemonReachable ? .green : .secondary)
+                    HStack(spacing: 8) {
+                        Text(updateStore.status.daemonReachable ? OPDL10n.s(en: "opd-updaterd online (password-free signature verification)", zh: "opd-updaterd 在线（免密签名校验）") : OPDL10n.s(en: "Not installed / not connected", zh: "未安装 / 未连接"))
+                            .foregroundStyle(updateStore.status.daemonReachable ? .green : .orange)
+                        if !updateStore.status.daemonReachable {
+                            Button(OPDL10n.s(en: "Install now", zh: "一键安装")) {
+                                updateStore.upgradeDaemon()
+                            }
+                            .controlSize(.small)
+                            .disabled(updateStore.phase.isBusy)
+                        }
+                    }
                 }
 
                 HStack {
@@ -110,8 +119,20 @@ struct OPDUpdateView: View {
             }
 
             // 4. Progress / Error / Info Feedback
-            if case .staging(_, let msg, let frac, let done, let total) = updateStore.phase {
-                Section(OPDL10n.s(en: "Writing to next slot", zh: "正在写入 next 槽位")) {
+            if case .staging(let stage, let msg, let frac, let done, let total) = updateStore.phase {
+                let secTitle: String = {
+                    switch stage {
+                    case "init_builder":
+                        return OPDL10n.s(en: "Initializing on-device OTA build environment", zh: "正在初始化本机构建环境")
+                    case "apple_cache":
+                        return OPDL10n.s(en: "Fetching Apple KernelCache", zh: "正在拉取 Apple KernelCache")
+                    case "daemon":
+                        return OPDL10n.s(en: "Installing / upgrading background update service", zh: "正在安装 / 升级后台更新服务")
+                    default:
+                        return OPDL10n.s(en: "Writing to next slot", zh: "正在写入 next 槽位")
+                    }
+                }()
+                Section(secTitle) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(msg).font(.subheadline.weight(.medium))
@@ -254,7 +275,7 @@ struct OPDUpdateView: View {
                                 Label(label, systemImage: isSourceBuild ? "hammer.circle.fill" : "arrow.down.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || (snap.daemonNeedsUpgrade && OPDSemVer.compare(updateStore.status.updaterVersion, res.manifest.minUpdaterVersion) < 0))
+                            .disabled(updateStore.phase.isBusy || !snap.canRunPrimaryInstall)
                         } else if case .rebootToTryCanary = snap.primaryAction {
                             Button {
                                 updateStore.rebootNow()
@@ -270,19 +291,33 @@ struct OPDUpdateView: View {
                                 systemImage: "checkmark.circle.fill"
                             )
                                 .foregroundStyle(.green)
-                        } else if snap.canInstallOssOnly {
-                            Button {
-                                updateStore.stageUpdate(ossOnly: true)
-                            } label: {
-                                let zhSize = snap.ossOnlyBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）" : ""
-                                let enSize = snap.ossOnlyBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))" : ""
-                                Label(
-                                    OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release)\(enSize)", zh: "仅更新开源随行套件 \(res.manifest.release)\(zhSize)"),
-                                    systemImage: "arrow.down.app.fill"
-                                )
+                        } else if snap.canInitBuilder || snap.canInstallOssOnly {
+                            if snap.canInitBuilder {
+                                Button {
+                                    updateStore.initBuilder()
+                                } label: {
+                                    Label(
+                                        OPDL10n.s(en: "One-click initialize on-device build environment", zh: "一键初始化本机构建环境"),
+                                        systemImage: "hammer.circle.fill"
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade)
+                            if snap.canInstallOssOnly {
+                                Button {
+                                    updateStore.stageUpdate(ossOnly: true)
+                                } label: {
+                                    let zhSize = snap.ossOnlyBytes > 0 ? "（\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes))）" : ""
+                                    let enSize = snap.ossOnlyBytes > 0 ? " (\(OPDUpdateUIStateMachine.formatBytes(snap.ossOnlyBytes)))" : ""
+                                    Label(
+                                        OPDL10n.s(en: "Update only open source companion suite \(res.manifest.release)\(enSize)", zh: "仅更新开源随行套件 \(res.manifest.release)\(zhSize)"),
+                                        systemImage: "arrow.down.app.fill"
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
+                            }
                         }
                         Spacer()
                     }
@@ -397,20 +432,26 @@ struct OPDUpdateView: View {
             }
             .padding(6)
 
-        case .daemonNeedsUpgrade(let cur, let tgt, _):
+        case .daemonNeedsUpgrade(let cur, let tgt, let reachable):
             HStack(spacing: 10) {
                 Image(systemName: "wrench.and.screwdriver.fill")
                     .font(.title2)
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(OPDL10n.s(en: "The background update service version is too old (currently v\(cur), v\(tgt) is required)", zh: "后台更新服务版本过旧（当前 v\(cur)，需 v\(tgt)）"))
+                    Text(reachable
+                         ? OPDL10n.s(en: "The background update service version is too old (currently v\(cur), v\(tgt) is required)", zh: "后台更新服务版本过旧（当前 v\(cur)，需 v\(tgt)）")
+                         : OPDL10n.s(en: "Background update service is not installed yet (opd-updaterd v\(tgt) required)", zh: "后台更新服务尚未安装（需安装 opd-updaterd v\(tgt)）"))
                         .font(.subheadline.weight(.semibold))
-                    Text(OPDL10n.s(en: "After updating OPDTouchControl.app, also upgrade the system daemon opd-updaterd before writing to p17 or performing an online upgrade.", zh: "更新 OPDTouchControl.app 后需同步升级系统守护进程 opd-updaterd，方可写入 p17 或执行在线升级。"))
+                    Text(reachable
+                         ? OPDL10n.s(en: "After updating OPDTouchControl.app, also upgrade the system daemon opd-updaterd before writing to p17 or performing an online upgrade.", zh: "更新 OPDTouchControl.app 后需同步升级系统守护进程 opd-updaterd，方可写入 p17 或执行在线升级。")
+                         : OPDL10n.s(en: "First-time macOS setup requires installing the root daemon opd-updaterd once (1 admin password prompt) to enable password-free online OTA and p17 dual-slot writes.", zh: "初次安装 macOS 需先一键安装系统守护进程 opd-updaterd（仅需输入一次管理员密码），之后即可免密完成在线 OTA 与 p17 双槽更新。"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(OPDL10n.s(en: "One-click upgrade of daemon process", zh: "一键升级守护进程")) {
+                Button(reachable
+                       ? OPDL10n.s(en: "One-click upgrade of daemon process", zh: "一键升级守护进程")
+                       : OPDL10n.s(en: "One-click install service", zh: "一键安装后台服务")) {
                     updateStore.upgradeDaemon()
                 }
                 .buttonStyle(.borderedProminent)

@@ -138,6 +138,54 @@ private func testPrimaryActionsAndBlockers() {
         return false
     }), "daemonNeedsUpgrade banner must be present")
     expect(snapFallback.canInstallOssOnly && snapFallback.ossOnlyBytes == 4_200_000, "builder_not_ready with signed companions must enable ossOnly fallback")
+    expect(snapFallback.canInitBuilder, "builder_not_ready-only blocker must enable 1-click init-builder CTA")
+
+    // 5. Fresh install: daemon not installed yet (real probe returns daemonReachable=false with current updaterVersion)
+    let stFreshInstall = OPDUpdaterStatus(
+        updaterVersion: OPDUpdaterConstants.updaterVersion,
+        daemonReachable: false,
+        buildInfo: OPDBuildInfo(release: "v0.5.3", git: "abcdef12", abi: "v1", boot: "esp", espFound: true, raw: "release=v0.5.3 git=abcdef12 abi=v1 boot=esp"),
+        currentSlot: "stable",
+        defaultEntry: "macos-stable",
+        fallbackEntry: "macos-stable",
+        maxFailures: 2
+    )
+    let snapFresh = OPDUpdateUIStateMachine.deriveSnapshot(status: stFreshInstall, checkResult: resOk, phase: .available)
+    expect(snapFresh.daemonNeedsUpgrade, "fresh install with daemonReachable=false must trigger daemonNeedsUpgrade")
+    expect(!snapFresh.canRunPrimaryInstall, "primary install MUST be disabled when daemonReachable=false even if updaterVersion matches current")
+    expect(snapFresh.banners.contains(where: {
+        if case .daemonNeedsUpgrade(let cur, _, let reachable) = $0 { return cur.isEmpty && !reachable }
+        return false
+    }), "fresh install must emit daemonNeedsUpgrade banner with reachable=false")
+
+    let stReachable = OPDUpdaterStatus(
+        updaterVersion: OPDUpdaterConstants.updaterVersion,
+        daemonReachable: true,
+        buildInfo: OPDBuildInfo(release: "v0.5.3", git: "abcdef12", abi: "v1", boot: "esp", espFound: true, raw: "release=v0.5.3 git=abcdef12 abi=v1 boot=esp"),
+        currentSlot: "stable",
+        defaultEntry: "macos-stable",
+        fallbackEntry: "macos-stable",
+        maxFailures: 2
+    )
+    let snapReachable = OPDUpdateUIStateMachine.deriveSnapshot(status: stReachable, checkResult: resOk, phase: .available)
+    expect(snapReachable.canRunPrimaryInstall, "reachable up-to-date daemon must allow primary install")
+
+    // 6. Ramdisk + builderNotReady must NOT enable canInitBuilder
+    let resRamdiskAndBuilder = OPDCheckResult(
+        source: "github_releases",
+        releaseTag: "v0.5.1",
+        signatureVerified: true,
+        updateAvailable: true,
+        canInstall: false,
+        manifest: manifestWithComp,
+        blockers: [
+            OPDGateBlocker(code: .ramdiskBoot, title: "RAMDisk", detail: "d", remediation: "r"),
+            OPDGateBlocker(code: .builderNotReady, title: "Builder", detail: "d", remediation: "r"),
+        ],
+        diffPlan: plan
+    )
+    let snapRamdiskBlk = OPDUpdateUIStateMachine.deriveSnapshot(status: stEsp, checkResult: resRamdiskAndBuilder, phase: .blocked)
+    expect(!snapRamdiskBlk.canInitBuilder, "ramdiskBoot + builderNotReady must keep canInitBuilder=false")
 }
 
 private func testLocalDropFilteringAndFormatting() {

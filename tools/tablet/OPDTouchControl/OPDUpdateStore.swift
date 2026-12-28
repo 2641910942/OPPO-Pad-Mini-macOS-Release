@@ -140,6 +140,7 @@ final class OPDUpdateStore: ObservableObject {
     @Published var phase: OPDUpdatePhase = .idle
     @Published var lastCheckedAt: Date? = nil
     @Published var infoMessage: String? = nil
+    private var activeOpToken: UInt64 = 0
 
     var uiSnapshot: OPDUpdateUISnapshot {
         OPDUpdateUIStateMachine.deriveSnapshot(status: status, checkResult: checkResult, phase: phase)
@@ -169,10 +170,12 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
 
-    func checkForUpdates() {
+    func checkForUpdates(preserveInfoMessage: Bool = false) {
         guard !phase.isBusy else { return }
         localPackagePath = nil
-        infoMessage = nil
+        if !preserveInfoMessage {
+            infoMessage = nil
+        }
         phase = .checking
         let ch = channel.rawValue
         let daemonUpToDate = status.daemonReachable &&
@@ -305,10 +308,13 @@ final class OPDUpdateStore: ObservableObject {
         }
         let targetRel = res.manifest.release
         let isOssOnlyNoKernel = ossOnly || (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
+        activeOpToken &+= 1
+        let token = activeOpToken
 
         Task.detached(priority: .userInitiated) {
-            let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 1200) { ev in
+            let data = OPDUpdaterDaemonClient.sendStreaming(req, timeoutSec: 3600) { ev in
                 Task { @MainActor in
+                    guard self.activeOpToken == token, self.phase.isBusy else { return }
                     self.phase = .staging(
                         stage: ev.stage,
                         message: ev.message,
@@ -320,6 +326,7 @@ final class OPDUpdateStore: ObservableObject {
             }
             guard let data else {
                 await MainActor.run {
+                    self.activeOpToken &+= 1
                     self.phase = .error(OPDL10n.s(en: "The background service opd-updaterd did not respond (writing to p17 requires the root daemon)", zh: "后台服务 opd-updaterd 未响应（写入 p17 需通过 root 守护进程）"))
                 }
                 return
@@ -327,6 +334,7 @@ final class OPDUpdateStore: ObservableObject {
             if let env = try? JSONDecoder().decode(OPDCommandEnvelope<OPDUpdaterStatus>.self, from: data),
                env.ok, let st = env.data {
                 await MainActor.run {
+                    self.activeOpToken &+= 1
                     self.status = st
                     if isOssOnlyNoKernel {
                         self.phase = .upToDate
@@ -338,11 +346,66 @@ final class OPDUpdateStore: ObservableObject {
                 }
             } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
                 await MainActor.run {
+                    self.activeOpToken &+= 1
                     self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Failed to write to next slot", zh: "写入 next 槽位失败"))
                 }
             } else {
                 await MainActor.run {
+                    self.activeOpToken &+= 1
                     self.phase = .error(OPDL10n.s(en: "Unexpected response during write", zh: "写入阶段返回异常"))
+                }
+            }
+        }
+    }
+
+    func initBuilder() {
+        guard !phase.isBusy else { return }
+        infoMessage = nil
+        activeOpToken &+= 1
+        let token = activeOpToken
+        phase = .staging(
+            stage: "init_builder",
+            message: OPDL10n.s(en: "Initializing self-contained on-device OTA build environment (first time takes a few minutes)…", zh: "正在初始化免 Xcode 本机构建环境（首次需数分钟，请保持联网）…"),
+            fraction: 0.02,
+            bytesDone: 0,
+            bytesTotal: 0
+        )
+        Task.detached(priority: .userInitiated) {
+            let data = OPDUpdaterDaemonClient.sendStreaming(["cmd": "init-builder"], timeoutSec: 3600) { ev in
+                Task { @MainActor in
+                    guard self.activeOpToken == token, self.phase.isBusy else { return }
+                    self.phase = .staging(
+                        stage: ev.stage,
+                        message: ev.message,
+                        fraction: ev.fraction,
+                        bytesDone: ev.bytesDone,
+                        bytesTotal: ev.bytesTotal
+                    )
+                }
+            }
+            guard let data else {
+                await MainActor.run {
+                    self.activeOpToken &+= 1
+                    self.phase = .error(OPDL10n.s(en: "Background service opd-updaterd did not respond. Please install or upgrade opd-updaterd first.", zh: "后台服务 opd-updaterd 未响应，请先点击上方一键安装/升级后台更新服务。"))
+                }
+                return
+            }
+            if let env = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data), env.ok {
+                await MainActor.run {
+                    self.activeOpToken &+= 1
+                    self.phase = .idle
+                    self.infoMessage = OPDL10n.s(en: "Local OTA build environment initialized and ready for online updates.", zh: "本机 OTA 构建环境已初始化就绪，现可直接安装在线更新。")
+                    self.checkForUpdates(preserveInfoMessage: true)
+                }
+            } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
+                await MainActor.run {
+                    self.activeOpToken &+= 1
+                    self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Failed to initialize build environment", zh: "初始化本机构建环境失败"))
+                }
+            } else {
+                await MainActor.run {
+                    self.activeOpToken &+= 1
+                    self.phase = .error(OPDL10n.s(en: "Unexpected response while initializing build environment", zh: "初始化本机构建环境返回异常"))
                 }
             }
         }

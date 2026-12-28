@@ -1559,7 +1559,8 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_ota_local_build",
                 ota_local_test,
-                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
+                [ROOT / "scripts/ota_local_build.py", ROOT / "scripts/ota_toolchain.py",
+                 ROOT / "scripts/firmware_pins.py", ROOT / "scripts/prepare_runtime_inputs.py"],
             )
         )
 
@@ -1568,6 +1569,7 @@ def gate_c_host_unit_test(
         ota_watched = [
             ROOT / "scripts/build_ota_manifest.py",
             ROOT / "scripts/ota_local_build.py",
+            ROOT / "scripts/ota_toolchain.py",
             ROOT / "scripts/firmware_pins.py",
             ROOT / "scripts/prepare_esp_upgrade.py",
             ROOT / "scripts/prepare_runtime_inputs.py",
@@ -1786,8 +1788,9 @@ def gate_c_host_unit_test(
             lambda: _run_workspace_unittest(
                 "test_runtime_inputs_helper",
                 rt_test,
-                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/firmware_pins.py",
-                 ROOT / "scripts/grow_data_seed.py", ROOT / "scripts/deploy_esp_kernel.sh"],
+                [ROOT / "scripts/prepare_runtime_inputs.py", ROOT / "scripts/ota_toolchain.py",
+                 ROOT / "scripts/firmware_pins.py", ROOT / "scripts/grow_data_seed.py",
+                 ROOT / "scripts/deploy_esp_kernel.sh"],
             )
         )
 

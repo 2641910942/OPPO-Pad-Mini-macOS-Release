@@ -955,6 +955,21 @@ private func testGitMainEarlyAdopterHelpers() {
     let olderStableManifest = OPDOtaManifest(schemaVersion: 2, otaMode: "source_build", release: "v0.5.3", channel: "stable", gitSha: "11223344")
     let onNewerStable = OPDBuildInfo(release: "v0.5.4", git: "99887766", abi: "v1", boot: "esp", espFound: true)
     expect(!olderStableManifest.hasUpdate(for: onNewerStable, diff: emptyDiff, installedCompanionHashes: [:]), "SemVer downgrade v0.5.4 -> v0.5.3 must still return false")
+
+    // 7. Zero-CLT softwareupdate -l parser picks newest Command Line Tools label
+    let suList = """
+    Software Update Tool
+    Finding available software
+    Software Update found the following new or updated software:
+    * Label: Command Line Tools for Xcode-27.0
+    \tTitle: Command Line Tools for Xcode, Version: 27.0, Size: 750000KiB
+    * Label: Command Line Tools for Xcode-27.3
+    \tTitle: Command Line Tools for Xcode, Version: 27.3, Size: 780000KiB
+    """
+    expect(OPDGitMainHelper.parseSoftwareUpdateCLILabel(suList) == "Command Line Tools for Xcode-27.3",
+           "must pick latest Command Line Tools label")
+    expect(OPDGitMainHelper.parseSoftwareUpdateCLILabel("No new software available.") == nil,
+           "empty softwareupdate list must return nil")
 }
 
 private func testKitOwnershipNormalization() {

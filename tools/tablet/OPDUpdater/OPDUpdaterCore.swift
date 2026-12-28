@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.2.0"
+    public static let updaterVersion = "2.2.1"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -2021,6 +2021,26 @@ public enum OPDGitMainHelper {
             for d in absExisting { appendAbs(d) }
         }
         return out.joined(separator: ":")
+    }
+
+    /// Parse the newest `Command Line Tools` package label from `/usr/sbin/softwareupdate -l` output.
+    public static func parseSoftwareUpdateCLILabel(_ output: String) -> String? {
+        var found: [String] = []
+        for raw in output.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let range = line.range(of: "Label:") {
+                let label = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if label.hasPrefix("Command Line Tools") {
+                    found.append(label)
+                }
+            } else if line.hasPrefix("* ") {
+                let label = line.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines)
+                if label.hasPrefix("Command Line Tools") {
+                    found.append(label)
+                }
+            }
+        }
+        return found.last
     }
 }
 

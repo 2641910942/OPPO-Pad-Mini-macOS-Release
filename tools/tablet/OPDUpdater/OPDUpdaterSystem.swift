@@ -3,6 +3,7 @@
 // local .opdpkg / boot.img.zst importer, atomic companion installer, and
 // root LaunchDaemon (`opd-updaterd`) Unix Socket server for OPD2515.
 
+import CFNetwork
 import CryptoKit
 import Darwin
 import Foundation
@@ -408,6 +409,99 @@ public final class OPDGitHubReleaseClient {
         }
     }
 
+    private static func tcpProbeLoopback(family: Int32, ip: String, port: Int, timeoutMs: Int32 = 1000) -> Bool {
+        let fd = Darwin.socket(family, SOCK_STREAM, 0)
+        if fd < 0 { return false }
+        defer { Darwin.close(fd) }
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        let rc: Int32
+        if family == AF_INET6 {
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = in_port_t(UInt16(port).bigEndian)
+            guard inet_pton(AF_INET6, ip, &addr6.sin6_addr) == 1 else { return false }
+            rc = withUnsafePointer(to: &addr6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        } else {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(UInt16(port).bigEndian)
+            guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else { return false }
+            rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pr = Darwin.poll(&pfd, 1, timeoutMs)
+        guard pr > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return false }
+        var soErr: Int32 = 0
+        var errLen = socklen_t(MemoryLayout<Int32>.size)
+        guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0 else { return false }
+        return soErr == 0
+    }
+
+    private static func detectDeadLocalhostProxy() -> String? {
+        guard let cfDict = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        let checks: [(enableKey: String, hostKey: String, portKey: String)] = [
+            ("HTTPSEnable", "HTTPSProxy", "HTTPSPort"),
+            ("HTTPEnable", "HTTPProxy", "HTTPPort"),
+            ("SOCKSEnable", "SOCKSProxy", "SOCKSPort"),
+        ]
+        var seen = Set<String>()
+        for c in checks {
+            guard let enabled = cfDict[c.enableKey] as? NSNumber, enabled.intValue != 0,
+                  let rawHost = cfDict[c.hostKey] as? String,
+                  let portNum = cfDict[c.portKey] as? NSNumber else { continue }
+            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let port = portNum.intValue
+            guard (host == "127.0.0.1" || host == "localhost" || host == "::1"), port > 0, port <= 65535 else {
+                continue
+            }
+            let key = "\(host):\(port)"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            let reachable: Bool
+            if host == "::1" {
+                reachable = tcpProbeLoopback(family: AF_INET6, ip: "::1", port: port)
+            } else if host == "127.0.0.1" {
+                reachable = tcpProbeLoopback(family: AF_INET, ip: "127.0.0.1", port: port)
+            } else {
+                reachable = tcpProbeLoopback(family: AF_INET, ip: "127.0.0.1", port: port)
+                    || tcpProbeLoopback(family: AF_INET6, ip: "::1", port: port)
+            }
+            if !reachable {
+                return key
+            }
+        }
+        return nil
+    }
+
+    private static func formatNetworkError(_ error: Error) -> String {
+        let base = error.localizedDescription
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain,
+           [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut, NSURLErrorNotConnectedToInternet].contains(ns.code),
+           let deadProxy = detectDeadLocalhostProxy() {
+            return OPDL10n.s(
+                en: "\(base) (Detected inactive system proxy \(deadProxy); turn off the proxy in System Settings or start your proxy app and retry.)",
+                zh: "\(base)（检测到系统代理 \(deadProxy) 未运行，请在「系统设置 → 网络 → 代理」关闭代理或启动代理软件后重试。）"
+            )
+        }
+        return base
+    }
+
     public static func fetchBytesSync(url: URL, headers: [String: String] = [:]) throws -> Data {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         req.setValue("OPD2515-Updater/\(OPDUpdaterConstants.updaterVersion)", forHTTPHeaderField: "User-Agent")
@@ -426,7 +520,7 @@ public final class OPDGitHubReleaseClient {
         }.resume()
         sem.wait()
 
-        if let e = gotErr { throw OPDUpdaterSysError.networkFailed(e.localizedDescription) }
+        if let e = gotErr { throw OPDUpdaterSysError.networkFailed(formatNetworkError(e)) }
         if let http = gotResp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             var hdrs: [String: String] = [:]
             for (k, v) in http.allHeaderFields {
@@ -528,7 +622,7 @@ public final class OPDGitHubReleaseClient {
         sem.wait()
         obs.invalidate()
 
-        if let e = netErr { throw OPDUpdaterSysError.networkFailed(e.localizedDescription) }
+        if let e = netErr { throw OPDUpdaterSysError.networkFailed(formatNetworkError(e)) }
         if let e = moveErr { throw e }
     }
 
@@ -820,10 +914,7 @@ public final class OPDLocalPackage {
         do {
             let rawBootImg: URL
             if url.lastPathComponent.lowercased().hasSuffix(".zst") {
-                let zstdBin = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"].first(where: { FileManager.default.isExecutableFile(atPath: $0) })
-                guard let zstdBin else {
-                    throw OPDUpdaterSysError.invalidPackage("Cannot decompress .zst: `zstd` binary not installed on system (use .opdpkg instead or install zstd)")
-                }
+                let zstdBin = try OPDLocalBuilderBridge.findOrBootstrapZstd(for: url.lastPathComponent)
                 rawBootImg = td.appendingPathComponent("boot.img")
                 _ = try OPDProcessRunner.check(zstdBin, ["-d", "-f", url.path, "-o", rawBootImg.path])
             } else {
@@ -964,6 +1055,68 @@ public enum OPDLocalBuilderBridge {
         return OPDSystemProbe.supportDirURL.appendingPathComponent("builder")
     }
 
+    public static func findOrBootstrapZstd(for archiveName: String) throws -> String {
+        let fm = FileManager.default
+        let wsURL = workspaceURL
+        func scan() -> String? {
+            var candidates: [String] = [
+                wsURL.appendingPathComponent("work/toolchain/bin/zstd").path,
+                wsURL.appendingPathComponent("toolchain/bin/zstd").path,
+                "/Library/Application Support/OPDUpdater/builder/toolchain/bin/zstd",
+                "/opt/homebrew/bin/zstd",
+                "/usr/local/bin/zstd",
+                "/usr/bin/zstd",
+            ]
+            let rawPath = ProcessInfo.processInfo.environment["PATH"]
+            for dir in (rawPath ?? "").split(separator: ":").map(String.init) where dir.hasPrefix("/") {
+                candidates.append(URL(fileURLWithPath: dir).appendingPathComponent("zstd").path)
+            }
+            return candidates.first(where: { path in
+                var isDir: ObjCBool = false
+                return fm.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue && fm.isExecutableFile(atPath: path)
+            })
+        }
+        if let found = scan() { return found }
+
+        // On a fresh macOS tablet without Homebrew (real hardware, non-mocked), auto-bootstrap
+        // pinned open-source zstd 1.6.0 via ota_toolchain.py so `--oss-only` works out of the box.
+        var bootstrapDetail = ""
+        let isMocked = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
+            || ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_IMG"] != nil
+        if !isMocked {
+            do {
+                try ensureCommandLineToolsIfNeeded(workspace: wsURL, onProgress: nil)
+                var helperCandidates: [String] = []
+                if let builderPath = builderScriptPath() {
+                    helperCandidates.append(
+                        URL(fileURLWithPath: builderPath)
+                            .deletingLastPathComponent()
+                            .appendingPathComponent("ota_toolchain.py")
+                            .path
+                    )
+                }
+                helperCandidates.append(contentsOf: [
+                    "/Library/Application Support/org.unixnu.OPDUpdater/ota_toolchain.py",
+                    "/Applications/OPDTouchControl.app/Contents/Resources/ota/ota_toolchain.py",
+                ])
+                if let helper = helperCandidates.first(where: { fm.fileExists(atPath: $0) }) {
+                    let res = try OPDProcessRunner.run(
+                        preferredPythonPath(),
+                        ["-B", helper, "ensure-zstd", "--workspace", wsURL.path]
+                    )
+                    if res.exitCode == 0, let found = scan() {
+                        return found
+                    }
+                    let msg = (res.stderr.isEmpty ? res.stdout : res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+                    bootstrapDetail = " (auto-bootstrap exit \(res.exitCode): \(msg.prefix(240)))"
+                }
+            } catch {
+                bootstrapDetail = " (auto-bootstrap error: \(error.localizedDescription))"
+            }
+        }
+        throw OPDUpdaterSysError.invalidPackage("Extracting \(archiveName) requires zstd (install via `brew install zstd` or run `opd-updater init-builder`)\(bootstrapDetail)")
+    }
+
     public static func builderScriptPath() -> String? {
         if let ov = ProcessInfo.processInfo.environment["OPD_OTA_BUILDER_SCRIPT"],
            !ov.isEmpty, FileManager.default.fileExists(atPath: ov) {
@@ -983,6 +1136,90 @@ public enum OPDLocalBuilderBridge {
         return nil
     }
 
+    public static func preferredPythonPath(workspace: URL = workspaceURL) -> String {
+        let fm = FileManager.default
+        let candidates = [
+            workspace.appendingPathComponent("toolchain/python/bin/python3").path,
+            workspace.appendingPathComponent("work/toolchain/python/bin/python3").path,
+            "/opt/homebrew/opt/python@3.12/libexec/bin/python3",
+            "/opt/homebrew/opt/python@3.13/libexec/bin/python3",
+            "/opt/homebrew/opt/python@3.11/libexec/bin/python3",
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3.13",
+            "/usr/local/bin/python3.12",
+            "/usr/bin/python3",
+        ]
+        for c in candidates {
+            if fm.isExecutableFile(atPath: c) { return c }
+        }
+        return "/usr/bin/python3"
+    }
+
+    /// Ensure real Apple Command Line Tools (and non-stub `/usr/bin/python3`) exist before
+    /// spawning Python helpers on a fresh macOS tablet that has neither Homebrew nor CLT yet.
+    public static func ensureCommandLineToolsIfNeeded(
+        workspace: URL = workspaceURL,
+        onProgress: ((OPDProgressEvent) -> Void)? = nil
+    ) throws {
+        if ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] != nil
+            || ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_IMG"] != nil { return }
+        let fm = FileManager.default
+        if fm.isExecutableFile(atPath: "/Library/Developer/CommandLineTools/usr/bin/clang") { return }
+        if let devDir = try? OPDProcessRunner.run("/usr/bin/xcode-select", ["-p"]),
+           devDir.exitCode == 0 {
+            let base = devDir.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !base.isEmpty && (
+                fm.isExecutableFile(atPath: base + "/usr/bin/clang") ||
+                fm.isExecutableFile(atPath: base + "/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang")
+            ) {
+                return
+            }
+        }
+        // Without CLT/Xcode, `/usr/bin/python3` is an xcrun stub that exits 1 before line 1 of Python.
+        if geteuid() != 0 {
+            throw OPDUpdaterSysError.stateInvalid(
+                OPDL10n.s(
+                    en: "Apple Command Line Tools are not installed. Run `xcode-select --install` or initialize via opd-updaterd.",
+                    zh: "未安装 Apple Command Line Tools，请在终端运行 `xcode-select --install` 或通过后台服务 opd-updaterd 自动安装。"
+                )
+            )
+        }
+        onProgress?(OPDProgressEvent(
+            stage: "init_builder",
+            message: OPDL10n.s(
+                en: "Command Line Tools not found; installing automatically via Apple Software Update…",
+                zh: "检测到未安装 Command Line Tools，正在通过 Apple 官方服务自动安装…"
+            ),
+            fraction: 0.02
+        ))
+        let sentinel = "/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress"
+        let fd = Darwin.open(sentinel, O_WRONLY | O_CREAT | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
+            throw OPDUpdaterSysError.stateInvalid("Failed to create CLT softwareupdate sentinel (errno=\(errno))")
+        }
+        Darwin.close(fd)
+        defer { _ = Darwin.unlink(sentinel) }
+
+        let listOut = try OPDProcessRunner.run("/usr/sbin/softwareupdate", ["-l"])
+        let combined = listOut.stdout + "\n" + listOut.stderr
+        guard let label = OPDGitMainHelper.parseSoftwareUpdateCLILabel(combined) else {
+            throw OPDUpdaterSysError.stateInvalid(
+                OPDL10n.s(
+                    en: "No Command Line Tools package found via softwareupdate; please run `xcode-select --install`.",
+                    zh: "未在 Apple softwareupdate 列表中找到 Command Line Tools，请先在终端运行 `xcode-select --install`。"
+                )
+            )
+        }
+        let inst = try OPDProcessRunner.run("/usr/sbin/softwareupdate", ["-i", label, "--verbose"])
+        if inst.exitCode != 0 {
+            throw OPDUpdaterSysError.commandFailed(
+                "softwareupdate -i \(label)",
+                inst.exitCode,
+                (inst.stderr + " " + inst.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+    }
+
     public static func checkBuilder(_ sb: OPDOtaSourceBuild) -> OPDLocalBuilderCheck {
         guard let script = builderScriptPath() else {
             return OPDLocalBuilderCheck(
@@ -993,8 +1230,8 @@ public enum OPDLocalBuilderBridge {
         }
         do {
             let out = try OPDProcessRunner.run(
-                "/usr/bin/python3",
-                [script, "check", "--workspace", workspaceURL.path, "--json"]
+                preferredPythonPath(),
+                ["-B", script, "check", "--workspace", workspaceURL.path, "--json"]
             )
             if let data = out.stdout.data(using: .utf8),
                let parsed = try? JSONDecoder().decode(CheckResultJSON.self, from: data) {
@@ -1007,7 +1244,7 @@ public enum OPDLocalBuilderBridge {
             return OPDLocalBuilderCheck(
                 ready: out.exitCode == 0,
                 detail: (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines),
-                remediation: OPDL10n.s(en: "Run `sudo opd-updater init-builder` to initialize the local build workspace.", zh: "运行 `sudo opd-updater init-builder` 初始化本地构建工作区。")
+                remediation: OPDL10n.s(en: "Click 'Initialize Local Build Environment' or run `sudo opd-updater init-builder`.", zh: "点击「一键初始化本机构建环境」或在终端运行 `sudo opd-updater init-builder`。")
             )
         } catch {
             return OPDLocalBuilderCheck(
@@ -1025,27 +1262,84 @@ public enum OPDLocalBuilderBridge {
         espDir: String? = nil,
         runtimeDir: String? = nil,
         skipClone: Bool = false,
-        skipKernelCache: Bool = false
+        skipKernelCache: Bool = false,
+        skipToolchain: Bool = false,
+        onProgress: ((OPDProgressEvent) -> Void)? = nil
     ) throws -> String {
         guard let script = builderScriptPath() else {
             throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found")
         }
-        var args = [script, "init", "--workspace", workspace ?? workspaceURL.path, "--json"]
+        let wsURL = workspace.map { URL(fileURLWithPath: $0) } ?? workspaceURL
+        if !skipToolchain {
+            try ensureCommandLineToolsIfNeeded(workspace: wsURL, onProgress: onProgress)
+        }
+        var args = ["-B", script, "init", "--workspace", wsURL.path, "--json"]
         if let repoDir, !repoDir.isEmpty { args += ["--repo-dir", repoDir] }
         if let fwDir, !fwDir.isEmpty { args += ["--fw-dir", fwDir] }
         if let espDir, !espDir.isEmpty { args += ["--esp-dir", espDir] }
         if let runtimeDir, !runtimeDir.isEmpty { args += ["--runtime-dir", runtimeDir] }
         if skipClone { args.append("--skip-clone") }
         if skipKernelCache { args.append("--skip-kernelcache") }
-        let out = try OPDProcessRunner.run("/usr/bin/python3", args)
-        if out.exitCode != 0 {
+        if skipToolchain { args.append("--skip-toolchain") }
+
+        guard let onProgress else {
+            let out = try OPDProcessRunner.run(preferredPythonPath(workspace: wsURL), args)
+            if out.exitCode != 0 {
+                throw OPDUpdaterSysError.commandFailed(
+                    "ota_local_build.py init",
+                    out.exitCode,
+                    (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+            return out.stdout
+        }
+
+        args.append("--progress-ndjson")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: preferredPythonPath(workspace: wsURL))
+        proc.arguments = args
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = outPipe
+        try proc.run()
+
+        let decoder = JSONDecoder()
+        var lineBuf = Data()
+        var lastJSONLine = ""
+        var diagnostics = Data()
+        let fh = outPipe.fileHandleForReading
+        while true {
+            let chunk = try fh.read(upToCount: 4096) ?? Data()
+            if chunk.isEmpty { break }
+            diagnostics.append(chunk)
+            diagnostics = diagnostics.suffix(8192)
+            lineBuf.append(chunk)
+            while let nl = lineBuf.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = Data(lineBuf[..<nl])
+                lineBuf.removeSubrange(...nl)
+                if let ev = try? decoder.decode(OPDProgressEvent.self, from: line), ev.type == "progress" {
+                    onProgress(ev)
+                } else if let s = String(data: line, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          s.hasPrefix("{") {
+                    lastJSONLine = s
+                }
+            }
+        }
+        if !lineBuf.isEmpty,
+           let s = String(data: lineBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           s.hasPrefix("{") {
+            lastJSONLine = s
+        }
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            let errStr = String(decoding: diagnostics, as: UTF8.self)
             throw OPDUpdaterSysError.commandFailed(
                 "ota_local_build.py init",
-                out.exitCode,
-                (out.stderr + " " + out.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+                proc.terminationStatus,
+                errStr.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         }
-        return out.stdout
+        return lastJSONLine.isEmpty ? "{\"ready\":true}" : lastJSONLine
     }
 
     public static func buildFromSourceTarball(
@@ -1061,9 +1355,9 @@ public enum OPDLocalBuilderBridge {
             throw OPDUpdaterSysError.stateInvalid("ota_local_build.py not found for source_build OTA")
         }
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.executableURL = URL(fileURLWithPath: preferredPythonPath())
         var args = [
-            script, "build",
+            "-B", script, "build",
             "--source-tarball", tarballURL.path,
             "--workspace", workspaceURL.path,
             "--out-dir", outDir.path,
@@ -1767,26 +2061,8 @@ public final class OPDUpdaterEngine {
 
     private static func tarEnvForArchive(_ archive: URL) throws -> [String: String]? {
         guard archive.path.lowercased().hasSuffix(".zst") else { return nil }
-        let fm = FileManager.default
-        var candidates: [String] = []
-        let wsURL = OPDLocalBuilderBridge.workspaceURL
-        candidates.append(wsURL.appendingPathComponent("work/toolchain/bin/zstd").path)
-        candidates.append(wsURL.appendingPathComponent("toolchain/bin/zstd").path)
-        candidates.append(contentsOf: [
-            "/opt/homebrew/bin/zstd",
-            "/usr/local/bin/zstd",
-            "/usr/bin/zstd",
-        ])
+        let zstdPath = try OPDLocalBuilderBridge.findOrBootstrapZstd(for: archive.lastPathComponent)
         let rawPath = ProcessInfo.processInfo.environment["PATH"]
-        for dir in (rawPath ?? "").split(separator: ":").map(String.init) where dir.hasPrefix("/") {
-            candidates.append(URL(fileURLWithPath: dir).appendingPathComponent("zstd").path)
-        }
-        guard let zstdPath = candidates.first(where: { path in
-            var isDir: ObjCBool = false
-            return fm.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue && fm.isExecutableFile(atPath: path)
-        }) else {
-            throw OPDUpdaterSysError.invalidPackage("Extracting \(archive.lastPathComponent) requires zstd (install via `brew install zstd`)")
-        }
         let zstdDir = URL(fileURLWithPath: zstdPath).deletingLastPathComponent().path
         return ["PATH": OPDGitMainHelper.buildZstdPath(zstdDir: zstdDir, existingPath: rawPath)]
     }
@@ -1859,8 +2135,19 @@ public final class OPDUpdaterEngine {
                     files.append((copy, helperDir.appendingPathComponent(bundled.lastPathComponent)))
                 }
                 try stageHelper(contents.appendingPathComponent("Helpers/opd-updater"))
-                for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
-                    try stageHelper(contents.appendingPathComponent("Resources/ota").appendingPathComponent(scriptName))
+                for scriptName in [
+                    "firmware_pins.py",
+                    "ota_toolchain.py",
+                    "ota_local_build.py",
+                    "prepare_esp_upgrade.py",
+                    "prepare_runtime_inputs.py",
+                    "gpu-firmware.pins",
+                    "wifi-bdf.pins",
+                ] {
+                    let src = contents.appendingPathComponent("Resources/ota").appendingPathComponent(scriptName)
+                    if fm.fileExists(atPath: src.path) {
+                        try stageHelper(src)
+                    }
                 }
                 daemonBinaryUpdated = true
             }
@@ -1959,12 +2246,20 @@ public final class OPDUpdaterEngine {
             try FileManager.default.moveItem(at: tmpBin, to: dstBin)
         }
 
-        // Sync helper Python scripts alongside daemon binary
+        // Sync helper Python scripts and firmware pins alongside daemon binary
         let otaDirs = [
             appURL.appendingPathComponent("Contents/Resources/ota"),
             srcBin.deletingLastPathComponent().appendingPathComponent("../Resources/ota").standardizedFileURL,
         ]
-        for scriptName in ["firmware_pins.py", "ota_local_build.py", "prepare_esp_upgrade.py", "prepare_runtime_inputs.py"] {
+        for scriptName in [
+            "firmware_pins.py",
+            "ota_toolchain.py",
+            "ota_local_build.py",
+            "prepare_esp_upgrade.py",
+            "prepare_runtime_inputs.py",
+            "gpu-firmware.pins",
+            "wifi-bdf.pins",
+        ] {
             if let dir = otaDirs.first(where: { FileManager.default.isReadableFile(atPath: $0.appendingPathComponent(scriptName).path) }) {
                 let srcS = dir.appendingPathComponent(scriptName)
                 let dstS = installDir.appendingPathComponent(scriptName)
@@ -2280,7 +2575,26 @@ public final class OPDUpdaterDaemon {
                 let fwDir = obj["fwDir"] as? String
                 let espDir = obj["espDir"] as? String
                 let runtimeDir = obj["runtimeDir"] as? String
-                let out = try OPDLocalBuilderBridge.initBuilder(workspace: ws, fwDir: fwDir, espDir: espDir, runtimeDir: runtimeDir)
+                let skipToolchain = (obj["skipToolchain"] as? Bool) ?? false
+                let runInit: (String?) throws -> String = { resolvedEsp in
+                    try OPDLocalBuilderBridge.initBuilder(
+                        workspace: ws,
+                        fwDir: fwDir,
+                        espDir: resolvedEsp,
+                        runtimeDir: runtimeDir,
+                        skipToolchain: skipToolchain
+                    ) { ev in
+                        if let d = try? enc.encode(ev) { writeLine(fd, d) }
+                    }
+                }
+                let out: String
+                if (espDir == nil || espDir!.isEmpty) && (runtimeDir == nil || runtimeDir!.isEmpty) && OPDSystemProbe.findEspBsdDevice() != nil {
+                    out = try OPDEspMountSession.withMountedESP(writable: false) { mnt in
+                        try runInit(mnt.path)
+                    }
+                } else {
+                    out = try runInit(espDir)
+                }
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: out)))
             case "reboot":
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: "rebooting")))

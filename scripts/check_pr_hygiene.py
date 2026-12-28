@@ -144,6 +144,7 @@ GATE_C_MACOS_EXACT = {
     "scripts/preflight_audit.py",
     "scripts/build_ota_manifest.py",
     "scripts/ota_local_build.py",
+    "scripts/ota_toolchain.py",
     "scripts/prepare_esp_upgrade.py",
     "scripts/firmware_pins.py",
     "tests/test_ota_pipeline.py",

@@ -25,6 +25,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 from kernel_target import ARCH, TRIPLE, check_object
 
@@ -2276,8 +2277,17 @@ ionet = next((p for p in ionet_candidates if (p / 'IONetworkController.h').is_fi
 if ionet is None:
     ionet = ROOT / '.cache/IONetworkingFamily-188'
     ionet.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
-                    'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+    for _attempt in range(1, 4):
+        if ionet.exists():
+            shutil.rmtree(ionet, ignore_errors=True)
+        try:
+            subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
+                            'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+            break
+        except subprocess.CalledProcessError:
+            if _attempt >= 3:
+                raise
+            time.sleep(2 * _attempt)
 ionet_include = ETH_OUT / 'include/IOKit'
 ionet_include.mkdir(parents=True, exist_ok=True)
 if not (ionet_include / 'network').exists():

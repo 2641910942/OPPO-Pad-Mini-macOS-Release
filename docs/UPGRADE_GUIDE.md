@@ -6,7 +6,7 @@
 > **合规整改后为什么没有预编译 `boot.img` 下载了？存量用户怎么省事？**  
 > 为严格遵守开源许可证与第三方版权规范（[#26](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/26)），本仓库与 GitHub Releases 不再分发预编译 `boot.img.zst` / `kernel.macho` / `.opdpkg`。但针对**已有旧版安装**的存量用户，我们提供了**三条零数据丢失的升级路线**：
 > 1. **路线 1（推荐 · Mac 3 分钟极速重编）**：用新增的 `scripts/prepare_runtime_inputs.py import-from-esp` **3 秒导入你平板 `p17` 现成的 `.gpuaddon`/`.trustcache`/`scratch-data.img`**（完全跳过 Mesa/Rust 与 Data 种子构建！），只编译新版内核 + 打包 `out/opd2515-stage6b.img`，再直接拖入 `OPDTouchControl → 系统更新` 或用 `prepare_esp_upgrade.py` 双槽无损升级；
-> 2. **路线 2（免电脑 · 平板本机增量编译双槽 OTA `source_build`）**：先更新新版开源 `OPDTouchControl.app` 并点击「系统更新」橙色横幅 **「一键升级守护进程」**（或终端运行 `sudo /Applications/OPDTouchControl.app/Contents/Helpers/opd-updater install-daemon`）将 `opd-updaterd` 同步至 **`v2.0.0`**；在平板准备好 LLVM-23 / `dtc` 并执行一次 `sudo opd-updater init-builder` 后，以后每次发版可直接在平板 **「OPPO Pad 控制中心 → 系统更新」** 一键下载开源源码包并在 8 核 Oryon 本机增量编译 + 双槽自动试飞（未配本机编译环境时也可点击 **「仅更新开源随行套件」**）；
+> 2. **路线 2（免电脑 · 平板本机增量编译双槽 OTA `source_build`）**：在平板打开新版开源 `OPDTouchControl.app` → **「系统更新」**，按界面提示依次点击 **「一键安装 / 升级守护进程」**（将 `opd-updaterd` 同步至 **`v2.2.1`**）与 **「一键初始化本机构建环境」**（**免 Homebrew、免 20 GB 完整 Xcode、免手动拷固件**，自动从本机 `p17` 内核提取并校验 5 项固件、自动引导开源 SHA-256 锁定工具链 + CLT 内核编译桥接 + Apple KernelCache）；初始化完成后，以后每次发版可直接在平板一键在线增量编译并双槽自动试飞（未初始化时也可点击 **「仅更新开源随行套件」**，缺 `zstd` 时自动按需编译）；
 > 3. **路线 3（3 秒轻量更新 · 仅升随行套件与 EFI）**：无需重编内核，直接更新仓库 `releases/` 的纯开源 `OPDTouchControl.app`（立即获得虚拟键盘 K1–K5 极速响应修复与 `opd-updater v2.0`）、`UniXNU.efi`、`DarwinBoot.efi` 与 `OPDCamera-kit`。
 
 > [!IMPORTANT]
@@ -254,33 +254,16 @@ bash scripts/boot_macos.sh
 
 > 适用人群：已在平板上运行 `v0.4.0` 脱线双系统，希望**今后完全摆脱外接 Mac**、直接在平板上一键完成内核与随行套件升级的用户。
 
-### 3.1 前置准备（在平板 macOS 上只需做一次）
+### 3.1 前置准备（在平板 macOS 上只需点两次，免 Homebrew / 免 Xcode / 免手动拷固件）
 
-1. **先安装新版开源 `OPDTouchControl.app`**（含 `opd-updater v2.0.1` 与 `ota_local_build.py`，支持基于确定性 `vroot_content=` / `required_root_content_sha256` 的自建密钥 OTA 兼容校验，并自动复用本机 `verified-root-26C5035r` 签名密钥），见下方 **[第五节](#五更新开源随行套件opdtouchcontrolapp--可选套件)**；
-2. **确保平板本机已备好 5 个构建期固件**（从你自己的原厂 Android 通过 `extract_vendor_fw.sh --for-build` 提取后拷入 `/Users/macos/Library/Firmware/`）：
-   - `gen80900_gmu.bin`、`gen80900_sqe.fw`、`gen80900_zap.mbn`、`bdwlan.elf`、`regdb.bin`
-3. **在平板终端安装轻量编译工具并初始化本机构建工作区**：
-   ```bash
-   # 在平板 macOS 终端中执行（首次安装约需几分钟）
-   xcode-select --install
-   brew install python@3.12 llvm lld dtc zstd
-   ```
+1. **打开新版开源 `OPDTouchControl.app` → 「系统更新」**（内置 `opd-updater v2.2.1` + `ota_toolchain.py`）；若未安装或旧版后台守护进程，点击橙色横幅 **「一键安装 / 升级」** 即可（或终端运行 `sudo /Applications/OPDTouchControl.app/Contents/Helpers/opd-updater install-daemon`）；
+2. **点击界面中的「一键初始化本机构建环境」**（或平板终端运行一条无参数命令 `sudo opd-updater init-builder`）：
+   - **免 20 GB 完整 Xcode & 免 Homebrew**：自动复用本机 Apple Command Line Tools（若未装则通过 `softwareupdate` 自动安装），自动下载并严格校验 SHA-256 锁定开源工具链（`zstd`、`Python 3.12`、`LLVM 23.1.5`、`CMake`、`Ninja`、`dtc`、`mtools` 与开源 `iig-port` + CLT `iphoneos` 适配层）；若升级含 `AdrenoMetal` 图形驱动变更，还会按需自动引导 `glslang`、`Bison 3.8.2` 与隔离 `Rust 1.98.0 + rust-src`；
+   - **免手动拷固件 & 免手动挂载 `p17`**：自动定位或只读挂载本机 `p17 unixnu_esp`，自动从你自己的 `p17` `kernel-stable.macho` 中提取并按 `*.pins` 精确校验 5 项构建期固件，并按 `DBRDISK1` 头自动识别 512 GB (`306g`) / 256 GB (`128g`/`96g`) Data 种子；
+   - **支持断点续传与系统代理自动透传**：大文件下载支持 HTTP Range 断点续传与 SHA-256 严格校验，自动识别并透传正在运行的 macOS 系统代理（若系统代理端口未启动则会给出明确提示）；
+   - 初始化完成后确认就绪（CLI 输出 `"ready": true`），此后所有日常升级都在本机增量完成（通常约 3–5 分钟）。
 
-   **首次初始化**时，除固件外还需提供[构建指南第 4 步](BUILD_FROM_SOURCE.md)中的 GPU 插件、信任缓存和一份与本机容量匹配的 Data 成品。请将示例目录改为自己的实际路径。使用 96 或 128 GiB 种子时，需安装支持该容量的构建助手。
-
-   ```bash
-   sudo opd-updater init-builder --fw-dir "$HOME/Library/Firmware" --runtime-dir "$HOME/Library/OPD2515/runtime" --json
-   ```
-
-   也可将 `--runtime-dir` 及其路径换成 `--esp-dir` 和本机已有的 ESP 目录备份或只读挂载根目录。初始化不会自动挂载 ESP。
-
-   **工作区已有上述三个运行时文件**时，才可只提供固件目录。以下路径按实际账户调整。
-
-   ```bash
-   # 一次性初始化免电脑构建工作区（自动克隆 UniXNU、从 Apple CDN HTTP Range 拉取并校验 26C5035r KernelCache、校验本机 5 个固件）
-   sudo opd-updater init-builder --fw-dir /Users/macos/Library/Firmware
-   ```
-   在初始化输出中确认 `"ready": true`。未指定 `--repo-dir` 时，初始化仅检查固件文件是否存在。
+   > 如在离线环境或希望复用已有备份，仍可通过命令行显式传入 `--fw-dir` / `--esp-dir` / `--runtime-dir` / `--skip-toolchain`。
 
 ### 3.2 日常一键在线双槽升级（稳定版 Release / 尝鲜版 Git `main`）
 
@@ -289,7 +272,7 @@ bash scripts/boot_macos.sh
 - **稳定版（`stable` · 默认）**：仅跟踪正式 GitHub Release（`vX.Y.Z`），下载经过 **Ed25519 官方私钥验签** 的清单与纯开源源码包（`opd2515-<tag>-src.tar.gz`），适合追求稳妥的日常用户。
 - **尝鲜版（`prerelease` · Git `main` 实时构建）**：无需等待正式发版，直接跟踪仓库 `main` 分支最新提交（显示为 `git-<8位SHA>`）。点击 **「检查更新」**（或终端运行 `opd-updater check --channel prerelease` / `sudo opd-updater stage-next --channel prerelease`）后：
   - 平板会实时拉取对应不可变提交的 GitHub 源码归档并在 8 核 Oryon 本机增量编译内核 + 自动按该提交 `scripts/setup_build.sh` 同步 `UniXNU` 子模块；
-  - 随行套件与 EFI 严格锁定同提交 `releases/SHA256SUMS.txt` 校验和，且随行套件仍然强制通过 **Developer ID Team `NCZGHKR266`** 代码签名验证（未配本机编译环境时也可点击 **「仅更新开源随行套件」** 尝鲜最新套件；解压 `.tar.zst` 随行套件需本机已装 `brew install zstd`）；
+  - 随行套件与 EFI 严格锁定同提交 `releases/SHA256SUMS.txt` 校验和，且随行套件仍然强制通过 **Developer ID Team `NCZGHKR266`** 代码签名验证（未配本机编译环境时也可点击 **「仅更新开源随行套件」** 尝鲜最新套件；若本机未安装 `zstd`，后台守护进程会自动从开源源码按需构建 `zstd`）；
   - 遇到 `api.github.com` 匿名限流时会自动降级至 Git Smart HTTP（`info/refs?service=git-upload-pack`）解析 `main` 最新提交，无匿名 60 次/小时配额限制；
   - 随时可在控制中心切回 **「稳定版 (Release)」** 并一键升级至下一个正式版。
 
