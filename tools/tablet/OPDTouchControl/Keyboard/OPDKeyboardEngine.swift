@@ -1065,3 +1065,126 @@ public enum OPDQuickPathDecoder {
         return out
     }
 }
+
+// MARK: - 9. Presentation Mode & Fresh-Show Transition Policy
+
+public enum OPDKeyboardPresentationMode: Int, CaseIterable, Equatable, Sendable {
+    case docked = 0
+    case floating = 1
+    case split = 2
+    /// Floating Liquid Glass three-island shortcut bar (plus floating D-pad when expanded).
+    case bar = 3
+
+    public var label: String {
+        switch self {
+        case .docked:   return OPDL10n.s(en: "Docked", zh: "停靠")
+        case .floating: return OPDL10n.s(en: "Floating", zh: "悬浮")
+        case .split:    return OPDL10n.s(en: "Split", zh: "分裂")
+        case .bar:      return OPDL10n.s(en: "Shortcut Bar", zh: "快捷条")
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .docked:   return "rectangle.bottomhalf.inset.filled"
+        case .floating: return "macwindow.on.rectangle"
+        case .split:    return "rectangle.split.2x1"
+        case .bar:      return "capsule"
+        }
+    }
+}
+
+/// Pure, zero-AppKit state machine governing desktop/lock-screen keyboard presentation mode
+/// transitions, shared by `OPDKeyboardController` and host-side Gate C tests.
+///
+/// Invariants:
+/// - `defaultMode` is the user's configured default form (defaults to `.docked`).
+/// - Only a temporary full-keyboard expansion initiated from the shortcut bar (`expandFromBar`)
+///   auto-returns to `.bar` on the next fresh desktop `show()`.
+/// - Explicit mode changes — CLI remote commands (`"docked"`, `"floating"`, `"split"`, `"bar"`),
+///   Onboarding cards, or Settings / mode menu selections — clear `temporarilyExpandedFromBar`
+///   so a subsequent `show()` while hidden preserves the explicitly requested mode.
+/// - On the native lock screen (`isLockScreen == true`), `.docked` and `.bar` fall back to
+///   `.split`, and temporary lock-screen mode switches never overwrite desktop `defaultMode`.
+public struct OPDKeyboardModeState: Equatable, Sendable {
+    public var defaultMode: OPDKeyboardPresentationMode
+    public var presentationMode: OPDKeyboardPresentationMode
+    public var lastFullKeyboardMode: OPDKeyboardPresentationMode
+    public var temporarilyExpandedFromBar: Bool
+
+    public init(
+        defaultMode: OPDKeyboardPresentationMode = .docked,
+        presentationMode: OPDKeyboardPresentationMode = .docked,
+        lastFullKeyboardMode: OPDKeyboardPresentationMode = .docked,
+        temporarilyExpandedFromBar: Bool = false
+    ) {
+        self.defaultMode = defaultMode
+        self.presentationMode = presentationMode
+        self.lastFullKeyboardMode = lastFullKeyboardMode
+        self.temporarilyExpandedFromBar = temporarilyExpandedFromBar
+    }
+
+    public static func sanitized(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) -> OPDKeyboardPresentationMode {
+        if isLockScreen && (mode == .docked || mode == .bar) { return .split }
+        return mode
+    }
+
+    /// Explicit choice from Settings or the layout-switcher menu.
+    public mutating func selectDefault(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) {
+        let effective = Self.sanitized(mode, isLockScreen: isLockScreen)
+        if !isLockScreen {
+            defaultMode = effective
+        }
+        presentationMode = effective
+        if effective != .bar { lastFullKeyboardMode = effective }
+        temporarilyExpandedFromBar = false
+    }
+
+    /// Explicit mode selection without changing saved `defaultMode` (e.g. CLI remote commands
+    /// `"docked"` / `"floating"` / `"split"` / `"bar"` or Onboarding silhouette cards).
+    public mutating func selectTransient(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) {
+        let effective = Self.sanitized(mode, isLockScreen: isLockScreen)
+        presentationMode = effective
+        if effective != .bar { lastFullKeyboardMode = effective }
+        temporarilyExpandedFromBar = false
+    }
+
+    /// Pinch morph between full keyboard layouts; updates `lastFullKeyboardMode` without
+    /// discarding a pending bar-return if the user had expanded from `.bar`.
+    public mutating func applyPinchMorph(_ mode: OPDKeyboardPresentationMode, isLockScreen: Bool) {
+        let effective = Self.sanitized(mode, isLockScreen: isLockScreen)
+        presentationMode = effective
+        if effective != .bar { lastFullKeyboardMode = effective }
+    }
+
+    /// Tapping the `⌨` orb on the shortcut bar expands into the last used full keyboard mode.
+    @discardableResult
+    public mutating func expandFromBar(isLockScreen: Bool = false) -> OPDKeyboardPresentationMode {
+        let target: OPDKeyboardPresentationMode = (lastFullKeyboardMode == .bar) ? .docked : lastFullKeyboardMode
+        let effective = Self.sanitized(target, isLockScreen: isLockScreen)
+        presentationMode = effective
+        if effective != .bar { lastFullKeyboardMode = effective }
+        temporarilyExpandedFromBar = (!isLockScreen && defaultMode == .bar)
+        return effective
+    }
+
+    /// Mode to display on a fresh popup (`show()` while hidden).
+    @discardableResult
+    public mutating func modeForFreshShow(isLockScreen: Bool) -> OPDKeyboardPresentationMode {
+        if !isLockScreen, temporarilyExpandedFromBar, defaultMode == .bar {
+            presentationMode = .bar
+            temporarilyExpandedFromBar = false
+        }
+        return Self.sanitized(presentationMode, isLockScreen: isLockScreen)
+    }
+
+    /// Whether tapping dismiss (`⌨↓`) should collapse back to `.bar` instead of hiding.
+    public mutating func shouldCollapseToBarOnDismiss(collapseToBar: Bool, isLockScreen: Bool) -> Bool {
+        guard !isLockScreen, collapseToBar, defaultMode == .bar, presentationMode != .bar else {
+            return false
+        }
+        presentationMode = .bar
+        temporarilyExpandedFromBar = false
+        return true
+    }
+}

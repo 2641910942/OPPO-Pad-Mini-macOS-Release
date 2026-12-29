@@ -84,6 +84,16 @@ enum OPDKeyRole: Equatable {
     case shortcutPage(OPDShortcutBarPage)
     case quickTypeCandidate(index: Int, text: String)
     case comboDeck
+    /// Shortcut bar special orb key: customizable HID key (default Right Command) or Globe.
+    case fnKey
+    /// Shortcut bar D-pad key: tap toggles floating D-pad island; press & drag moves cursor.
+    case dpad
+    /// Shortcut bar dedicated cursor trackpad key: press & drag immediately moves cursor.
+    case cursorPad
+    /// Shortcut bar edge cycle key: cycles bottom / left / top / right edge.
+    case barEdgeCycle
+    /// Shortcut bar keyboard key: tap=expand, swipe down=hide, swipe up=pin.
+    case expandKeyboard
     case literalText(String)
     case spacer
 }
@@ -449,6 +459,161 @@ enum OPDKana {
     }
 }
 
+/// Curated key definition for the customizable zones of the shortcut bar.
+struct OPDBarKeyPreset: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let display: String
+    let sfSymbol: String?
+    let spec: OPDKeySpec
+
+    static func single(_ id: String, title: String, display: String, symbol: String? = nil, role: OPDKeyRole) -> OPDBarKeyPreset {
+        OPDBarKeyPreset(id: id, title: title, display: display, sfSymbol: symbol,
+                        spec: OPDKeySpec(id: id, role: role, weight: 1, sfSymbol: symbol))
+    }
+
+    static func combo(_ id: String, title: String, display: String, mods: UInt8, usage: UInt8, symbol: String? = nil) -> OPDBarKeyPreset {
+        let label = symbol == nil ? display : ""
+        return OPDBarKeyPreset(id: id, title: title, display: display, sfSymbol: symbol,
+                               spec: OPDKeySpec(id: id, role: .combo(mods: mods, usage: usage, symbol: symbol, label: label),
+                                                weight: 1, sfSymbol: symbol))
+    }
+
+    static var singleWhitelist: [OPDBarKeyPreset] {
+        [
+            .single("esc", title: OPDL10n.s(en: "Esc", zh: "退出 (Esc)"), display: "⎋", symbol: "escape",
+                    role: .combo(mods: 0, usage: OPDHidKey.escape, symbol: "escape", label: "")),
+            .single("tab", title: OPDL10n.s(en: "Tab", zh: "制表 (Tab)"), display: "⇥", symbol: "arrow.right.to.line",
+                    role: .combo(mods: 0, usage: OPDHidKey.tab, symbol: "arrow.right.to.line", label: "")),
+            .single("dpad", title: OPDL10n.s(en: "D-pad / Drag Cursor", zh: "方向键 / 拖动光标"), display: "D-pad", symbol: "dpad", role: .dpad),
+            .single("cursor", title: OPDL10n.s(en: "Cursor Trackpad", zh: "独立光标拖动键"), display: "光标", symbol: "character.cursor.ibeam", role: .cursorPad),
+            .single("bs", title: OPDL10n.s(en: "Backspace", zh: "退格"), display: "⌫", symbol: "delete.left", role: .backspace),
+            .single("ret", title: OPDL10n.s(en: "Return", zh: "回车"), display: "⏎", symbol: "return", role: .enter),
+            .single("slash", title: OPDL10n.s(en: "Slash (/)", zh: "斜杠 (/)"), display: "/", role: .literalText("/")),
+            .single("at", title: OPDL10n.s(en: "At (@)", zh: "艾特 (@)"), display: "@", role: .literalText("@")),
+            .single("space", title: OPDL10n.s(en: "Space", zh: "空格"), display: "␣", symbol: "space",
+                    role: .combo(mods: 0, usage: OPDHidKey.space, symbol: "space", label: "")),
+            .single("fdel", title: OPDL10n.s(en: "Forward Delete", zh: "前向删除"), display: "⌦", symbol: "delete.right",
+                    role: .combo(mods: 0, usage: OPDHidKey.forwardDelete, symbol: "delete.right", label: "")),
+        ]
+    }
+
+    static var comboWhitelist: [OPDBarKeyPreset] {
+        [
+            .combo("copy", title: OPDL10n.s(en: "Copy", zh: "复制"), display: "⌘C", mods: OPDHidMod.cmd, usage: OPDHidKey.c),
+            .combo("paste", title: OPDL10n.s(en: "Paste", zh: "粘贴"), display: "⌘V", mods: OPDHidMod.cmd, usage: OPDHidKey.v),
+            .combo("undo", title: OPDL10n.s(en: "Undo", zh: "撤销"), display: "⌘Z", mods: OPDHidMod.cmd, usage: OPDHidKey.z, symbol: "arrow.uturn.backward"),
+            .combo("shifttab", title: OPDL10n.s(en: "Shift+Tab", zh: "切模式 (⇧⇥)"), display: "⇧⇥", mods: OPDHidMod.shift, usage: OPDHidKey.tab),
+            .combo("ctrlc", title: OPDL10n.s(en: "Ctrl+C", zh: "终端中断 (⌃C)"), display: "⌃C", mods: OPDHidMod.ctrl, usage: OPDHidKey.c),
+            .combo("redo", title: OPDL10n.s(en: "Redo", zh: "重做"), display: "⇧⌘Z", mods: OPDHidMod.cmd | OPDHidMod.shift, usage: OPDHidKey.z, symbol: "arrow.uturn.forward"),
+            .combo("cut", title: OPDL10n.s(en: "Cut", zh: "剪切"), display: "⌘X", mods: OPDHidMod.cmd, usage: OPDHidKey.x),
+            .combo("selectall", title: OPDL10n.s(en: "Select All", zh: "全选"), display: "⌘A", mods: OPDHidMod.cmd, usage: OPDHidKey.a),
+            .combo("shiftret", title: OPDL10n.s(en: "Newline (⇧⏎)", zh: "换行 (⇧⏎)"), display: "⇧⏎", mods: OPDHidMod.shift, usage: OPDHidKey.enter),
+            .combo("clear", title: OPDL10n.s(en: "Clear (⌘K)", zh: "清屏 (⌘K)"), display: "⌘K", mods: OPDHidMod.cmd, usage: OPDHidKey.k),
+            .combo("shot4", title: OPDL10n.s(en: "Screenshot", zh: "区域截屏"), display: "⇧⌘4", mods: OPDHidMod.cmd | OPDHidMod.shift, usage: OPDHidKey.num4, symbol: "camera.viewfinder"),
+            .combo("closetab", title: OPDL10n.s(en: "Close Tab", zh: "关标签"), display: "⌘W", mods: OPDHidMod.cmd, usage: OPDHidKey.w),
+            .combo("newtab", title: OPDL10n.s(en: "New Tab", zh: "新标签"), display: "⌘T", mods: OPDHidMod.cmd, usage: OPDHidKey.t),
+        ]
+    }
+
+    static let defaultSingleIDs: [String] = ["esc", "tab", "bs", "ret", "dpad"]
+    static let defaultComboIDs: [String] = ["copy", "paste", "undo"]
+
+    static func resolveSpecs(ids: [String], from whitelist: [OPDBarKeyPreset], fallback: [String]) -> [OPDKeySpec] {
+        let map = Dictionary(uniqueKeysWithValues: whitelist.map { ($0.id, $0.spec) })
+        let picked = ids.compactMap { map[$0] }
+        if !picked.isEmpty { return picked }
+        return fallback.compactMap { map[$0] }
+    }
+}
+
+/// Customizable special orb key on the shortcut bar.
+enum OPDBarSpecialKey: Int, CaseIterable {
+    case rightCmd = 0x80
+    case rightOpt = 0x40
+    case rightCtrl = 0x10
+    case f19 = 0x6E
+    case f18 = 0x6D
+    case globe = 0xFF
+
+    var sfSymbol: String {
+        switch self {
+        case .rightCmd:  return "command"
+        case .rightOpt:  return "option"
+        case .rightCtrl: return "control"
+        case .f19, .f18: return "f.cursive"
+        case .globe:     return "globe"
+        }
+    }
+
+    var shortLabel: String? {
+        switch self {
+        case .f19: return "F19"
+        case .f18: return "F18"
+        default:   return nil
+        }
+    }
+
+    var calloutGlyph: String {
+        switch self {
+        case .rightCmd:  return "⌘"
+        case .rightOpt:  return "⌥"
+        case .rightCtrl: return "⌃"
+        case .f19:       return "F19"
+        case .f18:       return "F18"
+        case .globe:     return "🌐"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .rightCmd:  return OPDL10n.s(en: "Right Command (Default)", zh: "右 Command（默认）")
+        case .rightOpt:  return OPDL10n.s(en: "Right Option", zh: "右 Option")
+        case .rightCtrl: return OPDL10n.s(en: "Right Control", zh: "右 Control")
+        case .f19:       return "F19"
+        case .f18:       return "F18"
+        case .globe:     return OPDL10n.s(en: "Switch Input Source", zh: "切换输入法")
+        }
+    }
+}
+
+/// Screen edge where the shortcut bar docks.
+enum OPDBarEdge: Int, CaseIterable {
+    case bottom = 0
+    case left = 1
+    case top = 2
+    case right = 3
+
+    var isVertical: Bool { self == .left || self == .right }
+    var next: OPDBarEdge { OPDBarEdge(rawValue: (rawValue + 1) % 4) ?? .bottom }
+    var symbol: String {
+        switch self {
+        case .bottom: return "rectangle.bottomthird.inset.filled"
+        case .left:   return "rectangle.leftthird.inset.filled"
+        case .top:    return "rectangle.topthird.inset.filled"
+        case .right:  return "rectangle.rightthird.inset.filled"
+        }
+    }
+    var label: String {
+        switch self {
+        case .bottom: return OPDL10n.s(en: "Bottom", zh: "底部")
+        case .left:   return OPDL10n.s(en: "Left", zh: "左侧")
+        case .top:    return OPDL10n.s(en: "Top", zh: "顶部")
+        case .right:  return OPDL10n.s(en: "Right", zh: "右侧")
+        }
+    }
+}
+
+/// Geometry of the 3-island shortcut bar (leading orb + middle two-zone bar + trailing orb)
+/// plus the independent floating D-pad island on the inward side of the bar.
+struct OPDBarIslands {
+    let leadingOrb: CGRect
+    let main: CGRect
+    let trailingOrb: CGRect
+    let dpad: CGRect
+    let separatorRect: CGRect
+}
+
 // iPad mini (24B8117). The 320 pt emulated plane sits inside a 7 pt popover inset.
 enum OPDKeyboardGeometry {
     static let floatingSide: CGFloat = 334
@@ -467,6 +632,160 @@ enum OPDKeyboardGeometry {
     /// mask, hit testing, backdrop cards, candidate strip, kernel hit rects) reads
     /// `wings(in:)`, so the clearance cannot drift between them.
     static var activeCenterGap: CGFloat = 0
+
+    // Three-island shortcut bar (compact Apple-native proportions matching Combo Deck).
+    static let barThickness: CGFloat = 42
+    static let barHeight: CGFloat = 42
+    static let barCornerRadius: CGFloat = 21
+    static let barIslandGap: CGFloat = 12
+    static let barOrbSize: CGFloat = 42
+    static let barMiniOrbSize: CGFloat = 48
+    static let barMiniOrbEdgeMargin: CGFloat = 14
+    /// Transparent outer padding around glass cards so NSGlassEffectView's specular rim & shadow never clip at window bounds.
+    static let barGlassBleed: CGFloat = 6
+    static let barMainPadX: CGFloat = 6
+    static let barMainPadY: CGFloat = 4
+    static let barMainKeyGap: CGFloat = 2
+    static let barMainSepWidth: CGFloat = 9
+    static let barDPadKeySize: CGFloat = 38
+    static let barDPadKeyGap: CGFloat = 5
+    static let barDPadPad: CGFloat = 6
+    static let barDPadIslandGap: CGFloat = 8
+    static let barDPadCornerRadius: CGFloat = 18
+    static let barMaxWidth: CGFloat = 580
+    static let barMaxVerticalHeight: CGFloat = 540
+    static let barBottomInset: CGFloat = 8
+    static var barDPadIslandSize: CGFloat { barDPadKeySize * 3 + barDPadKeyGap * 2 + barDPadPad * 2 }
+    static var barDPadHeight: CGFloat { barThickness + barDPadIslandGap + barDPadIslandSize }
+
+    static func barFrame(in screen: CGRect, edge: OPDBarEdge = .bottom, dpadExpanded: Bool = false,
+                         miniOrb: Bool = false, swapOrbs: Bool = false) -> CGRect {
+        let full = barFullFrame(in: screen, edge: edge, dpadExpanded: miniOrb ? false : dpadExpanded)
+        guard miniOrb else { return full }
+        // Anchor the 48x48 mini orb near the Special (Cmd) orb, respecting the bezel safety margin.
+        let islands = barIslands(in: CGRect(origin: .zero, size: full.size), edge: edge, dpadExpanded: false, flipped: false)
+        let localOrb = swapOrbs ? islands.leadingOrb : islands.trailingOrb
+        let s = barMiniOrbSize
+        let pad = barMiniOrbEdgeMargin
+        let cx = full.minX + localOrb.midX
+        let cy = full.minY + localOrb.midY
+        let x = min(max(screen.minX + pad, cx - s / 2), screen.maxX - s - pad).rounded()
+        let y = min(max(screen.minY + pad, cy - s / 2), screen.maxY - s - pad).rounded()
+        return CGRect(x: x, y: y, width: s, height: s)
+    }
+
+    private static func barFullFrame(in screen: CGRect, edge: OPDBarEdge, dpadExpanded: Bool) -> CGRect {
+        let inset = barBottomInset
+        let span = (dpadExpanded ? barDPadHeight : barThickness).rounded()
+        switch edge {
+        case .bottom:
+            let w = min(barMaxWidth, max(340, screen.width - 16)).rounded()
+            return CGRect(x: (screen.midX - w / 2).rounded(),
+                          y: (screen.minY + inset).rounded(),
+                          width: w, height: span)
+        case .top:
+            let w = min(barMaxWidth, max(340, screen.width - 16)).rounded()
+            return CGRect(x: (screen.midX - w / 2).rounded(),
+                          y: (screen.maxY - inset - span).rounded(),
+                          width: w, height: span)
+        case .left:
+            let h = min(barMaxVerticalHeight, max(380, screen.height - 16)).rounded()
+            return CGRect(x: (screen.minX + inset).rounded(),
+                          y: (screen.midY - h / 2).rounded(),
+                          width: span, height: h)
+        case .right:
+            let h = min(barMaxVerticalHeight, max(380, screen.height - 16)).rounded()
+            return CGRect(x: (screen.maxX - inset - span).rounded(),
+                          y: (screen.midY - h / 2).rounded(),
+                          width: span, height: h)
+        }
+    }
+
+    static func barIslands(
+        in bounds: CGRect,
+        edge: OPDBarEdge = .bottom,
+        dpadExpanded: Bool,
+        flipped: Bool,
+        singleCount: Int = 6,
+        totalMiddleCount: Int = 11,
+        dpadIndex: Int = 2
+    ) -> OPDBarIslands {
+        let dpadSize = barDPadIslandSize
+        let count = CGFloat(max(1, totalMiddleCount))
+        let hasSep = singleCount > 0 && singleCount < totalMiddleCount
+        let sepW: CGFloat = hasSep ? barMainSepWidth : 0
+        let gapCount = max(0, totalMiddleCount - 1 - (hasSep ? 1 : 0))
+        let safeDPadIdx = min(max(0, dpadIndex), max(0, totalMiddleCount - 1))
+
+        func offsetForIndex(_ idx: Int, keySpan: CGFloat) -> CGFloat {
+            var off = barMainPadX
+            for i in 0..<idx {
+                off += keySpan + (hasSep && i == singleCount - 1 ? sepW : barMainKeyGap)
+            }
+            return off
+        }
+
+        if edge.isVertical {
+            let barX: CGFloat = (edge == .left) ? bounds.minX : (bounds.maxX - barThickness)
+            let topOrbY: CGFloat = flipped ? bounds.minY : (bounds.maxY - barOrbSize)
+            let botOrbY: CGFloat = flipped ? (bounds.maxY - barOrbSize) : bounds.minY
+            let leadingOrb = CGRect(x: barX, y: topOrbY, width: barThickness, height: barOrbSize)
+            let trailingOrb = CGRect(x: barX, y: botOrbY, width: barThickness, height: barOrbSize)
+            let mainY = flipped ? (leadingOrb.maxY + barIslandGap) : (trailingOrb.maxY + barIslandGap)
+            let mainH = max(120, bounds.height - barOrbSize * 2 - barIslandGap * 2)
+            let main = CGRect(x: barX, y: mainY, width: barThickness, height: mainH)
+
+            let usable = main.height - barMainPadX * 2 - sepW - barMainKeyGap * CGFloat(gapCount)
+            let keyH = max(18, usable / count)
+            let sepRect: CGRect
+            if hasSep {
+                let sepOff = offsetForIndex(singleCount, keySpan: keyH) - sepW / 2
+                let sepY = flipped ? (main.minY + sepOff) : (main.maxY - sepOff)
+                sepRect = CGRect(x: main.midX - 8, y: (sepY - 0.5).rounded(), width: 16, height: 1)
+            } else {
+                sepRect = .zero
+            }
+            let dpadOff = offsetForIndex(safeDPadIdx, keySpan: keyH) + keyH / 2
+            let dpadCenterY = flipped ? (main.minY + dpadOff) : (main.maxY - dpadOff)
+            let dpadY = min(max(bounds.minY, (dpadCenterY - dpadSize / 2).rounded()), bounds.maxY - dpadSize)
+            let dpadX = (edge == .left) ? (barX + barThickness + barDPadIslandGap) : (barX - barDPadIslandGap - dpadSize)
+            let dpad = dpadExpanded ? CGRect(x: dpadX, y: dpadY, width: dpadSize, height: dpadSize) : .zero
+            return OPDBarIslands(leadingOrb: leadingOrb, main: main, trailingOrb: trailingOrb, dpad: dpad, separatorRect: sepRect)
+        } else {
+            let atBottom = (edge == .bottom)
+            let barY: CGFloat
+            if flipped {
+                barY = atBottom ? (bounds.maxY - barThickness) : bounds.minY
+            } else {
+                barY = atBottom ? bounds.minY : (bounds.maxY - barThickness)
+            }
+            let leadingOrb = CGRect(x: bounds.minX, y: barY, width: barOrbSize, height: barThickness)
+            let trailingOrb = CGRect(x: bounds.maxX - barOrbSize, y: barY, width: barOrbSize, height: barThickness)
+            let mainX = leadingOrb.maxX + barIslandGap
+            let mainW = max(120, trailingOrb.minX - barIslandGap - mainX)
+            let main = CGRect(x: mainX, y: barY, width: mainW, height: barThickness)
+
+            let usable = main.width - barMainPadX * 2 - sepW - barMainKeyGap * CGFloat(gapCount)
+            let keyW = max(18, usable / count)
+            let sepRect: CGRect
+            if hasSep {
+                let sepX = main.minX + offsetForIndex(singleCount, keySpan: keyW) - sepW / 2
+                sepRect = CGRect(x: (sepX - 0.5).rounded(), y: main.midY - 8, width: 1, height: 16)
+            } else {
+                sepRect = .zero
+            }
+            let dpadCenterX = main.minX + offsetForIndex(safeDPadIdx, keySpan: keyW) + keyW / 2
+            let dpadX = min(max(bounds.minX, (dpadCenterX - dpadSize / 2).rounded()), bounds.maxX - dpadSize)
+            let dpadY: CGFloat
+            if flipped {
+                dpadY = atBottom ? (barY - barDPadIslandGap - dpadSize) : (barY + barThickness + barDPadIslandGap)
+            } else {
+                dpadY = atBottom ? (barY + barThickness + barDPadIslandGap) : (barY - barDPadIslandGap - dpadSize)
+            }
+            let dpad = dpadExpanded ? CGRect(x: dpadX, y: dpadY, width: dpadSize, height: dpadSize) : .zero
+            return OPDBarIslands(leadingOrb: leadingOrb, main: main, trailingOrb: trailingOrb, dpad: dpad, separatorRect: sepRect)
+        }
+    }
 
     // iPad mini (756 pt portrait) has 318 and 363 pt wings. On wider desktops
     // leave more of the middle free instead of stretching the thumb keys.
@@ -652,6 +971,39 @@ enum OPDKeyboardLayoutBuilder {
             items.append(OPDTopBarItem(id: "more", symbol: "ellipsis", action: .openMoreMenu, minWidth: 44))
             return items
         }
+    }
+
+    /// Shortcut bar keyplane: two-zone middle island (single keys | combo keys + fixed tools)
+    /// flanked by the fixed Keyboard orb and customizable Special orb.
+    static func shortcutBarRows(
+        dpadExpanded: Bool,
+        singleIDs: [String] = OPDBarKeyPreset.defaultSingleIDs,
+        comboIDs: [String] = OPDBarKeyPreset.defaultComboIDs,
+        specialKey: OPDBarSpecialKey = .rightCmd,
+        swapOrbs: Bool = false
+    ) -> (leading: OPDKeySpec, singles: [OPDKeySpec], combos: [OPDKeySpec], trailing: OPDKeySpec, dpadRows: [[OPDKeySpec]]) {
+        let kbdOrb = OPDKeySpec(id: "kbd", role: .expandKeyboard, weight: 1, sfSymbol: "keyboard")
+        let specialOrb = OPDKeySpec(id: "fn", role: .fnKey, style: .standard, weight: 1, sfSymbol: specialKey.sfSymbol)
+        let leading = swapOrbs ? specialOrb : kbdOrb
+        let trailing = swapOrbs ? kbdOrb : specialOrb
+
+        let singles = OPDBarKeyPreset.resolveSpecs(ids: singleIDs, from: OPDBarKeyPreset.singleWhitelist,
+                                                   fallback: OPDBarKeyPreset.defaultSingleIDs)
+        var combos = OPDBarKeyPreset.resolveSpecs(ids: comboIDs, from: OPDBarKeyPreset.comboWhitelist,
+                                                  fallback: OPDBarKeyPreset.defaultComboIDs)
+        combos.append(OPDKeySpec(id: "edge", role: .barEdgeCycle, weight: 1, sfSymbol: "rectangle.bottomthird.inset.filled"))
+        combos.append(OPDKeySpec(id: "more", role: .comboDeck, weight: 1, sfSymbol: "ellipsis"))
+
+        guard dpadExpanded else { return (leading, singles, combos, trailing, []) }
+        func arrow(_ id: String, _ usage: UInt8, _ symbol: String) -> OPDKeySpec {
+            OPDKeySpec(id: id, role: .arrow(usage: usage, symbol: symbol), weight: 1, sfSymbol: symbol)
+        }
+        let up = arrow("dp_up", OPDHidKey.upArrow, "arrow.up")
+        let left = arrow("dp_left", OPDHidKey.leftArrow, "arrow.left")
+        let down = arrow("dp_down", OPDHidKey.downArrow, "arrow.down")
+        let right = arrow("dp_right", OPDHidKey.rightArrow, "arrow.right")
+        let ok = OPDKeySpec(id: "dp_ok", role: .enter, weight: 1, sfSymbol: "return")
+        return (leading, singles, combos, trailing, [[up], [left, ok, right], [down]])
     }
 
     /// Build the 4 main keyboard rows (below the independent OPDTopBarView).

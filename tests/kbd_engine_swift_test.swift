@@ -446,6 +446,72 @@ func testVariantsAndQuickPath(_ keys: [OPDEngineKeyRect]) {
     check(dotVars.contains("…") && dotVars.contains(".com"), "Missing '.' variants")
 }
 
+func testPresentationModeAndCLISemantics() {
+    // 1. CLI explicit mode while hidden with saved default=.docked MUST survive fresh show()
+    var st = OPDKeyboardModeState(defaultMode: .docked, presentationMode: .docked)
+    st.selectTransient(.floating, isLockScreen: false)
+    check(st.modeForFreshShow(isLockScreen: false) == .floating,
+          "CLI floating while hidden must not be overwritten by defaultMode=.docked")
+    check(st.defaultMode == .docked, "CLI transient selection must not overwrite saved defaultMode")
+
+    st.selectTransient(.split, isLockScreen: false)
+    check(st.modeForFreshShow(isLockScreen: false) == .split,
+          "CLI split while hidden must not be overwritten by defaultMode=.docked")
+
+    st.selectTransient(.bar, isLockScreen: false)
+    check(st.modeForFreshShow(isLockScreen: false) == .bar,
+          "CLI bar while hidden must not be overwritten by defaultMode=.docked")
+
+    // 2. Shortcut bar temporary expand -> hide -> fresh show() returns to .bar
+    var barState = OPDKeyboardModeState(defaultMode: .bar, presentationMode: .bar, lastFullKeyboardMode: .floating)
+    let expanded = barState.expandFromBar(isLockScreen: false)
+    check(expanded == .floating && barState.temporarilyExpandedFromBar,
+          "Expanding from bar should restore lastFullKeyboardMode and mark temporary")
+    // Pinch morph while temporarily expanded preserves pending bar-return and remembers new full mode
+    barState.applyPinchMorph(.docked, isLockScreen: false)
+    check(barState.lastFullKeyboardMode == .docked && barState.temporarilyExpandedFromBar,
+          "Pinch morph while expanded from bar should keep pending bar-return")
+    check(barState.modeForFreshShow(isLockScreen: false) == .bar,
+          "Fresh desktop show() after temporary bar expansion should return to .bar")
+    check(!barState.temporarilyExpandedFromBar, "Pending bar-return should clear after returning to .bar")
+
+    // 3. CLI explicit override after temporary bar expansion cancels bar-return (even for same mode)
+    _ = barState.expandFromBar(isLockScreen: false)
+    check(barState.presentationMode == .docked && barState.temporarilyExpandedFromBar,
+          "Second bar expand should restore updated lastFullKeyboardMode=.docked")
+    barState.selectTransient(.docked, isLockScreen: false)
+    check(barState.modeForFreshShow(isLockScreen: false) == .docked,
+          "Explicit CLI docked after bar expand must cancel pending bar-return")
+
+    _ = barState.expandFromBar(isLockScreen: false)
+    barState.selectTransient(.split, isLockScreen: false)
+    check(barState.modeForFreshShow(isLockScreen: false) == .split,
+          "Explicit CLI split while hidden with defaultMode=.bar must survive fresh show()")
+
+    // 4. Dismiss behavior: collapses to .bar only for desktop defaultMode=.bar with collapseToBar=true
+    var dockedUser = OPDKeyboardModeState(defaultMode: .docked, presentationMode: .docked)
+    check(!dockedUser.shouldCollapseToBarOnDismiss(collapseToBar: true, isLockScreen: false),
+          "Existing .docked users must hide directly on dismiss even when collapseToBar is true")
+
+    barState.selectDefault(.bar, isLockScreen: false)
+    _ = barState.expandFromBar(isLockScreen: false)
+    check(!barState.shouldCollapseToBarOnDismiss(collapseToBar: false, isLockScreen: false),
+          "Dismiss must hide when collapseToBar=false")
+    check(barState.shouldCollapseToBarOnDismiss(collapseToBar: true, isLockScreen: false)
+          && barState.presentationMode == .bar,
+          "Dismiss must return to .bar when defaultMode=.bar and collapseToBar=true")
+
+    // 5. Lock-screen safety (#246): never enters .bar or .docked, never overwrites desktop defaultMode
+    var lockState = OPDKeyboardModeState(defaultMode: .bar, presentationMode: .bar)
+    lockState.selectTransient(.bar, isLockScreen: true)
+    check(lockState.presentationMode == .split, "Lock screen must sanitize .bar to .split")
+    lockState.selectDefault(.floating, isLockScreen: true)
+    check(lockState.presentationMode == .floating && lockState.defaultMode == .bar,
+          "Lock-screen mode switch must remain temporary and preserve desktop defaultMode")
+    check(!lockState.shouldCollapseToBarOnDismiss(collapseToBar: true, isLockScreen: true),
+          "Lock-screen dismiss must never collapse to .bar")
+}
+
 @main
 struct KbdEngineSwiftTestMain {
     static func main() {
@@ -460,6 +526,7 @@ struct KbdEngineSwiftTestMain {
         testFloatingKeyboardQuadrantAvoidance()
         testWCAGContrastAndThreeTiers()
         testVariantsAndQuickPath(keys)
-        print("PASS: kbd_engine_swift_test (10/10 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants 100% GREEN)")
+        testPresentationModeAndCLISemantics()
+        print("PASS: kbd_engine_swift_test (11/11 suites: defaults + rollover/spacebar + Return release + HID composer + ZH/term/pw guards + flick/swipe-del/mods + ergonomics + floating quadrant avoidance + WCAG>=4.5:1 + variants + presentation/CLI mode semantics 100% GREEN)")
     }
 }

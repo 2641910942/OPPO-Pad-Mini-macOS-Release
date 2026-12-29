@@ -187,6 +187,23 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidShowCallout(text: String, isFlick: Bool, anchorRectInScreen: NSRect)
     func keyboardViewDidHideCallout()
     func keyboardViewDidDragFloating(deltaScreen: NSPoint, ended: Bool, cancelled: Bool)
+    func keyboardViewDidRequestDPadToggle()
+    func keyboardViewDidRequestCycleBarEdge()
+    func keyboardViewDidRequestExpandKeyboard()
+    func keyboardViewDidToggleBarPin()
+    func keyboardViewDidSetBarMiniOrb(_ mini: Bool)
+    func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect)
+}
+
+// Shortcut bar additions: default no-ops so existing delegates keep compiling.
+@MainActor
+extension OPDKeyboardViewDelegate {
+    func keyboardViewDidRequestDPadToggle() {}
+    func keyboardViewDidRequestCycleBarEdge() {}
+    func keyboardViewDidRequestExpandKeyboard() {}
+    func keyboardViewDidToggleBarPin() {}
+    func keyboardViewDidSetBarMiniOrb(_ mini: Bool) {}
+    func keyboardViewDidRequestComboDeck(anchorRectInScreen: NSRect) {}
 }
 
 @MainActor
@@ -261,6 +278,14 @@ final class OPDMultiTouchKeyView: NSView {
     private var activeHighlights = Set<String>()
     private var displayedAtlas: CGImage?
     private let grabberLayer = CALayer()
+    private let barSeparatorLayer: CALayer = {
+        let l = CALayer()
+        l.actions = noImplicitActions
+        l.isHidden = true
+        l.cornerRadius = 0.5
+        return l
+    }()
+    private var barSeparatorRect: NSRect = .zero
     private let cursorHudLayer: CALayer = {
         let l = CALayer()
         l.actions = noImplicitActions
@@ -306,6 +331,7 @@ final class OPDMultiTouchKeyView: NSView {
         if grabberLayer.superlayer !== root {
             grabberLayer.actions = Self.noImplicitActions
             root.addSublayer(grabberLayer)
+            root.addSublayer(barSeparatorLayer)
             root.addSublayer(cursorHudLayer)
             root.addSublayer(quickPathLayer)
         }
@@ -315,7 +341,7 @@ final class OPDMultiTouchKeyView: NSView {
         let scale = window?.backingScaleFactor ?? endpointScale ?? 2.0
         var modSig = 0
         for (bit, st) in modifierTracker.states { modSig ^= (Int(bit) &* 17 &+ st.rawValue) }
-        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
+        return "\(Int(bounds.width))x\(Int(bounds.height))@\(Int(scale * 10))|\(isDarkAppearance ? 1 : 0)|\(currentLayer.rawValue)|\(shiftEngaged ? 1 : 0)|\(cmdEngaged ? 1 : 0)|\(isCapsLockOn ? 1 : 0)|\(isChineseActive ? 1 : 0)|\(isCompactFloating ? 1 : 0)|\(isShortcutBar ? 1 : 0)|\(isBarMiniOrb ? 1 : 0)|\(barEdge.rawValue)|\(barSpecialKey.rawValue)|\(barSwapOrbs ? 1 : 0)|\(barSingleKeyIDs.joined(separator: ","))|\(barComboKeyIDs.joined(separator: ","))|\(isDPadExpanded ? 1 : 0)|\(isBarPinned ? 1 : 0)|\(isSplitLayout ? 1 : 0)|\(isPortrait ? 1 : 0)|\(landscapeStyle.rawValue)|\(inputContextKind.rawValue)|\(currentSourceName)|\(cells.count)|\(modSig)|\(cursorTrackpadActive ? 1 : 0)"
     }
 
     private func ensureStaticKeyplaneCache(shiftEngaged: Bool, cmdEngaged: Bool) -> CGImage? {
@@ -397,6 +423,32 @@ final class OPDMultiTouchKeyView: NSView {
     }
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
+    /// Shortcut bar keyplane: one row of keycaps, plus the D-pad rows above it when expanded.
+    var isShortcutBar: Bool = false { didSet { if oldValue != isShortcutBar { rebuildLayout() } } }
+    var isBarMiniOrb: Bool = false { didSet { if oldValue != isBarMiniOrb { rebuildLayout() } } }
+    var barEdge: OPDBarEdge = .bottom { didSet { if oldValue != barEdge { rebuildLayout() } } }
+    var barSingleKeyIDs: [String] = OPDBarKeyPreset.defaultSingleIDs { didSet { if oldValue != barSingleKeyIDs { rebuildLayout() } } }
+    var barComboKeyIDs: [String] = OPDBarKeyPreset.defaultComboIDs { didSet { if oldValue != barComboKeyIDs { rebuildLayout() } } }
+    var barSpecialKey: OPDBarSpecialKey = .rightCmd {
+        didSet {
+            if oldValue != barSpecialKey {
+                fnHoldUsage = UInt8(truncatingIfNeeded: barSpecialKey.rawValue)
+                rebuildLayout()
+            }
+        }
+    }
+    var barSwapOrbs: Bool = false { didSet { if oldValue != barSwapOrbs { rebuildLayout() } } }
+    var isDPadExpanded: Bool = false { didSet { if oldValue != isDPadExpanded { rebuildLayout() } } }
+    var isBarPinned: Bool = false {
+        didSet {
+            if oldValue != isBarPinned {
+                invalidateKeyplaneCache()
+                needsDisplay = true
+            }
+        }
+    }
+    /// Key sent by the left-island Cmd/FN key (USB HID usage; 0x80 = Right Command modifier).
+    var fnHoldUsage: UInt8 = 0x80
     var rightWingCovered = false {
         didSet { if oldValue != rightWingCovered { updateWingMask() } }
     }
@@ -649,6 +701,12 @@ final class OPDMultiTouchKeyView: NSView {
     private var grabberDownPoint = CGPoint.zero
     private var grabberMenuWork: DispatchWorkItem?
     private var didDragGrabber = false
+    private var didOpenGrabberMenu = false
+    private var miniOrbDownScreenPt = CGPoint.zero
+    private var miniOrbLastScreenPt = CGPoint.zero
+    private var miniOrbDownTime: CFTimeInterval = 0
+    private var didDragMiniOrb = false
+    private var isSpecialKeyActive = false
     private var recentlyEndedDirectIDs: [TouchContactID: CFTimeInterval] = [:]
 
     /// True shortly after the user committed a key on this virtual keyboard (guards against
@@ -768,9 +826,11 @@ final class OPDMultiTouchKeyView: NSView {
         grabberDownPoint = point
         grabberLastScreenPt = point
         didDragGrabber = false
+        didOpenGrabberMenu = false
         isDraggingGrabber = true
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.grabberTouch == id, !self.didDragGrabber else { return }
+            self.didOpenGrabberMenu = true
             self.delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: self.screenRect(forLocal: self.grabberRect))
         }
         grabberMenuWork = work
@@ -779,7 +839,7 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func moveGrabber(_ id: TouchContactID, point: CGPoint) {
         guard grabberTouch == id else { return }
-        guard didDragGrabber || hypot(point.x - grabberDownPoint.x, point.y - grabberDownPoint.y) >= 4 else { return }
+        guard didDragGrabber || hypot(point.x - grabberDownPoint.x, point.y - grabberDownPoint.y) >= 7 else { return }
         grabberMenuWork?.cancel()
         didDragGrabber = true
         let delta = CGPoint(x: point.x - grabberLastScreenPt.x, y: point.y - grabberLastScreenPt.y)
@@ -794,6 +854,9 @@ final class OPDMultiTouchKeyView: NSView {
         isDraggingGrabber = false
         if didDragGrabber {
             delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: cancelled)
+        } else if !cancelled && !didOpenGrabberMenu {
+            // Single tap on the floating mini keyboard's bottom grabber bar opens the layout switcher menu.
+            delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: screenRect(forLocal: grabberRect))
         }
     }
 
@@ -867,6 +930,8 @@ final class OPDMultiTouchKeyView: NSView {
             c.repeatTimer?.invalidate()
         }
         contacts.removeAll()
+        isSpecialKeyActive = false
+        didDragMiniOrb = false
         lastKana = nil
         smallKana = false
         stateMachine.reset()
@@ -926,58 +991,62 @@ final class OPDMultiTouchKeyView: NSView {
         guard b.width > 40, b.height > 40 else { return }
 
         let scale = min(1, b.width / (isCompactFloating ? 334 : 756))
-        let padX: CGFloat = (isCompactFloating ? 11 : 6) * scale
-        let padTop: CGFloat = isCompactFloating ? 0 : 9
         let grabberH: CGFloat = isCompactFloating ? min(78, b.height * 0.28) : 0
-        let padBottom: CGFloat = isCompactFloating ? 0 : min(28, b.height * 0.10)
-        let rowGap: CGFloat = isCompactFloating ? min(16, b.height * 0.058) : min(9, b.height * 0.034)
-        let keyGap: CGFloat = isCompactFloating ? 6 * scale : min(12, max(6, (b.width - 610) / 12 + 4))
-
-        let rows = OPDKeyboardLayoutBuilder.mainRows(
-            layer: currentLayer,
-            isChinese: isChineseActive,
-            compact: isCompactFloating,
-            isSplit: isSplitLayout,
-            isPortrait: isPortrait,
-            landscapeStyle: landscapeStyle,
-            contextKind: inputContextKind,
-            keymap: kanaPlane ? nil : systemKeymap
-        )
-
-        let usableH = max(b.height - padTop - padBottom - grabberH, 80)
-        if kanaPlane {
-            let pro = !isPortrait && !isCompactFloating && landscapeStyle == .pro && !isSplitLayout
-            let tools = pro ? rows.flatMap { $0 }.filter {
-                switch $0.role {
-                case .tab, .capsLock, .arrow, .emoji: return true
-                case .modifier(let bit, _, _): return bit != OPDHidMod.shift
-                default: return false
-                }
-            } : []
-            layoutKana(in: NSRect(x: padX, y: padTop, width: b.width - padX * 2, height: usableH), tools: tools)
+        if isShortcutBar {
+            layoutShortcutBar(in: b)
         } else {
-            let roman = japaneseMode == .romaji && currentLayer == .letters && inputContextKind != .password
-            let plane = roman ? OPDKeyboardLayoutBuilder.romajiRows(rows, compact: isCompactFloating) : rows
-            let rowCount = CGFloat(plane.count)
-            let rowH = (usableH - rowGap * (rowCount - 1)) / rowCount
-            for (index, row) in plane.enumerated() {
-                let y = padTop + CGFloat(index) * (rowH + rowGap)
-                if isSplitLayout, let split = row.firstIndex(where: { $0.role == .spacer }) {
-                    let wings = OPDKeyboardGeometry.wings(in: CGRect(x: 0, y: y, width: b.width, height: rowH))
-                    let home = row.last?.role == .enter
-                    let space = row.contains { $0.role == .space }
-                    let gap = min(8, wings.left.width / 40)
-                    let stagger = space ? 0 : wings.left.width * 0.07
-                    let inset = min(14, wings.left.width * 0.045)
-                    let leftStart = wings.left.minX + 6 + (home ? stagger : 0)
-                    let leftEnd = wings.left.maxX - inset - (home ? 0 : stagger)
-                    let rightStart = wings.right.minX + inset + (home ? stagger : 0)
-                    layoutRow(Array(row[..<split]), y: y, height: rowH, from: leftStart, to: leftEnd, gap: gap)
-                    layoutRow(Array(row.dropFirst(split + 1)), y: y, height: rowH, from: rightStart, to: wings.right.maxX - 6, gap: gap)
-                } else {
-                    let inset = homeRowInset(index: index, width: b.width, scale: scale)
-                    let trailing = row.last?.role == .enter ? padX : padX + inset
-                    layoutRow(row, y: y, height: rowH, from: padX + inset, to: b.width - trailing, gap: keyGap)
+            let padX: CGFloat = (isCompactFloating ? 11 : 6) * scale
+            let padTop: CGFloat = isCompactFloating ? 0 : 9
+            let padBottom: CGFloat = isCompactFloating ? 0 : min(28, b.height * 0.10)
+            let rowGap: CGFloat = isCompactFloating ? min(16, b.height * 0.058) : min(9, b.height * 0.034)
+            let keyGap: CGFloat = isCompactFloating ? 6 * scale : min(12, max(6, (b.width - 610) / 12 + 4))
+
+            let rows = OPDKeyboardLayoutBuilder.mainRows(
+                layer: currentLayer,
+                isChinese: isChineseActive,
+                compact: isCompactFloating,
+                isSplit: isSplitLayout,
+                isPortrait: isPortrait,
+                landscapeStyle: landscapeStyle,
+                contextKind: inputContextKind,
+                keymap: kanaPlane ? nil : systemKeymap
+            )
+
+            let usableH = max(b.height - padTop - padBottom - grabberH, 80)
+            if kanaPlane {
+                let pro = !isPortrait && !isCompactFloating && landscapeStyle == .pro && !isSplitLayout
+                let tools = pro ? rows.flatMap { $0 }.filter {
+                    switch $0.role {
+                    case .tab, .capsLock, .arrow, .emoji: return true
+                    case .modifier(let bit, _, _): return bit != OPDHidMod.shift
+                    default: return false
+                    }
+                } : []
+                layoutKana(in: NSRect(x: padX, y: padTop, width: b.width - padX * 2, height: usableH), tools: tools)
+            } else {
+                let roman = japaneseMode == .romaji && currentLayer == .letters && inputContextKind != .password
+                let plane = roman ? OPDKeyboardLayoutBuilder.romajiRows(rows, compact: isCompactFloating) : rows
+                let rowCount = CGFloat(plane.count)
+                let rowH = (usableH - rowGap * (rowCount - 1)) / rowCount
+                for (index, row) in plane.enumerated() {
+                    let y = padTop + CGFloat(index) * (rowH + rowGap)
+                    if isSplitLayout, let split = row.firstIndex(where: { $0.role == .spacer }) {
+                        let wings = OPDKeyboardGeometry.wings(in: CGRect(x: 0, y: y, width: b.width, height: rowH))
+                        let home = row.last?.role == .enter
+                        let space = row.contains { $0.role == .space }
+                        let gap = min(8, wings.left.width / 40)
+                        let stagger = space ? 0 : wings.left.width * 0.07
+                        let inset = min(14, wings.left.width * 0.045)
+                        let leftStart = wings.left.minX + 6 + (home ? stagger : 0)
+                        let leftEnd = wings.left.maxX - inset - (home ? 0 : stagger)
+                        let rightStart = wings.right.minX + inset + (home ? stagger : 0)
+                        layoutRow(Array(row[..<split]), y: y, height: rowH, from: leftStart, to: leftEnd, gap: gap)
+                        layoutRow(Array(row.dropFirst(split + 1)), y: y, height: rowH, from: rightStart, to: wings.right.maxX - 6, gap: gap)
+                    } else {
+                        let inset = homeRowInset(index: index, width: b.width, scale: scale)
+                        let trailing = row.last?.role == .enter ? padX : padX + inset
+                        layoutRow(row, y: y, height: rowH, from: padX + inset, to: b.width - trailing, gap: keyGap)
+                    }
                 }
             }
         }
@@ -1130,6 +1199,95 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
+    private func layoutShortcutBar(in b: CGRect) {
+        let content = b.insetBy(dx: OPDKeyboardGeometry.barGlassBleed, dy: OPDKeyboardGeometry.barGlassBleed)
+        if isBarMiniOrb {
+            let spec = OPDKeySpec(id: "fn", role: .fnKey, style: .standard, weight: 1, sfSymbol: barSpecialKey.sfSymbol)
+            let cell = OPDKeyCell(spec: spec, frame: content)
+            cells.append(cell)
+            cellByID[spec.id] = cell
+            barSeparatorRect = .zero
+            return
+        }
+        let plan = OPDKeyboardLayoutBuilder.shortcutBarRows(
+            dpadExpanded: isDPadExpanded,
+            singleIDs: barSingleKeyIDs,
+            comboIDs: barComboKeyIDs,
+            specialKey: barSpecialKey,
+            swapOrbs: barSwapOrbs
+        )
+        let middleSpecs = plan.singles + plan.combos
+        let singleCount = plan.singles.count
+        let totalMiddle = middleSpecs.count
+        let dpadIdx = middleSpecs.firstIndex(where: { $0.role == .dpad }) ?? 0
+        let islands = OPDKeyboardGeometry.barIslands(
+            in: content, edge: barEdge, dpadExpanded: isDPadExpanded, flipped: true,
+            singleCount: singleCount, totalMiddleCount: totalMiddle, dpadIndex: dpadIdx
+        )
+
+        func place(_ spec: OPDKeySpec, _ frame: CGRect) {
+            let resolved = localizedSpec(spec)
+            let cell = OPDKeyCell(spec: resolved, frame: frame)
+            cells.append(cell)
+            cellByID[resolved.id] = cell
+        }
+
+        // End orbs: Keyboard orb (fixed) + Special orb (customizable).
+        place(plan.leading, islands.leadingOrb)
+        place(plan.trailing, islands.trailingOrb)
+
+        // Middle island: Single-key zone | 1 pt separator | Combo-key zone + fixed tools.
+        let padMajor = OPDKeyboardGeometry.barMainPadX
+        let padMinor = OPDKeyboardGeometry.barMainPadY
+        let gap = OPDKeyboardGeometry.barMainKeyGap
+        let hasSep = singleCount > 0 && singleCount < totalMiddle
+        let sepW: CGFloat = hasSep ? OPDKeyboardGeometry.barMainSepWidth : 0
+        let gapCount = max(0, totalMiddle - 1 - (hasSep ? 1 : 0))
+        if barEdge.isVertical {
+            let keyW = islands.main.width - padMinor * 2
+            let keyX = islands.main.minX + padMinor
+            let usableH = islands.main.height - padMajor * 2 - sepW - gap * CGFloat(gapCount)
+            let keyH = max(18, usableH / CGFloat(max(1, totalMiddle)))
+            var y = islands.main.minY + padMajor
+            for (i, spec) in middleSpecs.enumerated() {
+                let top = (y * 2).rounded() / 2
+                let bottom = ((y + keyH) * 2).rounded() / 2
+                place(spec, NSRect(x: keyX, y: top, width: keyW, height: bottom - top))
+                y += keyH + (hasSep && i == singleCount - 1 ? sepW : gap)
+            }
+        } else {
+            let keyH = islands.main.height - padMinor * 2
+            let keyY = islands.main.minY + padMinor
+            let usableW = islands.main.width - padMajor * 2 - sepW - gap * CGFloat(gapCount)
+            let keyW = max(18, usableW / CGFloat(max(1, totalMiddle)))
+            var x = islands.main.minX + padMajor
+            for (i, spec) in middleSpecs.enumerated() {
+                let left = (x * 2).rounded() / 2
+                let right = ((x + keyW) * 2).rounded() / 2
+                place(spec, NSRect(x: left, y: keyY, width: right - left, height: keyH))
+                x += keyW + (hasSep && i == singleCount - 1 ? sepW : gap)
+            }
+        }
+        barSeparatorRect = islands.separatorRect
+
+        // Optional independent floating D-pad island on the inward side of the D-pad key.
+        if isDPadExpanded, plan.dpadRows.count >= 3 {
+            let pad = OPDKeyboardGeometry.barDPadPad
+            let side = OPDKeyboardGeometry.barDPadKeySize
+            let dGap = OPDKeyboardGeometry.barDPadKeyGap
+            let step = side + dGap
+            let ox = islands.dpad.minX + pad
+            let oy = islands.dpad.minY + pad
+            if let up = plan.dpadRows[0].first { place(up, NSRect(x: ox + step, y: oy, width: side, height: side)) }
+            if plan.dpadRows[1].count >= 3 {
+                place(plan.dpadRows[1][0], NSRect(x: ox, y: oy + step, width: side, height: side))
+                place(plan.dpadRows[1][1], NSRect(x: ox + step, y: oy + step, width: side, height: side))
+                place(plan.dpadRows[1][2], NSRect(x: ox + step * 2, y: oy + step, width: side, height: side))
+            }
+            if let down = plan.dpadRows[2].first { place(down, NSRect(x: ox + step, y: oy + step * 2, width: side, height: side)) }
+        }
+    }
+
     private func localizedSpec(_ spec: OPDKeySpec) -> OPDKeySpec {
         if let map = systemKeymap, !map.isQWERTY, currentLayer != .letters,
            case .character(_, _, let label, _, let alt, _, _, let variants) = spec.role {
@@ -1151,6 +1309,12 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func cellAt(_ pt: NSPoint) -> OPDKeyCell? {
+        if isShortcutBar {
+            if isBarMiniOrb { return cells.first }
+            // Strict geometric hit-testing on the shortcut bar so touches in the island gap
+            // never snap across into the Cmd or Keyboard orb by mistake.
+            return cells.first(where: { $0.spec.role != .spacer && $0.frame.contains(pt) })
+        }
         if isSplitLayout {
             let wings = OPDKeyboardGeometry.wings(in: bounds)
             guard wings.left.contains(pt) || (!rightWingCovered && wings.right.contains(pt)) else { return nil }
@@ -1543,7 +1707,59 @@ final class OPDMultiTouchKeyView: NSView {
             enqueueQuickTap(mods: mods, usage: usage)
             consumeOneShotModifiersAfterKey()
 
-        case .shortcutPage, .quickTypeCandidate, .comboDeck, .spacer:
+        case .fnKey:
+            if isBarMiniOrb {
+                let sp = screenPoint(forLocal: pt)
+                miniOrbDownScreenPt = sp
+                miniOrbLastScreenPt = sp
+                miniOrbDownTime = now
+                didDragMiniOrb = false
+            }
+            if barSpecialKey == .globe {
+                contacts[id] = contact
+            } else {
+                // 85 ms gesture-disambiguation window: if the finger swipes to collapse/expand the mini orb,
+                // cancel before any HID press is emitted; if held stationary, engage Right Cmd / F19 smoothly
+                // with active blue highlight + native callout feedback.
+                contacts[id] = contact
+                let usage = fnHoldUsage
+                let glyph = barSpecialKey.calloutGlyph
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, var c = self.contacts[id], !c.didFlick else { return }
+                    if usage == 0x80 || usage == 0x40 || usage == 0x10 {
+                        c.heldModBit = usage
+                    } else {
+                        c.heldHidUsage = usage
+                    }
+                    self.contacts[id] = c
+                    self.isSpecialKeyActive = true
+                    self.syncHeldHidState()
+                    self.syncHighlightLayers()
+                    self.showCallout(keyID: c.keyID, text: glyph, isFlick: false, cellFrame: c.cellFrame)
+                }
+                contacts[id]?.longPressWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.085, execute: work)
+            }
+
+        case .cursorPad:
+            // Dedicated cursor trackpad key: immediately enters 2D cursor drag mode on touch down.
+            contacts[id] = contact
+            enterCursorTrackpadMode(id: id)
+
+        case .expandKeyboard:
+            contacts[id] = contact
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let c = self.contacts[id] else { return }
+                self.contacts[id]?.didFlick = true
+                self.delegate?.keyboardViewDidRequestModeMenu(anchorRectInScreen: self.screenRect(forLocal: c.cellFrame))
+            }
+            contacts[id]?.longPressWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+
+        case .dpad, .barEdgeCycle, .comboDeck:
+            contacts[id] = contact
+
+        case .shortcutPage, .quickTypeCandidate, .spacer:
             return
         }
 
@@ -1555,6 +1771,69 @@ final class OPDMultiTouchKeyView: NSView {
         guard var c = contacts[id] else { return }
         let now = CACurrentMediaTime()
         c.currentPoint = pt
+        if case .fnKey = c.spec.role {
+            if isBarMiniOrb {
+                let sp = screenPoint(forLocal: pt)
+                let totalDx = sp.x - miniOrbDownScreenPt.x
+                let totalDy = sp.y - miniOrbDownScreenPt.y
+                if didDragMiniOrb || hypot(totalDx, totalDy) > 10 {
+                    c.longPressWork?.cancel()
+                    c.longPressWork = nil
+                    c.didFlick = true
+                    didDragMiniOrb = true
+                    if c.heldModBit != 0 || c.heldHidUsage != 0 {
+                        c.heldModBit = 0
+                        c.heldHidUsage = 0
+                        contacts[id] = c
+                        isSpecialKeyActive = false
+                        hideCalloutImmediately()
+                        syncHeldHidState()
+                        syncHighlightLayers()
+                    } else {
+                        contacts[id] = c
+                    }
+                    let delta = CGPoint(x: sp.x - miniOrbLastScreenPt.x, y: sp.y - miniOrbLastScreenPt.y)
+                    miniOrbLastScreenPt = sp
+                    delegate?.keyboardViewDidDragFloating(deltaScreen: delta, ended: false, cancelled: false)
+                }
+                return
+            }
+            let dx = pt.x - c.startPoint.x
+            let dy = pt.y - c.startPoint.y
+            let moved = hypot(dx, dy)
+            if moved > 10 {
+                c.longPressWork?.cancel()
+                c.longPressWork = nil
+                c.didFlick = true
+                if c.heldModBit != 0 || c.heldHidUsage != 0 {
+                    c.heldModBit = 0
+                    c.heldHidUsage = 0
+                    contacts[id] = c
+                    syncHeldHidState()
+                } else {
+                    contacts[id] = c
+                }
+            }
+            return
+        }
+        if case .dpad = c.spec.role, !c.isCursorDrag {
+            if hypot(pt.x - c.startPoint.x, pt.y - c.startPoint.y) > 8 {
+                c.didFlick = true
+                contacts[id] = c
+                enterCursorTrackpadMode(id: id)
+                return
+            }
+        }
+        if case .expandKeyboard = c.spec.role {
+            let dx = pt.x - c.startPoint.x
+            let dy = pt.y - c.startPoint.y
+            if hypot(dx, dy) > 10 {
+                c.longPressWork?.cancel()
+                c.longPressWork = nil
+            }
+            contacts[id] = c
+            return
+        }
         if kanaPlane && isCompactFloating && c.keyID.hasPrefix("kana_"),
            case .character = c.spec.role, !c.isShowingVariants {
             let base = String(c.keyID.dropFirst(5))
@@ -1899,6 +2178,77 @@ final class OPDMultiTouchKeyView: NSView {
 
             case .dismiss:
                 if !c.didFlick { delegate?.keyboardViewDidRequestDismiss() }
+
+            case .fnKey:
+                let wasHeld = (c.heldModBit != 0 || c.heldHidUsage != 0)
+                if isSpecialKeyActive {
+                    isSpecialKeyActive = false
+                    hideCalloutImmediately()
+                }
+                if wasHeld { syncHeldHidState() }
+                if isBarMiniOrb, didDragMiniOrb {
+                    didDragMiniOrb = false
+                    // Dragging the mini orb ALWAYS moves it freely (zero conflict with upward drag);
+                    // dropping it back on the active dock edge automatically springs open the full bar.
+                    delegate?.keyboardViewDidDragFloating(deltaScreen: .zero, ended: true, cancelled: cancelled)
+                    break
+                }
+                let dx = c.currentPoint.x - c.startPoint.x
+                let dy = c.currentPoint.y - c.startPoint.y
+                let swipedCollapse = dy > 16 || (barEdge == .left && dx < -16) || (barEdge == .right && dx > 16)
+                let swipedExpand = dy < -16 || (barEdge == .left && dx > 16) || (barEdge == .right && dx < -16)
+                if !isBarMiniOrb && swipedCollapse {
+                    delegate?.keyboardViewDidSetBarMiniOrb(true)
+                } else if isBarMiniOrb && swipedExpand {
+                    delegate?.keyboardViewDidSetBarMiniOrb(false)
+                } else if !c.didFlick, c.cellFrame.contains(c.currentPoint) {
+                    if barSpecialKey == .globe {
+                        delegate?.keyboardViewDidRequestGlobeTap()
+                    } else if !wasHeld {
+                        // Clean stationary short tap (< 85 ms): emit a crisp HID pulse (supports double-tap too).
+                        let usage = fnHoldUsage
+                        if usage == 0x80 || usage == 0x40 || usage == 0x10 {
+                            _ = bridge?.sendKeyStateMods(usage, keys: nil, count: 0)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+                                self?.syncHeldHidState()
+                            }
+                        } else {
+                            enqueueQuickTap(mods: 0, usage: usage)
+                        }
+                    }
+                }
+
+            case .dpad:
+                if !c.didFlick, c.cellFrame.insetBy(dx: -4, dy: -4).contains(c.currentPoint) {
+                    delegate?.keyboardViewDidRequestDPadToggle()
+                }
+
+            case .cursorPad:
+                break
+
+            case .barEdgeCycle:
+                if c.cellFrame.insetBy(dx: -4, dy: -4).contains(c.currentPoint) {
+                    delegate?.keyboardViewDidRequestCycleBarEdge()
+                }
+
+            case .comboDeck:
+                if c.cellFrame.insetBy(dx: -4, dy: -4).contains(c.currentPoint) {
+                    delegate?.keyboardViewDidRequestComboDeck(anchorRectInScreen: screenRect(forLocal: c.cellFrame))
+                }
+
+            case .expandKeyboard:
+                if !c.didFlick {
+                    let dx = c.currentPoint.x - c.startPoint.x
+                    let dy = c.currentPoint.y - c.startPoint.y
+                    let swipedOut = dy > 16 || (barEdge == .left && dx < -16) || (barEdge == .right && dx > 16)
+                    if swipedOut {
+                        delegate?.keyboardViewDidRequestDismiss()
+                    } else if dy < -16 {
+                        delegate?.keyboardViewDidToggleBarPin()
+                    } else if c.cellFrame.insetBy(dx: -6, dy: -6).contains(c.currentPoint) {
+                        delegate?.keyboardViewDidRequestExpandKeyboard()
+                    }
+                }
 
             default:
                 break
@@ -2348,8 +2698,25 @@ final class OPDMultiTouchKeyView: NSView {
             }
             face.frame = cell.frame
             face.contentsScale = scale
-            face.cornerRadius = kanaPlane && !isCompactFloating && id.hasPrefix("kana_") ? 1 : (isCompactFloating ? 8 : (isPortrait ? 10 : 12))
+            if isShortcutBar {
+                if isBarMiniOrb {
+                    face.cornerRadius = OPDKeyboardGeometry.barMiniOrbSize / 2
+                } else if cell.spec.role == .fnKey || cell.spec.role == .expandKeyboard {
+                    face.cornerRadius = OPDKeyboardGeometry.barCornerRadius
+                } else if id.hasPrefix("dp_") {
+                    face.cornerRadius = OPDKeyboardGeometry.barDPadCornerRadius - OPDKeyboardGeometry.barDPadPad
+                } else {
+                    face.cornerRadius = min(cell.frame.width, cell.frame.height) / 2
+                }
+            } else {
+                face.cornerRadius = kanaPlane && !isCompactFloating && id.hasPrefix("kana_") ? 1 : (isCompactFloating ? 8 : (isPortrait ? 10 : 12))
+            }
             restoreFace(face, cell: cell, palette: palette)
+        }
+        barSeparatorLayer.isHidden = !isShortcutBar || barSeparatorRect.isEmpty
+        if isShortcutBar, !barSeparatorRect.isEmpty {
+            barSeparatorLayer.frame = barSeparatorRect
+            barSeparatorLayer.backgroundColor = CGColor(gray: isDarkAppearance ? 1 : 0, alpha: isDarkAppearance ? 0.14 : 0.10)
         }
         grabberLayer.isHidden = !isCompactFloating
         if isCompactFloating {
@@ -2461,6 +2828,31 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     private func capColor(_ cell: OPDKeyCell, palette: OPDKeyboardPalette, pressed: Bool) -> CGColor? {
+        if isShortcutBar {
+            // Unified Silver Frost neutral highlights (no saturated blue clash).
+            if cell.spec.role == .fnKey && isSpecialKeyActive {
+                return CGColor(gray: isDarkAppearance ? 1 : 0, alpha: isDarkAppearance ? 0.24 : 0.14)
+            }
+            if cell.spec.role == .expandKeyboard && isBarPinned {
+                return CGColor(gray: isDarkAppearance ? 1 : 0,
+                               alpha: isDarkAppearance ? (pressed ? 0.26 : 0.18) : (pressed ? 0.16 : 0.10))
+            }
+            if cell.spec.id.hasPrefix("dp_") {
+                if cell.spec.id == "dp_ok" {
+                    return CGColor(gray: isDarkAppearance ? 1 : 0,
+                                   alpha: isDarkAppearance ? (pressed ? 0.26 : 0.16) : (pressed ? 0.16 : 0.10))
+                }
+                return CGColor(gray: isDarkAppearance ? 1 : 0,
+                               alpha: isDarkAppearance ? (pressed ? 0.20 : 0.09) : (pressed ? 0.13 : 0.06))
+            }
+            if cell.spec.role == .dpad && (pressed || isDPadExpanded) {
+                return CGColor(gray: isDarkAppearance ? 1 : 0, alpha: isDarkAppearance ? 0.18 : 0.11)
+            }
+            if pressed {
+                return CGColor(gray: isDarkAppearance ? 1 : 0, alpha: isDarkAppearance ? 0.18 : 0.11)
+            }
+            return nil
+        }
         if isCompactFloating && [.globe, .dictation, .dismiss].contains(cell.spec.role) { return nil }
         if cursorTrackpadActive { return CGColor(gray: 1, alpha: isDarkAppearance ? 0.08 : 0.32) }
         if usesAccent(cell) {
@@ -2530,13 +2922,13 @@ final class OPDMultiTouchKeyView: NSView {
         ensureSublayersAttached()
         let scale = max(1.0, window?.backingScaleFactor ?? 2.0)
 
-        if cursorTrackpadActive, bounds.width > 40, bounds.height > 40 {
+        if cursorTrackpadActive, bounds.width > 40, bounds.height > 40, !(isShortcutBar && barEdge.isVertical) {
             let wings = OPDKeyboardGeometry.wings(in: bounds)
             let right = contacts.values.contains { $0.isCursorDrag && wings.right.contains($0.startPoint) }
             let region = isSplitLayout ? (right ? wings.right : wings.left) : bounds
-            let pillW = min(region.width - 8, isCompactFloating ? 210 : 254)
-            let pillH: CGFloat = isCompactFloating ? 40 : 46
-            let pr = NSRect(x: round(region.midX - pillW * 0.5), y: round((bounds.height - pillH) * 0.48), width: pillW, height: pillH)
+            let pillW = min(region.width - 16, isShortcutBar ? 220 : (isCompactFloating ? 210 : 254))
+            let pillH: CGFloat = isShortcutBar ? min(32, bounds.height - 6) : (isCompactFloating ? 40 : 46)
+            let pr = NSRect(x: round(region.midX - pillW * 0.5), y: round((bounds.height - pillH) * 0.5), width: pillW, height: pillH)
             cursorHudLayer.frame = pr
             cursorHudLayer.contentsScale = scale
             let hudImg = cachedCursorHudImage(size: pr.size, scale: scale)
@@ -2687,7 +3079,7 @@ final class OPDMultiTouchKeyView: NSView {
     // outer edge and sit about 20 pt above the bottom of a 61 pt key.
     func controlGlyphFrame(for cell: OPDKeyCell, labelWidth: CGFloat = 0) -> CGRect {
         let frame = cell.frame
-        guard !isCompactFloating, !isSplitLayout, !kanaPlane else { return frame }
+        guard !isCompactFloating, !isSplitLayout, !kanaPlane, !isShortcutBar else { return frame }
         let leading: Bool
         if let space = cellByID["space"]?.frame, space.minY == frame.minY {
             leading = frame.midX < space.midX
@@ -2719,15 +3111,24 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let fgColor = nsColor(usesAccent(cell) ? pal.accentFg : pal.primaryFg)
         let secColor = nsColor(pal.secondaryFg)
-        let symbolSize = min(isCompactFloating ? 18 : 21, min(gr.width * 0.50, gr.height * 0.50))
+        let symbolSize: CGFloat = isShortcutBar
+            ? ((cell.spec.role == .expandKeyboard || cell.spec.role == .fnKey) ? 15.5 : 14.5)
+            : min(isCompactFloating ? 18 : 21, min(gr.width * 0.50, gr.height * 0.50))
+        let symbolWeight: NSFont.Weight = isShortcutBar ? .semibold : .regular
 
         func drawControl(_ symbol: String) {
-            drawSFSymbol(symbol, pointSize: symbolSize, weight: .regular,
+            drawSFSymbol(symbol, pointSize: symbolSize, weight: symbolWeight,
                          in: controlGlyphFrame(for: cell), color: fgColor, ctx: ctx)
         }
 
-        func drawLabel(_ text: String, size: CGFloat) {
-            let font = NSFont.systemFont(ofSize: size)
+        func drawLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, rounded: Bool = false) {
+            let base = NSFont.systemFont(ofSize: size, weight: weight)
+            let font: NSFont
+            if rounded, let desc = base.fontDescriptor.withDesign(.rounded), let f = NSFont(descriptor: desc, size: size) {
+                font = f
+            } else {
+                font = base
+            }
             let width = (text as NSString).size(withAttributes: [.font: font]).width
             drawCenteredText(text, in: controlGlyphFrame(for: cell, labelWidth: width), font: font, color: fgColor)
         }
@@ -2809,9 +3210,35 @@ final class OPDMultiTouchKeyView: NSView {
         case .backspace:
             drawControl(isPressed ? "delete.left.fill" : "delete.left")
 
+        case .fnKey:
+            if let short = barSpecialKey.shortLabel {
+                drawLabel(short, size: 12, weight: .semibold, rounded: true)
+            } else {
+                drawSFSymbol(barSpecialKey.sfSymbol, pointSize: 15.5, weight: .semibold, in: gr, color: fgColor, ctx: ctx)
+            }
+
+        case .dpad:
+            drawControl(isDarkAppearance ? "dpad.fill" : "dpad")
+
+        case .cursorPad:
+            drawControl("character.cursor.ibeam")
+
+        case .barEdgeCycle:
+            drawControl(barEdge.symbol)
+
+        case .expandKeyboard:
+            drawControl(cell.spec.sfSymbol ?? "keyboard")
+            if isBarPinned {
+                let badge = NSRect(x: gr.maxX - 13, y: gr.minY + 4, width: 9, height: 9)
+                drawSFSymbol("pin.fill", pointSize: 8, weight: .semibold, in: badge, color: fgColor, ctx: ctx)
+            }
+
         default:
             if let sym = cell.spec.sfSymbol {
                 drawControl(sym)
+            } else if case .combo(_, _, _, let label) = cell.spec.role, !label.isEmpty {
+                let sz: CGFloat = isShortcutBar ? min(13.5, max(10.5, (gr.width - 4) / CGFloat(max(2, label.count)) * 1.15)) : min(18, gr.width * 0.34)
+                drawLabel(label, size: sz, weight: isShortcutBar ? .semibold : .regular, rounded: isShortcutBar)
             }
         }
     }

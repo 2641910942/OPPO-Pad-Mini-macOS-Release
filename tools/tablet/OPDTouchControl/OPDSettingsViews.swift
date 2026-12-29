@@ -168,7 +168,10 @@ struct OPDKeyboardSettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Picker(OPDL10n.s(en: "Keyboard Layout", zh: "键盘形态"), selection: $kbd.presentationMode) {
+                Picker(OPDL10n.s(en: "Default Keyboard Layout", zh: "默认键盘形态"), selection: Binding(
+                    get: { kbd.defaultMode },
+                    set: { kbd.setDefaultMode($0) }
+                )) {
                     ForEach(OPDKeyboardPresentationMode.allCases, id: \.rawValue) { pm in
                         Label(pm.label, systemImage: pm.symbol).tag(pm)
                     }
@@ -230,8 +233,117 @@ struct OPDKeyboardSettingsView: View {
                     }
                 }
             }
+
+            Section(OPDL10n.s(en: "Shortcut Bar", zh: "悬浮快捷条")) {
+                Picker(OPDL10n.s(en: "Dock Edge", zh: "停靠位置"), selection: $kbd.barEdge) {
+                    ForEach(OPDBarEdge.allCases, id: \.rawValue) { edge in
+                        Label(edge.label, systemImage: edge.symbol).tag(edge)
+                    }
+                }
+                Picker(OPDL10n.s(en: "Special Orb Key", zh: "特殊圆钮按键"), selection: $kbd.barSpecialKey) {
+                    ForEach(OPDBarSpecialKey.allCases, id: \.rawValue) { key in
+                        Label(key.label, systemImage: key.sfSymbol).tag(key)
+                    }
+                }
+                Toggle(OPDL10n.s(en: "Swap Keyboard & Special Orbs", zh: "交换键盘圆钮与特殊圆钮位置"), isOn: $kbd.barSwapOrbs)
+                Toggle(OPDL10n.s(en: "Collapsing the keyboard returns to the shortcut bar", zh: "收起键盘时回到快捷条"), isOn: $kbd.collapseToBar)
+
+                DisclosureGroup(OPDL10n.s(en: "Single-Key Zone (\(kbd.barSingleKeyIDs.count))", zh: "单键区（\(kbd.barSingleKeyIDs.count) 项）")) {
+                    barZoneEditor(
+                        selectedIDs: $kbd.barSingleKeyIDs,
+                        whitelist: OPDBarKeyPreset.singleWhitelist,
+                        minCount: 1
+                    )
+                }
+
+                DisclosureGroup(OPDL10n.s(en: "Combo-Key Zone (\(kbd.barComboKeyIDs.count))", zh: "组合键区（\(kbd.barComboKeyIDs.count) 项）")) {
+                    barZoneEditor(
+                        selectedIDs: $kbd.barComboKeyIDs,
+                        whitelist: OPDBarKeyPreset.comboWhitelist,
+                        minCount: 0
+                    )
+                }
+
+                Button(OPDL10n.s(en: "Restore Shortcut Bar Defaults", zh: "恢复快捷条默认设置")) {
+                    kbd.resetShortcutBarDefaults()
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func barZoneEditor(selectedIDs: Binding<[String]>, whitelist: [OPDBarKeyPreset], minCount: Int) -> some View {
+        let map = Dictionary(uniqueKeysWithValues: whitelist.map { ($0.id, $0) })
+        let active = selectedIDs.wrappedValue.compactMap { map[$0] }
+        let available = whitelist.filter { !selectedIDs.wrappedValue.contains($0.id) }
+
+        ForEach(Array(active.enumerated()), id: \.element.id) { idx, preset in
+            HStack(spacing: 8) {
+                if let sym = preset.sfSymbol {
+                    Image(systemName: sym).frame(width: 18)
+                } else {
+                    Text(preset.display)
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .frame(width: 24)
+                }
+                Text(preset.title)
+                Spacer()
+                Button {
+                    guard idx > 0 else { return }
+                    var next = selectedIDs.wrappedValue
+                    next.swapAt(idx, idx - 1)
+                    selectedIDs.wrappedValue = next
+                } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .buttonStyle(.borderless)
+                .disabled(idx == 0)
+
+                Button {
+                    guard idx + 1 < active.count else { return }
+                    var next = selectedIDs.wrappedValue
+                    next.swapAt(idx, idx + 1)
+                    selectedIDs.wrappedValue = next
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .buttonStyle(.borderless)
+                .disabled(idx + 1 >= active.count)
+
+                Button {
+                    guard selectedIDs.wrappedValue.count > minCount else { return }
+                    selectedIDs.wrappedValue.removeAll { $0 == preset.id }
+                } label: {
+                    Image(systemName: "minus.circle")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .disabled(selectedIDs.wrappedValue.count <= minCount)
+            }
+        }
+
+        if !available.isEmpty {
+            Menu {
+                ForEach(available) { preset in
+                    Button {
+                        if let dpIdx = selectedIDs.wrappedValue.lastIndex(of: "dpad"), dpIdx == selectedIDs.wrappedValue.count - 1 {
+                            selectedIDs.wrappedValue.insert(preset.id, at: dpIdx)
+                        } else {
+                            selectedIDs.wrappedValue.append(preset.id)
+                        }
+                    } label: {
+                        if let sym = preset.sfSymbol {
+                            Label(preset.title, systemImage: sym)
+                        } else {
+                            Text("\(preset.display)  \(preset.title)")
+                        }
+                    }
+                }
+            } label: {
+                Label(OPDL10n.s(en: "Add Key…", zh: "添加按键…"), systemImage: "plus.circle")
+            }
+        }
     }
 }
 
