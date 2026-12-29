@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Gate C host test of Opd2515TouchTap.h: a double tap lights the dark screen.
-// Expected values: the command as the stock touch service sends it (A6 7F FF FF FF), the event layout and checksums of OPPO's gt99x6_core.c (written
+// Gate C host test of Opd2515TouchTap.h: the touch controller sleeps while the screen is dark, or a double tap lights it.
+// Expected values: the command as the stock touch service sends it (A6 7F FF FF FF), the sleep command 0x84 and its frame, the event layout and checksums of OPPO's gt99x6_core.c (written
 // out here a second time), two firmware versions and the make-up of a first picture as read from the tablet on 2026-12-25.
 #undef NDEBUG
 #include <cassert>
@@ -38,6 +38,12 @@ void testCommand() {
     assert(memcmp(c, kStock, 5) == 0);
     gestureCommand(12u, c);
     assert(memcmp(c, kSingleTap, 5) == 0);
+}
+
+void testSleepCommand() {   // goodix_enter_sleep: length 4, command 0x84, then the sum of what follows the first two bytes, low byte first
+    assert(sizeof(kSleepPacket) == 6u && kSleepPacket[0] == 0u && kSleepPacket[1] == 0u && kSleepPacket[2] == 4u && kSleepPacket[3] == 0x84u);
+    const uint32_t sum = kSleepPacket[2] + kSleepPacket[3];
+    assert(kSleepPacket[4] == (sum & 0xffu) && kSleepPacket[5] == sum >> 8);
 }
 
 void testFirmwareName() {
@@ -139,9 +145,9 @@ void testPen() {
 
 // ---- A controller as the touch thread drives it ----
 struct Chip {
-    enum Does { kScans, kGestures, kDead } does = kScans;
-    bool line = false, noLine = false, refuses = false, taps = false, badRead = false;
-    uint32_t resets = 0u, goodResets = 0u, failResets = 0u, lit = 0u;   // so many of the next resets are good, then so many go wrong
+    enum Does { kScans, kGestures, kDead, kSleeps } does = kScans;
+    bool line = false, noLine = false, deaf = false, lies = false, refuses = false, taps = false, badRead = false;
+    uint32_t resets = 0u, goodResets = 0u, failResets = 0u, lit = 0u, sleeps = 0u, asked = 0u;   // so many of the next resets are good, then so many go wrong
 
     void lineOff() { line = false; }
     bool reset() {
@@ -170,22 +176,86 @@ struct Chip {
         for (uint32_t i = 0; i < 3u; ++i) if (reset()) return true;
         return false;
     }
-    bool rests(Rest as) const { return as == kRunning ? does == kScans && !line : as == kWaitsForTap && does == kGestures && line; }
+    bool sleep() {
+        assert(!line && does == kScans);   // the gesture firmware does not take it
+        ++asked;
+        if (deaf) return false;
+        ++sleeps;
+        does = kSleeps;
+        return !lies;
+    }
+    bool rests(Rest as) const {
+        return as == kRunning ? does == kScans && !line : as == kAsleep ? does == kSleeps && !line : as == kWaitsForTap && does == kGestures && line;
+    }
 };
 struct Thread {
     Chip chip;
     TapWatch tap;
-    bool on = true;
-    void dark(uint32_t looks = 1u) { while (looks-- != 0u) tap.dark(chip, on); }
+    bool on = true, rest = false;
+    void dark(uint32_t looks = 1u) { while (looks-- != 0u) tap.dark(chip, on, rest); }
     void lit() { tap.lit(chip); }
 };
 constexpr uint32_t kNight = 5u * 3600u * 8u;   // five looks a second, eight hours
 
-void testOff() {   // as delivered: nobody touches the controller, dark or lit
+void testOff() {   // both switched off: nobody touches the controller, dark or lit
     Thread t;
     t.on = false;
     for (int i = 0; i < 3; ++i) { t.dark(100u); t.lit(); }
     assert(t.chip.resets == 0u && t.chip.rests(kRunning) && !t.tap.wasReset);
+}
+
+void testSleeps() {   // as delivered
+    Thread t;
+    t.on = false;
+    t.rest = true;
+    for (uint32_t night = 1u; night <= 3u; ++night) {
+        t.dark();
+        assert(t.tap.is == kAsleep && t.chip.rests(kAsleep));   // at the first look: the tablet may sleep itself right after
+        t.dark(kNight);
+        assert(t.chip.rests(kAsleep) && t.chip.asked == night && t.chip.resets == night - 1u);
+        t.tap.wasReset = false;
+        t.lit();
+        assert(t.tap.is == kRunning && t.chip.rests(kRunning) && t.chip.resets == night && t.tap.wasReset);
+        t.lit();
+        assert(t.chip.resets == night);
+    }
+    t.chip.deaf = true;   // the command does not get out: it is reset and asked again now and then, not five times a second
+    t.chip.asked = 0u;
+    t.dark(kNight);
+    assert(t.tap.is == kUnknown && t.chip.asked >= kNight / 50u && t.chip.asked <= kNight / 50u + 10u && t.chip.resets == 3u + t.chip.asked - 1u);
+    t.chip.deaf = false;
+    t.dark(50u);
+    assert(t.tap.is == kAsleep && t.chip.rests(kAsleep));
+}
+
+void testSleepsAllTheSame() {   // the bus reports an error, but the command got out: a lit controller that sleeps would be a dead screen
+    for (const uint32_t looks : {1u, 2u, 1000u}) {
+        Thread t;
+        t.on = false;
+        t.rest = t.chip.lies = true;
+        t.dark(looks);
+        assert(t.chip.does == Chip::kSleeps && t.tap.is == kUnknown);
+        t.lit();
+        assert(t.tap.is == kRunning && t.chip.rests(kRunning) && t.tap.wasReset);
+        t.dark();
+        t.rest = false;   // switched off meanwhile
+        t.dark();
+        assert(t.tap.is == kRunning && t.chip.rests(kRunning));
+    }
+}
+
+void testSleepsWithoutTheTap() {   // the tap comes first; a controller that refuses it, or has no line, sleeps
+    Thread t;
+    t.rest = true;
+    t.dark(100u);
+    assert(t.chip.rests(kWaitsForTap) && t.chip.asked == 0u);
+    t.lit();
+    t.chip.refuses = true;
+    const uint32_t before = t.chip.resets;
+    t.dark(kNight);
+    assert(t.tap.refused && t.tap.is == kAsleep && t.chip.rests(kAsleep) && t.chip.asked == 1u && t.chip.resets == before + 2u);
+    t.lit();
+    assert(t.chip.rests(kRunning) && t.chip.resets == before + 3u);
 }
 
 void testNight() {
@@ -226,6 +296,18 @@ void testSwitchedInTheDark() {
     t.on = false;
     t.dark();
     assert(t.tap.is == kRunning && t.chip.rests(kRunning) && t.chip.resets == 2u);
+    t.rest = true;
+    t.dark();
+    assert(t.chip.rests(kAsleep) && t.chip.resets == 2u);
+    t.on = true;
+    t.dark();
+    assert(t.chip.rests(kWaitsForTap) && t.chip.resets == 3u);
+    t.on = false;
+    t.dark();
+    assert(t.chip.rests(kAsleep) && t.chip.resets == 4u);
+    t.rest = false;
+    t.dark();
+    assert(t.tap.is == kRunning && t.chip.rests(kRunning) && t.chip.resets == 5u);
 }
 
 void testStartsByItself() {   // a reset of its own, or a tap that cannot be read: it waits for a tap again at the same look
@@ -297,10 +379,11 @@ void testBroken() {   // it never answers again: tried now and then all night, b
 // Any number of failures anywhere, the screen on and off meanwhile, the setting changed: as soon as the controller answers again it does what the
 // thread believes, and that is what is wanted.
 void testFailures() {
-    for (uint32_t k = 0; k < 2u * 2u * 2u * 10u * 4u; ++k) {
-        const bool was = k & 1u, now = k & 2u, refuses = k & 4u;
-        const uint32_t bad = k / 8u % 10u, lit = k / 80u;
+    for (uint32_t k = 0; k < 2u * 2u * 2u * 2u * 2u * 10u * 4u; ++k) {
+        const bool was = k & 1u, now = k & 2u, refuses = k & 4u, slept = k & 8u, sleeps = k & 16u;
+        const uint32_t bad = k / 32u % 10u, lit = k / 320u;
         Thread t;
+        t.rest = slept;
         t.on = was;
         t.chip.refuses = refuses;
         t.dark(3u);
@@ -311,10 +394,11 @@ void testFailures() {
             assert(t.tap.is == kUnknown || (t.tap.is == kRunning && t.chip.rests(kRunning)));
         }
         t.on = now;
+        t.rest = sleeps;
         t.dark(12u);
         t.chip.failResets = 0u;
         t.dark(50u);
-        assert(t.tap.is == (now && !t.tap.refused ? kWaitsForTap : kRunning) && t.tap.refused == (refuses && (now || (was && lit == 0u))));
+        assert(t.tap.is == (now && !t.tap.refused ? kWaitsForTap : sleeps ? kAsleep : kRunning) && t.tap.refused == (refuses && (now || (was && lit == 0u))));
         assert(t.chip.rests(t.tap.is));
         t.lit();
         assert(t.tap.is == kRunning && t.chip.rests(kRunning));
@@ -340,21 +424,30 @@ void testSingleTapAndHallCoverGuard() {
     t.tap.darkMode(t.chip, effectiveTapWakeMode(kTapWakeSingle, true));
     assert(t.tap.is == kRunning && t.tap.armedMode == kTapWakeOff && t.chip.rests(kRunning));
 
-    // Cover already closed before screen-off: controller is never reset or armed.
+    // Cover already closed before screen-off with sleep off: controller is never reset or armed.
     Thread closed;
-    closed.tap.darkMode(closed.chip, effectiveTapWakeMode(kTapWakeSingle, true));
+    closed.tap.darkMode(closed.chip, effectiveTapWakeMode(kTapWakeSingle, true), false);
     assert(closed.tap.is == kRunning && closed.chip.resets == 0u && !closed.tap.wasReset);
+
+    // Cover already closed before screen-off with sleep on: controller sleeps directly (0x84) with 0 resets.
+    Thread closedSleep;
+    closedSleep.tap.darkMode(closedSleep.chip, effectiveTapWakeMode(kTapWakeSingle, true), true);
+    assert(closedSleep.tap.is == kAsleep && closedSleep.chip.resets == 0u && closedSleep.chip.sleeps == 1u);
 }
 
 } // namespace
 
 int main() {
     testCommand();
+    testSleepCommand();
     testFirmwareName();
     testEvents();
     testFirstPicture();
     testPen();
     testOff();
+    testSleeps();
+    testSleepsAllTheSame();
+    testSleepsWithoutTheTap();
     testNight();
     testRefused();
     testSwitchedInTheDark();
@@ -363,6 +456,6 @@ int main() {
     testBroken();
     testFailures();
     testSingleTapAndHallCoverGuard();
-    printf("touch_tap_host_test: ALL PASSED (command, events, first picture, pen, nights in the dark, resets that fail, single-tap & hall guard)\n");
+    printf("touch_tap_host_test: ALL PASSED (commands, events, first picture, pen, nights asleep or waiting for a tap, resets that fail, single-tap & hall guard)\n");
     return 0;
 }

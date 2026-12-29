@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// A double tap lights the dark screen: what the touch controller (GT9966) is told, what it answers, and when it needs a reset. Nothing of the kernel
-// in here (Opd2515TouchProbe.cpp, tests/touch_tap_host_test.cpp).
+// The touch controller (GT9966) while the screen is dark: it sleeps, or a double tap lights the screen. What it is told, what it answers, and when it
+// needs a reset. Nothing of the kernel in here (Opd2515TouchProbe.cpp, tests/touch_tap_host_test.cpp).
 //
 // The controller has a second firmware for the dark screen. Command 0xA6 starts it; the 32-bit mask behind it names what must NOT be reported, low
 // byte first. It then scans by itself, pulls its interrupt line (GPIO 55) low when it has seen a gesture, and leaves 42 bytes. Only a reset ends it.
 // Read in OPPO's public driver (gt99x6_core.c: gt_chip_get_irq_reason, gt_chip_get_gesture); the numbers of the mask's bits are those of the stock
 // touch service. Seen on the tablet: after the command the firmware's name is "GEST", after a reset "9966" again.
+//
+// Command 0x84 puts it to sleep (goodix_brl_core.c of OPPO's public oplus_touchscreen_v2 driver: goodix_enter_sleep, sent when the panel goes off). It has
+// no answer, and again only a reset ends it.
 #pragma once
 #include "Opd2515TouchProto.h"
 
@@ -26,6 +29,9 @@ inline uint32_t effectiveTapWakeMode(uint32_t configuredMode, bool coverClosed) 
     if (coverClosed) return kTapWakeOff;
     return (configuredMode == kTapWakeDouble || configuredMode == kTapWakeSingle) ? configuredMode : kTapWakeOff;
 }
+
+// As it goes to the command address: state, answer, length, command, the sum of the last two in two bytes.
+constexpr uint8_t kSleepPacket[6] = {0x00u, 0x00u, 0x04u, 0x84u, 0x88u, 0x00u};
 
 inline void gestureCommand(uint32_t bit, uint8_t out[5]) {
     const uint32_t mask = ~(1u << bit);
@@ -78,12 +84,12 @@ struct PenSetup {
 };
 
 // How the controller spends the time. kUnknown: something has failed on the way, nobody knows what it does now; the next look tries again.
-enum Rest : uint32_t { kRunning, kWaitsForTap, kUnknown };
+enum Rest : uint32_t { kRunning, kWaitsForTap, kUnknown, kAsleep };
 
 // The touch thread's part. It looks about five times a second while the screen is dark, and at once when the line falls. The chip's methods:
 //   reset()     false = it does not answer             gestures()  start the second firmware, then listen to the line; false = neither
 //   lineOff()   nobody listens any more                listen()    has the line fallen? take what is there; false = start over
-//   wake()      a reset with several tries, true = it scans as usual
+//   wake()      a reset with several tries, true = it scans as usual      sleep()    only for one that scans; false = the bus reports an error
 struct TapWatch {
     static constexpr uint32_t kAtOnce = 10u, kThen = 50u;
     Rest is = kRunning;
@@ -92,17 +98,18 @@ struct TapWatch {
     bool wasReset = false;   // by us, and no good picture since
     uint32_t looks = 0u, lost = 0u;
 
-    template <class Chip> void dark(Chip &chip, bool on) {
-        darkMode(chip, on ? kTapWakeDouble : kTapWakeOff);
+    // tapOn/mode: double or single tap wake comes first. sleepOn: otherwise it sleeps, also after cover close or gesture refusal.
+    template <class Chip> void dark(Chip &chip, bool tapOn, bool sleepOn = false) {
+        darkMode(chip, tapOn ? kTapWakeDouble : kTapWakeOff, sleepOn);
     }
-    template <class Chip> void darkMode(Chip &chip, uint32_t mode) {
+    template <class Chip> void darkMode(Chip &chip, uint32_t mode, bool sleepOn = false) {
         if (is == kWaitsForTap && !chip.listen()) {
             is = kUnknown;
             armedMode = kTapWakeOff;
             if (++lost > kAtOnce) refused = true;   // it does not stay with it
         }
         const uint32_t wantMode = (!refused && (mode == kTapWakeDouble || mode == kTapWakeSingle)) ? mode : kTapWakeOff;
-        const Rest want = wantMode != kTapWakeOff ? kWaitsForTap : kRunning;
+        const Rest want = wantMode != kTapWakeOff ? kWaitsForTap : sleepOn ? kAsleep : kRunning;
         if (is == want && (want != kWaitsForTap || armedMode == wantMode)) { looks = 0u; return; }
         // One that never answers must not keep the tablet busy: at every look for ten looks, then every ten seconds.
         if (++looks > kAtOnce && looks % kThen != 0u) return;
@@ -124,7 +131,9 @@ private:
             if (chip.gestures()) { is = kWaitsForTap; armedMode = wantMode; return; }
             refused = true;
         }
-        is = chip.wake() ? kRunning : kUnknown;
+        const bool scans = (want == kAsleep && is == kRunning) || chip.wake();
+        // A command that failed on the bus may have got out all the same: nobody knows then, and only a reset helps.
+        is = !scans ? kUnknown : want != kAsleep ? kRunning : chip.sleep() ? kAsleep : kUnknown;
     }
 };
 

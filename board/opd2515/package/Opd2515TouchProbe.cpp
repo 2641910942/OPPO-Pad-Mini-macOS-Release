@@ -90,6 +90,8 @@ volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
 // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen (Opd2515TouchTap.h).
 volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
+// Without that the controller sleeps while the screen is dark; 0 = it is only not read.
+volatile uint32_t opd2515_touch_dark_sleep = 1u; // s6 tune touch.sleep
 static volatile uint32_t gTapLine = 0u;          // how often its interrupt line has fallen meanwhile
 static volatile uint32_t gTapDone = 0u;          // so many of them the touch thread has dealt with
 static void tapLineFell(void) {                  // primary interrupt context
@@ -100,7 +102,7 @@ static void tapLineFell(void) {                  // primary interrupt context
 int opd2515_touch_tap_pending(void) { return __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE) != __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) ? 1 : 0; }
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
-    if (!sleep && opd2515_touch_tap_wake != 0u) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
+    if (!sleep) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
 }
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
@@ -717,7 +719,7 @@ struct GoodixSession {
 static_assert(sizeof(GoodixFwVersion) == opd2515_touch::kFwVersionLen && offsetof(GoodixFwVersion, patch_pid) == opd2515_touch::kFwPatchAt,
               "GoodixFwVersion differs from Opd2515TouchTap.h");
 static volatile uint32_t gTapKinds[5] = {};   // what was there when the line had fallen, by opd2515_touch::Tap
-static volatile uint32_t gTapWaits = 0u, gTapRefused = 0u, gTapLost = 0u, gTapWakeFails = 0u;
+static volatile uint32_t gTapWaits = 0u, gTapRefused = 0u, gTapLost = 0u, gTapWakeFails = 0u, gChipSleeps = 0u;
 
 static uint32_t gPerfScratch[opd2515_touch::TouchPerfRing::kCap] = {};
 static volatile uint32_t gPalmRejectEnable = 1u; // Stage 1/2: 32x48 capacitive palm rejection
@@ -1085,7 +1087,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "  touch dump | icinfo | cmddb  - dump touch/frame/cmd, ic_info, cmd-db\r\n"
             "  touch spi_rate [10|19]       - hot-switch SPI cap (default 10 MHz, opt-in 19 MHz)\r\n"
             "  touch spi r/w | cmd | rpmh | reset\r\n");
-        sm8845_usbcon_printf("  touch tapwake                - state of the double tap on the dark screen (s6 tune touch.wake)\r\n");
+        sm8845_usbcon_printf("  touch tapwake                - what the controller does while the screen is dark (s6 tune touch.sleep, touch.wake)\r\n");
         return 1;
     }
     int32_t val = 0;
@@ -1470,9 +1472,9 @@ static int opd2515TouchUsbconCmd(const char *line) {
         return 1;
     }
     if (strcmp(arg, "tapwake") == 0) {
-        static const char *const kRests[] = {"scanning", "waiting for a tap", "unknown"};
-        sm8845_usbcon_printf("\r\n[touch] tapwake=%u(armed=%u), the controller: %s | waited %u refused %u lost %u wake failed %u | line %u: double %u single %u other %u damaged %u nothing %u\r\n",
-                             opd2515_touch_tap_wake, gSession ? gSession->tap.armedMode : 0u,
+        static const char *const kRests[] = {"scanning", "waiting for a tap", "unknown", "asleep"};
+        sm8845_usbcon_printf("\r\n[touch] sleep=%u (%u times) tapwake=%u(armed=%u), the controller: %s | waited %u refused %u lost %u wake failed %u | line %u: double %u single %u other %u damaged %u nothing %u\r\n",
+                             opd2515_touch_dark_sleep, gChipSleeps, opd2515_touch_tap_wake, gSession ? gSession->tap.armedMode : 0u,
                              gSession ? kRests[gSession->tap.is] : "not there", gTapWaits, gTapRefused, gTapLost, gTapWakeFails,
                              gTapLine, gTapKinds[3], gTapKinds[4], gTapKinds[2], gTapKinds[1], gTapKinds[0]);
         return 1;
@@ -1770,7 +1772,7 @@ static bool goodixReset(GoodixSession &s, uint8_t rbuf[4]) {
     return confirmed;
 }
 
-// ---- The double tap on the dark screen (Opd2515TouchTap.h), touch thread only ----
+// ---- While the screen is dark (Opd2515TouchTap.h), touch thread only ----
 // A reset of ours has made the controller forget the pen: it is told again, at once, with the screen lit, or when the pen is switched on the next time.
 __attribute__((noinline))
 static void penSetUpAgain(GoodixSession &s) {
@@ -1844,6 +1846,11 @@ struct TapChip {
         __atomic_store_n(&gTapDone, line, __ATOMIC_RELEASE);   // not before the screen is asked for: opd2515_touch_tap_pending()
         return ok;
     }
+    __attribute__((noinline)) bool sleep() {
+        if (s.cmdAddr == 0u || !goodixSpiWrite(s, s.cmdAddr, opd2515_touch::kSleepPacket, sizeof(opd2515_touch::kSleepPacket))) return false;
+        gChipSleeps = gChipSleeps + 1u;
+        return true;
+    }
     __attribute__((noinline)) bool wake() {
         for (unsigned tries = 0; tries < 3u; ++tries) {
             if (!reset() || !scans()) continue;
@@ -1864,10 +1871,10 @@ static void tapDark(GoodixSession &s) {
         isHallCoverClosed());
     TapChip chip{s, wantMode};
     const bool before = s.tap.refused;
-    s.tap.darkMode(chip, wantMode);
+    s.tap.darkMode(chip, wantMode, opd2515_touch_dark_sleep != 0u);
     if (s.tap.refused && !before) {
         gTapRefused = gTapRefused + 1u;
-        sm8845_usbcon_printf("\r\n[touch] no tap wake in this darkness, the controller goes on scanning (%u)\r\n", gTapRefused);
+        sm8845_usbcon_printf("\r\n[touch] no tap wake in this darkness (%u)\r\n", gTapRefused);
     }
 }
 __attribute__((noinline))
@@ -2373,7 +2380,7 @@ void touchBringupThread(void *, wait_result_t) {
     bool desktopRecalDone = false;
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            if (opd2515_touch_tap_wake == 0u && s->tap.is == opd2515_touch::kRunning) {
+            if (opd2515_touch_tap_wake == 0u && opd2515_touch_dark_sleep == 0u && s->tap.is == opd2515_touch::kRunning) {
                 IOSleep(200);
                 continue;
             }
@@ -2803,6 +2810,10 @@ void touchBringupThread(void *, wait_result_t) {
         if (s->tap.wasReset) {
             if (opd2515_touch::pictureUnwritten(mat, kN)) continue;
             s->tap.wasReset = false;
+            if (!s->baseReady && s->baseCount != 0u) {   // half measured: from the beginning, a reset has to settle first
+                memset(s->baseFp, 0, sizeof(s->baseFp));
+                s->baseCount = 0u;
+            }
         }
 
         if (!s->baseReady) {
