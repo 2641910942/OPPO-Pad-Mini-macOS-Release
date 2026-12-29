@@ -42,7 +42,7 @@
 mkdir -p backup-dualboot
 adb shell su -c '
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-primary.bin bs=4096 count=6
-  LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
+  LAST_LBA=$(blockdev --getsize64 /dev/block/sda | awk "{print int(\$1 / 4096)}")
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-backup.bin bs=4096 skip=$((LAST_LBA - 5)) count=5
   dd if=/dev/block/by-name/efisp of=/data/local/tmp/efisp-orig.bin bs=4096
   cp /mnt/vendor/persist/efisp/BOOTENTRIES /data/local/tmp/BOOTENTRIES.orig
@@ -163,7 +163,7 @@ adb push backup-dualboot/BOOTENTRIES.orig    /data/local/tmp/
 
 adb shell su -c '
   dd if=/data/local/tmp/sda-gpt-primary.bin of=/dev/block/sda bs=4096 seek=0 conv=fsync
-  LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
+  LAST_LBA=$(blockdev --getsize64 /dev/block/sda | awk "{print int(\$1 / 4096)}")
   dd if=/data/local/tmp/sda-gpt-backup.bin  of=/dev/block/sda bs=4096 seek=$((LAST_LBA - 5)) conv=fsync
   cp /data/local/tmp/BOOTENTRIES.orig /mnt/vendor/persist/efisp/BOOTENTRIES
   rm -f /mnt/vendor/persist/efisp/UniXNU.efi

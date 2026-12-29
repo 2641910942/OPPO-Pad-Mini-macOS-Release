@@ -90,7 +90,7 @@ cd OPPO-Pad-Mini-macOS-Release
 ## 第 2 步：备份 GPT、无损缩小 `userdata` 并划出 `p16 unixnu`
 
 > [!WARNING]
-> **高危改盘步骤**：请先核对本机真实容量 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda /dev/block/by-name/userdata"`，确保电量 `>= 50%`、数据线稳固、个人资料已备份！
+> **高危改盘步骤**：请先核对本机真实容量 `adb shell df -h /data` 与 `adb shell su -c "blockdev --getsize64 /dev/block/sda; blockdev --getsize64 /dev/block/by-name/userdata"`（注意：Android toybox `blockdev` 每次只接受 1 个参数），确保电量 `>= 50%`、数据线稳固、个人资料已备份！
 
 **512 GB 与 12+256 GB 推荐分区方案对照**（均已为后续脱线双系统预留 `512 MiB` `p17 unixnu_esp` 余量）：
 
@@ -109,7 +109,7 @@ cd OPPO-Pad-Mini-macOS-Release
 mkdir -p backup-gpt-orig
 adb shell su -c '
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-primary.orig bs=4096 count=6
-  LAST_LBA=$(($(blockdev --getsize64 /dev/block/sda) / 4096))
+  LAST_LBA=$(blockdev --getsize64 /dev/block/sda | awk "{print int(\$1 / 4096)}")
   dd if=/dev/block/sda of=/data/local/tmp/sda-gpt-backup.orig bs=4096 skip=$((LAST_LBA - 5)) count=5
   blockdev --getsize64 /dev/block/sda
   blockdev --getsize64 /dev/block/by-name/userdata
@@ -168,7 +168,7 @@ PY
 
 #### 2.2.2 在原厂 Android（Root）下在线收缩 F2FS 并复核边界
 
-1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`，或 Linux 下 `aarch64-linux-musl-gcc -O2 -static`），推入平板并探测当前状态：
+1. 静态编译 ARM64 Linux 版 `f2fs-shrink`（Android NDK 示例：`aarch64-linux-android34-clang -O2 -static -o f2fs-shrink f2fs-shrink.c`；Linux 下 `aarch64-linux-musl-gcc -O2 -static`；Apple Silicon Mac 免 NDK 也可直接用独立版 Zig：`zig cc -target aarch64-linux-musl -O2 -static -o f2fs-shrink f2fs-shrink.c`），推入平板并探测当前状态：
    ```bash
    adb push f2fs-shrink /data/local/tmp/f2fs-shrink
    adb shell su -c 'chmod 700 /data/local/tmp/f2fs-shrink && /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata'
@@ -238,7 +238,8 @@ adb reboot
 ```bash
 adb shell su -c '
   ls -l /dev/block/by-name/unixnu
-  blockdev --getsize64 /dev/block/by-name/userdata /dev/block/by-name/unixnu
+  blockdev --getsize64 /dev/block/by-name/userdata
+  blockdev --getsize64 /dev/block/by-name/unixnu
   sgdisk --verify /dev/block/sda
   /data/local/tmp/f2fs-shrink probe /dev/block/by-name/userdata
 '
