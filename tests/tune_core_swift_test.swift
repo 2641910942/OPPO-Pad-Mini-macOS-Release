@@ -238,6 +238,14 @@ struct TuneCoreSwiftTest {
         check(OPDTunePolicy.isEffectiveAboveStock([.caseMore: 1]), "case.more=1 flagged hot")
         check(!OPDTunePolicy.isEffectiveAboveStock([.cpuWall: 90, .gpuTemp: 86, .cpuOff: 115]), "below-stock values not flagged hot")
 
+        // 10. touch.wake supports 0 (off), 1 (double-tap, stock default), 2 (single-tap)
+        check(OPDTuneKey.touchWake.stock == 1, "touch.wake stock default remains 1 (double-tap)")
+        check(OPDTunePolicy.parseSettings("touch.wake 0\n")[.touchWake] == 0, "touch.wake accepts 0 (off)")
+        check(OPDTunePolicy.parseSettings("touch.wake 2\n")[.touchWake] == 2, "touch.wake accepts 2 (single-tap)")
+        check(OPDTunePolicy.parseSettings("touch.wake 3\n")[.touchWake] == nil, "touch.wake rejects out-of-range 3")
+        check(OPDTunePolicy.applyUpdates([.touchWake: 2], to: [:])[.touchWake] == 2, "touch.wake=2 persisted")
+        check(OPDTunePolicy.applyUpdates([.touchWake: 1], to: [.touchWake: 2])[.touchWake] == nil, "touch.wake=1 omitted as stock default")
+
         print("tune_core_swift_test: passed=\(passed) failed=\(failed)")
         if failed != 0 { exit(1) }
     }

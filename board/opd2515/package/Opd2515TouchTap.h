@@ -12,9 +12,20 @@
 namespace opd2515_touch {
 
 constexpr uint32_t kGestureLen = 42u, kGestureHeadLen = 8u;
-constexpr uint32_t kGestureDoubleTapBit = 7u;
-constexpr uint8_t  kGestureCmd = 0xa6u, kGestureThere = 0x20u, kGestureDoubleTap = 0xccu;
+constexpr uint32_t kGestureDoubleTapBit = 7u, kGestureSingleTapBit = 12u;
+constexpr uint8_t  kGestureCmd = 0xa6u, kGestureThere = 0x20u, kGestureDoubleTap = 0xccu, kGestureSingleTap = 0x4cu;
 constexpr uint32_t kFwVersionLen = 28u, kFwPatchAt = 10u;
+
+enum TapWakeMode : uint32_t { kTapWakeOff = 0u, kTapWakeDouble = 1u, kTapWakeSingle = 2u };
+
+inline uint32_t gestureBitForWakeMode(uint32_t mode) {
+    return mode == kTapWakeSingle ? kGestureSingleTapBit : kGestureDoubleTapBit;
+}
+
+inline uint32_t effectiveTapWakeMode(uint32_t configuredMode, bool coverClosed) {
+    if (coverClosed) return kTapWakeOff;
+    return (configuredMode == kTapWakeDouble || configuredMode == kTapWakeSingle) ? configuredMode : kTapWakeOff;
+}
 
 inline void gestureCommand(uint32_t bit, uint8_t out[5]) {
     const uint32_t mask = ~(1u << bit);
@@ -24,11 +35,17 @@ inline void gestureCommand(uint32_t bit, uint8_t out[5]) {
 // version: kFwVersionLen bytes at 0x10014
 inline bool gestureFirmwareRuns(const uint8_t *version) { return memcmp(version + kFwPatchAt, "GEST", 4u) == 0; }
 
-enum class Tap : uint32_t { kNothing, kDamaged, kOther, kDouble };
+enum class Tap : uint32_t { kNothing, kDamaged, kOther, kDouble, kSingle };
 inline Tap tapOf(const uint8_t d[kGestureLen]) {
     if ((d[0] & kGestureThere) == 0u) return Tap::kNothing;
     if (!goodixChecksum16LeValid(d, kGestureHeadLen) || !goodixChecksum16LeValid(d + kGestureHeadLen, kGestureLen - kGestureHeadLen)) return Tap::kDamaged;
-    return d[4] == kGestureDoubleTap ? Tap::kDouble : Tap::kOther;
+    if (d[4] == kGestureDoubleTap) return Tap::kDouble;
+    if (d[4] == kGestureSingleTap) return Tap::kSingle;
+    return Tap::kOther;
+}
+inline bool tapMatchesWakeMode(Tap tap, uint32_t mode) {
+    return (mode == kTapWakeDouble && tap == Tap::kDouble) ||
+           (mode == kTapWakeSingle && tap == Tap::kSingle);
 }
 
 // The first picture after a reset is memory that nobody has written: nearly all 0, some 0xffff. It looks like a finger. A cell of the living panel
@@ -70,34 +87,41 @@ enum Rest : uint32_t { kRunning, kWaitsForTap, kUnknown };
 struct TapWatch {
     static constexpr uint32_t kAtOnce = 10u, kThen = 50u;
     Rest is = kRunning;
+    uint32_t armedMode = kTapWakeOff; // kTapWakeDouble or kTapWakeSingle while is == kWaitsForTap
     bool refused = false;    // since the screen went dark: not asked again, or it would be reset five times a second all night
     bool wasReset = false;   // by us, and no good picture since
     uint32_t looks = 0u, lost = 0u;
 
     template <class Chip> void dark(Chip &chip, bool on) {
+        darkMode(chip, on ? kTapWakeDouble : kTapWakeOff);
+    }
+    template <class Chip> void darkMode(Chip &chip, uint32_t mode) {
         if (is == kWaitsForTap && !chip.listen()) {
             is = kUnknown;
+            armedMode = kTapWakeOff;
             if (++lost > kAtOnce) refused = true;   // it does not stay with it
         }
-        const Rest want = on && !refused ? kWaitsForTap : kRunning;
-        if (is == want) { looks = 0u; return; }
+        const uint32_t wantMode = (!refused && (mode == kTapWakeDouble || mode == kTapWakeSingle)) ? mode : kTapWakeOff;
+        const Rest want = wantMode != kTapWakeOff ? kWaitsForTap : kRunning;
+        if (is == want && (want != kWaitsForTap || armedMode == wantMode)) { looks = 0u; return; }
         // One that never answers must not keep the tablet busy: at every look for ten looks, then every ten seconds.
         if (++looks > kAtOnce && looks % kThen != 0u) return;
-        go(chip, want);
+        go(chip, want, wantMode);
     }
     template <class Chip> void lit(Chip &chip) {
         refused = false;
         looks = lost = 0u;
-        if (is != kRunning) go(chip, kRunning);
+        if (is != kRunning) go(chip, kRunning, kTapWakeOff);
     }
 
 private:
-    template <class Chip> void go(Chip &chip, Rest want) {
+    template <class Chip> void go(Chip &chip, Rest want, uint32_t wantMode) {
         chip.lineOff();   // a controller that scans pulls it too, and that would end a sleep
         wasReset = true;
+        armedMode = kTapWakeOff;
         if (want == kWaitsForTap) {
             if (!chip.reset()) { is = kUnknown; return; }
-            if (chip.gestures()) { is = kWaitsForTap; return; }
+            if (chip.gestures()) { is = kWaitsForTap; armedMode = wantMode; return; }
             refused = true;
         }
         is = chip.wake() ? kRunning : kUnknown;

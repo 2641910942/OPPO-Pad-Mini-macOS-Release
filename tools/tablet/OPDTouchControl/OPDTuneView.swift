@@ -467,10 +467,14 @@ struct OPDTuneSettingsView: View {
             .disabled(!tune.serviceInstalled)
 
             Section(OPDL10n.s(en: "Touch", zh: "触控")) {
-                Toggle(OPDL10n.s(en: "Double-tap screen to wake", zh: "双击屏幕唤醒"), isOn: Binding(get: { tune[.touchWake] == 1 }, set: { tune.set(.touchWake, $0 ? 1 : 0) }))
+                Picker(OPDL10n.s(en: "Tap screen to wake", zh: "息屏点击唤醒"), selection: Binding(get: { tune[.touchWake] }, set: { tune.set(.touchWake, $0) })) {
+                    Text(OPDL10n.s(en: "Off", zh: "关闭")).tag(0)
+                    Text(OPDL10n.s(en: "Double-tap (default)", zh: "双击唤醒（默认）")).tag(1)
+                    Text(OPDL10n.s(en: "Single-tap", zh: "单击唤醒")).tag(2)
+                }
                 note(OPDL10n.s(
-                    en: "While the screen is off or the tablet is asleep, the touch chip only waits for a double tap. You still have to unlock after waking.",
-                    zh: "熄屏和睡眠时，触控芯片只等一个双击。唤醒后仍要解锁。"
+                    en: "While the screen is off or the tablet is asleep, the touch chip waits for the chosen tap gesture (automatically suppressed when the magnetic cover is closed). You still have to unlock after waking.",
+                    zh: "息屏和深度睡眠时，触控芯片仅等待选定的点击手势（合上磁吸保护套时自动屏蔽防误触）。唤醒后仍需解锁。"
                 ))
             }
             .disabled(!tune.serviceInstalled)

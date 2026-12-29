@@ -31,12 +31,12 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuTemp: return 0...101
         case .cpuOff: return 0...125
         case .caseMore: return 0...5
-        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .touchWake: return 0...1
+        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem: return 0...1
         case .cpuRamp: return 0...160
         case .cpuBackground: return 0...3322
         case .gpuMax, .gpuMin: return 0...1225
         case .gpuTemp: return 0...98
-        case .gpuMemory: return 0...2
+        case .gpuMemory, .touchWake: return 0...2
         }
     }
 }

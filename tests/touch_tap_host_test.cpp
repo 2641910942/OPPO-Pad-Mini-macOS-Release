@@ -50,14 +50,21 @@ void testFirmwareName() {
 
 void testEvents() {
     assert(tapOf(Event(0xcc).d) == Tap::kDouble);
-    for (const uint8_t other : {0x4c, 0xdd, 0xaa, 0xbb, 0xab, 0xba, 0x00}) assert(tapOf(Event(other).d) == Tap::kOther);
+    assert(tapOf(Event(0x4c).d) == Tap::kSingle);
+    assert(tapMatchesWakeMode(Tap::kDouble, kTapWakeDouble) && !tapMatchesWakeMode(Tap::kSingle, kTapWakeDouble));
+    assert(tapMatchesWakeMode(Tap::kSingle, kTapWakeSingle) && !tapMatchesWakeMode(Tap::kDouble, kTapWakeSingle));
+    assert(!tapMatchesWakeMode(Tap::kDouble, kTapWakeOff) && !tapMatchesWakeMode(Tap::kSingle, kTapWakeOff));
+    for (const uint8_t other : {0xdd, 0xaa, 0xbb, 0xab, 0xba, 0x00}) assert(tapOf(Event(other).d) == Tap::kOther);
     const uint8_t empty[42] = {};   // right after the command: nothing yet, although the sums of zeros are "good"
     const uint8_t reset[42] = {0x00, 0x01, 0x06, 0x01, 0x00, 0x00, 0x48, 0x00};   // after a reset
     assert(tapOf(empty) == Tap::kNothing && tapOf(reset) == Tap::kNothing);
-    for (uint32_t i = 0; i < 42u * 8u; ++i) {   // one wrong bit anywhere is never a double tap
+    for (uint32_t i = 0; i < 42u * 8u; ++i) {   // one wrong bit anywhere is never a valid tap
         Event e(0xcc);
         e.d[i / 8u] = static_cast<uint8_t>(e.d[i / 8u] ^ (1u << (i % 8u)));
         assert(tapOf(e.d) == (i == 5u ? Tap::kNothing : Tap::kDamaged));
+        Event s(0x4c);
+        s.d[i / 8u] = static_cast<uint8_t>(s.d[i / 8u] ^ (1u << (i % 8u)));
+        assert(tapOf(s.d) == (i == 5u ? Tap::kNothing : Tap::kDamaged));
     }
     uint8_t bus[42];
     memset(bus, 0xff, sizeof(bus));   // the bus without an answer
@@ -314,6 +321,31 @@ void testFailures() {
     }
 }
 
+void testSingleTapAndHallCoverGuard() {
+    assert(gestureBitForWakeMode(kTapWakeDouble) == kGestureDoubleTapBit);
+    assert(gestureBitForWakeMode(kTapWakeSingle) == kGestureSingleTapBit);
+    assert(effectiveTapWakeMode(kTapWakeDouble, false) == kTapWakeDouble);
+    assert(effectiveTapWakeMode(kTapWakeSingle, false) == kTapWakeSingle);
+    assert(effectiveTapWakeMode(kTapWakeDouble, true) == kTapWakeOff);
+    assert(effectiveTapWakeMode(kTapWakeSingle, true) == kTapWakeOff);
+    assert(effectiveTapWakeMode(99u, false) == kTapWakeOff);
+
+    // Switching double-tap <-> single-tap while dark re-arms with the new gesture bit cleanly;
+    // closing the magnetic cover disarms tap wake without leaving the line armed.
+    Thread t;
+    t.tap.darkMode(t.chip, effectiveTapWakeMode(kTapWakeDouble, false));
+    assert(t.tap.is == kWaitsForTap && t.tap.armedMode == kTapWakeDouble && t.chip.resets == 1u);
+    t.tap.darkMode(t.chip, effectiveTapWakeMode(kTapWakeSingle, false));
+    assert(t.tap.is == kWaitsForTap && t.tap.armedMode == kTapWakeSingle && t.chip.resets == 2u);
+    t.tap.darkMode(t.chip, effectiveTapWakeMode(kTapWakeSingle, true));
+    assert(t.tap.is == kRunning && t.tap.armedMode == kTapWakeOff && t.chip.rests(kRunning));
+
+    // Cover already closed before screen-off: controller is never reset or armed.
+    Thread closed;
+    closed.tap.darkMode(closed.chip, effectiveTapWakeMode(kTapWakeSingle, true));
+    assert(closed.tap.is == kRunning && closed.chip.resets == 0u && !closed.tap.wasReset);
+}
+
 } // namespace
 
 int main() {
@@ -330,6 +362,7 @@ int main() {
     testLitAfterwards();
     testBroken();
     testFailures();
-    printf("touch_tap_host_test: ALL PASSED (command, events, first picture, pen, nights in the dark, resets that fail)\n");
+    testSingleTapAndHallCoverGuard();
+    printf("touch_tap_host_test: ALL PASSED (command, events, first picture, pen, nights in the dark, resets that fail, single-tap & hall guard)\n");
     return 0;
 }
