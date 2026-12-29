@@ -139,6 +139,7 @@ echo "[2/3] 实机连接状态探测（只读，不阻塞）"
 DETECTED_MODE="none"
 DATA_STATE="unchecked"
 SLOT_POISON_PILL=0
+SLOT_INACTIVE_BLANK=0
 
 # 2A. Check Fastboot (strictly distinguish GBL SuperFb from Android ABL / fastbootd)
 if command -v fastboot >/dev/null 2>&1; then
@@ -272,6 +273,8 @@ PY
                     esac
                     if [[ "$SLOT_AUDIT_STATUS" == "single_slot_poison_pill" || "$SLOT_AUDIT_STATUS" == "single_slot_abl_only" ]]; then
                         SLOT_POISON_PILL=1
+                    elif [[ "$SLOT_AUDIT_STATUS" == "inactive_slot_blank" || "$SLOT_AUDIT_STATUS" == "inactive_slot_incomplete" ]]; then
+                        SLOT_INACTIVE_BLANK=1
                     fi
                 else
                     warn "缺少 python3，已跳过双槽 GBL 保底核验。"
@@ -408,6 +411,8 @@ printf "  PASS: %d  |  WARN: %d  |  FAIL: %d\n" "$PASS_CNT" "$WARN_CNT" "$FAIL_C
 echo "------------------------------------------------------------------------"
 if [[ "$SLOT_POISON_PILL" -eq 1 && "$FAIL_CNT" -eq 0 ]]; then
     echo "  安全提醒：检测到非活动槽尚未部署 GBL 旧签名 ABL（单槽毒丸风险）。强烈建议先按 docs/UNLOCK_AND_ROOT_GUIDE.md「阶段 5.4：双槽 GBL 保底」加固！"
+elif [[ "$SLOT_INACTIVE_BLANK" -eq 1 && "$FAIL_CNT" -eq 0 ]]; then
+    echo "  安全提醒：非活动槽关键分区为空白或不完整，当前仅活动槽可用。请保持当前活动槽、切勿切槽，也勿仅靠同步单个 ABL 假定非活动槽可完整启动！"
 fi
 if [[ "$FAIL_CNT" -gt 0 ]]; then
     echo "  结论：存在未满足的硬性前置条件（FAIL），请先解决上述 [FAIL] 项后再执行引导！"

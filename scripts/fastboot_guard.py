@@ -24,6 +24,8 @@ Pure Python 3 standard library; 100% read-only (never flashes, erases, or writes
 from __future__ import annotations
 
 import argparse
+import functools
+import hashlib
 import json
 import re
 import subprocess
@@ -363,8 +365,25 @@ def probe_gbl_fastboot(
     }
 
 
+_MAX_SLOT_PART_BYTES = 4 * 1024 * 1024  # 4 MiB ceiling matching check_prereqs.sh
+
+
+@functools.lru_cache(maxsize=32)
+def _zero_sha256(size_bytes: int) -> str:
+    """Return SHA-256 hex digest of `size_bytes` NUL bytes (for all-zero inactive slot detection, Issue #341)."""
+    h = hashlib.sha256()
+    chunk = b"\x00" * 65536
+    rem = size_bytes
+    while rem > 0:
+        take = 65536 if rem >= 65536 else rem
+        h.update(chunk[:take])
+        rem -= take
+    return h.hexdigest()
+
+
 def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
-    """Audit A/B `abl_*` and `vbmeta_*` hashes to detect the post-downgrade single-slot poison pill.
+    """Audit A/B `abl_*` and `vbmeta_*` hashes to detect the post-downgrade single-slot poison pill
+    or an all-zero/blank inactive slot (Issue #341).
 
     Input `table_text` lines have the format: `<name> <size_bytes> <sha256_hex>`
     for `abl_a`, `abl_b`, `vbmeta_a`, `vbmeta_b`.
@@ -392,7 +411,10 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
             continue
         if not (sz_s.isascii() and sz_s.isdigit()) or not _HEX64_RE.match(digest):
             continue
-        parts[name] = (int(sz_s), digest)
+        sz_val = int(sz_s)
+        if sz_val <= 0 or sz_val > _MAX_SLOT_PART_BYTES:
+            continue
+        parts[name] = (sz_val, digest)
 
     abl_active = parts.get(f"abl_{active}")
     abl_other = parts.get(f"abl_{other}")
@@ -409,9 +431,11 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
     oth_sz, oth_sha = abl_other
     act_is_gbl = act_sz == EXPECTED_GBL_ABL_SIZE and act_sha == EXPECTED_GBL_ABL_SHA256
     oth_is_gbl = oth_sz == EXPECTED_GBL_ABL_SIZE and oth_sha == EXPECTED_GBL_ABL_SHA256
+    oth_abl_zero = oth_sha == _zero_sha256(oth_sz)
 
     vb_active = parts.get(f"vbmeta_{active}")
     vb_other = parts.get(f"vbmeta_{other}")
+    oth_vb_zero = vb_other is not None and vb_other[1] == _zero_sha256(vb_other[0])
     vbmeta_mismatch = (
         vb_active is not None
         and vb_other is not None
@@ -426,6 +450,8 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
             "other_slot": other,
             "active_abl_sha256": act_sha,
             "other_abl_sha256": oth_sha,
+            "other_abl_zero": oth_abl_zero,
+            "other_vbmeta_zero": oth_vb_zero,
             "vbmeta_mismatch": vbmeta_mismatch,
             "message": (
                 f"当前活动槽 abl_{active}（{act_sz} B, sha256={act_sha[:12]}...）不是 GBL 旧签名 ABL "
@@ -436,7 +462,9 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
 
     if oth_is_gbl:
         extra = ""
-        if vbmeta_mismatch:
+        if oth_vb_zero:
+            extra = f"（注：非活动槽 vbmeta_{other} 为全零空白，切槽无法启动另一套 Android；但双槽 ABL 均保留了 GBL 救砖入口）"
+        elif vbmeta_mismatch:
             extra = f"（注：非活动槽 _{other} 的 vbmeta 与当前槽不同，勿手动切槽进旧 Android；但双槽 ABL 均保留了 GBL 救砖入口）"
         return {
             "status": "dual_slot_armed",
@@ -445,10 +473,47 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
             "other_slot": other,
             "active_abl_sha256": act_sha,
             "other_abl_sha256": oth_sha,
+            "other_abl_zero": oth_abl_zero,
+            "other_vbmeta_zero": oth_vb_zero,
             "vbmeta_mismatch": vbmeta_mismatch,
             "message": (
                 f"双槽 GBL 保底已就绪：当前活动槽 _{active}，abl_a 与 abl_b 均为旧签名 ABL "
                 f"({EXPECTED_GBL_ABL_SHA256[:12]}...)，即使意外切槽仍可通过 Vol+ 进 GBL 菜单自救{extra}"
+            ),
+        }
+
+    if oth_abl_zero and (vb_other is None or oth_vb_zero):
+        return {
+            "status": "inactive_slot_blank",
+            "severity": "warn",
+            "active_slot": active,
+            "other_slot": other,
+            "active_abl_sha256": act_sha,
+            "other_abl_sha256": oth_sha,
+            "other_abl_zero": True,
+            "other_vbmeta_zero": oth_vb_zero,
+            "vbmeta_mismatch": vbmeta_mismatch,
+            "message": (
+                f"检测到非活动槽 _{other} 关键启动分区为空白（全零：abl_{other}"
+                f"{' 与 vbmeta_' + other if oth_vb_zero else ''}），当前仅活动槽 _{active} 可用！"
+                "请保持当前活动槽、切勿手动切槽；且不可把单独同步一个 abl 分区当作整条非活动槽启动链可用的依据。"
+            ),
+        }
+
+    if oth_abl_zero or oth_vb_zero:
+        return {
+            "status": "inactive_slot_incomplete",
+            "severity": "warn",
+            "active_slot": active,
+            "other_slot": other,
+            "active_abl_sha256": act_sha,
+            "other_abl_sha256": oth_sha,
+            "other_abl_zero": oth_abl_zero,
+            "other_vbmeta_zero": oth_vb_zero,
+            "vbmeta_mismatch": vbmeta_mismatch,
+            "message": (
+                f"检测到非活动槽 _{other} 状态不完整（{'abl_' + other + ' 为全零' if oth_abl_zero else 'vbmeta_' + other + ' 为全零'}），"
+                f"当前仅活动槽 _{active} 可用！请保持当前活动槽、切勿切槽，也不要仅凭单个分区状态假定非活动槽可完整启动。"
             ),
         }
 
@@ -460,6 +525,8 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
             "other_slot": other,
             "active_abl_sha256": act_sha,
             "other_abl_sha256": oth_sha,
+            "other_abl_zero": oth_abl_zero,
+            "other_vbmeta_zero": oth_vb_zero,
             "vbmeta_mismatch": True,
             "message": (
                 f"检测到「降级后单槽毒丸」高危状态：当前活动槽 _{active} 已部署 GBL，"
@@ -476,6 +543,8 @@ def audit_slots(slot_suffix: str, table_text: str) -> dict[str, Any]:
         "other_slot": other,
         "active_abl_sha256": act_sha,
         "other_abl_sha256": oth_sha,
+        "other_abl_zero": oth_abl_zero,
+        "other_vbmeta_zero": oth_vb_zero,
         "vbmeta_mismatch": False,
         "message": (
             f"当前仅活动槽 abl_{active} 部署了 GBL 旧签名 ABL，非活动槽 abl_{other} 尚未同步；"

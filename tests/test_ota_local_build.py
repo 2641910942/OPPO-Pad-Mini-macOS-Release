@@ -331,7 +331,8 @@ class OtaDefconfigCacheTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"LC_ALL": "zh_CN.UTF-8"}), patch.object(self, "fake_run", spy):
             self.build()
-        self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": "C"})
+        expected_payload_lc = olb.otc.mtools_subprocess_env({"LC_ALL": "C"}).get("LC_ALL", "C")
+        self.assertEqual(locales, {"defconfig": "C", "kernel": "C", "payload": expected_payload_lc})
 
     def test_build_env_injects_git_safe_dir_python311_and_clt_xnu_shim(self) -> None:
         py_bin = self.workspace / "toolchain/python/bin/python3"
@@ -1671,6 +1672,92 @@ class OtaToolchainSelfContainedTests(unittest.TestCase):
             self.assertIn("BISON_PKGDATADIR=", wrapper)
             self.assertIn("Application Support", wrapper)
             self.assertTrue((ws / "toolchain/bison/share/bison/yacc.c").is_file())
+
+    def test_probe_mformat_healthy_and_ensure_mtools_rejects_lc_all_c_bug(self) -> None:
+        """Issue #340: probe_mformat_healthy must respect caller env (not silently rewrite LC_ALL=C),
+        catch OSError/SubprocessError cleanly, and _ensure_dtc_and_mtools must probe under LC_ALL=C
+        so Homebrew mtools 4.0.51 is rejected and replaced by pinned mtools 4.0.48."""
+        import ota_toolchain as otc
+        import tarfile
+
+        # 1. Missing/unexecutable binary returns (False, reason) instead of raising OSError
+        ok_miss, reason_miss = otc.probe_mformat_healthy("/nonexistent/opd-mformat-does-not-exist", env={"LC_ALL": "C"})
+        self.assertFalse(ok_miss)
+        self.assertTrue(reason_miss)
+
+        # 2. Timeout returns (False, reason) instead of raising TimeoutExpired
+        with patch.object(otc.subprocess, "run", side_effect=subprocess.TimeoutExpired(["mformat"], 20)):
+            ok_to, reason_to = otc.probe_mformat_healthy("mformat", env={"LC_ALL": "C"})
+        self.assertFalse(ok_to)
+        self.assertIn("timed out", reason_to)
+
+        # 3. Caller's explicit LC_ALL=C env MUST be passed verbatim (never masked to UTF-8)
+        seen_envs: list[dict[str, str]] = []
+        def fake_mformat_run(cmd, env=None, **_kwargs):
+            seen_envs.append(dict(env or {}))
+            if Path(cmd[0]).name == "fsck_msdos":
+                # Simulate macOS fsck_msdos failing whenever mformat ran under LC_ALL=C (Homebrew 4.0.51 bug)
+                return subprocess.CompletedProcess(cmd, 8 if (env or {}).get("LC_ALL") == "C" else 0, "", "Invalid LFN")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(otc.subprocess, "run", side_effect=fake_mformat_run):
+            ok_c, _ = otc.probe_mformat_healthy("/opt/homebrew/bin/mformat", env={"LC_ALL": "C", "LANG": "C"})
+        self.assertTrue(seen_envs)
+        self.assertEqual(seen_envs[0].get("LC_ALL"), "C")
+        if sys.platform == "darwin" and Path("/sbin/fsck_msdos").is_file():
+            self.assertFalse(ok_c)
+
+        # 4. _ensure_dtc_and_mtools MUST probe discovered mformat under LC_ALL=C and fall back to pinned 4.0.48
+        with tempfile.TemporaryDirectory(prefix="opd-340-ensure-") as td:
+            root = Path(td)
+            ws = root / "ws"
+            dl_dir = root / "dl"
+            dl_dir.mkdir()
+            fake_dtc = ws / "toolchain/bin/dtc"
+            fake_dtc.parent.mkdir(parents=True)
+            fake_dtc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_dtc.chmod(0o755)
+            bad_mf = root / "homebrew_mformat"
+            bad_mf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            bad_mf.chmod(0o755)
+
+            mtools_tar = dl_dir / "mtools-4.0.48.tar.bz2"
+            with tarfile.open(mtools_tar, "w:bz2") as tf:
+                src_dir = root / "mtools-4.0.48"
+                src_dir.mkdir()
+                (src_dir / "configure").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (src_dir / "configure").chmod(0o755)
+                tf.add(src_dir, arcname="mtools-4.0.48")
+
+            probed_locales: list[str | None] = []
+            def fake_probe(mf_bin, env=None):
+                probed_locales.append((env or {}).get("LC_ALL"))
+                return False, "fsck_msdos rc=8: invalid LFN under LC_ALL=C"
+
+            orig_run = otc.subprocess.run
+            def fake_build_run(cmd, cwd=None, **kwargs):
+                if cmd and Path(cmd[0]).name == "tar":
+                    return orig_run(cmd, cwd=cwd, **kwargs)
+                if cmd and cmd[0] == "make" and cwd:
+                    out_bin = Path(cwd) / "mtools"
+                    out_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    out_bin.chmod(0o755)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            dl_called = []
+            def fake_dl(*args, **kwargs):
+                dl_called.append(kwargs.get("label", ""))
+                return mtools_tar
+
+            with patch.object(otc, "discover_tool", side_effect=lambda _w, n, **k: fake_dtc if n == "dtc" else bad_mf), \
+                 patch.object(otc, "probe_mformat_healthy", side_effect=fake_probe), \
+                 patch.object(otc, "download_verified", side_effect=fake_dl), \
+                 patch.object(otc.subprocess, "run", side_effect=fake_build_run):
+                _dtc, built_mf = otc._ensure_dtc_and_mtools(ws, dl_dir, None)
+
+            self.assertEqual(probed_locales, ["C"])
+            self.assertEqual(dl_called, ["mtools 4.0.48"])
+            self.assertEqual(built_mf, (ws / "toolchain/bin/mformat").resolve())
 
 
 if __name__ == "__main__":

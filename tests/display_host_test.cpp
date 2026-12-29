@@ -558,6 +558,116 @@ static void test_content_protection_contract() {
     assert(outOpts == 0x0ULL);
 }
 
+static void test_subrect_letterbox_swaps() {
+    using namespace opd2515_disp;
+
+    // 1. Full-panel native mode (1680x2520) stays fullRect -> zero-copy direct DPU path.
+    const uint32_t fullSr[4] = {0u, 0u, 1680u, 2520u};
+    const uint32_t fullDr[4] = {0u, 0u, 1680u, 2520u};
+    assert(isFullPanelRect(fullSr, fullDr, 1680u, 2520u));
+    uint32_t needW = 0u, needH = 0u;
+    assert(validateSubrectSwap(1680u, 2520u, fullSr, fullDr, &needW, &needH));
+    assert(needW == 1680u && needH == 2520u);
+
+    // 2. Exact Issue #338 desktop freeze rect: sr=(0,0,1680,1260), dr=(0,0,1680,1260) on 1680x2520.
+    const uint32_t srDesk[4] = {0u, 0u, 1680u, 1260u};
+    const uint32_t drDesk[4] = {0u, 0u, 1680u, 1260u};
+    assert(!isFullPanelRect(srDesk, drDesk, 1680u, 2520u));
+    assert(validateSubrectSwap(1680u, 2520u, srDesk, drDesk, &needW, &needH));
+    assert(needW == 1680u && needH == 1260u);
+
+    // 3. Exact Issue #338 reboot Apple-logo letterbox rect: sr=(0,0,1680,1576), dr=(0,472,1680,1576) on 1680x2520.
+    const uint32_t srBoot[4] = {0u, 0u, 1680u, 1576u};
+    const uint32_t drBoot[4] = {0u, 472u, 1680u, 1576u};
+    assert(!isFullPanelRect(srBoot, drBoot, 1680u, 2520u));
+    assert(validateSubrectSwap(1680u, 2520u, srBoot, drBoot, &needW, &needH));
+    assert(needW == 1680u && needH == 1576u);
+
+    // 4. Reject invalid / null / scaled / out-of-bounds / overflowing subrects.
+    assert(!isFullPanelRect(nullptr, fullDr, 1680u, 2520u));
+    assert(!isFullPanelRect(fullSr, nullptr, 1680u, 2520u));
+    assert(!validateSubrectSwap(1680u, 2520u, nullptr, fullDr, &needW, &needH));
+    assert(!validateSubrectSwap(1680u, 2520u, fullSr, nullptr, &needW, &needH));
+    const uint32_t zeroW[4] = {0u, 0u, 0u, 100u};
+    assert(!validateSubrectSwap(1680u, 2520u, zeroW, zeroW, &needW, &needH));
+    const uint32_t scaledDr[4] = {0u, 0u, 1680u, 2520u};
+    assert(!validateSubrectSwap(1680u, 2520u, srBoot, scaledDr, &needW, &needH));
+    const uint32_t oobDr[4] = {0u, 1000u, 1680u, 1576u}; // 1000 + 1576 > 2520
+    assert(!validateSubrectSwap(1680u, 2520u, srBoot, oobDr, &needW, &needH));
+    const uint32_t ovfSr[4] = {0xfffffff0u, 0u, 32u, 16u};
+    const uint32_t ovfDr[4] = {0u, 0u, 32u, 16u};
+    assert(!validateSubrectSwap(1680u, 2520u, ovfSr, ovfDr, &needW, &needH));
+    const uint32_t ovfSrY[4] = {0u, 0xfffffff0u, 16u, 32u};
+    const uint32_t ovfDrY[4] = {0u, 0u, 16u, 32u};
+    assert(!validateSubrectSwap(1680u, 2520u, ovfSrY, ovfDrY, &needW, &needH));
+    const uint32_t ovfDrX[4] = {0xfffffff0u, 0u, 32u, 16u};
+    assert(!validateSubrectSwap(1680u, 2520u, ovfDr, ovfDrX, &needW, &needH));
+    assert(!validateSubrectSwap(0u, 2520u, fullSr, fullDr, &needW, &needH));
+
+    // 5. Pixel-exact copySubrectWithBlackBars verification with padded strides, source offset,
+    //    top/bottom letterbox AND left/right pillarbox bars (ASan verifies zero OOB reads/writes).
+    constexpr uint32_t kDstW = 12u, kDstH = 10u;
+    constexpr uint32_t kDstStridePx = 16u; // 64 B/row (> 48 B visible)
+    constexpr uint32_t kSrcH = 8u;
+    constexpr uint32_t kSrcStridePx = 12u; // 48 B/row (> 40 B visible)
+    uint32_t srcBuf[kSrcH * kSrcStridePx];
+    uint32_t dstBuf[kDstH * kDstStridePx];
+    for (uint32_t y = 0u; y < kSrcH; ++y) {
+        for (uint32_t x = 0u; x < kSrcStridePx; ++x) {
+            srcBuf[y * kSrcStridePx + x] = 0xAA000000u | (y << 8) | x;
+        }
+    }
+    const uint32_t kPadSentinel = 0xDEADBEEFu;
+    for (uint32_t i = 0u; i < kDstH * kDstStridePx; ++i) dstBuf[i] = kPadSentinel;
+
+    const uint32_t srBox[4] = {2u, 1u, 6u, 4u}; // source subrect: x=[2..8), y=[1..5)
+    const uint32_t drBox[4] = {3u, 2u, 6u, 4u}; // dest subrect: x=[3..9), y=[2..6) inside 12x10
+    assert(copySubrectWithBlackBars(
+        dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+        srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+
+    for (uint32_t y = 0u; y < kDstH; ++y) {
+        for (uint32_t x = 0u; x < kDstStridePx; ++x) {
+            const uint32_t got = dstBuf[y * kDstStridePx + x];
+            if (x >= kDstW) {
+                assert(got == kPadSentinel); // row padding untouched
+            } else if (x >= drBox[0] && x < drBox[0] + drBox[2] &&
+                       y >= drBox[1] && y < drBox[1] + drBox[3]) {
+                const uint32_t sy = srBox[1] + (y - drBox[1]);
+                const uint32_t sx = srBox[0] + (x - drBox[0]);
+                assert(got == (0xAA000000u | (sy << 8) | sx));
+            } else {
+                assert(got == 0xff000000U); // top/bottom/left/right black bars
+            }
+        }
+    }
+
+    // 6. Verify copySubrectWithBlackBars fails cleanly on null, unaligned, or truncated buffers.
+    assert(!copySubrectWithBlackBars(nullptr, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+                                     nullptr, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(reinterpret_cast<uint8_t *>(dstBuf) + 1, sizeof(dstBuf) - 1,
+                                     kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, sizeof(dstBuf), kDstStridePx * 4u + 2u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, (kDstH - 1u) * kDstStridePx * 4u, kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, sizeof(srcBuf), kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, (4u * kSrcStridePx) * 4u, kSrcStridePx * 4u, srBox, drBox));
+
+    // 7. Tight last-row exact byte count: (dstH - 1) * dstStride + dstW * 4 passes, -4 fails.
+    const uint64_t tightDstBytes = uint64_t(kDstH - 1u) * (kDstStridePx * 4u) + uint64_t(kDstW) * 4u;
+    const uint64_t tightSrcBytes = uint64_t(5u - 1u) * (kSrcStridePx * 4u) + uint64_t(8u) * 4u;
+    assert(copySubrectWithBlackBars(dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
+                                    srcBuf, tightSrcBytes, kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, tightDstBytes - 4u, kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, tightSrcBytes, kSrcStridePx * 4u, srBox, drBox));
+    assert(!copySubrectWithBlackBars(dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
+                                     srcBuf, tightSrcBytes - 4u, kSrcStridePx * 4u, srBox, drBox));
+}
+
 int main() {
     testNativeBrightness();
     testHdrKeepsWhite();
@@ -568,7 +678,8 @@ int main() {
     test_dpu_vblank_irq_state_machine();
     test_hidpi_scaling_and_product_id();
     test_content_protection_contract();
+    test_subrect_letterbox_swaps();
     if (idle_display_tests::run() != 0) return 1;
-    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x, content protection 0x0)\n");
+    printf("display_host_test: ALL PASS (fps batches, DSI0 ULPS, DCI-P3 EDID, DPU13 VBlank IRQ, HiDPI 2.5x/2.625x, content protection 0x0, subrect letterbox)\n");
     return 0;
 }

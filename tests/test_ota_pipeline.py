@@ -66,14 +66,35 @@ def _hdiutil_detach(dev: str) -> None:
         subprocess.run(["/usr/bin/hdiutil", "detach", "-force", "-quiet", dev], check=False)
 
 
+def _mtools_env() -> dict[str, str]:
+    """Use a UTF-8 locale for mtools subprocesses on macOS (Issue #340: mtools 4.0.51 + LC_ALL=C)."""
+    sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+    import ota_toolchain as otc  # noqa: E402
+    return otc.mtools_subprocess_env()
+
+
+_MFORMAT_HEALTH_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def make_fat32_image(img_path: Path, size_mib: int, files: dict[str, bytes]) -> None:
-    """Create a real FAT32 disk image populated with `files` (using mtools if present, else native hdiutil+newfs_msdos)."""
-    has_mtools = bool(shutil.which("mformat") and shutil.which("mmd") and shutil.which("mcopy"))
+    """Create a real FAT32 disk image populated with `files` (using mtools if healthy, else native hdiutil+newfs_msdos)."""
+    mformat_bin = shutil.which("mformat")
+    has_mtools = bool(mformat_bin and shutil.which("mmd") and shutil.which("mcopy"))
+    mt_env = _mtools_env() if has_mtools else None
+    if has_mtools and mt_env is not None:
+        cache_key = (str(mformat_bin), mt_env.get("LC_ALL", ""))
+        if cache_key not in _MFORMAT_HEALTH_CACHE:
+            sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+            import ota_toolchain as otc  # noqa: E402
+            ok, _detail = otc.probe_mformat_healthy(mformat_bin, env=mt_env)
+            _MFORMAT_HEALTH_CACHE[cache_key] = ok
+        if not _MFORMAT_HEALTH_CACHE[cache_key]:
+            has_mtools = False
     # macOS newfs_msdos -F 32 enforces the FAT32 minimum cluster count (>= 65,525 clusters, ~33 MiB).
     effective_mib = size_mib if has_mtools else max(size_mib, 36)
     img_path.write_bytes(b"\x00" * (effective_mib * 1024 * 1024))
     if has_mtools:
-        subprocess.run(["mformat", "-i", str(img_path), "-F", "-v", "UNIXNU_ESP", "::"], check=True)
+        subprocess.run(["mformat", "-i", str(img_path), "-F", "-v", "UNIXNU_ESP", "::"], env=mt_env, check=True)
         created_dirs: set[str] = set()
         for rel, data in files.items():
             parts = rel.strip("/").split("/")
@@ -81,13 +102,13 @@ def make_fat32_image(img_path: Path, size_mib: int, files: dict[str, bytes]) -> 
             for d in parts[:-1]:
                 cur = f"{cur}/{d}" if cur else d
                 if cur not in created_dirs:
-                    subprocess.run(["mmd", "-i", str(img_path), f"::/{cur}"], check=True)
+                    subprocess.run(["mmd", "-i", str(img_path), f"::/{cur}"], env=mt_env, check=True)
                     created_dirs.add(cur)
             with tempfile.NamedTemporaryFile(delete=False) as tf:
                 tf.write(data)
                 tmp_name = tf.name
             try:
-                subprocess.run(["mcopy", "-o", "-i", str(img_path), tmp_name, f"::/{rel}"], check=True)
+                subprocess.run(["mcopy", "-o", "-i", str(img_path), tmp_name, f"::/{rel}"], env=mt_env, check=True)
             finally:
                 os.unlink(tmp_name)
         return
@@ -1121,6 +1142,49 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_mformat_fat32_clean_under_lc_all_c_and_utf8(self) -> None:
+        """Issue #340: FAT32 ESP fixture creation must pass fsck_msdos -n under both LC_ALL=C and UTF-8."""
+        sys.path.insert(0, str(RELEASE_ROOT / "scripts"))
+        import ota_toolchain as otc  # noqa: E402
+
+        c_env = otc.mtools_subprocess_env({"LC_ALL": "C", "LANG": "C", "PATH": "/usr/bin:/bin"})
+        if sys.platform == "darwin":
+            self.assertIn("utf-8", c_env["LC_ALL"].lower())
+            self.assertIn("utf-8", c_env["LANG"].lower())
+        utf8_in = {"LC_ALL": "en_US.UTF-8", "PATH": "/usr/bin:/bin"}
+        utf8_out = otc.mtools_subprocess_env(utf8_in)
+        self.assertEqual(utf8_out["LC_ALL"], "en_US.UTF-8")
+
+        for loc in ("C", "en_US.UTF-8"):
+            with self.subTest(lc_all=loc):
+                prev_lc = os.environ.get("LC_ALL")
+                prev_lang = os.environ.get("LANG")
+                os.environ["LC_ALL"] = loc
+                os.environ["LANG"] = loc
+                try:
+                    with tempfile.TemporaryDirectory(prefix="opd-340-") as td:
+                        img = Path(td) / "esp.fat"
+                        make_fat32_image(img, 36, {
+                            "EFI/UniXNU/unixnu.toml": b"default = 'macos'\n",
+                            "EFI/UniXNU/Payloads/kernel-stable.macho": b"KRNL",
+                        })
+                        if sys.platform == "darwin" and Path("/sbin/fsck_msdos").is_file():
+                            fsck = subprocess.run(
+                                ["/sbin/fsck_msdos", "-n", str(img)],
+                                capture_output=True,
+                                text=True,
+                            )
+                            self.assertEqual(fsck.returncode, 0, fsck.stdout + fsck.stderr)
+                finally:
+                    if prev_lc is None:
+                        os.environ.pop("LC_ALL", None)
+                    else:
+                        os.environ["LC_ALL"] = prev_lc
+                    if prev_lang is None:
+                        os.environ.pop("LANG", None)
+                    else:
+                        os.environ["LANG"] = prev_lang
 
 
 if __name__ == "__main__":

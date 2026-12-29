@@ -327,6 +327,75 @@ class DualSlotAuditTests(unittest.TestCase):
         # Non-ASCII Unicode digits in size column must not raise ValueError
         self.assertEqual(fg.audit_slots("_a", f"abl_a ² {GBL_ABL_SHA}\nabl_b 1048576 {GBL_ABL_SHA}\n")["status"], "unreadable")
 
+    def test_inactive_slot_all_zero_not_misclassified_as_poison_pill(self) -> None:
+        # Issue #341: newly flashed/unpopulated inactive slot is all-zero, not residual old OS.
+        import hashlib
+
+        zero_1m = hashlib.sha256(b"\x00" * 1048576).hexdigest()
+        zero_64k = hashlib.sha256(b"\x00" * 65536).hexdigest()
+        for active_slot, act, oth in (("_a", "a", "b"), ("_b", "b", "a")):
+            with self.subTest(active_slot=active_slot):
+                table = (
+                    f"abl_{act} 1048576 {GBL_ABL_SHA}\n"
+                    f"abl_{oth} 1048576 {zero_1m}\n"
+                    f"vbmeta_{act} 65536 {VBMETA_A}\n"
+                    f"vbmeta_{oth} 65536 {zero_64k}\n"
+                )
+                res = fg.audit_slots(active_slot, table)
+                self.assertEqual(res["status"], "inactive_slot_blank")
+                self.assertEqual(res["severity"], "warn")
+                self.assertTrue(res["other_abl_zero"])
+                self.assertTrue(res["other_vbmeta_zero"])
+                self.assertNotIn("单槽毒丸", res["message"])
+                self.assertIn("全零", res["message"])
+                self.assertIn(f"_{oth}", res["message"])
+
+        # Omitted vbmeta_other with all-zero abl_other still classifies as inactive_slot_blank
+        res_no_vb = fg.audit_slots("_a", f"abl_a 1048576 {GBL_ABL_SHA}\nabl_b 1048576 {zero_1m}\n")
+        self.assertEqual(res_no_vb["status"], "inactive_slot_blank")
+        self.assertEqual(res_no_vb["severity"], "warn")
+
+    def test_inactive_slot_partial_zero_and_boundary_sizes(self) -> None:
+        import hashlib
+
+        zero_1m = hashlib.sha256(b"\x00" * 1048576).hexdigest()
+        zero_64k = hashlib.sha256(b"\x00" * 65536).hexdigest()
+
+        # abl_b all-zero + vbmeta_b non-zero -> inactive_slot_incomplete (NOT poison pill)
+        res1 = fg.audit_slots(
+            "_a",
+            f"abl_a 1048576 {GBL_ABL_SHA}\nabl_b 1048576 {zero_1m}\nvbmeta_a 65536 {VBMETA_A}\nvbmeta_b 65536 {VBMETA_B}\n",
+        )
+        self.assertEqual(res1["status"], "inactive_slot_incomplete")
+        self.assertEqual(res1["severity"], "warn")
+        self.assertNotIn("单槽毒丸", res1["message"])
+
+        # abl_b non-GBL + vbmeta_b all-zero -> inactive_slot_incomplete
+        res2 = fg.audit_slots(
+            "_a",
+            f"abl_a 1048576 {GBL_ABL_SHA}\nabl_b 1048576 {OTHER_SHA}\nvbmeta_a 65536 {VBMETA_A}\nvbmeta_b 65536 {zero_64k}\n",
+        )
+        self.assertEqual(res2["status"], "inactive_slot_incomplete")
+        self.assertEqual(res2["severity"], "warn")
+
+        # Dual-slot GBL abl_a/abl_b with all-zero vbmeta_b -> dual_slot_armed (pass) with note
+        res3 = fg.audit_slots(
+            "_a",
+            f"abl_a 1048576 {GBL_ABL_SHA}\nabl_b 1048576 {GBL_ABL_SHA}\nvbmeta_a 65536 {VBMETA_A}\nvbmeta_b 65536 {zero_64k}\n",
+        )
+        self.assertEqual(res3["status"], "dual_slot_armed")
+        self.assertEqual(res3["severity"], "pass")
+        self.assertIn("vbmeta_b", res3["message"])
+        self.assertIn("全零", res3["message"])
+
+        # Zero-size or > 4 MiB partition never triggers zero-buffer allocation or blank classification
+        empty_sha = hashlib.sha256(b"").hexdigest()
+        res_zero_sz = fg.audit_slots("_a", f"abl_a 1048576 {GBL_ABL_SHA}\nabl_b 0 {empty_sha}\n")
+        self.assertFalse(res_zero_sz.get("other_abl_zero", False))
+        self.assertNotEqual(res_zero_sz["status"], "inactive_slot_blank")
+        res_huge = fg.audit_slots("_a", f"abl_a 1048576 {GBL_ABL_SHA}\nabl_b 1073741824 {OTHER_SHA}\n")
+        self.assertFalse(res_huge.get("other_abl_zero", False))
+
 
 if __name__ == "__main__":
     unittest.main()

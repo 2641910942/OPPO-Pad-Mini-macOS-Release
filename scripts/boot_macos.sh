@@ -196,26 +196,6 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-# Only bound read-only probes. The boot image transfer has no such deadline.
-probe_fastboot() {
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 4 fastboot "$@"
-    elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout 4 fastboot "$@"
-    elif command -v perl >/dev/null 2>&1; then
-        # Stock macOS without GNU timeout or Python.
-        perl -e 'alarm 4; exec @ARGV or die $!' fastboot "$@"
-    else
-        python3 -c '
-import subprocess, sys
-try:
-    sys.exit(subprocess.run(sys.argv[1:], timeout=4).returncode)
-except subprocess.TimeoutExpired:
-    sys.exit(124)
-' fastboot "$@"
-    fi
-}
-
 echo "[3/4] Checking GBL Fastboot device readiness..."
 FB_PROBE_JSON=$(python3 "${REPO_DIR}/scripts/fastboot_guard.py" probe --timeout 4.0 --json) || true
 eval "$(python3 - "$FB_PROBE_JSON" <<'PY'
@@ -226,12 +206,19 @@ try:
         raise TypeError("expected JSON object")
 except Exception:
     data = {"ok": False, "status": "probe_error", "devices": [], "product": "", "abl_markers": {}, "message": "fastboot_guard probe failed to return valid JSON"}
-devs = " | ".join(data.get("devices") or [])
+devs_list = data.get("devices") or []
+devs = " | ".join(devs_list)
+first_serial = ""
+if len(devs_list) == 1 and isinstance(devs_list[0], str):
+    toks = devs_list[0].strip().split()
+    if toks:
+        first_serial = toks[0]
 markers = ", ".join(f"{k}={v}" for k, v in (data.get("abl_markers") or {}).items())
 for k, v in (
     ("FB_OK", "1" if data.get("ok") else "0"),
     ("FB_STATUS", str(data.get("status") or "probe_error")),
     ("FB_DEVS", devs),
+    ("FB_SERIAL", first_serial),
     ("FB_PROD", str(data.get("product") or "")),
     ("FB_MARKERS", markers),
     ("FB_MSG", str(data.get("message") or "")),
@@ -293,16 +280,105 @@ else
 fi
 fastboot boot "$BOOT_IMG"
 
-POST_BOOT_CHECK_SEC="${OPD_POST_BOOT_CHECK_SEC:-2.5}"
+POST_BOOT_CHECK_SEC="${OPD_POST_BOOT_CHECK_SEC:-8.0}"
+POST_BOOT_POLL_SEC="${OPD_POST_BOOT_POLL_SEC:-0.5}"
+TARGET_FB_SERIAL="${ANDROID_SERIAL:-${FB_SERIAL:-}}"
 if [[ "$POST_BOOT_CHECK_SEC" != "0" ]]; then
-    sleep "$POST_BOOT_CHECK_SEC"
-    STILL_FB=$(probe_fastboot devices 2>/dev/null | awk -v target="${ANDROID_SERIAL:-}" 'NF >= 2 && (target == "" || $1 == target)' || true)
-    if [[ -n "$STILL_FB" ]]; then
+    # Bounded poll distinguishing slow USB handoff from a device stuck in Fastboot (Issue #339).
+    # Never auto-resends `fastboot boot` or `--init-data`, and never treats enumeration errors as disconnected.
+    POST_BOOT_RC=0
+    POST_BOOT_OUT=$(python3 - "$POST_BOOT_CHECK_SEC" "$POST_BOOT_POLL_SEC" "$TARGET_FB_SERIAL" <<'PY'
+import math, subprocess, sys, time
+
+try:
+    budget = float(sys.argv[1])
+except ValueError:
+    budget = 8.0
+if not math.isfinite(budget):
+    budget = 8.0
+if budget <= 0.0:
+    print("LEFT_FASTBOOT skipped=1")
+    raise SystemExit(0)
+try:
+    poll_arg = float(sys.argv[2])
+except ValueError:
+    poll_arg = 0.5
+if not math.isfinite(poll_arg) or poll_arg <= 0.0:
+    poll_arg = 0.5
+poll = max(0.05, min(poll_arg, max(budget / 2.0, 0.05)))
+target = sys.argv[3].strip()
+
+start = time.monotonic()
+deadline = start + max(budget, 0.0)
+last_match = ""
+last_err = ""
+checked = 0
+
+while True:
+    now = time.monotonic()
+    rem = deadline - now
+    if checked == 0:
+        initial_wait = min(poll, max(rem, 0.0))
+        if initial_wait > 0:
+            time.sleep(initial_wait)
+    checked += 1
+    cmd_timeout = max(1.0, min(3.0, deadline - time.monotonic() + 1.0))
+    try:
+        r = subprocess.run(
+            ["fastboot", "devices"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=cmd_timeout,
+        )
+    except Exception as exc:
+        last_err = str(exc)
+        last_match = ""
+    else:
+        if r.returncode != 0:
+            last_err = (r.stderr or r.stdout or f"rc={r.returncode}").strip()
+            last_match = ""
+        else:
+            last_err = ""
+            matched = []
+            for raw in r.stdout.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                toks = line.split()
+                if len(toks) < 2:
+                    continue
+                if not target or toks[0] == target:
+                    matched.append(line)
+            if not matched:
+                print(f"LEFT_FASTBOOT elapsed={time.monotonic() - start:.2f}s checks={checked}")
+                raise SystemExit(0)
+            last_match = " | ".join(matched)
+
+    now = time.monotonic()
+    if now >= deadline:
+        if last_match:
+            print(f"STILL_ENUMERATED {last_match}")
+            raise SystemExit(1)
+        print(f"ENUM_ERROR {last_err or 'fastboot devices failed'}")
+        raise SystemExit(2)
+    time.sleep(min(poll, max(0.0, deadline - now)))
+PY
+    ) || POST_BOOT_RC=$?
+    if [[ "$POST_BOOT_RC" -eq 1 && "$POST_BOOT_OUT" == STILL_ENUMERATED\ * ]]; then
+        STILL_FB="${POST_BOOT_OUT#STILL_ENUMERATED }"
         echo "" >&2
         echo "ERROR: Device is STILL enumerated in Fastboot (${STILL_FB}) ${POST_BOOT_CHECK_SEC}s after 'fastboot boot' returned OKAY!" >&2
-        echo "  Real GBL SuperFb immediately disconnects USB Fastboot upon launching UniXNU.efi." >&2
+        echo "  Real GBL SuperFb disconnects USB Fastboot upon launching UniXNU.efi." >&2
         echo "  STOP HERE: do NOT blindly repeat '--init-data' or repeatedly force-reboot (risk of A/B slot failover to 900E)." >&2
         echo "  Verify you entered GBL Fastboot (Vol+ + Power -> Boot Menu -> Enter Fastboot) and check the boot image integrity." >&2
+        exit 1
+    elif [[ "$POST_BOOT_RC" -ne 0 ]]; then
+        ENUM_ERR="${POST_BOOT_OUT#ENUM_ERROR }"
+        echo "" >&2
+        echo "WARN: Unable to confirm Fastboot USB disconnect within ${POST_BOOT_CHECK_SEC}s (${ENUM_ERR})." >&2
+        echo "  STOP before retrying: check USB serial console or 'fastboot devices' manually — do NOT blindly repeat '--init-data'." >&2
         exit 1
     fi
 fi

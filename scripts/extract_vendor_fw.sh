@@ -62,7 +62,7 @@ if [[ "$MODEL" != *"OPD2515"* && "$DEVICE" != *"OP6548L1"* && "$DEVICE" != *"OPD
     echo "ERROR: Expected OPPO Pad Mini (OPD2515/OP6548L1), got model='$MODEL' device='$DEVICE'" >&2
     exit 1
 fi
-if ! adb shell su -c "id" 2>/dev/null | grep -q "uid=0"; then
+if ! adb shell "su -c 'id'" 2>/dev/null | grep -q "uid=0"; then
     echo "ERROR: Root (su) permission over ADB is required to read /mnt/vendor/persist/sensors/registry/." >&2
     exit 1
 fi
@@ -70,19 +70,50 @@ echo "  OK: ${MODEL} (${DEVICE}) with Root ADB"
 
 rm -rf "$STAGE_DIR"
 mkdir -p "$OUT_DIR" "$STAGE_DIR/soc0" "$STAGE_DIR/vendor/etc" "$STAGE_DIR/odm/etc" "$STAGE_DIR/mnt/vendor/persist/sensors"
+VPU_TMP=""
+BLOB_TMP=""
+cleanup_tmp() {
+    rm -rf "$STAGE_DIR"
+    if [[ -n "${VPU_TMP:-}" ]]; then rm -f "${VPU_TMP}"; fi
+    if [[ -n "${BLOB_TMP:-}" ]]; then rm -f "${BLOB_TMP}"; fi
+}
+trap cleanup_tmp EXIT
 
 echo "[2/4] Extracting Iris 4 video firmware (vpu40_1v.mbn)..."
-VPU_SRC=$(adb shell su -c '
-for p in /vendor/firmware/vpu40_1v.mbn /vendor/firmware_mnt/image/vpu40_1v.mbn; do
-    if [ -f "$p" ]; then echo "$p"; break; fi
-done' | tr -d '\r')
+# Single-line su -c avoids KernelSU multi-line argument splitting (Issue #317).
+VPU_SRC=$(adb shell "su -c 'for p in /vendor/firmware/vpu40_1v.mbn /vendor/firmware_mnt/image/vpu40_1v.mbn; do if [ -f \"\$p\" ]; then echo \"\$p\"; break; fi; done'" | tr -d '\r')
 
-if [[ -z "$VPU_SRC" ]]; then
-    echo "ERROR: Could not find vpu40_1v.mbn on device under /vendor/firmware/ or /vendor/firmware_mnt/image/" >&2
+case "$VPU_SRC" in
+    /vendor/firmware/vpu40_1v.mbn|/vendor/firmware_mnt/image/vpu40_1v.mbn) ;;
+    "")
+        echo "ERROR: Could not find vpu40_1v.mbn on device under /vendor/firmware/ or /vendor/firmware_mnt/image/" >&2
+        exit 1
+        ;;
+    *)
+        echo "ERROR: Unexpected su/adb output while locating vpu40_1v.mbn (expected whitelisted firmware path, got: ${VPU_SRC:0:120})" >&2
+        exit 1
+        ;;
+esac
+VPU_TMP="${OUT_DIR}/.vpu40_1v.mbn.tmp"
+rm -f "$VPU_TMP"
+adb exec-out "su -c 'cat ${VPU_SRC}'" > "$VPU_TMP"
+VPU_SIZE=$(wc -c < "$VPU_TMP" | tr -d ' ')
+if ! python3 - "$VPU_TMP" "$VPU_SIZE" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+sz = int(sys.argv[2])
+hdr = p.read_bytes()[:4] if p.is_file() else b""
+if sz < 1048576 or hdr != b"\x7fELF":
+    print(f"ERROR: Extracted vpu40_1v.mbn is corrupt (size={sz} B, magic={hdr!r}; expected >= 1 MiB ELF/MBN). Check KernelSU su output.", file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
+    rm -f "$VPU_TMP"
     exit 1
 fi
-adb exec-out "su -c 'cat ${VPU_SRC}'" > "${OUT_DIR}/vpu40_1v.mbn"
-VPU_SIZE=$(wc -c < "${OUT_DIR}/vpu40_1v.mbn" | tr -d ' ')
+mv -f "$VPU_TMP" "${OUT_DIR}/vpu40_1v.mbn"
+VPU_TMP=""
 VPU_SHA=$(sha256_file "${OUT_DIR}/vpu40_1v.mbn")
 echo "  Extracted ${VPU_SRC} -> ${OUT_DIR}/vpu40_1v.mbn (${VPU_SIZE} B)"
 if python3 - "$REPO_DIR" "$VIDEO_PINS" "$VPU_SHA" "$VPU_SIZE" <<'PY'
@@ -121,22 +152,41 @@ if [[ "$FOR_BUILD" -eq 1 ]]; then
              "${REPO_DIR}/inputs/video-firmware" "${REPO_DIR}/inputs/sensors-registry"
 
     for f in gen80900_gmu.bin gen80900_sqe.fw gen80900_zap.mbn; do
-        SRC=$(adb shell su -c "for d in /vendor/firmware /vendor/firmware_mnt/image; do [ -f \"\$d/${f}\" ] && echo \"\$d/${f}\" && break; done" | tr -d '\r')
-        if [[ -z "$SRC" ]]; then
-            echo "ERROR: Could not find ${f} on device" >&2
+        SRC=$(adb shell "su -c 'for d in /vendor/firmware /vendor/firmware_mnt/image; do if [ -f \"\$d/${f}\" ]; then echo \"\$d/${f}\"; break; fi; done'" | tr -d '\r')
+        case "$SRC" in
+            "/vendor/firmware/${f}"|"/vendor/firmware_mnt/image/${f}") ;;
+            *)
+                echo "ERROR: Could not find ${f} on device (got: '${SRC:0:120}')" >&2
+                exit 1
+                ;;
+        esac
+        BLOB_TMP="${REPO_DIR}/inputs/gpu-firmware/.${f}.tmp"
+        rm -f "$BLOB_TMP"
+        adb exec-out "su -c 'cat ${SRC}'" > "$BLOB_TMP"
+        if [[ ! -s "$BLOB_TMP" ]]; then
+            echo "ERROR: Extracted empty GPU firmware ${f} from ${SRC}" >&2
             exit 1
         fi
-        adb exec-out "su -c 'cat ${SRC}'" > "${REPO_DIR}/inputs/gpu-firmware/${f}"
+        mv -f "$BLOB_TMP" "${REPO_DIR}/inputs/gpu-firmware/${f}"
+        BLOB_TMP=""
         echo "  Extracted ${SRC} -> inputs/gpu-firmware/${f}"
     done
 
     for f in bdwlan.elf regdb.bin; do
         SRC="/odm/etc/wifi/wcn7750/${f}"
-        if ! adb shell su -c "[ -f '${SRC}' ]" 2>/dev/null; then
+        if ! adb shell "su -c '[ -f \"${SRC}\" ]'" 2>/dev/null; then
             echo "ERROR: Could not find ${SRC} on device" >&2
             exit 1
         fi
-        adb exec-out "su -c 'cat ${SRC}'" > "${REPO_DIR}/inputs/wifi-bdf/${f}"
+        BLOB_TMP="${REPO_DIR}/inputs/wifi-bdf/.${f}.tmp"
+        rm -f "$BLOB_TMP"
+        adb exec-out "su -c 'cat ${SRC}'" > "$BLOB_TMP"
+        if [[ ! -s "$BLOB_TMP" ]]; then
+            echo "ERROR: Extracted empty Wi-Fi BDF ${f} from ${SRC}" >&2
+            exit 1
+        fi
+        mv -f "$BLOB_TMP" "${REPO_DIR}/inputs/wifi-bdf/${f}"
+        BLOB_TMP=""
         echo "  Extracted ${SRC} -> inputs/wifi-bdf/${f}"
     done
 

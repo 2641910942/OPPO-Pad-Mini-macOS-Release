@@ -1915,6 +1915,15 @@ def gate_c_host_unit_test(
         ("test_check_prereqs", "tests/test_check_prereqs.py", [
             "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py", "scripts/fastboot_guard.py",
         ]),
+        ("test_extract_vendor_fw", "tests/test_extract_vendor_fw.py", [
+            "scripts/extract_vendor_fw.sh", "scripts/firmware_pins.py",
+            "board/opd2515/configs/video-firmware.pins",
+            "board/opd2515/configs/gpu-firmware.pins",
+            "board/opd2515/configs/wifi-bdf.pins",
+        ]),
+        ("test_data_seed_apple_dir", "tests/test_data_seed_apple_dir.py", [
+            "board/opd2515/scripts/make-opd2515-ram-data-seed.py",
+        ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
         ("test_diag_airdrop", "tests/test_diag_airdrop.py", ["scripts/diag_airdrop.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),

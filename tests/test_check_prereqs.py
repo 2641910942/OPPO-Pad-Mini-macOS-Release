@@ -247,6 +247,68 @@ class DataProbeTests(unittest.TestCase):
         )
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
 
+    def test_boot_macos_post_boot_poll_handles_slow_disconnect_errors_and_other_devices(self):
+        # Issue #339: slow GBL USB handoff (stays enumerated for first 3 post-boot polls, then disconnects) MUST pass.
+        counter = self.root / "fb_polls"
+        booted = self.root / "fb_booted"
+        counter.write_text("0")
+        slow_devices = (
+            f"if [ ! -f '{booted}' ]; then printf 'fixture\\tfastboot\\n'; "
+            f"else n=$(cat '{counter}'); n=$((n+1)); echo \"$n\" > '{counter}'; "
+            f"if [ \"$n\" -le 3 ]; then printf 'fixture\\tfastboot\\n'; fi; fi"
+        )
+        slow = self.fastboot_probe(
+            "boot_macos.sh",
+            "echo 'product: canoe' >&2",
+            devices=slow_devices,
+            boot_cmd=f"echo 1 > '{booted}'; exit 0",
+            extra_args=["--image", "fixture.img"],
+            extra_env={"OPD_POST_BOOT_CHECK_SEC": "2.0", "OPD_POST_BOOT_POLL_SEC": "0.05"},
+        )
+        self.assertEqual(slow.returncode, 0, slow.stdout + slow.stderr)
+        self.assertGreaterEqual(int(counter.read_text().strip()), 4)
+
+        # Enumeration error after boot MUST fail closed (never treat error as disconnected or re-run boot).
+        err_booted = self.root / "fb_err_booted"
+        err_res = self.fastboot_probe(
+            "boot_macos.sh",
+            "echo 'product: canoe' >&2",
+            devices=f"if [ ! -f '{err_booted}' ]; then printf 'fixture\\tfastboot\\n'; else echo 'usb err' >&2; exit 1; fi",
+            boot_cmd=f"echo 1 > '{err_booted}'; exit 0",
+            extra_args=["--image", "fixture.img"],
+            extra_env={"OPD_POST_BOOT_CHECK_SEC": "0.2", "OPD_POST_BOOT_POLL_SEC": "0.05"},
+        )
+        self.assertNotEqual(err_res.returncode, 0)
+        self.assertIn("Unable to confirm Fastboot USB disconnect", err_res.stderr)
+        boot_calls = [ln for ln in (self.root / "calls").read_text().splitlines() if ln.startswith("boot ")]
+        self.assertEqual(len(boot_calls), 1)
+
+        # Target disconnects while an unrelated second fastboot device remains -> MUST pass.
+        other_booted = self.root / "fb_other_booted"
+        other_res = self.fastboot_probe(
+            "boot_macos.sh",
+            "echo 'product: canoe' >&2",
+            devices=f"if [ ! -f '{other_booted}' ]; then printf 'fixture\\tfastboot\\n'; else printf 'otherdev\\tfastboot\\n'; fi",
+            boot_cmd=f"echo 1 > '{other_booted}'; exit 0",
+            extra_args=["--image", "fixture.img"],
+            extra_env={"OPD_POST_BOOT_CHECK_SEC": "0.5", "OPD_POST_BOOT_POLL_SEC": "0.05"},
+        )
+        self.assertEqual(other_res.returncode, 0, other_res.stdout + other_res.stderr)
+
+        # Non-finite or invalid env values (nan/inf/bad) must NEVER infinite-loop; cleanly fall back & exit when device disconnects.
+        for bad_budget, bad_poll in (("nan", "0.05"), ("inf", "nan"), ("notanumber", "-1")):
+            with self.subTest(budget=bad_budget, poll=bad_poll):
+                nf_booted = self.root / f"fb_nf_{bad_budget}"
+                nf_res = self.fastboot_probe(
+                    "boot_macos.sh",
+                    "echo 'product: canoe' >&2",
+                    devices=f"if [ ! -f '{nf_booted}' ]; then printf 'fixture\\tfastboot\\n'; fi",
+                    boot_cmd=f"echo 1 > '{nf_booted}'; exit 0",
+                    extra_args=["--image", "fixture.img"],
+                    extra_env={"OPD_POST_BOOT_CHECK_SEC": bad_budget, "OPD_POST_BOOT_POLL_SEC": bad_poll},
+                )
+                self.assertEqual(nf_res.returncode, 0, nf_res.stdout + nf_res.stderr)
+
     def test_fastboot_custom_interface_and_absent_abl_vars_pass(self):
         for script, ready in (("check_prereqs.sh", "前置条件已满足"), ("boot_macos.sh", "Dry-run OK")):
             result = self.fastboot_probe(
@@ -320,6 +382,20 @@ class DataProbeTests(unittest.TestCase):
         )
         self.assertEqual(bad_act.returncode, 1)
         self.assertRegex(bad_act.stdout, r"\[FAIL\].*abl_a")
+
+        # 3b. Issue #341: All-zero inactive slot is blank/unpopulated, NOT single-slot poison pill.
+        zero_1m = hashlib.sha256(b"\x00" * 1048576).hexdigest()
+        zero_64k = hashlib.sha256(b"\x00" * 65536).hexdigest()
+        for active_slot, act, oth in (("_a", "a", "b"), ("_b", "b", "a")):
+            with self.subTest(blank_active=active_slot):
+                blank = run_slot(
+                    active_slot,
+                    f"abl_{act} 1048576 {gbl_sha}\\nabl_{oth} 1048576 {zero_1m}\\n"
+                    f"vbmeta_{act} 65536 {vb_a}\\nvbmeta_{oth} 65536 {zero_64k}\\n",
+                )
+                self.assertEqual(blank.returncode, 0, blank.stderr)
+                self.assertIn("全零", blank.stdout)
+                self.assertNotIn("单槽毒丸", blank.stdout)
 
         # 4. Execute the ACTUAL remote Android slot-hash command in `/bin/sh` with NO `awk` on PATH
         #    (Android toybox /system/bin does not ship awk — verify POSIX `${h%% *}` works standalone).

@@ -161,7 +161,10 @@ if [[ "$AUDIT_ONLY" -eq 0 && "$PACK_AND_AUDIT_ONLY" -eq 0 ]]; then
       grep -Eq "($C_STAMP) [0-9.]+$C_DATE" "$v" || rm -f "$v"
     done
     UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu kernel
-    UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload
+    # ./unixnu payload invokes mtools (mformat); avoid macOS LC_ALL=C + Homebrew mtools 4.0.51 LFN bug (#340)
+    # while keeping ./unixnu kernel (newvers.pl) strictly under LC_ALL=C.
+    PAYLOAD_LC_ALL="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import ota_toolchain as otc; print(otc.mtools_subprocess_env({"LC_ALL": "C"}).get("LC_ALL", "C"))' "$ROOT/scripts" 2>/dev/null || echo "C")"
+    LC_ALL="$PAYLOAD_LC_ALL" LANG="$PAYLOAD_LC_ALL" UNIXNU_DEVICE="$ROOT/board/opd2515" ./unixnu payload
   )
   echo "    done in $((SECONDS - T1))s"
 fi

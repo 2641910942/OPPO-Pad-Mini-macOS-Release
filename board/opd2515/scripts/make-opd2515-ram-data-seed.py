@@ -13,12 +13,15 @@ Why 2 GiB (0x80000000):
 Reuses all ownership/template/account/auto-login/UUID logic from UniXNU's make-macos-data-seed.py.
 Host-only: never touches any connected device or partition.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,81 @@ DEFAULT_COMPUTER_NAME = 'OPPO Pad Mini'
 DEFAULT_LOCAL_HOST_NAME = 'OPPO-Pad-Mini'
 SYSCONFIG_PREFS = 'Library/Preferences/SystemConfiguration/preferences.plist'
 CF_STRING_ENCODING_UTF8 = 0x08000100
+APPLE_SUPPORT_REL = 'Library/Application Support/Apple'
+DEFAULT_TEMPLATE_REL = 'System/Library/Templates/Data'
+WRITABLE_APPLE_SUBDIRS = ('Screen Sharing',)
+
+
+def materialize_writable_apple_support_dir(
+    template: Path,
+    mount: Path,
+    *,
+    template_rel: str = DEFAULT_TEMPLATE_REL,
+    set_owner: bool = True,
+) -> int:
+    """Replace the read-only symlink at `Library/Application Support/Apple` with a real
+    writable directory whose template children remain symlinked to the OS template (Issue #243).
+
+    macOS daemons such as `screensharingd` create `Screen Sharing/Keys` and
+    `Screen Sharing/Shared Settings` under `/Library/Application Support/Apple`.
+    Leaving the parent directory symlinked to `/System/Library/Templates/Data/...` causes
+    first registered-user Screen Sharing auth to fail with EROFS.
+
+    Idempotent: preserves any pre-existing real directory entries and returns the number
+    of template child symlinks created.
+    """
+    apple_dir = mount / APPLE_SUPPORT_REL
+    tmpl_apple_dir = template / APPLE_SUPPORT_REL
+    if apple_dir.is_symlink():
+        apple_dir.unlink()
+    elif apple_dir.exists() and not apple_dir.is_dir():
+        raise RuntimeError(f'{apple_dir} exists and is neither a directory nor a symlink')
+
+    if not apple_dir.exists():
+        apple_dir.mkdir(parents=True, mode=0o755)
+        if set_owner:
+            if tmpl_apple_dir.is_dir() and not tmpl_apple_dir.is_symlink():
+                st = os.stat(tmpl_apple_dir)
+                os.chown(apple_dir, st.st_uid, st.st_gid)
+                os.chmod(apple_dir, stat.S_IMODE(st.st_mode))
+            else:
+                os.chown(apple_dir, 0, 0)
+                os.chmod(apple_dir, 0o755)
+
+    linked = 0
+    if tmpl_apple_dir.is_dir():
+        base_target = '/' + template_rel.strip('/') + '/' + APPLE_SUPPORT_REL
+        for child in sorted(tmpl_apple_dir.iterdir(), key=lambda p: p.name):
+            dst = apple_dir / child.name
+            if child.name in WRITABLE_APPLE_SUBDIRS and child.is_dir() and not child.is_symlink():
+                if dst.is_symlink():
+                    dst.unlink()
+                elif dst.exists() and not dst.is_dir():
+                    raise RuntimeError(f'{dst} exists and is neither a directory nor a symlink')
+                if not dst.exists():
+                    dst.mkdir(mode=0o755)
+                    if set_owner:
+                        st = os.stat(child)
+                        os.chown(dst, st.st_uid, st.st_gid)
+                        os.chmod(dst, stat.S_IMODE(st.st_mode))
+                for grand in sorted(child.iterdir(), key=lambda p: p.name):
+                    gdst = dst / grand.name
+                    if gdst.exists() or gdst.is_symlink():
+                        continue
+                    os.symlink(f'{base_target}/{child.name}/{grand.name}', gdst)
+                    if set_owner:
+                        gst = os.lstat(grand)
+                        os.lchown(gdst, gst.st_uid, gst.st_gid)
+                    linked += 1
+                continue
+            if dst.exists() or dst.is_symlink():
+                continue
+            os.symlink(f'{base_target}/{child.name}', dst)
+            if set_owner:
+                st = os.lstat(child)
+                os.lchown(dst, st.st_uid, st.st_gid)
+            linked += 1
+    return linked
 
 
 def add_device_names(upstream, mount: Path, computer_name: str | None,
@@ -119,6 +197,7 @@ def main():
                     upstream.add_user(scratch / upstream.DSLOCAL, *args.user.split(':', 1), real_name=args.real_name)
                 upstream.link_template_directories(scratch)
                 kept, linked = upstream.link_template_files(scratch)
+                materialize_writable_apple_support_dir(template, scratch, template_rel=upstream.TEMPLATE)
                 if args.skip_setup:
                     upstream.write_root(
                         scratch / upstream.SETUP_SKIP,
@@ -137,7 +216,8 @@ def main():
                     upstream.remove_volume_logs(mount)
             (work / 'scratch.cdr').unlink()
             print(f'{kept} template files copied, {linked} linked to /{upstream.TEMPLATE}, '
-                  f'{len(upstream.READONLY)} directories linked', file=sys.stderr)
+                  f'{len(upstream.READONLY) - 1} read-only directories linked '
+                  f'({APPLE_SUPPORT_REL} materialized writable)', file=sys.stderr)
 
             upstream.set_volume_uuid(raw, args.volume_uuid)
             candidate = work / 'data.dbr'

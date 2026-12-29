@@ -1092,9 +1092,12 @@ def build_from_source_tarball(
                     raise
                 emit_progress(progress, "local_build", f"上游开源内核源码拉取中断，自动重试（第 {attempt + 1}/3 次）…", 0.46)
         emit_progress(progress, "local_build", "打包 FAT32 载荷并执行 Gate A 二进制安全审计…", 0.56)
+        # Keep `./unixnu kernel` strictly under LC_ALL=C (newvers.pl), but give `./unixnu payload`
+        # a UTF-8 locale on macOS so mformat/mtools avoids the LC_ALL=C LFN bug (Issue #340).
+        payload_env = otc.mtools_subprocess_env(env)
         subprocess.run(["./unixnu", "payload", "--gpu-addon", str(gpu_stage / "gpu.bin"),
                         "--owner-trust-cache", str(gpu_stage / "trust.bundle")],
-                       cwd=str(unixnu_dir), env=env, check=True)
+                       cwd=str(unixnu_dir), env=payload_env, check=True)
 
         audit_py = src_root / "scripts" / "preflight_audit.py"
         if audit_py.is_file():
