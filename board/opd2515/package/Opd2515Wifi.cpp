@@ -507,6 +507,7 @@ struct WifiCtrlState {
     volatile bool     pendDbglogOff = false;
     volatile bool     staPsEnabled = false;
     volatile bool     staPsAutoEnable = true;
+    volatile uint32_t staPsListen = kListenEvery;   // one beacon in this many (s6 wifi ps listen)
     volatile bool     pendChanList = false;    // the country has other rules: the worker sends the list of channels again
     volatile uint8_t  pendStaPsOp = 0u; // 0=none, 1=off, 2=on (serialized on wifiWorkerLoop)
     uint32_t          connScanLogCnt = 0u;
@@ -3702,20 +3703,21 @@ bool wifiSetDbglogEnable(bool enable) {
 
 __attribute__((noinline))
 bool wifiSetStaPowersave(bool enable) {
+    const auto mode = [enable] {
+        uint8_t mbuf[12];
+        return wmiSendCmd(kWmiCmdStaPowersaveMode, mbuf, buildWmiStaPsModeCmd(mbuf, 0u, enable ? 1u : 0u));
+    };
+    bool ok;
     if (enable) {
-        static const struct { uint32_t id; uint32_t val; } kPsParams[] = {
-            { 4u, 0u }, { 6u, 0u }, { 3u, 0xc8u }, { 0xdu, 1u },
-            { 0xcu, 0u }, { 0u, 0u }, { 1u, 1u }, { 2u, 0u },
+        const auto vdev = [](uint32_t id, uint32_t val) { return wmiSetVdevParam(id, val); };
+        const auto ps = [](uint32_t id, uint32_t val) {
+            uint8_t pbuf[16];
+            return wmiSendCmd(kWmiCmdStaPowersaveParam, pbuf, buildWmiStaPsParamCmd(pbuf, 0u, id, val));
         };
-        uint8_t pbuf[16];
-        for (uint32_t i = 0; i < sizeof(kPsParams) / sizeof(kPsParams[0]); ++i) {
-            uint32_t plen = buildWmiStaPsParamCmd(pbuf, 0u, kPsParams[i].id, kPsParams[i].val);
-            if (!wmiSendCmd(kWmiCmdStaPowersaveParam, pbuf, plen)) return false;
-        }
+        ok = tellStaPowersave(gWifi.staPsListen, ps, mode, vdev);
+    } else {
+        ok = mode();
     }
-    uint8_t mbuf[12];
-    uint32_t mlen = buildWmiStaPsModeCmd(mbuf, 0u, enable ? 1u : 0u);
-    bool ok = wmiSendCmd(kWmiCmdStaPowersaveMode, mbuf, mlen);
     if (ok) __atomic_store_n(&gWifi.staPsEnabled, enable, __ATOMIC_RELEASE);
     return ok;
 }
@@ -7382,8 +7384,14 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         } else {
             const bool en = __atomic_load_n(&gWifi.staPsEnabled, __ATOMIC_ACQUIRE);
             const bool au = __atomic_load_n(&gWifi.staPsAutoEnable, __ATOMIC_ACQUIRE);
-            sm8845_usbcon_printf("[wifi] STA powersave=%s auto=%u (usage: s6 wifi ps on|off)\r\n",
-                                 en ? "on" : "off", au ? 1u : 0u);
+            const char *p = subcmd + 2;
+            uint32_t every = 0u;
+            if (strncmp(p, " listen ", 8) == 0 && (p += 8, parseHexOrDecU32(&p, &every)) && *p == '\0' && every >= kListenEvery && every <= kListenMost) {
+                gWifi.staPsListen = every;
+                if (en) __atomic_store_n(&gWifi.pendStaPsOp, 2u, __ATOMIC_RELEASE);
+            }
+            sm8845_usbcon_printf("[wifi] STA powersave=%s auto=%u, listens to one beacon in %u (usage: s6 wifi ps on|off|listen <1..%u>)\r\n",
+                                 en ? "on" : "off", au ? 1u : 0u, gWifi.staPsListen, kListenMost);
         }
         return true;
     }

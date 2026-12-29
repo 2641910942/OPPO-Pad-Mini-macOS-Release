@@ -230,6 +230,7 @@ constexpr uint16_t kTlvPeerMultiReoEntry      = 0x04c6u;
 // ---- WMI VDEV/PEER parameter IDs & key constants ----
 constexpr uint32_t kVdevParamRtsThres         = 0x01u;
 constexpr uint32_t kVdevParamFragThres        = 0x02u;
+constexpr uint32_t kVdevParamListenInterval   = 0x04u; // power save: one beacon in this many
 constexpr uint32_t kVdevParamEnableRtsCts     = 0x2cu;
 constexpr uint32_t kVdevParamDropUnencry      = 0x2fu;
 constexpr uint32_t kVdevParamNss              = 0x22u;
@@ -1306,6 +1307,25 @@ inline uint32_t buildWmiStaPsModeCmd(uint8_t out[12], uint32_t vdevId, uint32_t 
     wrLe32(out + 0x04u, vdevId);
     wrLe32(out + 0x08u, mode); // 1=enable, 0=disable
     return 12u;
+}
+
+// Power save on the connection. The radio sleeps and looks at one beacon in <listen interval>, so that is how long a packet from outside waits at
+// the router. The join tells the firmware and the router 10 (buildWmiPeerAssocCmd, the association request); ColorOS says 1 to the firmware once power
+// save is on (CFG_LISTEN_INTERVAL).
+constexpr uint32_t kListenEvery = 1u, kListenMost = 10u;
+
+// Power save goes on, in the order of the stock driver (wma_power.c: wma_set_force_sleep). ps(id, value) and vdev(id, value) send one parameter
+// each, mode() switches it on; false = not sent. Without a listen interval it goes on all the same, with the number of the join.
+template <typename Ps, typename Mode, typename Vdev>
+bool tellStaPowersave(uint32_t listen, Ps ps, Mode mode, Vdev vdev) {
+    constexpr struct { uint32_t id, val; } kPsParams[] = {
+        { 4u, 0u }, { 6u, 0u }, { 3u, 0xc8u }, { 0xdu, 1u },
+        { 0xcu, 0u }, { 0u, 0u }, { 1u, 1u }, { 2u, 0u },
+    };
+    for (const auto &p : kPsParams) if (!ps(p.id, p.val)) return false;
+    if (!mode()) return false;
+    (void)vdev(kVdevParamListenInterval, listen);
+    return true;
 }
 
 // ---- WMI_STA_KEEPALIVE_CMD (0x1c005, 40 B, send_set_sta_keep_alive_cmd_tlv @ 0x5dc8f4) ----

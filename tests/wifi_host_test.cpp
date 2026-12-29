@@ -2720,6 +2720,21 @@ static void testBssGuardAfterChannelMove() {
     assert(twice.freqMhz == 5300 && !twice.failedFreqMhz && !twice.failedGuardRemMs);
 }
 
+static void testPowersave() {
+    static constexpr uint32_t kStock[][2] = {{4u, 0u}, {6u, 0u}, {3u, 200u}, {13u, 1u}, {12u, 0u}, {0u, 0u}, {1u, 1u}, {2u, 0u}};   // ColorOS, commands 1429 to 1436 of its trace
+    for (unsigned fails = 0; fails <= 10u; ++fails) {                        // the command that is not sent; 10 = none
+        unsigned n = 0;
+        const bool ok = tellStaPowersave(kListenEvery, [&](uint32_t id, uint32_t val) {
+            assert(n < 8u && id == kStock[n][0] && val == kStock[n][1]);
+            return n++ != fails;
+        }, [&] { assert(n == 8u); return n++ != fails; }, [&](uint32_t id, uint32_t val) {
+            assert(n == 9u && id == 4u && val == 1u);                        // WMI_VDEV_PARAM_LISTEN_INTERVAL: last, as in wma_set_force_sleep
+            return n++ != fails;
+        });
+        assert(ok == (fails >= 9u) && n == (ok ? 10u : fails + 1u));         // without the last one power save is on all the same
+    }
+}
+
 static void testAuthTxTracker() {
     AuthTxTracker tx = {};
     tx.begin();
@@ -3194,6 +3209,7 @@ int main() {
     testFullCacheRevalidationGuard();
     testBssRevalidationGuard();
     testBssGuardAfterChannelMove();
+    testPowersave();
     testAuthTxTracker();
     testBssChannelGrid();
     testBssPrimaryChannelAndBleed();
