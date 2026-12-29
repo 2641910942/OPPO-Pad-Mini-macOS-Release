@@ -73,6 +73,7 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 @property (nonatomic, readonly) BOOL rotationLocked;
 @property (nonatomic, readonly) BOOL dynamicVolumeKeys;
 @property (nonatomic, readonly) BOOL rotationAnimation;
+@property (nonatomic, readonly) BOOL rotationHUD;
 @property (nonatomic, readonly) int32_t imuOrient; // -1 unknown, or 0..3
 @property (nonatomic, readonly) uint32_t imuOrientSeq;
 
@@ -126,6 +127,7 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 - (void)toggleRotationLock;
 - (void)setDynamicVolumeKeysValue:(BOOL)v;
 - (void)setRotationAnimationValue:(BOOL)v;
+- (void)setRotationHUDValue:(BOOL)v;
 - (void)resetExternalDisplaysToUpright;
 
 // Zero-TCC 0->1 / 1->0 single-finger touch edge observer for OPD2515 GT9966 TouchScreen (0x27c6:0x9966).

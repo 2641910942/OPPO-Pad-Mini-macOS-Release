@@ -487,6 +487,7 @@ struct OPDDisplaySensorsSettingsView: View {
                 Toggle(OPDL10n.s(en: "Orientation lock", zh: "方向锁定"), isOn: Binding(get: { store.rotationLocked }, set: { store.bridge.setRotationLockedValue($0) }))
                 Toggle(OPDL10n.s(en: "Dynamic volume keys (follow orientation)", zh: "动态音量键（随方向自动对齐）"), isOn: Binding(get: { store.dynamicVolumeKeys }, set: { store.bridge.setDynamicVolumeKeysValue($0) }))
                 Toggle(OPDL10n.s(en: "Rotation fade animation", zh: "旋转过渡动画（淡入淡出）"), isOn: Binding(get: { store.rotationAnimation }, set: { store.bridge.setRotationAnimationValue($0) }))
+                Toggle(OPDL10n.s(en: "Show rotation HUD banner", zh: "旋转时显示方向提示弹窗"), isOn: Binding(get: { store.rotationHUD }, set: { store.bridge.setRotationHUDValue($0) }))
                 Toggle(OPDL10n.s(en: "Fit window to orientation after rotation", zh: "旋转后自动适应窗口大小"), isOn: $store.autoResizeWindowOnRotation)
 
                 if store.hasExternalDisplay {

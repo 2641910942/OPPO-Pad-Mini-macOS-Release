@@ -612,6 +612,8 @@ struct OPDPopoverView: View {
                 if telemetry.torchAvailable {
                     torchStrip
                 }
+                // 3.7. Orientation Lock Quick Toggle
+                orientationLockStrip
                 // 4. SMMU 7-LED Strip + Entry Capsules
                 healthAndEntryRow
                 OPDWindowLayoutShortcut(enhancements: store.windowLayout, onDismiss: onDismiss)
@@ -867,6 +869,55 @@ struct OPDPopoverView: View {
                     .frame(height: 22)
                     .background(
                         (on ? Color.yellow : Color.white.opacity(0.16)),
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect(.clear.tint(kCCGlassTint), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var orientationLockStrip: some View {
+        let locked = store.rotationLocked
+        let orientLabel: String = {
+            switch store.displayRotationDeg {
+            case 90:  return OPDL10n.s(en: "Landscape", zh: "横屏")
+            case 180: return OPDL10n.s(en: "Portrait 180°", zh: "倒置竖屏")
+            case 270: return OPDL10n.s(en: "Landscape 270°", zh: "反向横屏")
+            default:  return OPDL10n.s(en: "Portrait", zh: "竖屏")
+            }
+        }()
+        let statusText = locked
+            ? OPDL10n.s(en: "Locked · \(orientLabel)", zh: "已锁定 · \(orientLabel)")
+            : OPDL10n.s(en: "Auto · \(orientLabel)", zh: "自动旋转 · \(orientLabel)")
+        let activeColor: Color = locked ? .orange : .white.opacity(0.75)
+
+        return HStack(spacing: 8) {
+            Image(systemName: locked ? "lock.rotation" : "lock.open.rotation")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(activeColor)
+            Text(OPDL10n.s(en: "Rotation Lock", zh: "方向锁定"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+            Text(statusText)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(locked ? .orange.opacity(0.95) : .white.opacity(0.68))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button {
+                store.bridge.toggleRotationLock()
+            } label: {
+                Text(locked ? OPDL10n.s(en: "Locked", zh: "已锁定") : OPDL10n.s(en: "Lock", zh: "锁定"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 22)
+                    .background(
+                        (locked ? Color.orange.opacity(0.88) : Color.white.opacity(0.16)),
                         in: Capsule()
                     )
                     .contentShape(Capsule())
