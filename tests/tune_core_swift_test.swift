@@ -246,6 +246,26 @@ struct TuneCoreSwiftTest {
         check(OPDTunePolicy.applyUpdates([.touchWake: 2], to: [:])[.touchWake] == 2, "touch.wake=2 persisted")
         check(OPDTunePolicy.applyUpdates([.touchWake: 1], to: [.touchWake: 2])[.touchWake] == nil, "touch.wake=1 omitted as stock default")
 
+        // 11. disp.promotion knob: stock=4 (boot default), range 0...4, omits stock default on serialize + status formatting
+        check(OPDTuneKey.dispPromotion.stock == 4, "disp.promotion stock is 4 (kernel boot default)")
+        check(OPDTuneKey.dispPromotion.range == 0...4, "disp.promotion range is 0...4")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion 0\n".utf8))[.dispPromotion] == 0, "disp.promotion=0 parsed")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion 1\n".utf8))[.dispPromotion] == 1, "disp.promotion=1 parsed")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion 2\n".utf8))[.dispPromotion] == 2, "disp.promotion=2 parsed")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion 3\n".utf8))[.dispPromotion] == 3, "disp.promotion=3 parsed")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion 4\n".utf8))[.dispPromotion] == nil, "disp.promotion=4 (stock) omitted")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion 5\n".utf8))[.dispPromotion] == nil, "disp.promotion=5 rejected")
+        check(OPDTunePolicy.parseSettings(bytes: Array("disp.promotion -1\n".utf8))[.dispPromotion] == nil, "disp.promotion=-1 rejected")
+        let pmStock = OPDTunePolicy.applyUpdates([.dispPromotion: 4], to: [.dispPromotion: 2])
+        check(pmStock[.dispPromotion] == nil, "disp.promotion=4 (stock) dropped from settings")
+        let pmOff = OPDTunePolicy.applyUpdates([.dispPromotion: 0], to: [:])
+        check(OPDTunePolicy.serializeSettings(pmOff) == "disp.promotion 0\n", "disp.promotion=0 serialized")
+        let stZh = OPDTunePolicy.formatProMotionStatus("mode=2 user_hz=120 panel_hz=60 idle_rate=60 idle_refresh=5 idle_pace=30 low=1 slow=1 cnt_slow=42 cnt_low=7 cnt_high=6", zh: true)
+        check(stZh == "系统上限 120 Hz · 面板当前 60 Hz · 静止传输 5 Hz(●) · 空闲步调 30 fps · 已降频 7 次", "formatProMotionStatus zh")
+        let stEn = OPDTunePolicy.formatProMotionStatus("mode=1 user_hz=60 panel_hz=60 idle_rate=60 idle_refresh=10 idle_pace=0 low=0 slow=0 cnt_slow=1 cnt_low=0 cnt_high=0", zh: false)
+        check(stEn == "Ceiling 60 Hz · Panel 60 Hz · Still 10 Hz(○) · Idle pace native · Drops 0", "formatProMotionStatus en")
+        check(OPDTunePolicy.formatProMotionStatus("malformed", zh: false).isEmpty, "formatProMotionStatus malformed returns empty")
+
         print("tune_core_swift_test: passed=\(passed) failed=\(failed)")
         if failed != 0 { exit(1) }
     }

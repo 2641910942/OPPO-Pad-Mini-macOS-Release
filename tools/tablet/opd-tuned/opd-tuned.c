@@ -51,6 +51,7 @@ static const OpdKnob knobs[] = {
     { "memory.auto",     0, 1, 1,    "kern.opd2515.ddr_auto=%ld" },
     { "sensors.macos",   0, 1, 1,    "s6 tune sensors.macos %ld" },  // programs can read temperatures, currents and voltages
     { "touch.wake",      0, 2, 1,    "s6 tune touch.wake %ld" },     // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen
+    { "disp.promotion",  0, 4, 4,    "kern.opd2515.disp_promotion=%ld" }, // 0=off, 1=balanced, 2=saver, 3=reading, 4=kernel boot default (<= System Settings Hz)
 };
 enum { kKnobs = sizeof(knobs) / sizeof(knobs[0]) };
 static OpdKept kept[kKnobs];

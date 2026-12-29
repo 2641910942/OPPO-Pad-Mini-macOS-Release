@@ -94,6 +94,9 @@ int      opd2515_sensors_set_hall_enable(int enable);
 uint32_t opd2515_wifi_get_cb_fsr(void);
 uint32_t opd2515_apps_smmu_read_cb_fsr(uint32_t bank);
 void     opd2515_wifi_get_err_stats(uint64_t *outTxDrop, uint64_t *outRxErr);
+uint32_t opd2515_dpu_get_promotion_mode(void);
+bool     opd2515_dpu_set_promotion_mode(uint32_t mode);
+void     opd2515_dpu_format_promotion_status(char *buf, uint32_t size);
 
 void     opd2515_bt_get_hwmon(uint8_t *outUp, uint8_t *outOpen, uint8_t *outFailed,
                               uint8_t *outIbsOn, uint32_t *outIbsSleepPct,
@@ -176,6 +179,8 @@ static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
 static struct sysctl_oid       gOidHotspot = {};
+static struct sysctl_oid       gOidDispPromotion = {};
+static struct sysctl_oid       gOidDispPromotionStatus = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -865,6 +870,20 @@ static int sysctlWifiFault(struct sysctl_oid *, void *, int, struct sysctl_req *
     return err;
 }
 
+static int sysctlDispPromotion(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(opd2515_dpu_get_promotion_mode());
+    int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 4) return EINVAL;
+        if (!opd2515_dpu_set_promotion_mode(static_cast<uint32_t>(val))) return EINVAL;
+    }
+    return err;
+}
+
+static int sysctlDispPromotionStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    return sysctlDiagString(req, gHwMonLock, 256u, opd2515_dpu_format_promotion_status);
+}
+
 static int sysctlUsbOtg(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_usb_get_otg_mode());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1270,6 +1289,8 @@ static void registerSysctls() {
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
     regChild(&gOidHotspot, "hotspot", static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlHotspot, "S,OpdHotspotState",
              "Hotspot: its state; root writes OpdHotspotSet");
+    regChild(&gOidDispPromotion, "disp_promotion", kRwInt, sysctlDispPromotion, "I", "Adaptive ProMotion refresh preset (0=off, 1=balanced, 2=saver, 3=reading, 4=boot-default; bounded by System Settings Hz)");
+    regChild(&gOidDispPromotionStatus, "disp_promotion_status", kRoString, sysctlDispPromotionStatus, "A", "Live adaptive ProMotion state (mode, user_hz, panel_hz, idle_rate, idle_refresh, idle_pace)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

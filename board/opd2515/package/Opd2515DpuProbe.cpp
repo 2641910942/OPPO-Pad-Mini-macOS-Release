@@ -406,14 +406,11 @@ static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsCur    = 120u; // what the panel runs at
 static volatile uint32_t gFpsUser   = 120u; // what macOS or `dpu fps` selected
-// Still picture (Opd2515DispIdle.h). Both 0 = off; opd-dispidle=1 sets them.
-static volatile uint32_t gIdleRateHz    = 0u; // panel rate without input or animation
-static volatile uint32_t gIdleRefreshHz = 0u; // transfers to the panel per second while nothing is flipped
-static volatile uint32_t gIdleLow       = 0u; // the policy wants the low rate
-static opd2515_dispidle::State gIdleState = {}; // governor thread only
-static volatile uint32_t gIdleLowCnt = 0u, gIdleHighCnt = 0u;
-static volatile uint32_t gIdleTickMs = 0u;      // the governor's last look
-static volatile uint32_t gIdleTryMs = 0u;       // the last try to change the rate
+// Still picture / ProMotion controller (Opd2515DispIdle.h), serialized by gProMotionLock (outer to gArefLock).
+static IOLock *gProMotionLock = nullptr;
+static opd2515_dispidle::Controller gPmCtrl = {};
+static volatile uint32_t gIdleRefreshHz = 0u; // atomic mirror of gPmCtrl.idleRefreshHz for leaf arefSet()
+extern "C" volatile uint32_t opd2515_fb_idle_fps;
 static IOSimpleLock *gArefLock = nullptr;       // the autorefresh register and the next three
 static opd2515_dispidle::Autoref gAref = { 0x80000001u, 0u };
 static uint32_t gArefHold   = 0u;               // the panel's sleep owns the register
@@ -1350,8 +1347,13 @@ void runProbeMask(uint32_t mask) {
         (void)runDsiFpsSwitch(__atomic_load_n(&gFpsTarget, __ATOMIC_ACQUIRE), true);
     }
     if (mask & kMaskFpsIdle) {
-        const uint32_t hz = __atomic_load_n(&gIdleLow, __ATOMIC_ACQUIRE) != 0u ? __atomic_load_n(&gIdleRateHz, __ATOMIC_ACQUIRE)
-                                                                             : __atomic_load_n(&gFpsUser, __ATOMIC_ACQUIRE);
+        const uint32_t user = opd2515_dpu_get_fps();
+        uint32_t hz = user;
+        if (gProMotionLock) {
+            IOLockLock(gProMotionLock);
+            hz = opd2515_dispidle::workerTargetHz(gPmCtrl, user);
+            IOLockUnlock(gProMotionLock);
+        }
         if (hz != 0u && hz != __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE)) (void)runDsiFpsSwitch(hz, false, true);
     }
     if (mask & kMaskUlpsTest) {
@@ -1456,15 +1458,15 @@ int opd2515DpuUsbconCmd(const char *line) {
         while (*p == ' ') ++p;
         uint32_t v = 0;
         bool bad = false;
+        bool doOff = false, doRate = false, doRefresh = false;
         if (strcmp(p, "off") == 0) {
-            __atomic_store_n(&gIdleRateHz, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gIdleRefreshHz, 0u, __ATOMIC_RELEASE);
+            doOff = true;
         } else if (strncmp(p, "rate ", 5) == 0) {
             bad = !parseU32DecOrHex(p + 5, v) || (v != 0u && v != 60u && v != 90u);
-            if (!bad) __atomic_store_n(&gIdleRateHz, v, __ATOMIC_RELEASE);
+            doRate = !bad;
         } else if (strncmp(p, "refresh ", 8) == 0) {
             bad = !parseU32DecOrHex(p + 8, v) || v > 60u;
-            if (!bad) __atomic_store_n(&gIdleRefreshHz, v, __ATOMIC_RELEASE);
+            doRefresh = !bad;
         } else if (*p != '\0') {
             bad = true;
         }
@@ -1472,12 +1474,51 @@ int opd2515DpuUsbconCmd(const char *line) {
             sm8845_usbcon_printf("\r\n[dpu] usage: dpu idle [off|rate <0|60|90>|refresh <0..60>]\r\n");
             return 1;
         }
-        if (__atomic_load_n(&gIdleRefreshHz, __ATOMIC_ACQUIRE) == 0u) arefSet(false);
-        if (__atomic_load_n(&gIdleRateHz, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_exchange_n(&gIdleLow, 0u, __ATOMIC_ACQ_REL) != 0u) launchWorker(kMaskFpsIdle);
+        bool needWorker = false;
+        uint32_t sRate = 0u, sRefresh = 0u, sLow = 0u, sLowCnt = 0u, sHighCnt = 0u;
+        if (gProMotionLock) IOLockLock(gProMotionLock);
+        if (doOff) {
+            const opd2515_dispidle::ApplyResult ar = opd2515_dispidle::applyPreset(gPmCtrl, opd2515_dispidle::kProMotionOff);
+            __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
+            __atomic_store_n(&opd2515_fb_idle_fps, gPmCtrl.idlePaceFps, __ATOMIC_RELEASE);
+            if (ar.clearAutoref) arefSet(false);
+            needWorker = ar.launchFpsWorker;
+        } else if (doRate) {
+            const bool wasOff = (gPmCtrl.idleRateHz == 0u && gPmCtrl.idleRefreshHz == 0u);
+            gPmCtrl.idleRateHz = v;
+            if (v == 0u && gPmCtrl.idleLow != 0u) {
+                gPmCtrl.idleLow = 0u;
+                gPmCtrl.highCnt++;
+                needWorker = true;
+            }
+            if (wasOff && v != 0u) gPmCtrl.idleState = {};
+            gPmCtrl.mode = opd2515_dispidle::inferProMotionMode(gPmCtrl.idleRateHz, gPmCtrl.idleRefreshHz, gPmCtrl.idlePaceFps, gPmCtrl.mode);
+        } else if (doRefresh) {
+            const bool wasOff = (gPmCtrl.idleRateHz == 0u && gPmCtrl.idleRefreshHz == 0u);
+            gPmCtrl.idleRefreshHz = v;
+            __atomic_store_n(&gIdleRefreshHz, v, __ATOMIC_RELEASE);
+            if (v == 0u) arefSet(false);
+            if (wasOff && v != 0u) gPmCtrl.idleState = {};
+            gPmCtrl.mode = opd2515_dispidle::inferProMotionMode(gPmCtrl.idleRateHz, gPmCtrl.idleRefreshHz, gPmCtrl.idlePaceFps, gPmCtrl.mode);
+        }
+        sRate = gPmCtrl.idleRateHz;
+        sRefresh = gPmCtrl.idleRefreshHz;
+        sLow = gPmCtrl.idleLow;
+        sLowCnt = gPmCtrl.lowCnt;
+        sHighCnt = gPmCtrl.highCnt;
+        if (gProMotionLock) IOLockUnlock(gProMotionLock);
+        if (needWorker) launchWorker(kMaskFpsIdle);
+        uint32_t arefSlow = 0u, arefSlowCnt = 0u;
+        if (gArefLock) {
+            const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gArefLock);
+            arefSlow = gAref.slow != 0u ? 1u : 0u;
+            arefSlowCnt = gArefSlowCnt;
+            IOSimpleLockUnlockEnableInterrupt(gArefLock, irq);
+        }
         sm8845_usbcon_printf("\r\n[dpu] idle: rate=%u refresh=%u | panel=%u Hz selected=%u low=%u slow=%u autoref=0x%08x cnt(slow=%u low=%u high=%u)\r\n",
-                             gIdleRateHz, gIdleRefreshHz, gFpsCur, gFpsUser, gIdleLow, gAref.slow != 0u ? 1u : 0u,
-                             vblankRdMdss(nullptr, opd2515_disp::kIntf1TearAutoref), gArefSlowCnt, gIdleLowCnt, gIdleHighCnt);
+                             sRate, sRefresh, __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE), opd2515_dpu_get_fps(),
+                             sLow, arefSlow, vblankRdMdss(nullptr, opd2515_disp::kIntf1TearAutoref),
+                             arefSlowCnt, sLowCnt, sHighCnt);
         return 1;
     }
     if (strcmp(arg, "direct off") == 0) {
@@ -2087,7 +2128,11 @@ int opd2515_dpu_power_back(void) {
 
 bool opd2515_dpu_set_fps(uint32_t hz) {
     if (!opd2515_disp::findModeByHz(hz)) return false;
-    __atomic_store_n(&gIdleLow, 0u, __ATOMIC_RELEASE);
+    if (gProMotionLock) {
+        IOLockLock(gProMotionLock);
+        gPmCtrl.idleLow = 0u;
+        IOLockUnlock(gProMotionLock);
+    }
     if (__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) == hz) {
         __atomic_store_n(&gFpsUser, hz, __ATOMIC_RELEASE);
         return true;
@@ -2101,50 +2146,123 @@ uint32_t opd2515_dpu_get_fps(void) {
     return hz ? hz : 120u;
 }
 
+uint32_t opd2515_dpu_get_cur_fps(void) {
+    uint32_t hz = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    return hz ? hz : opd2515_dpu_get_fps();
+}
+
+void opd2515_dpu_sync_idle_pace(uint32_t fps) {
+    if (!gProMotionLock) {
+        __atomic_store_n(&opd2515_fb_idle_fps, fps, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLockLock(gProMotionLock);
+    gPmCtrl.idlePaceFps = fps;
+    __atomic_store_n(&opd2515_fb_idle_fps, fps, __ATOMIC_RELEASE);
+    gPmCtrl.mode = opd2515_dispidle::inferProMotionMode(gPmCtrl.idleRateHz, gPmCtrl.idleRefreshHz, gPmCtrl.idlePaceFps, gPmCtrl.mode);
+    IOLockUnlock(gProMotionLock);
+}
+
+uint32_t opd2515_dpu_get_promotion_mode(void) {
+    if (!gProMotionLock) return 0u;
+    IOLockLock(gProMotionLock);
+    const uint32_t mode = gPmCtrl.mode;
+    IOLockUnlock(gProMotionLock);
+    return mode;
+}
+
+bool opd2515_dpu_set_promotion_mode(uint32_t mode) {
+    if (!gProMotionLock) return false;
+    IOLockLock(gProMotionLock);
+    const opd2515_dispidle::ApplyResult ar = opd2515_dispidle::applyPreset(gPmCtrl, mode);
+    if (ar.ok) {
+        __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
+        __atomic_store_n(&opd2515_fb_idle_fps, gPmCtrl.idlePaceFps, __ATOMIC_RELEASE);
+        if (ar.clearAutoref) arefSet(false);
+    }
+    IOLockUnlock(gProMotionLock);
+    if (ar.ok && ar.launchFpsWorker) {
+        launchWorker(kMaskFpsIdle);
+    }
+    return ar.ok;
+}
+
+void opd2515_dpu_format_promotion_status(char *buf, uint32_t size) {
+    if (!buf || size == 0u) return;
+    opd2515_dispidle::Controller snap{};
+    if (gProMotionLock) {
+        IOLockLock(gProMotionLock);
+        snap = gPmCtrl;
+        IOLockUnlock(gProMotionLock);
+    }
+    uint32_t arefSlow = 0u, arefSlowCnt = 0u;
+    if (gArefLock) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gArefLock);
+        arefSlow = gAref.slow != 0u ? 1u : 0u;
+        arefSlowCnt = gArefSlowCnt;
+        IOSimpleLockUnlockEnableInterrupt(gArefLock, irq);
+    }
+    snprintf(buf, size,
+             "mode=%u user_hz=%u panel_hz=%u idle_rate=%u idle_refresh=%u idle_pace=%u low=%u slow=%u cnt_slow=%u cnt_low=%u cnt_high=%u",
+             snap.mode, opd2515_dpu_get_fps(), opd2515_dpu_get_cur_fps(),
+             snap.idleRateHz, snap.idleRefreshHz, snap.idlePaceFps,
+             snap.idleLow, arefSlow, arefSlowCnt, snap.lowCnt, snap.highCnt);
+}
+
 // Governor thread, every tick. At most one register write or a worker start.
 void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off) {
-    const uint32_t rate = __atomic_load_n(&gIdleRateHz, __ATOMIC_ACQUIRE);
-    const uint32_t refresh = __atomic_load_n(&gIdleRefreshHz, __ATOMIC_ACQUIRE);
-    if (rate == 0u && refresh == 0u) return;
-    __atomic_store_n(&gIdleTickMs, nowMs, __ATOMIC_RELEASE);
-    const opd2515_dispidle::Want w = opd2515_dispidle::step(gIdleState, nowMs, gDir.flipCount, inputAgoMs, off != 0 || !gDir.live);
-    arefSet(refresh != 0u && w.slowRefresh);
-    if (rate == 0u || off) return;
-    // With the hardware VBlank on, macOS counts the panel's own frames: they have to come at the selected rate.
-    const uint32_t user = __atomic_load_n(&gFpsUser, __ATOMIC_ACQUIRE);
-    const uint32_t low = (w.lowRate && rate < user && __atomic_load_n(&gVblankOptIn, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
-    const bool turn = low != __atomic_exchange_n(&gIdleLow, low, __ATOMIC_ACQ_REL);
-    if (turn) {
-        if (low) gIdleLowCnt = gIdleLowCnt + 1u; else gIdleHighCnt = gIdleHighCnt + 1u;
+    if (!gProMotionLock) return;
+    const uint32_t user = opd2515_dpu_get_fps();
+    const uint32_t cur  = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    const bool hwVblank = (__atomic_load_n(&gVblankOptIn, __ATOMIC_ACQUIRE) != 0u);
+    IOLockLock(gProMotionLock);
+    const opd2515_dispidle::TickAction act = opd2515_dispidle::tickController(
+        gPmCtrl, nowMs, gDir.flipCount, inputAgoMs, off != 0 || !gDir.live, user, cur, hwVblank);
+    if (act.active) {
+        arefSet(act.wantSlowAutoref);
     }
-    // A switch is refused while the panel sleeps: again, at most every 2 s.
-    if (turn || (__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) != (low ? rate : user) && nowMs - __atomic_load_n(&gIdleTryMs, __ATOMIC_ACQUIRE) >= 2000u)) {
-        __atomic_store_n(&gIdleTryMs, nowMs, __ATOMIC_RELEASE);
+    IOLockUnlock(gProMotionLock);
+    if (act.launchFpsWorker) {
         launchWorker(kMaskFpsIdle);
     }
 }
 
 // The DisplayPort watcher calls this about every 100 ms. Without the governor's thread nobody else would end the slow refresh or the low rate.
 static void idleGuard(void) {
-    if (gAref.slow == 0u && __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) == __atomic_load_n(&gFpsUser, __ATOMIC_ACQUIRE)) return;
-    const uint32_t tickMs = __atomic_load_n(&gIdleTickMs, __ATOMIC_ACQUIRE);
+    if (!gProMotionLock) return;
+    uint32_t arefSlow = 0u;
+    if (gArefLock) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gArefLock);
+        arefSlow = gAref.slow;
+        IOSimpleLockUnlockEnableInterrupt(gArefLock, irq);
+    }
+    const uint32_t cur  = __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE);
+    const uint32_t user = opd2515_dpu_get_fps();
+    if (arefSlow == 0u && cur == user) return;
+    bool launch = false;
+    IOLockLock(gProMotionLock);
+    // Sample clock AFTER taking gProMotionLock so nowMs >= gPmCtrl.lastTickMs (Opd2515DispIdle.h:22-23).
     uint64_t ns = 0ULL;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     const uint32_t nowMs = static_cast<uint32_t>(ns / NSEC_PER_MSEC);
-    if (!opd2515_dispidle::stale(nowMs, tickMs)) return;
-    arefSet(false);
-    const bool turn = __atomic_exchange_n(&gIdleLow, 0u, __ATOMIC_ACQ_REL) != 0u;
-    if (turn) gIdleHighCnt = gIdleHighCnt + 1u;
-    if (__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE) != __atomic_load_n(&gFpsUser, __ATOMIC_ACQUIRE) &&
-        (turn || nowMs - __atomic_load_n(&gIdleTryMs, __ATOMIC_ACQUIRE) >= 2000u)) {
-        __atomic_store_n(&gIdleTryMs, nowMs, __ATOMIC_RELEASE);
-        launchWorker(kMaskFpsIdle);
+    if (opd2515_dispidle::stale(nowMs, gPmCtrl.lastTickMs)) {
+        arefSet(false);
+        const bool turn = (gPmCtrl.idleLow != 0u);
+        gPmCtrl.idleLow = 0u;
+        if (turn) gPmCtrl.highCnt++;
+        if (cur != user && (turn || (nowMs - gPmCtrl.lastTryMs) >= 2000u)) {
+            gPmCtrl.lastTryMs = nowMs;
+            launch = true;
+        }
     }
+    IOLockUnlock(gProMotionLock);
+    if (launch) launchWorker(kMaskFpsIdle);
 }
 
 void opd2515_dpu_probe_init(void) {
     if (!gDsiLock) gDsiLock = IOLockAlloc();
     if (!gCb3Lock) gCb3Lock = IOLockAlloc();
+    if (!gProMotionLock) gProMotionLock = IOLockAlloc();
     if (!gVblankSpinLock) gVblankSpinLock = IOSimpleLockAlloc();
     if (!gArefLock) gArefLock = IOSimpleLockAlloc();
     unsigned bootHz = 120u;
@@ -2153,10 +2271,12 @@ void opd2515_dpu_probe_init(void) {
         __atomic_store_n(&gFpsUser, bootHz, __ATOMIC_RELEASE);
     }
     unsigned dispIdle = 0u;   // opd-dispidle=1, as in KeyStoreProbe.cpp: panel at 60 Hz and 10 transfers a second for a still picture
-    if (PE_parse_boot_argn("opd-dispidle", &dispIdle, sizeof(dispIdle)) && dispIdle == 1u) {
-        __atomic_store_n(&gIdleRateHz, 60u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gIdleRefreshHz, 10u, __ATOMIC_RELEASE);
-    }
+    const bool bootDispIdle = (PE_parse_boot_argn("opd-dispidle", &dispIdle, sizeof(dispIdle)) && dispIdle == 1u);
+    if (gProMotionLock) IOLockLock(gProMotionLock);
+    opd2515_dispidle::initController(gPmCtrl, bootDispIdle);
+    __atomic_store_n(&gIdleRefreshHz, gPmCtrl.idleRefreshHz, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2515_fb_idle_fps, gPmCtrl.idlePaceFps, __ATOMIC_RELEASE);
+    if (gProMotionLock) IOLockUnlock(gProMotionLock);
     sm8845_usbcon_register_cmd(opd2515DpuUsbconCmd);
     sm8845_usbcon_register_reset_hook(opd2515_dpu_direct_undo);
     uint32_t level = 0;

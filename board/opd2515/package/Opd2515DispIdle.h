@@ -69,6 +69,171 @@ struct Want {
     bool lowRate;
 };
 
+// ProMotion adaptive refresh presets (strictly bounded by user's macOS System Settings refresh rate):
+//   0 = Off (fixed System Settings refresh rate, no idle slowdown)
+//   1 = Balanced (stock opd-dispidle=1: 60 Hz panel when userHz > 60, 10 Hz GRAM transfer, native pacing)
+//   2 = Battery Saver (60 Hz panel, 5 Hz GRAM transfer, 30 fps idle compositor pacing)
+//   3 = Reading Ultra Saver (60 Hz panel, 2 Hz GRAM transfer, 24 fps idle compositor pacing)
+//   4 = Restore boot default (write-only sentinel used by opd-tuned so `opd-dispidle=0` is never clobbered)
+constexpr uint32_t kProMotionOff         = 0u;
+constexpr uint32_t kProMotionBalanced    = 1u;
+constexpr uint32_t kProMotionSaver       = 2u;
+constexpr uint32_t kProMotionReading     = 3u;
+constexpr uint32_t kProMotionMaxMode     = kProMotionReading;
+constexpr uint32_t kProMotionBootDefault = 4u;
+
+struct ProMotionConfig {
+    uint32_t idleRateHz;    // target panel Hz when idle (only active when < userHz)
+    uint32_t idleRefreshHz; // DPU->panel GRAM transfer Hz when still (0 = off)
+    uint32_t idlePaceFps;   // idle compositor VSync pace fps (0 = off, strictly < userHz)
+};
+
+inline bool resolveProMotionMode(uint32_t mode, ProMotionConfig *out) {
+    if (!out || mode > kProMotionMaxMode) return false;
+    switch (mode) {
+    case kProMotionOff:
+        *out = { 0u, 0u, 0u };
+        return true;
+    case kProMotionBalanced:
+        *out = { 60u, 10u, 0u };
+        return true;
+    case kProMotionSaver:
+        *out = { 60u, 5u, 30u };
+        return true;
+    case kProMotionReading:
+        *out = { 60u, 2u, 24u };
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Match an arbitrary (rate, refresh, pace) tuple back to a known preset, or kProMotionOff if all 0.
+inline uint32_t inferProMotionMode(uint32_t rate, uint32_t refresh, uint32_t pace, uint32_t fallbackMode) {
+    for (uint32_t m = kProMotionOff; m <= kProMotionMaxMode; ++m) {
+        ProMotionConfig cfg{};
+        if (resolveProMotionMode(m, &cfg) &&
+            cfg.idleRateHz == rate && cfg.idleRefreshHz == refresh && cfg.idlePaceFps == pace) {
+            return m;
+        }
+    }
+    return fallbackMode;
+}
+
+// Stateful ProMotion controller (caller serializes access with a lock).
+// Keeps preset config, idle state machine, and low-rate gate atomic and free of disable TOCTOU races.
+struct Controller {
+    uint32_t bootDefaultMode; // 0 if opd-dispidle=0, 1 if opd-dispidle=1
+    uint32_t mode;            // 0..3
+    uint32_t idleRateHz;
+    uint32_t idleRefreshHz;
+    uint32_t idlePaceFps;
+    uint32_t idleLow;         // 1 when policy wants idleRateHz
+    uint32_t lowCnt;
+    uint32_t highCnt;
+    uint32_t lastTickMs;
+    uint32_t lastTryMs;
+    State    idleState;
+};
+
+struct ApplyResult {
+    bool ok;
+    bool clearAutoref;
+    bool launchFpsWorker;
+};
+
+inline void initController(Controller &c, bool bootDispIdle) {
+    c = {};
+    c.bootDefaultMode = bootDispIdle ? kProMotionBalanced : kProMotionOff;
+    ProMotionConfig cfg{};
+    (void)resolveProMotionMode(c.bootDefaultMode, &cfg);
+    c.mode = c.bootDefaultMode;
+    c.idleRateHz = cfg.idleRateHz;
+    c.idleRefreshHz = cfg.idleRefreshHz;
+    c.idlePaceFps = cfg.idlePaceFps;
+}
+
+inline ApplyResult applyPreset(Controller &c, uint32_t requestedMode) {
+    const uint32_t effective = (requestedMode == kProMotionBootDefault) ? c.bootDefaultMode : requestedMode;
+    ProMotionConfig cfg{};
+    if (!resolveProMotionMode(effective, &cfg)) return { false, false, false };
+    const bool wasOff = (c.idleRateHz == 0u && c.idleRefreshHz == 0u);
+    const bool nowOn  = (cfg.idleRateHz != 0u || cfg.idleRefreshHz != 0u);
+    c.mode          = effective;
+    c.idleRateHz    = cfg.idleRateHz;
+    c.idleRefreshHz = cfg.idleRefreshHz;
+    c.idlePaceFps   = cfg.idlePaceFps;
+    // Reset idle state machine on off->on or off transitions so stale timestamps never fire on tick 1.
+    if (!nowOn || wasOff) c.idleState = {};
+    const bool clearAutoref = (cfg.idleRefreshHz == 0u);
+    bool launchWorker = false;
+    if (cfg.idleRateHz == 0u && c.idleLow != 0u) {
+        c.idleLow = 0u;
+        c.highCnt++;
+        launchWorker = true;
+    }
+    return { true, clearAutoref, launchWorker };
+}
+
+// Compute the panel Hz that the kMaskFpsIdle worker should switch to (never returns 0).
+inline uint32_t workerTargetHz(const Controller &c, uint32_t userHz) {
+    const uint32_t ceiling = userHz ? userHz : 120u;
+    if (c.idleLow != 0u && c.idleRateHz != 0u && c.idleRateHz < ceiling) {
+        return c.idleRateHz;
+    }
+    return ceiling;
+}
+
+struct TickAction {
+    bool active;
+    bool wantSlowAutoref;
+    bool launchFpsWorker;
+};
+
+inline Want step(State &s, uint32_t nowMs, uint32_t flips, uint32_t inputAgoMs, bool off);
+
+inline TickAction tickController(Controller &c, uint32_t nowMs, uint32_t flips, uint32_t inputAgoMs,
+                                 bool offOrNotLive, uint32_t userHz, uint32_t curHz, bool hwVblankOn) {
+    if (c.idleRateHz == 0u && c.idleRefreshHz == 0u) {
+        return { false, false, false };
+    }
+    c.lastTickMs = nowMs;
+    const Want w = step(c.idleState, nowMs, flips, inputAgoMs, offOrNotLive);
+    const bool wantSlow = (c.idleRefreshHz != 0u && w.slowRefresh);
+    if (c.idleRateHz == 0u || offOrNotLive) {
+        return { true, wantSlow, false };
+    }
+    const uint32_t low = (w.lowRate && c.idleRateHz < userHz && !hwVblankOn) ? 1u : 0u;
+    const bool turn = (low != c.idleLow);
+    c.idleLow = low;
+    if (turn) {
+        if (low) c.lowCnt++; else c.highCnt++;
+    }
+    const uint32_t target = workerTargetHz(c, userHz);
+    bool launch = false;
+    if (turn || (curHz != target && (nowMs - c.lastTryMs) >= 2000u)) {
+        c.lastTryMs = nowMs;
+        launch = true;
+    }
+    return { true, wantSlow, launch };
+}
+
+// Compute idle frame pacing delay in ns, strictly bounded by userHz (System Settings ceiling).
+// panelHz is the panel's live TE rate (e.g. 60 Hz when idle-lowered from 120 Hz) for harmonic TE alignment.
+// Returns 0 when pacing is off or idlePaceFps >= userHz.
+inline uint32_t idlePaceDelayNs(uint32_t idlePaceFps, uint32_t userHz, uint32_t panelHz, bool videoActive) {
+    if (userHz == 0u) userHz = 120u;
+    if (panelHz == 0u) panelHz = userHz;
+    if (idlePaceFps < 15u || idlePaceFps >= userHz) return 0u;
+    if (videoActive && idlePaceFps < 60u) {
+        idlePaceFps = 60u;
+        if (idlePaceFps >= userHz) return 0u;
+    }
+    const uint32_t periodNs = 1000000000u / idlePaceFps;
+    const uint32_t halfTeNs = 500000000u / panelHz;
+    return (periodNs > halfTeNs + 1000000u) ? (periodNs - halfTeNs) : 0u;
+}
+
 // Called every governor tick. inputAgoMs = time since the last touch/HID event (UINT32_MAX = never).
 inline Want step(State &s, uint32_t nowMs, uint32_t flips, uint32_t inputAgoMs, bool off) {
     if (!s.init) {

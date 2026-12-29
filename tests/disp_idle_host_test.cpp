@@ -85,5 +85,81 @@ int main() {
     State v{}; uint32_t n = 0xffffff00u;
     for (uint32_t i = 0; i < 300u; ++i, n += 12u) w = step(v, n, 1u, kNever, false);
     assert(w.lowRate && w.slowRefresh);
+
+    // ProMotion preset resolution and strict System Settings ceiling enforcement.
+    ProMotionConfig cfg{};
+    assert(resolveProMotionMode(kProMotionOff, &cfg) && cfg.idleRateHz == 0u && cfg.idleRefreshHz == 0u && cfg.idlePaceFps == 0u);
+    assert(resolveProMotionMode(kProMotionBalanced, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 10u && cfg.idlePaceFps == 0u);
+    assert(resolveProMotionMode(kProMotionSaver, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 5u && cfg.idlePaceFps == 30u);
+    assert(resolveProMotionMode(kProMotionReading, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 2u && cfg.idlePaceFps == 24u);
+    assert(!resolveProMotionMode(4u, &cfg));
+    assert(!resolveProMotionMode(0xffffffffu, &cfg));
+    assert(!resolveProMotionMode(kProMotionBalanced, nullptr));
+
+    // Exact independent arithmetic for idlePaceDelayNs across all 4 panel ceilings (60/90/120/144 Hz).
+    assert(idlePaceDelayNs(0u, 60u, 60u, false) == 0u);
+    assert(idlePaceDelayNs(14u, 60u, 60u, false) == 0u);   // below 15 fps minimum
+    assert(idlePaceDelayNs(15u, 60u, 60u, false) == (1000000000u / 15u) - (500000000u / 60u));
+    assert(idlePaceDelayNs(60u, 60u, 60u, false) == 0u);   // never pace at/above ceiling
+    assert(idlePaceDelayNs(90u, 60u, 60u, false) == 0u);
+    assert(idlePaceDelayNs(30u, 60u, 60u, false) == (1000000000u / 30u) - (500000000u / 60u));    // 25,000,000 ns
+    assert(idlePaceDelayNs(30u, 90u, 60u, false) == (1000000000u / 30u) - (500000000u / 60u));    // panel at 60 Hz idle TE
+    assert(idlePaceDelayNs(30u, 120u, 120u, false) == (1000000000u / 30u) - (500000000u / 120u)); // panel at 120 Hz TE
+    assert(idlePaceDelayNs(30u, 144u, 144u, false) == (1000000000u / 30u) - (500000000u / 144u)); // panel at 144 Hz TE
+    assert(idlePaceDelayNs(24u, 60u, 60u, false) == (1000000000u / 24u) - (500000000u / 60u));
+    assert(idlePaceDelayNs(30u, 0u, 0u, false) == (1000000000u / 30u) - (500000000u / 120u));     // userHz=0 fallback -> 120 Hz
+    // Video playback floor = 60 fps across all 4 ceilings:
+    assert(idlePaceDelayNs(30u, 60u, 60u, true) == 0u);    // 60 Hz ceiling -> pacing disabled
+    assert(idlePaceDelayNs(24u, 60u, 60u, true) == 0u);
+    assert(idlePaceDelayNs(24u, 90u, 90u, true) == (1000000000u / 60u) - (500000000u / 90u));
+    assert(idlePaceDelayNs(30u, 120u, 120u, true) == (1000000000u / 60u) - (500000000u / 120u));
+    assert(idlePaceDelayNs(24u, 144u, 144u, true) == (1000000000u / 60u) - (500000000u / 144u));
+    assert(idlePaceDelayNs(60u, 120u, 120u, true) == (1000000000u / 60u) - (500000000u / 120u));
+
+    // Stateful Controller lifecycle: boot default preservation, disable barrier, state reset on 0->1/2/3, workerTargetHz != 0.
+    Controller bootOff{};
+    initController(bootOff, false); // opd-dispidle=0
+    assert(bootOff.mode == kProMotionOff && bootOff.idleRateHz == 0u && bootOff.idleRefreshHz == 0u);
+    ApplyResult rBoot = applyPreset(bootOff, kProMotionBootDefault);
+    assert(rBoot.ok && bootOff.mode == kProMotionOff && bootOff.idleRateHz == 0u); // opd-tuned stock never clobbers opd-dispidle=0
+
+    Controller c{};
+    initController(c, true); // opd-dispidle=1
+    assert(c.mode == kProMotionBalanced && c.idleRateHz == 60u && c.idleRefreshHz == 10u && c.idlePaceFps == 0u);
+    uint32_t ct = 1000u;
+    uint32_t curHz = 120u;
+    for (uint32_t i = 0; i < 160u; ++i, ct += 12u) {
+        TickAction a = tickController(c, ct, 1u, kNever, false, 120u, curHz, false);
+        if (a.launchFpsWorker) curHz = workerTargetHz(c, 120u);
+    }
+    assert(c.idleLow == 1u && curHz == 60u && workerTargetHz(c, 120u) == 60u);
+
+    // Disable while low=1: clears idleLow immediately, launches worker, and workerTargetHz restores 120 Hz (never 0).
+    ApplyResult rOff = applyPreset(c, kProMotionOff);
+    assert(rOff.ok && rOff.clearAutoref && rOff.launchFpsWorker && c.idleLow == 0u);
+    assert(workerTargetHz(c, 120u) == 120u);
+    curHz = workerTargetHz(c, 120u);
+    assert(curHz == 120u);
+    // Subsequent tick in mode 0 must stay inactive and never re-set idleLow.
+    TickAction aOff = tickController(c, ct + 12u, 1u, kNever, false, 120u, curHz, false);
+    assert(!aOff.active && !aOff.wantSlowAutoref && !aOff.launchFpsWorker && c.idleLow == 0u);
+
+    // Re-enable 0 -> 2 (Saver): idleState was reset, so tick 1 must NOT immediately enter slow/low.
+    ApplyResult rSaver = applyPreset(c, kProMotionSaver);
+    assert(rSaver.ok && !rSaver.clearAutoref && c.mode == kProMotionSaver && c.idleRefreshHz == 5u && c.idlePaceFps == 30u);
+    TickAction aFirst = tickController(c, ct + 5000u, 1u, kNever, false, 120u, 120u, false);
+    assert(aFirst.active && !aFirst.wantSlowAutoref && c.idleLow == 0u);
+
+    // Boot-default restore from Saver returns Balanced (since bootDispIdle=true).
+    ApplyResult rRestore = applyPreset(c, kProMotionBootDefault);
+    assert(rRestore.ok && c.mode == kProMotionBalanced && c.idleRefreshHz == 10u && c.idlePaceFps == 0u);
+    assert(!applyPreset(c, 5u).ok);
+
+    // inferProMotionMode syncs serial overrides cleanly.
+    assert(inferProMotionMode(0u, 0u, 0u, kProMotionBalanced) == kProMotionOff);
+    assert(inferProMotionMode(60u, 5u, 30u, kProMotionOff) == kProMotionSaver);
+    assert(inferProMotionMode(60u, 2u, 24u, kProMotionOff) == kProMotionReading);
+    assert(inferProMotionMode(90u, 15u, 0u, kProMotionBalanced) == kProMotionBalanced);
+
     std::puts("disp_idle_host_test: OK");
 }
