@@ -260,7 +260,6 @@ class Opd2515Battery : public IOPMPowerSource {
     bool soccpSaidOnce[kSaidProps] = {};
     volatile uint32_t lastSoccpProp = 0xffffffffu;
     volatile int32_t  lastSoccpVal = 0, lastSoccpRes = -1;
-    volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     opd2515_aux::ChargeLimitState chgLimit = {};
     opd2515_guard::Guard guard = {};               // work loop only
     volatile uint32_t inputHeld = 0, guardReq = 0, byHand = 0;
@@ -272,6 +271,7 @@ struct Opd2515Battery : BatteryPollFixture {
     volatile uint32_t chanUp = 0, chanChanged = 0;
     volatile uint32_t scanReq = 0;
     volatile uint32_t chgSuspActive = 0, fcActive = 0;   // both change how often the battery is read
+    volatile uint32_t fcVbusMv = 0, fcIbusMa = 0;
     volatile uint32_t fcWatch = 0;    // the charging thread wants fresh values: a wall charger is there
     volatile uint32_t hotWatch = 0;   // the battery is near the temperature at which the tablet goes off, the socket is hot, or a session runs
     bool waitVbus = false;            // the charger was told to go back to 5 V (guardSend)
@@ -839,6 +839,11 @@ public:
         if (has(11)) out->vbusMv    = vals[11] / 1000;
         out->vbusAtMs = goodAt[11];
         if (has(12)) out->ibusMa    = vals[12] / 1000;
+        const uint32_t vbusAge = sampleAge(11), ibusAge = sampleAge(12);
+        out->usbAgeMs = !has(11) || !has(12) ? opd2515_watch::kNever : vbusAge > ibusAge ? vbusAge : ibusAge;
+        out->pumps  = __atomic_load_n(&fcActive, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+        out->pumpMv = __atomic_load_n(&fcVbusMv, __ATOMIC_ACQUIRE);
+        out->pumpMa = __atomic_load_n(&fcIbusMa, __ATOMIC_ACQUIRE);
         if (has(13)) out->usbType   = static_cast<uint8_t>(vals[13] & 0xff);
         out->chgSusp = __atomic_load_n(&chgSuspActive, __ATOMIC_ACQUIRE) ? 1u : 0u;
     }
@@ -1828,10 +1833,12 @@ extern "C" void opd2515_battery_init(void) {
 }
 
 extern "C" void opd2515_smc_publish(void);
+extern "C" void opd2515_sensor_hid_start(void);   // Opd2515SensorHid.cpp
 
 extern "C" void opd2515_battery_start_live(void) {
     if (gBattery) return;
     opd2515_smc_publish();
+    opd2515_sensor_hid_start();
     if (!gClassRegistered) {
         void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
         if (!handle) {

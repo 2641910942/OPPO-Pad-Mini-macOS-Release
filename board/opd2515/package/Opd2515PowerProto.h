@@ -30,7 +30,19 @@ struct Opd2515BatteryTelemetry {
     int32_t  vbusMv;       // USB VBUS mV
     int32_t  ibusMa;       // USB IBUS mA
     uint64_t vbusAtMs;     // when vbusMv was read, 0 = never
+    uint32_t usbAgeMs;     // age of the older one of vbusMv and ibusMa, counted in sleep too; opd2515_watch::kNever = one was not answered, its 0 means nothing
+    uint8_t  pumps;        // the charge pumps carry the current: the charger's own input is held off then, and ibusMa is about 0
+    uint32_t pumpMv, pumpMa;   // what the pumps measure at the socket meanwhile, 0 = not yet
     opd2515_watch::BatterySample watch;   // for everything that charges: the last good values with their age
+};
+
+// What the thermal governor has measured last. The ages count on in sleep; UINT32_MAX = never.
+struct Opd2515ThermalSeen {
+    int16_t  dieDeciC[49];   // in the order of kTsensCtrls
+    int32_t  caseDeciC;      // what the policy takes for the case, from the next two
+    int32_t  boardDeciC;
+    int32_t  displayDeciC;
+    uint32_t dieAgeMs, caseAgeMs, boardAgeMs, displayAgeMs;
 };
 
 struct Opd2515DpuTelemetry {

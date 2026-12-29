@@ -12,10 +12,11 @@ enum OPDTuneKey: String, CaseIterable {
     case cpuMaxMiddle = "cpu.max0", cpuMaxPrime = "cpu.max1", cpuMin = "cpu.min", cpuHold = "cpu.hold", cpuHoldMs = "cpu.holdms"
     case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid", cpuDark = "cpu.dark"
     case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
+    case sensorsSystem = "sensors.macos"
 
     var stock: Int {
         switch self {
-        case .memoryAuto, .cpuAhead, .cpuDark: return 1
+        case .memoryAuto, .cpuAhead, .cpuDark, .sensorsSystem: return 1
         default: return 0
         }
     }
@@ -30,7 +31,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuTemp: return 0...101
         case .cpuOff: return 0...125
         case .caseMore: return 0...5
-        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh: return 0...1
+        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem: return 0...1
         case .cpuRamp: return 0...160
         case .cpuBackground: return 0...3322
         case .gpuMax, .gpuMin: return 0...1225

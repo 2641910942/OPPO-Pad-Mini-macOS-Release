@@ -171,6 +171,12 @@ struct TsensState {
 
 static TsensState gTsens = {};
 
+// When the die, the case, the main board and the display were measured last, 0 = never: for programs that only look (opd2515_thermal_seen). This clock
+// runs on in sleep, so that a value from before is an old one afterwards.
+enum Seen : uint8_t { kSeenDie = 0u, kSeenCase, kSeenBoard, kSeenDisplay, kSeenCount };
+static volatile uint64_t gSeenAt[kSeenCount] = {};
+static void seenNow(Seen what) { __atomic_store_n(&gSeenAt[what], mach_continuous_time(), __ATOMIC_RELEASE); }
+
 static bool tsensEnsureMapped() {
     if (gTsens.mapped) return true;
     uint32_t ok = 0;
@@ -210,6 +216,7 @@ static void tsensReadAll() {
     }
     tsensSummarize(gTsens.grid, &gTsens.last);
     gTsens.lastReadMs = nowMs();
+    seenNow(kSeenDie);
     __atomic_store_n(&gTsens.cachedGpuDeciC, groupTempDeciC(gTsens.last.gpuMaxDeciC, gTsens.last.overallMaxDeciC), __ATOMIC_RELEASE);
     __atomic_store_n(&gTsens.cachedOverallDeciC, gTsens.last.overallMaxDeciC, __ATOMIC_RELEASE);
 }
@@ -1163,8 +1170,8 @@ static void govTickOnce() {
                     (void)opd2515_spmi_adc5_read_shell_ntc(&bDeci, &oDeci, &ntcMask);
                     if (ntcMask != 0u) {
                         __atomic_store_n(&gGov.ntcConsecErrs, 0u, __ATOMIC_RELEASE);
-                        if (ntcMask & 1u) __atomic_store_n(&gGov.lastBoardNtcDeciC, bDeci, __ATOMIC_RELEASE);
-                        if (ntcMask & 2u) __atomic_store_n(&gGov.lastOledNtcDeciC,  oDeci, __ATOMIC_RELEASE);
+                        if (ntcMask & 1u) { __atomic_store_n(&gGov.lastBoardNtcDeciC, bDeci, __ATOMIC_RELEASE); seenNow(kSeenBoard); }
+                        if (ntcMask & 2u) { __atomic_store_n(&gGov.lastOledNtcDeciC,  oDeci, __ATOMIC_RELEASE); seenNow(kSeenDisplay); }
                     } else if (consecErrs < 3u) {
                         __atomic_store_n(&gGov.ntcConsecErrs, consecErrs + 1u, __ATOMIC_RELEASE);
                     }
@@ -1177,8 +1184,10 @@ static void govTickOnce() {
                     ntcWanted, (ntcMask & 1u) != 0u, bDeci, (ntcMask & 2u) != 0u, oDeci,
                     batOk, bt.batCentiC);
                 if (shellDeci > kTsensInvalidDeciC) {
+                    if (!usedNtc) __atomic_store_n(&gSeenAt[kSeenCase], 0ULL, __ATOMIC_SEQ_CST);   // battery + 2 C is a guess, nobody has measured the case
                     gGov.lastShellDeciC = shellDeci;
                     __atomic_store_n(&gGov.lastShellUsedNtc, usedNtc ? 1u : 0u, __ATOMIC_RELEASE);
+                    if (usedNtc) seenNow(kSeenCase);
                     const int32_t effShellDeci = shellDeci + caseOffsetDeciC(pol, gTuneCaseC);
                     const int8_t sg = static_cast<int8_t>(shellGearStep(gGov.shellGear, effShellDeci));
                     gGov.shellGear = sg;
@@ -2618,6 +2627,9 @@ static void tuneBg(uint32_t v) {   // 1 = no limit for background work
 }
 static void tuneUiGuard(uint32_t v) { __atomic_store_n(&opd2515_prime_ui_guard, v <= 2u ? v : 1u, __ATOMIC_RELEASE); }
 extern "C" void opd2515_dp_set_wide(uint32_t level);   // Opd2515Dp.cpp
+extern "C" void opd2515_sensor_hid_init(void);         // Opd2515SensorHid.cpp
+extern "C" void opd2515_sensor_hid_set(uint32_t on);
+extern "C" void opd2515_sensor_hid_print(void);
 static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; void (*then)(uint32_t); } kTunes[] = {
     { "cpu.max0",   600u,  3801u,  nullptr,       tuneCpuMax0 },   // MHz, the six middle cores
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
@@ -2642,6 +2654,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
     { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
+    { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
@@ -2724,6 +2737,24 @@ extern "C" uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t max
     return valid;
 }
 
+// Reads memory only: the function above may read the sensors itself, and the governor could then find its summary half written.
+extern "C" void opd2515_thermal_seen(Opd2515ThermalSeen *out) {
+    uint32_t *const age[kSeenCount] = { &out->dieAgeMs, &out->caseAgeMs, &out->boardAgeMs, &out->displayAgeMs };
+    for (unsigned i = 0u; i < kSeenCount; ++i) {   // before the values: these may be younger than their age says, never older
+        const uint64_t at = __atomic_load_n(&gSeenAt[i], __ATOMIC_ACQUIRE), now = mach_continuous_time();
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now > at ? now - at : 0ULL, &ns);
+        *age[i] = at == 0ULL || ns / 1000000ULL > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ns / 1000000ULL);
+    }
+    static_assert(sizeof(out->dieDeciC) / sizeof(out->dieDeciC[0]) == kTsensTotalSensors);
+    uint32_t n = 0u;
+    for (uint32_t c = 0u; c < kTsensCtrlCount; ++c)
+        for (uint32_t i = 0u; i < kTsensCtrls[c].numSensors && n < kTsensTotalSensors; ++i) out->dieDeciC[n++] = static_cast<int16_t>(__atomic_load_n(&gTsens.grid[c][i], __ATOMIC_RELAXED));
+    out->caseDeciC    = __atomic_load_n(&gGov.lastShellDeciC, __ATOMIC_ACQUIRE);
+    out->boardDeciC   = __atomic_load_n(&gGov.lastBoardNtcDeciC, __ATOMIC_ACQUIRE);
+    out->displayDeciC = __atomic_load_n(&gGov.lastOledNtcDeciC, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz,
                                               uint32_t *outPrimeMhz,
                                               uint8_t *outGovOn,
@@ -2745,6 +2776,10 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
     if (!arg) return 0;
     if (strcmp(arg, "pm status") == 0 || strcmp(arg, "pm") == 0) {
         dispatchStage7(kCmdSysSnap);
+        return 1;
+    }
+    if (strcmp(arg, "pm sensors") == 0) {   // what programs get with sensors.macos
+        opd2515_sensor_hid_print();
         return 1;
     }
     if (strncmp(arg, "pm chg_suspend", 14) == 0 && (arg[14] == '\0' || arg[14] == ' ')) {
@@ -2800,6 +2835,7 @@ extern "C" void opd2515_thermal_power_init(void) {
     sInit = true;
     gScmi.lock = IOLockAlloc();
     gDdr.voteLock = IOLockAlloc();
+    opd2515_sensor_hid_init();
     gGov.turboOn = 1u; // Ready when user hot-toggles `freq gov on` (governor itself defaults OFF at boot!)
     gGov.burstOn = 1u; // Phase 2 M2-A (E3 ABBA verified): dual-loop 3.1-3.8GHz burst + G0 render floor (hot-toggle `freq burst off`)
     gDdr.multiTierOn = 1u; // Phase 2 M2-B (E3 ABBA verified): 4-tier 4.8/9.6/12.8/16.5G DDR (hot-toggle `ddr multitier off`)

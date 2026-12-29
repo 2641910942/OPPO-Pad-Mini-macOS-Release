@@ -45,6 +45,7 @@ ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')
 AES_ABI_PATH = Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')
 ETH_ABI_PATH = Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')
 HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json')
+SENSOR_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
 XHCI_ABI_PATH = Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json')
 abi = json.loads(ABI_PATH.read_text())
 BASE = abi.get('base_slots', 168)
@@ -2776,6 +2777,50 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Opd2515TouchHid.cpp', HID_OUT / 'Opd2515TouchHid.o', touch_hid_late])
 print(f'TouchHID: {len(hid_used)} original IOHIDDevice bindings, {hid_vt} matches {len(hid_slots)} diversities')
 
+# 4d2. The sensors for programs, a subclass of IOHIDEventService (Opd2515SensorHid, verified against hid-event-service-26C5035r.json). Its header is our own,
+# so the names are compared too: an override of Apple's that the header forgets would be IOService's in our table, with the right diversity.
+sensor_abi = json.loads(SENSOR_ABI_PATH.read_text())
+require(sensor_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'HID sensor ABI matches kernelcache')
+sensor_slots = [(int(t, 16), int(d, 16)) for t, d in sensor_abi['slots']]
+sensor_names = {int(i): n for i, n in sensor_abi['names']}
+sensor_bindings = {n: int(v, 16) for n, v in sensor_abi['bindings'].items()}
+sensor_src = KITS / 'Opd2515SensorHid.cpp'
+sensor_obj = HID_OUT / 'Opd2515SensorHid.o'
+compile_cpp(sensor_src, sensor_obj, ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+sensor_raw = sensor_obj.read_bytes()
+sensor_found = object_symbols(sensor_raw)
+sensor_entries = object_vtable(sensor_raw, sensor_found, '__ZTV16Opd2515SensorHid', len(sensor_slots) + 1)
+require(all(sensor_entries[:-1]) and sensor_entries[-1] is None, f'Opd2515SensorHid: exactly the {len(sensor_slots)} IOHIDEventService entries')
+for i, (name, word) in enumerate(sensor_entries[:-1]):
+    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == sensor_slots[i][1],
+            f'Opd2515SensorHid slot {i} ({name}) signed with original diversity {sensor_slots[i][1]:#x}')
+    original = sensor_names.get(i)
+    if name.startswith(('__ZN16Opd2515SensorHid', '__ZNK16Opd2515SensorHid')):
+        if original:                             # overridden by us; what we call of Apple's version is bound through its name
+            sensor_bindings[original] = sensor_slots[i][0]
+        continue
+    require(name == original if original else i < BASE and '17IOHIDEventService' not in name,
+            f'Opd2515SensorHid slot {i} is {name}, macOS has {original or "the kernel method"}')
+    if original:
+        sensor_bindings[name] = sensor_slots[i][0]
+sensor_used = {n for n, _, k in sensor_found if k == 1 and ('17IOHIDEventService' in n or n.startswith('__ZN10IOHIDEvent'))}
+require(not (sensor_used - set(sensor_bindings)), f'HID sensor imports bound: {sorted(sensor_used - set(sensor_bindings))}')
+sensor_text, sensor_addresses = '.text\n.p2align 2\n', ''
+for name in sorted(sensor_used):
+    va = sensor_bindings[name] + slide
+    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+        sensor_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        sensor_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+        sensor_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+for stem, source in (('sensor-bindings', sensor_text), ('sensor-addresses', sensor_addresses)):
+    write_if_changed(HID_OUT / f'{stem}.S', source)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', HID_OUT / f'{stem}.S', '-o', HID_OUT / f'{stem}.o'])
+sensor_late = HID_OUT / 'Opd2515SensorHid.late.o'
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+     '--globalize-symbol=__GLOBAL__sub_I_Opd2515SensorHid.cpp', sensor_obj, sensor_late])
+print(f'HID sensors: {len(sensor_used)} original IOHIDEventService bindings, {len(sensor_slots)} slots match by diversity, {len(sensor_names)} by name')
+
 # 4e. Phase A1.2 macOS 27.3 AppleUSBXHCI Host (Opd2515XhciHost, verified against usb-xhci-26C5035r.json)
 XHCI_OUT = ROOT / 'build/opd2515-xhci'
 XHCI_OUT.mkdir(parents=True, exist_ok=True)
@@ -3244,6 +3289,9 @@ objects = [
     touch_hid_late,
     HID_OUT / 'hid-bindings.o',
     HID_OUT / 'hid-addresses.o',
+    sensor_late,
+    HID_OUT / 'sensor-bindings.o',
+    HID_OUT / 'sensor-addresses.o',
     xhci_late,
     XHCI_OUT / 'xhci-bindings.o',
     XHCI_OUT / 'xhci-addresses.o',
@@ -3384,6 +3432,10 @@ sources = [
     touch_probe_src,
     touch_hid_src,
     HID_ABI_PATH,
+    sensor_src,
+    KITS / 'Opd2515HidEventService.h',
+    KITS / 'Opd2515SensorList.h',
+    SENSOR_ABI_PATH,
     gpu_regs_hdr,
     *([gpu_fw_pins] if gpu_fw_pins.is_file() else []),
     *([wifi_bdf_pins] if wifi_bdf_pins.is_file() else []),
