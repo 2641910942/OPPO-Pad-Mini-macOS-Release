@@ -32,6 +32,7 @@ class PanelMaskRebuildTests(unittest.TestCase):
             # From the shape's header to the end of initPanelMask(), the last function before pipesToPanel().
             span('#include "Opd2515PanelMask.h"', "\n}\n\nvoid pipesToPanel(")[: -len("\nvoid pipesToPanel(")],
             span("// ---- Colour temperature", "\n    return true;\n}\n"),
+            function("static void flipsBack("),
             function("int opd2515_dpu_power_save(void) {"),
             function("static int powerBackLocked(uint32_t *bankWords) {"),
         ]

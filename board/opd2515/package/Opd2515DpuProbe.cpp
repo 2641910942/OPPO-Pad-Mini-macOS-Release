@@ -811,7 +811,7 @@ bool dsi0SendDma(volatile uint8_t *dsi, volatile uint8_t *pktVa, const uint32_t 
     return ok;
 }
 
-// Slow down or restore the autorefresh. The flip path calls this with false: it must not block.
+// Slow down or restore the autorefresh. The flip path calls this with false and under gCb3Lock: keep it short.
 void arefSet(bool slow) {
     if (!gArefLock || !gDir.mdss) return;
     const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gArefLock);
@@ -1805,16 +1805,30 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
     return kSlotBase + slot * kSlotBytes;
 }
 
+static bool flipsHeld(void) { return __atomic_load_n(&gFlipHold, __ATOMIC_ACQUIRE) != 0u; }
+
+// Under gCb3Lock: whether the pipes are free, what they show and which picture is the newest change together. macOS's flips and flipsBack() come from
+// two threads. The gate is asked here, too: it may have been opened while this waited for the lock.
+static void flipLocked(uint32_t iova, uint32_t stride) {
+    const MdssUse use;
+    const uint32_t useStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
+    if (use.ok && !flipsHeld()) {   // else the display is off: the picture is remembered and shown when it is back
+        for (uint32_t p = 0; p < 2u; ++p) {
+            mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, iova);
+            mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, useStride);
+        }
+        arefSet(false); // a new picture: back to one transfer per TE before the flush
+        mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
+    }
+    gDir.lastIova = iova;
+    gDir.lastStride = useStride;
+    gDir.flipCount++;
+}
+
 bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
     const MdssUse use;
     if (!gDir.live) return false;
-    if (!use.ok || __atomic_load_n(&gFlipHold, __ATOMIC_ACQUIRE)) {   // the display is off: the picture is remembered and shown when it is back
-        gDir.lastIova = iova;
-        gDir.lastStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
-        gDir.flipCount++;
-        return true;
-    }
-    uint32_t fsr = mmioRd32(gDir.smmu, gDir.cbOff + 0x58u);
+    const uint32_t fsr = use.ok && !flipsHeld() ? mmioRd32(gDir.smmu, gDir.cbOff + 0x58u) : 0u;
     if (fsr & kFsrFault) {
         gDir.faultCount++;
         sm8845_usbcon_printf(
@@ -1824,17 +1838,19 @@ bool opd2515_dpu_flip(uint32_t iova, uint32_t stride) {
         opd2515_dpu_direct_undo();
         return false;
     }
-    const uint32_t useStride = (stride >= kPanelStride && stride <= 16384u) ? (stride & 0xffffu) : kPanelStride;
-    for (uint32_t p = 0; p < 2u; ++p) {
-        mmioWr32(gDir.mdss, kVigRec0[p] + kRecAddr, iova);
-        mmioWr32(gDir.mdss, kVigRec0[p] + kRecStride, useStride);
-    }
-    arefSet(false); // a new picture: back to one transfer per TE before the flush
-    mmioWr32(gDir.mdss, kCtl0FlushOff, kFlushMask);
-    gDir.flipCount++;
-    gDir.lastIova = iova;
-    gDir.lastStride = useStride;
-    return true;
+    if (gCb3Lock) IOLockLock(gCb3Lock);
+    const bool live = gDir.live;   // opd2515_dpu_direct_undo() may have come while this waited: the pipes are the boot picture's then
+    if (live) flipLocked(iova, stride);
+    if (gCb3Lock) IOLockUnlock(gCb3Lock);
+    return live;
+}
+
+// The pipes are macOS's again: the hold ends, and its newest picture goes to them. `seen`: only if one has come since that count.
+static void flipsBack(const uint32_t *seen = nullptr) {
+    if (gCb3Lock) IOLockLock(gCb3Lock);
+    __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
+    if (gDir.live && gDir.lastIova && (!seen || gDir.flipCount != *seen)) flipLocked(gDir.lastIova, gDir.lastStride);
+    if (gCb3Lock) IOLockUnlock(gCb3Lock);
 }
 
 bool opd2515_dpu_flushed(void) {
@@ -1990,6 +2006,7 @@ int opd2515_dpu_power_save(void) {
     if (gDsiLock) IOLockLock(gDsiLock);
     int rc = opd2515_dispgate::isClosed(gMdss) ? -4 : -3;   // still off: the last rebuild failed
     if (rc == -3 && gPanelAsleep && gUlpsActive && gDir.live) {
+        const uint32_t seen = gDir.flipCount;
         const uint32_t hold = __atomic_exchange_n(&gFlipHold, 1u, __ATOMIC_ACQ_REL);
         opd2515_dispgate::close(gMdss);
         for (uint32_t ms = 0u; ms < 100u && !opd2515_dispgate::isEmpty(gMdss); ++ms) IOSleep(1);   // a flip under way ends
@@ -2001,11 +2018,11 @@ int opd2515_dpu_power_save(void) {
         }
         if (rc != 0) {
             opd2515_dispgate::open(gMdss);
-            __atomic_store_n(&gFlipHold, hold, __ATOMIC_RELEASE);
             if (rc == -3) {   // switched off part of the way and rebuilt at once: the colour blocks came back bypassed, the RC units empty
                 if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);
                 panelMaskBack();
             }
+            if (hold == 0u) flipsBack(&seen);   // a picture that came meanwhile was only remembered; the wake does not look after it
         }
     }
     if (gDsiLock) IOLockUnlock(gDsiLock);
@@ -2052,10 +2069,9 @@ static int powerBackLocked(uint32_t *bankWords) {
     }
     if (rc >= 0) opd2515_dispgate::open(gMdss);
     if (rc >= 0) {
-        __atomic_store_n(&gFlipHold, 0u, __ATOMIC_RELEASE);
         if (gColourKelvin != 0u) (void)colourWrite(gColourKelvin);   // the blocks came back bypassed
         if (rc > 0) panelMaskBack();
-        if (gDir.live && gDir.lastIova) (void)opd2515_dpu_flip(gDir.lastIova, gDir.lastStride);   // the newest picture, not the stored one
+        flipsBack();   // the newest picture, not the stored one
     }
     return rc;
 }

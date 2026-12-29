@@ -1984,6 +1984,11 @@ def gate_c_host_unit_test(
             "tests/test_i2c20_bus.py",
             ["board/opd2515/package/Opd2515FastChg.cpp", "board/opd2515/package/Opd2515Rproc.cpp", "tests/i2c20_bus_host_test.cpp"],
         ),
+        (
+            "test_display_flips",
+            "tests/test_display_flips.py",
+            ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h"],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():

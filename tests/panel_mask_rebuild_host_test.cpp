@@ -125,14 +125,14 @@ constexpr uint32_t kPanelWidth = 1680u, kPanelHeight = 2520u, kCtl0FlushOff = kC
 struct DirectState {
     volatile uint8_t *mdss = nullptr;
     bool live = false;
-    uint32_t lastIova = 0, lastStride = 0;
+    uint32_t lastIova = 0, lastStride = 0, flipCount = 0;
 };
 static DirectState gDir;
 static volatile uint32_t gUlpsActive = 0u;
 static volatile uint32_t gAlsRampGen = 0u;
 static volatile uint32_t gAlsRampBusy = 0u;
 static IOLock gLock;
-static IOLock *gDsiLock = &gLock;
+static IOLock *gDsiLock = &gLock, *gCb3Lock = &gLock;
 static bool gPanelAsleep = false;
 static uint32_t gFlips = 0, gBankCalls = 0;
 static int gSaveRc = 0, gRestoreRc = 0;
@@ -148,10 +148,9 @@ static int opd2515_dispcold_restore(void) {
     if (gRestoreLosesPower) gModel.powerLost();
     return gRestoreRc;
 }
-static bool opd2515_dpu_flip(uint32_t, uint32_t) {
+static void flipLocked(uint32_t, uint32_t) {
     ++gFlips;
     mmioWr32(gDir.mdss, kCtl0FlushOff, 3u);
-    return true;
 }
 
 #include "panel_mask_rebuild.inc"
