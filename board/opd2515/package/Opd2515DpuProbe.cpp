@@ -32,6 +32,7 @@
 #include "Opd2515IdleDisplay.h"
 #include "Opd2515DispGate.h"
 #include "Opd2515Backlight.h"
+#include "Opd2515AuxProto.h"
 #include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
 #include "Opd2515DpWide.h"
@@ -396,6 +397,10 @@ void restoreBank() {
 static volatile uint32_t gProbeBusy = 0;
 static volatile uint32_t gProbeMask = 0;
 static volatile uint32_t gBlTarget  = opd2515_bl::dbv(55);
+static volatile uint32_t gBlAppliedDbv = opd2515_bl::dbv(55);
+static volatile uint32_t gBlAlsTargetDbv = opd2515_bl::dbv(55);
+static volatile uint32_t gAlsRampGen = 0u;
+static volatile uint32_t gAlsRampBusy = 0u;
 static volatile uint64_t gManualUntil = 0;
 static volatile int32_t  gBlCurPct  = 55;
 static volatile uint32_t gFpsTarget = 120u;
@@ -1099,8 +1104,100 @@ void runDsiBacklight(uint32_t level, bool allowHbm = false) {
     pktMap->release();
     dsiMap->release();
     if (gDsiLock) IOLockUnlock(gDsiLock);
+    if (sent && level && !allowHbm) {
+        __atomic_store_n(&gBlAppliedDbv, level, __ATOMIC_RELEASE);
+    }
     if (sent && level && !allowHbm && level == __atomic_load_n(&gBlTarget, __ATOMIC_ACQUIRE))
         opd2515_backlight_publish(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE));
+}
+
+// Smooth 60 Hz (~16 ms) perceptually-uniform DBV ramp for tcs3720 auto-brightness.
+// Runs in its own lightweight worker so manual slider, FPS switches, and ULPS are never blocked.
+static void alsBlRampWorker(void *, wait_result_t) {
+    volatile uint8_t *dsi = nullptr, *pkt = nullptr;
+    IOMemoryMap *dsiMap = mapMmio(kDsi0Phys, kDsi0Size, &dsi);
+    IOMemoryMap *pktMap = mapMmio(kDsiPktPhys, 0x1000u, &pkt);
+    if (!dsiMap || !pktMap) {
+        if (dsiMap) dsiMap->release();
+        if (pktMap) pktMap->release();
+        __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+
+    for (;;) {
+        const uint32_t myGen = __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE);
+        int32_t lastPubPct = __atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE);
+        uint32_t stepCount = 0u;
+
+        for (;;) {
+            if (opd2515_buttons_is_screen_off() ||
+                myGen != __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE) ||
+                mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            const uint32_t cur = __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE);
+            const uint32_t tgt = __atomic_load_n(&gBlAlsTargetDbv, __ATOMIC_ACQUIRE);
+            if (cur == tgt) break;
+
+            const uint32_t next = opd2515_aux::smoothBacklightStep(cur, tgt);
+            const uint32_t hi = (next >> 8) & 0xffu;
+            const uint32_t lo = next & 0xffu;
+            const uint32_t pktWords[2] = {
+                0xc0390003u,
+                0x51u | (hi << 8) | (lo << 16),
+            };
+
+            bool sent = false;
+            int32_t nextPct = lastPubPct;
+            // Strict lock order: gDsiLock -> MdssUse (matches opd2515_dpu_power_save).
+            if (gDsiLock) IOLockLock(gDsiLock);
+            {
+                const MdssUse use;
+                if (use.ok && !gPanelAsleep &&
+                    !opd2515_buttons_is_screen_off() &&
+                    myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE)) {
+                    sent = dsi0SendDma(dsi, pkt, pktWords, 2u, 8u, "DCS_BL(0x51)", true);
+                    if (sent && myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&gBlAppliedDbv, next, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gBlTarget, next, __ATOMIC_RELEASE);
+                        const uint32_t pctU = opd2515_bl::clampPct(static_cast<int>(
+                            (next * 100u + opd2515_bl::kMaxDbv / 2u) / opd2515_bl::kMaxDbv));
+                        nextPct = static_cast<int32_t>(pctU);
+                        __atomic_store_n(&gBlCurPct, nextPct, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+            if (gDsiLock) IOLockUnlock(gDsiLock);
+            if (!sent) break;
+
+            // Throttle IORegistry publishes during ramp (~6 Hz max) and always publish final value.
+            ++stepCount;
+            if (myGen == __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE) &&
+                ((nextPct != lastPubPct && (stepCount % 10u) == 0u) || next == tgt)) {
+                opd2515_backlight_publish(nextPct);
+                lastPubPct = nextPct;
+            }
+            if (next == tgt) break;
+            IOSleep(16);
+        }
+
+        __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_SEQ_CST);
+        if (opd2515_buttons_is_screen_off() ||
+            myGen != __atomic_load_n(&gAlsRampGen, __ATOMIC_ACQUIRE) ||
+            mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        if (__atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE) ==
+            __atomic_load_n(&gBlAlsTargetDbv, __ATOMIC_SEQ_CST)) {
+            break;
+        }
+        if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_SEQ_CST) != 0u) break;
+    }
+
+    pktMap->release();
+    dsiMap->release();
+    thread_terminate(current_thread());
 }
 
 void recordDcs(bool sent, uint32_t bit, const char *stage) {
@@ -1143,6 +1240,7 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
     }
     if (sleepIn) {
         gPanelAsleep = true;
+        __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
         (void)opd2515_disp::vblankSuspendAndDrain(&gVblank);
         uint32_t bl0[2]  = { 0xc0390003u, 0x00000051u };
         uint32_t dOff[1] = { 0x80050028u }; // DCS Display Off (0x28)
@@ -1176,9 +1274,13 @@ bool runDsiPanelSleep(bool sleepIn, uint64_t epoch) {
         IOSleep(20);
         int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
         if (pct < 5) pct = 55;
-        uint32_t lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
+        uint32_t lvl = __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE);
+        if (lvl < opd2515_bl::dbv(opd2515_bl::kMinPct) || lvl > opd2515_bl::kMaxDbv) {
+            lvl = static_cast<uint32_t>((pct * 0x0dbb) / 100);
+        }
         if (lvl < 1u) lvl = 1u;
         uint32_t bl[2] = { 0xc0390003u, 0x51u | (((lvl >> 8) & 0xffu) << 8) | ((lvl & 0xffu) << 16) };
+        __atomic_store_n(&gBlAppliedDbv, lvl, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
         bool restored = dsi0SendDma(dsi, pkt, bl, 2u, 8u, "DCS_BL(restore)");
         if (!restored) {
@@ -1411,6 +1513,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             sm8845_usbcon_printf("\r\n[dpu] usage: dpu bl <1..3515 | 0x001..0xdbb | 1%%..100%%>\r\n");
             return 1;
         }
+        __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&gBlTarget, lvl, __ATOMIC_RELEASE);
         int32_t pct = static_cast<int32_t>((lvl * 100u + 1757u) / 0x0dbbu);
         if (pct > 100) pct = 100;
@@ -1800,6 +1903,7 @@ static void requestBacklight(int requested, bool manual) {
         uint64_t grace = 0;
         nanoseconds_to_absolutetime(30000000000ULL, &grace);
         __atomic_store_n(&gManualUntil, now + grace, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
     } else if (now < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
     const int pct = static_cast<int>(opd2515_bl::clampPct(requested));
     __atomic_store_n(&gBlCurPct, pct, __ATOMIC_RELEASE);
@@ -1810,7 +1914,40 @@ void opd2515_dpu_step_backlight(int deltaPct) {
     requestBacklight(__atomic_load_n(&gBlCurPct, __ATOMIC_ACQUIRE) + deltaPct, true);
 }
 void opd2515_dpu_set_backlight_pct(int pct) { requestBacklight(pct, true); }
-void opd2515_dpu_als_backlight_pct(int pct) { requestBacklight(pct, false); }
+
+void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv) {
+    if (opd2515_buttons_is_screen_off()) return;
+    if (mach_absolute_time() < __atomic_load_n(&gManualUntil, __ATOMIC_ACQUIRE)) return;
+    const uint32_t minDbv = opd2515_bl::dbv(opd2515_bl::kMinPct);
+    if (targetDbv < minDbv) targetDbv = minDbv;
+    if (targetDbv > opd2515_bl::kMaxDbv) targetDbv = opd2515_bl::kMaxDbv;
+    __atomic_store_n(&gBlAlsTargetDbv, targetDbv, __ATOMIC_SEQ_CST);
+    if (targetDbv == __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gAlsRampBusy, 1u, __ATOMIC_SEQ_CST) == 0u) {
+        thread_t th = nullptr;
+        if (kernel_thread_start(alsBlRampWorker, nullptr, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+        } else {
+            __atomic_store_n(&gAlsRampBusy, 0u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+void opd2515_dpu_als_backlight_pct(int pct) {
+    opd2515_dpu_als_backlight_dbv(opd2515_bl::dbv(pct));
+}
+
+void opd2515_dpu_als_backlight_cancel(void) {
+    __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t opd2515_dpu_get_backlight_dbv(void) {
+    uint32_t dbv = __atomic_load_n(&gBlAppliedDbv, __ATOMIC_ACQUIRE);
+    const uint32_t minDbv = opd2515_bl::dbv(opd2515_bl::kMinPct);
+    if (dbv < minDbv) dbv = minDbv;
+    if (dbv > opd2515_bl::kMaxDbv) dbv = opd2515_bl::kMaxDbv;
+    return dbv;
+}
 
 int opd2515_dpu_get_backlight_pct(void) {
     int32_t pct = __atomic_load_n(&gBlCurPct, __ATOMIC_RELAXED);
@@ -1841,6 +1978,10 @@ void opd2515_dpu_set_panel_sleep(int sleep) {
 
 // A sleep with the display's rail off: only while the panel sleeps and its lanes rest. 0 = the rail may go.
 int opd2515_dpu_power_save(void) {
+    __atomic_fetch_add(&gAlsRampGen, 1u, __ATOMIC_ACQ_REL);
+    for (uint32_t ms = 0u; __atomic_load_n(&gAlsRampBusy, __ATOMIC_ACQUIRE) != 0u && ms < 100u; ms += 5u) {
+        IOSleep(5);
+    }
     // "Screen off" only asks the external screen's threads to stop, and a sleep from the menu follows at once.
     for (uint32_t ms = 0u; !externalIdle(); ms += 10u) {
         if (ms >= 2000u) return -5;

@@ -209,6 +209,9 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
 static inline bool chargeLimitHolds(const ChargeLimitState &st, bool usbOnline) { return usbOnline && st.paused && st.enabled && !st.bypass; }
 
 // ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----
+constexpr uint32_t kAlsMinDbv = 175u;  // 5% of 3515
+constexpr uint32_t kAlsMaxDbv = 3515u; // BOE XN254 normal SDR max DBV
+
 struct AutoBrightnessState {
     bool     enabled;
     int32_t  lastRawMilliLux;
@@ -218,6 +221,7 @@ struct AutoBrightnessState {
     uint32_t targetPct;      // 1..100
     uint64_t lastStepMs;
     uint32_t updates;
+    uint32_t targetDbv;      // continuous 12-bit target DBV [175..3515]
 };
 
 static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialPct = 55u) {
@@ -229,6 +233,7 @@ static inline void autoBrightnessInit(AutoBrightnessState &st, uint32_t initialP
     st.targetPct = st.currentPct;
     st.lastStepMs = 0u;
     st.updates = 0u;
+    st.targetDbv = (st.currentPct * kAlsMaxDbv) / 100u;
 }
 
 // Under-OLED emission leakage compensation. The brightness percentage is linear in
@@ -240,9 +245,22 @@ static inline int32_t oledLeakMilliLux(uint32_t oledPct) {
     const uint32_t i = oledPct / 10u;
     return kLeak[i] + (kLeak[i + 1u] - kLeak[i]) * static_cast<int32_t>(oledPct % 10u) / 10;
 }
+static inline int32_t oledLeakMilliLuxDbv(uint32_t dbv) {
+    static const int32_t kLeak[11] = { 0, 813, 3740, 9120, 17160, 28070, 41930, 58860, 78950, 102300, 129000 };
+    if (dbv >= kAlsMaxDbv) return kLeak[10];
+    const uint32_t scaled = (dbv * 1000u) / kAlsMaxDbv; // 0..999 (permille of max DBV)
+    const uint32_t i = scaled / 100u;
+    const uint32_t rem = scaled % 100u;
+    return kLeak[i] + static_cast<int32_t>((static_cast<int64_t>(kLeak[i + 1u] - kLeak[i]) * static_cast<int64_t>(rem)) / 100);
+}
 static inline int32_t compensateUnderOledLux(int32_t rawMilliLux, uint32_t oledPct) {
     if (rawMilliLux <= 0) return 0;
     const int32_t comp = rawMilliLux - oledLeakMilliLux(oledPct);
+    return comp > 0 ? comp : 0;
+}
+static inline int32_t compensateUnderOledLuxDbv(int32_t rawMilliLux, uint32_t oledDbv) {
+    if (rawMilliLux <= 0) return 0;
+    const int32_t comp = rawMilliLux - oledLeakMilliLuxDbv(oledDbv);
     return comp > 0 ? comp : 0;
 }
 
@@ -269,6 +287,92 @@ static inline uint32_t luxToBrightnessPct(int32_t milliLux) {
         }
     }
     return 100u;
+}
+
+// Continuous 12-bit DBV mapping [281..3515] matching luxToBrightnessPct knots with 35x finer precision.
+static inline uint32_t luxToBrightnessDbv(int32_t milliLux) {
+    struct Knot { int32_t mlux; uint32_t dbv; };
+    static const Knot kCurve[] = {
+        {       0,  281u }, //   8%
+        {   10000,  633u }, //  18% (10 lux dim room)
+        {   50000, 1055u }, //  30% (50 lux indoor dark)
+        {  200000, 1617u }, //  46% (200 lux office)
+        {  500000, 2179u }, //  62% (500 lux bright indoor)
+        { 1500000, 2812u }, //  80% (1500 lux near window)
+        { 5000000, 3515u }, // 100% (5000+ lux outdoor)
+    };
+    if (milliLux <= kCurve[0].mlux) return kCurve[0].dbv;
+    constexpr unsigned kN = sizeof(kCurve) / sizeof(kCurve[0]);
+    for (unsigned i = 1u; i < kN; ++i) {
+        if (milliLux <= kCurve[i].mlux) {
+            const int64_t dx = kCurve[i].mlux - kCurve[i - 1].mlux;
+            const int64_t dy = static_cast<int64_t>(kCurve[i].dbv) - static_cast<int64_t>(kCurve[i - 1].dbv);
+            const int64_t off = milliLux - kCurve[i - 1].mlux;
+            return static_cast<uint32_t>(static_cast<int64_t>(kCurve[i - 1].dbv) + (dy * off + dx / 2) / dx);
+        }
+    }
+    return kAlsMaxDbv;
+}
+
+// One 60 Hz (~16 ms) perceptually-uniform Weber-Fechner DBV step toward targetDbv.
+// Because OLED luminance grows as ~DBV^2.2 and human brightness perception is logarithmic,
+// constant relative DBV stepping with soft ease-out produces step-free transitions across 5%..100%.
+static inline uint32_t smoothBacklightStep(uint32_t curDbv, uint32_t targetDbv) {
+    if (curDbv == targetDbv) return curDbv;
+    const bool up = targetDbv > curDbv;
+    const uint32_t dist = up ? (targetDbv - curDbv) : (curDbv - targetDbv);
+    // Brighten: ~1.8% DBV per 16ms (~1.5s for 5x jump); Dim: ~1.0% DBV per 16ms (~2.6s for 5x drop)
+    uint32_t maxStep = up ? ((curDbv * 18u + 500u) / 1000u)
+                          : ((curDbv * 10u + 500u) / 1000u);
+    if (maxStep < 1u) maxStep = 1u;
+    // Soft ease-out deceleration near targetDbv
+    const uint32_t easeStep = up ? (dist / 8u + 1u) : (dist / 12u + 1u);
+    uint32_t step = (maxStep < easeStep) ? maxStep : easeStep;
+    if (step < 1u) step = 1u;
+    if (step > dist) step = dist;
+    return up ? (curDbv + step) : (curDbv - step);
+}
+
+// Continuous-target ALS controller for 60 Hz hardware DBV ramping.
+// Works cleanly with on-change `wise_rgb` sensors: updates targetDbv whenever compensated lux
+// exits the hysteresis deadband and lets the 60 Hz perceptual ramp perform silky transitions.
+static inline bool autoBrightnessSmoothTarget(AutoBrightnessState &st, int32_t rawMilliLux,
+                                              uint32_t liveDbv, uint64_t nowMs, uint32_t *outTargetDbv) {
+    st.lastRawMilliLux = rawMilliLux;
+    if (liveDbv < kAlsMinDbv) liveDbv = kAlsMinDbv;
+    if (liveDbv > kAlsMaxDbv) liveDbv = kAlsMaxDbv;
+    uint32_t livePct = (liveDbv * 100u + kAlsMaxDbv / 2u) / kAlsMaxDbv;
+    if (livePct < 5u) livePct = 5u;
+    if (livePct > 100u) livePct = 100u;
+    st.currentPct = livePct;
+
+    const int32_t comp = compensateUnderOledLuxDbv(rawMilliLux, liveDbv);
+    st.compMilliLux = comp;
+    if (!st.enabled) return false;
+
+    const bool first = (st.anchorMilliLux < 0);
+    if (!first) {
+        const int32_t diff = (comp >= st.anchorMilliLux) ? (comp - st.anchorMilliLux) : (st.anchorMilliLux - comp);
+        const int32_t relThresh = st.anchorMilliLux / 8; // 12.5% relative deadband
+        const int32_t thresh = (relThresh > 12000) ? relThresh : 12000;
+        if (diff < thresh) return false;
+    }
+
+    const uint32_t desiredDbv = luxToBrightnessDbv(comp);
+    if (!first) {
+        const uint32_t dbvDiff = (desiredDbv >= st.targetDbv) ? (desiredDbv - st.targetDbv) : (st.targetDbv - desiredDbv);
+        if (dbvDiff < 12u) return false; // ignore sub-0.35% target micro-chatter
+    }
+
+    st.anchorMilliLux = comp;
+    st.targetDbv = desiredDbv;
+    st.targetPct = (desiredDbv * 100u + kAlsMaxDbv / 2u) / kAlsMaxDbv;
+    if (st.targetPct < 5u) st.targetPct = 5u;
+    if (st.targetPct > 100u) st.targetPct = 100u;
+    st.lastStepMs = nowMs;
+    st.updates++;
+    if (outTargetDbv) *outTargetDbv = desiredDbv;
+    return true;
 }
 
 // Feed a new raw under-OLED lux reading. Returns true if brightness should step to *outPct.

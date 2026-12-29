@@ -204,6 +204,51 @@ void testAutoBrightness() {
     assert(out == 61u);
 }
 
+void testSmoothAutoBrightness() {
+    // 12-bit continuous DBV leakage compensation & curve
+    assert(oledLeakMilliLuxDbv(0u) == 0);
+    assert(oledLeakMilliLuxDbv(kAlsMaxDbv) == 129000);
+    assert(luxToBrightnessDbv(0) == 281u);
+    assert(luxToBrightnessDbv(200000) == 1617u);
+    assert(luxToBrightnessDbv(5000000) == kAlsMaxDbv);
+
+    // Weber-Fechner 60Hz perceptual ramp: dark room 10% (351) -> office 50% (1757)
+    uint32_t cur = 351u;
+    uint32_t firstUp = smoothBacklightStep(cur, 1757u);
+    assert(firstUp > cur && (firstUp - cur) <= 7u); // <= 0.2% per frame at low brightness!
+    unsigned upFrames = 0u;
+    while (cur < 1757u && upFrames < 300u) {
+        uint32_t next = smoothBacklightStep(cur, 1757u);
+        assert(next > cur && next <= 1757u);
+        cur = next;
+        ++upFrames;
+    }
+    assert(cur == 1757u && upFrames >= 60u && upFrames <= 180u); // ~1.0s..2.8s smooth glide
+
+    // Dimming 50% (1757) -> dark room 10% (351): slower than brightening, zero undershoot
+    unsigned downFrames = 0u;
+    while (cur > 351u && downFrames < 400u) {
+        uint32_t next = smoothBacklightStep(cur, 351u);
+        assert(next < cur && next >= 351u);
+        cur = next;
+        ++downFrames;
+    }
+    assert(cur == 351u && downFrames > upFrames && downFrames <= 300u);
+
+    // Continuous target controller: single on-change jump produces exact DBV target, small noise ignored
+    AutoBrightnessState st = {};
+    autoBrightnessInit(st, 55u);
+    st.enabled = true;
+    uint32_t tgt = 0u;
+    assert(autoBrightnessSmoothTarget(st, 200000 + oledLeakMilliLuxDbv(1933u), 1933u, 1000u, &tgt));
+    assert(tgt >= 1600u && tgt <= 1635u);
+    // Small 5% lux jitter inside hysteresis deadband -> no new target
+    assert(!autoBrightnessSmoothTarget(st, 205000 + oledLeakMilliLuxDbv(1617u), 1617u, 1200u, &tgt));
+    // Large drop to dark room -> immediate new smooth DBV target
+    assert(autoBrightnessSmoothTarget(st, 5000 + oledLeakMilliLuxDbv(1617u), 1617u, 1500u, &tgt));
+    assert(tgt < 500u);
+}
+
 void testHallCover() {
     HallCoverState st = {};
     hallCoverInit(st, true);
@@ -231,7 +276,8 @@ int main() {
     testChargeLimit();
     testChargeLimitWishes();
     testAutoBrightness();
+    testSmoothAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (6/6 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (7/7 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness + smooth DBV ramp, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }

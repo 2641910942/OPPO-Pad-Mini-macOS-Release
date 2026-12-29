@@ -129,6 +129,8 @@ struct DirectState {
 };
 static DirectState gDir;
 static volatile uint32_t gUlpsActive = 0u;
+static volatile uint32_t gAlsRampGen = 0u;
+static volatile uint32_t gAlsRampBusy = 0u;
 static IOLock gLock;
 static IOLock *gDsiLock = &gLock;
 static bool gPanelAsleep = false;
@@ -187,6 +189,8 @@ void boot(unsigned bootMask = 1u, uint32_t kelvin = 0u) {
     gRcOwned = false;
     gColourKelvin = 0u;
     gFlipHold = 0u;
+    gAlsRampGen = 0u;
+    gAlsRampBusy = 0u;
     gFlips = 0u;
     gMdss = {};
     gBootMask = bootMask;

@@ -26,7 +26,10 @@ extern "C" int  opd2515_vfs_fw_open(const char *path, void **handle, uint64_t *s
 extern "C" int  opd2515_vfs_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 extern "C" void opd2515_vfs_fw_close(void *handle);
 extern "C" void opd2515_dpu_als_backlight_pct(int pct);
+extern "C" void opd2515_dpu_als_backlight_dbv(uint32_t targetDbv);
+extern "C" void opd2515_dpu_als_backlight_cancel(void);
 extern "C" int  opd2515_dpu_get_backlight_pct(void);
+extern "C" uint32_t opd2515_dpu_get_backlight_dbv(void);
 extern "C" void opd2515_buttons_set_screen_off(int off, const char *reason);
 extern "C" int  opd2515_buttons_is_screen_off(void);
 
@@ -336,15 +339,27 @@ __attribute__((noinline))
 static void processAlsReading(int32_t rawMilliLux, uint64_t tMs, const char *srcTag) {
     if (!gSns) return;
     if (opd2515_buttons_is_screen_off()) {
+        if (gSnsLock) IOLockLock(gSnsLock);
         gSns->alsState.lastRawMilliLux = rawMilliLux;
+        if (gSnsLock) IOLockUnlock(gSnsLock);
         return;
     }
-    const uint32_t livePct = static_cast<uint32_t>(opd2515_dpu_get_backlight_pct());
-    uint32_t nextPct = 0u;
-    if (opd2515_aux::autoBrightnessUpdate(gSns->alsState, rawMilliLux, livePct, tMs, &nextPct)) {
-        opd2515_dpu_als_backlight_pct(static_cast<int>(nextPct));
-        sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> bl=%u%% (target=%u%%)\r\n",
-                             srcTag, rawMilliLux, gSns->alsState.compMilliLux, nextPct, gSns->alsState.targetPct);
+    const uint32_t liveDbv = opd2515_dpu_get_backlight_dbv();
+    uint32_t targetDbv = 0u;
+    int32_t compMlux = 0;
+    uint32_t targetPct = 0u;
+    bool changed = false;
+    if (gSnsLock) IOLockLock(gSnsLock);
+    changed = opd2515_aux::autoBrightnessSmoothTarget(gSns->alsState, rawMilliLux, liveDbv, tMs, &targetDbv);
+    if (changed) {
+        compMlux = gSns->alsState.compMilliLux;
+        targetPct = gSns->alsState.targetPct;
+    }
+    if (gSnsLock) IOLockUnlock(gSnsLock);
+    if (changed) {
+        opd2515_dpu_als_backlight_dbv(targetDbv);
+        sm8845_usbcon_printf("[sns] ALS(%s): raw=%d comp=%d mlux -> ramp dbv=%u->%u (target=%u%%)\r\n",
+                             srcTag, rawMilliLux, compMlux, liveDbv, targetDbv, targetPct);
     }
 }
 
@@ -2433,10 +2448,23 @@ extern "C" int opd2515_sensors_get_telemetry(int32_t outAccelMmS2[3],
 
 extern "C" int opd2515_sensors_set_als_enable(int enable) {
     if (!gSns) return 0;
+    bool haveSeed = false;
+    int32_t seedRaw = 0;
     if (gSnsLock) IOLockLock(gSnsLock);
     gSns->alsState.enabled = (enable != 0);
-    if (enable != 0) gSns->alsState.anchorMilliLux = -1;
+    if (enable != 0) {
+        gSns->alsState.anchorMilliLux = -1;
+        if (gSns->activeAlsKind >= 0 && gSns->slots[gSns->activeAlsKind].samples > 0u) {
+            haveSeed = true;
+            seedRaw = gSns->alsState.lastRawMilliLux;
+        }
+    }
     if (gSnsLock) IOLockUnlock(gSnsLock);
+    if (haveSeed) {
+        processAlsReading(seedRaw, nowMs(), "enable");
+    } else if (enable == 0) {
+        opd2515_dpu_als_backlight_cancel();
+    }
     return 1;
 }
 
