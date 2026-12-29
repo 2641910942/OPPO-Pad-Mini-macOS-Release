@@ -4,6 +4,10 @@
 
 [简体中文](README.md) | **English**
 
+<p>
+  <a href="https://trendshift.io/repositories/426058?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-426058" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/426058/daily?language=C%2B%2B" alt="GuangYiDing/OPPO-Pad-Mini-macOS-Release | Trendshift" width="250" height="55"/></a>
+</p>
+
 ### **"The ultimate machine Apple refused to build for a decade — we built it ourselves."**
 
 **iPadOS-grade touch ergonomics, fused straight into full desktop native macOS 27.3**  

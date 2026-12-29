@@ -4,6 +4,10 @@
 
 **简体中文** | [English](README_EN.md)
 
+<p>
+  <a href="https://trendshift.io/repositories/426058?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-426058" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/426058/daily?language=C%2B%2B" alt="GuangYiDing/OPPO-Pad-Mini-macOS-Release | Trendshift" width="250" height="55"/></a>
+</p>
+
 ### **「Apple 十年不肯造的终极形态，我们亲手把它变成了现实。」**
 
 **把 iPadOS 灵魂级触控交互，原汁原味注入满血桌面级原生 macOS 27.3**  
