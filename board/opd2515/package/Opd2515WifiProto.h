@@ -12,6 +12,10 @@
 
 namespace opd2515_wmi {
 
+// What the log shows of a line typed at the console. Every program can read the log, and people send it with their reports:
+// `join <network> <passphrase>` stays out of it.
+inline const char *loggedConsoleLine(const char *line) { return strncmp(line, "join ", 5u) == 0 ? "join <not logged>" : line; }
+
 inline uint16_t rdLe16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }

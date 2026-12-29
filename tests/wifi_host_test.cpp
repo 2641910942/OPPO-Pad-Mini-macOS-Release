@@ -3171,11 +3171,19 @@ void testWifiSuspendCommands() {
     assert(kHtcMsgSuspendDone == 6u && kHtcMsgSuspendRefused == 7u);
 }
 
+// The line `s6 wifi join <network> <passphrase>` reaches the log without the two. Every other line is logged whole, scripts look for them.
+static void testConsoleLineInLog() {
+    const char *shown = opd2515_wmi::loggedConsoleLine("join Lab secret-12");
+    assert(std::strstr(shown, "Lab") == nullptr && std::strstr(shown, "secret") == nullptr && std::strncmp(shown, "join", 4) == 0);
+    for (const char *other : { "stats", "temp", "status", "leave", "joined", "scan 5180", "ps on" }) assert(std::strcmp(opd2515_wmi::loggedConsoleLine(other), other) == 0);
+}
+
 int main() {
     testWifiSuspendCommands();
     wifi_queue_test::testDisconnectOrdering();
     testJoinBssSelection();
     testHotspotScanCacheAndQueue();
+    testConsoleLineInLog();
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();

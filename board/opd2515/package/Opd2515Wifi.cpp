@@ -7432,7 +7432,7 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
 
 extern "C" void opd2515_wifi_run_cmd(const char *subcmd) {
     if (!subcmd || !subcmd[0]) return;
-    sm8845_usbcon_printf("\r\n[wifi] cmd: '%s'\r\n", subcmd);
+    sm8845_usbcon_printf("\r\n[wifi] cmd: '%s'\r\n", loggedConsoleLine(subcmd));
 
     if (strcmp(subcmd, "sleep") == 0 || strcmp(subcmd, "wake") == 0) {   // the same path as a system sleep, without one
         opd2515_wifi_net_sleep(subcmd[0] == 's' ? 1 : 0);

@@ -1244,9 +1244,9 @@ static void registerSysctls() {
     regChild(&gOidSleepWakeAfter, "sleep_wake_after", kRwIntRoot, sysctlSleepWakeAfter, "I", "Seconds after which a system sleep ends by itself (0=off, for tests)");
     regChild(&gOidSleepDepth, "sleep_depth", kRwIntRoot, sysctlSleepDepth, "I", "Platform sleep depth of the boot core: 0 WFI, 1 C4, 2 CL5, 3 SS3");
     regChild(&gOidSleepGuard, "sleep_guard", kRwIntRoot, sysctlSleepGuard, "I", "Watchdog around a platform sleep: 0 off, 1 hypervisor, 2 SoC");
-    regChild(&gOidThermalProfile, "thermal_profile", kRwInt, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
+    regChild(&gOidThermalProfile, "thermal_profile", kRwIntRoot, sysctlThermalProfile, "I", "Thermal profile (0=balanced, 1=perf, 2=legacy)");
     regChild(&gOidPowerMode,   "power_mode",   kRwIntRoot, sysctlPowerMode,   "I", "Processor: 0 = as the stock system, 1 = saver, 2 = free (protections only), 3 = not chosen");
-    regChild(&gOidDdrAuto,     "ddr_auto",     kRwInt,    sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
+    regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");

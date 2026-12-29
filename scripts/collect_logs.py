@@ -79,6 +79,9 @@ _SANITIZE_RULES: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-+/=]{16,}"), r"\1<REDACTED>"),
     (re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_\-]{20,}\b"), "<REDACTED_API_KEY>"),
+    # Drivers up to v0.5.3 put the whole console line into the log: `s6 wifi join <network> <passphrase>`. The passphrase may have quotes in it;
+    # the quote that ends a line of JSON stays.
+    (re.compile(r"""(\bcmd: 'join |\bs6 +wifi join )[^\r\n]*?(?=(?:",?)?[ \t]*(?![^\r\n]))"""), r"\1<REDACTED>"),
     # The console prints up to 32 SSID bytes verbatim, including punctuation and newlines.
     # Match the final driver fields. On a clipped record, stop at the line boundary.
     (re.compile(r"(4-WAY COMPLETE! Link UP \()(?:[\s\S]{0,32}(?=, \d+ MHz, bw=\d+ he=\d+ pmf=\d+ igtk=\d+ AID=)|[^\r\n]*)"), r"\1<SSID>"),

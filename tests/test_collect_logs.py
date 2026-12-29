@@ -48,6 +48,23 @@ class CollectLogsTests(unittest.TestCase):
         self.assertEqual(collect_logs.sanitize_text(clipped),
                          "#4:NO_AP/0@0(a0,e0/0)'<SSID>\r\n#5:OK/0@5180(a2,e2/2)'<SSID>'")
 
+    def test_wifi_join_line_redacts_name_and_passphrase(self) -> None:
+        raw = "\r\n[wifi] cmd: 'join Lab it's a \"secret\" 12'\r\n[wifi] cmd: 'stats'\r\n> s6 wifi join Lab another one\r\nnext=42"
+        clean = "\r\n[wifi] cmd: 'join <REDACTED>\r\n[wifi] cmd: 'stats'\r\n> s6 wifi join <REDACTED>\r\nnext=42"
+        self.assertEqual(collect_logs.sanitize_text(raw), clean)
+        self.assertEqual(collect_logs.sanitize_text(clean), clean)
+
+    def test_wifi_join_line_in_other_places(self) -> None:
+        for raw, clean in (("cmd: 'join Lab pw'\r\nnext", "cmd: 'join <REDACTED>\r\nnext"),       # the first line of a log ring that has gone round
+                           ("> s6   wifi join Lab pw", "> s6   wifi join <REDACTED>"),
+                           ("s6 wifi join Lab pw   \nnext", "s6 wifi join <REDACTED>   \nnext"),
+                           ("[wifi] JOIN: AP requires WPA2/WPA3 passphrase!", "[wifi] JOIN: AP requires WPA2/WPA3 passphrase!"),
+                           ("[wifi] join result=0 state=6", "[wifi] join result=0 state=6")):
+            self.assertEqual(collect_logs.sanitize_text(raw), clean)
+        steps = {"steps": ["s6 wifi join Lab a\"b, c\"", "s6 wifi join Lab pw"], "last": "s6 wifi join Lab pw"}   # report_issue.py cleans JSON
+        got = json.loads(collect_logs.sanitize_text(json.dumps(steps, indent=2)))
+        self.assertEqual(got, {"steps": ["s6 wifi join <REDACTED>"] * 2, "last": "s6 wifi join <REDACTED>"})
+
     def test_wifi_console_redacts_raw_ssids(self) -> None:
         # Opd2515Wifi.cpp prints the raw SSID in these two console records.
         link = "[wifi] WPA2-PSK 4-WAY COMPLETE! Link UP ("

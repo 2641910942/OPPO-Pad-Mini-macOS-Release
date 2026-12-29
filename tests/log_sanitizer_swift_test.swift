@@ -29,6 +29,7 @@ struct LogSanitizerSwiftTest {
     static func main() {
         testEmptyAndPreserved()
         testSecretsSsidSerialsAndEmails()
+        testWifiJoinLine()
         testHostHomePaths()
         testIPv6Redaction()
         testMacAndIPv4Redaction()
@@ -145,6 +146,18 @@ struct LogSanitizerSwiftTest {
             "account=<EMAIL>",
             "email / Apple ID"
         )
+    }
+
+    private static func testWifiJoinLine() {
+        let cases: [(String, String, String)] = [
+            ("driver log", "\r\n[wifi] cmd: 'join Lab it's a \"secret\" 12'\r\n[wifi] cmd: 'stats'\r\n", "\r\n[wifi] cmd: 'join <REDACTED>\r\n[wifi] cmd: 'stats'\r\n"),
+            ("terminal recording", "> s6  wifi join Lab another one\nnext=42", "> s6  wifi join <REDACTED>\nnext=42"),
+            ("line of JSON", "  \"s6 wifi join Lab pw\",\n  \"next\"", "  \"s6 wifi join <REDACTED>\",\n  \"next\""),
+        ]
+        for (label, raw, expected) in cases {
+            checkEqual(OPDLogSanitizer.sanitize(raw), expected, label)
+            checkEqual(OPDLogSanitizer.sanitize(expected), expected, label + ", again")
+        }
     }
 
     private static func testHostHomePaths() {
