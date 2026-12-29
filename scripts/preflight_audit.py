@@ -1791,6 +1791,7 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "board/opd2515/package/Opd2515Rproc.cpp",
                     ROOT / "board/opd2515/package/Opd2515Wifi.cpp",
+                    ROOT / "board/opd2515/package/Opd2515WifiNet.cpp",
                 ],
             )
         )

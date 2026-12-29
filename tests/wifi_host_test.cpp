@@ -3075,6 +3075,58 @@ static void testWifiRecovery() {
     assert(intent != m.intent && m.cancelled);
 }
 
+// What airportd is told of a restart, whatever it or the user does meanwhile, in any order. Wi-Fi may be off when it begins.
+static void testRestartIsTold() {
+    enum Act { None, PowerOff, PowerOn, Leave, Acts };   // Leave: `s6 wifi leave`, the system sleep, or airportd lets go of the network
+    for (unsigned code = 0; code < 8u * Acts * Acts * Acts; ++code) {
+        const bool tell = code & 1u, ready = code & 2u, startOn = code & 4u;
+        unsigned rest = code / 8u;
+        OpdWifiRecovery m;
+        m.tell = tell;
+        bool power = startOn, suppressed = true, closed = !startOn;   // closed: the last word was "off" or "leave"
+        if (!startOn) m.setPower(false);
+        std::vector<bool> heard;
+        const auto say = [&](bool available) { m.gone = !available; heard.push_back(available); };
+        const auto epoch = m.begin();
+        if (m.sayGone(power, true, false)) say(false);
+        const bool told = tell && startOn;
+        assert(heard == std::vector<bool>(told ? 1u : 0u, false));
+        for (unsigned k = 0; k < 3u; ++k, rest /= Acts) {
+            switch (rest % Acts) {
+            case PowerOff: power = false; m.setPower(false); closed = true; break;
+            case PowerOn:  power = true; m.setPower(true); closed = false; break;
+            case Leave:    m.disconnect(); closed = true; break;
+            default: break;
+            }
+        }
+        opdWifiNotify(m.finish(epoch, ready, power, suppressed), ready, say, [] {});
+        assert(m.acceptsRequests(true) == ready);
+        if (!ready) assert(heard.size() == (told ? 2u : 1u) && !heard.back() && m.gone);
+        // "Gone" is always taken back once the driver runs. If it was not said, everything is as without it.
+        if (ready && told) assert(heard == std::vector<bool>({false, true}) && !m.gone);
+        if (ready && !told) assert(heard == std::vector<bool>(closed ? 0u : 1u, true));
+        // The news does not open a network that was switched off or left
+        if (ready) assert(suppressed == closed && m.cancelled == closed);
+    }
+    // airportd hears of the beginning only if it can use it: every combination of the driver's state
+    for (unsigned bits = 0; bits < 64u; ++bits) {
+        OpdWifiRecovery m;
+        m.tell = bits & 1u;
+        m.cancelled = !(bits & 2u);   // the network was left before the restart
+        m.gone = !(bits & 4u);        // it has heard so already
+        assert(m.sayGone(bits & 8u, bits & 16u, !(bits & 32u)) == (bits == 63u));
+    }
+    assert(OpdWifiRecovery().tell);   // on by default
+    bool suppressed = true;
+    OpdWifiRecovery m;            // the restart failed; Wi-Fi is switched on again, and off before the next restart is over
+    m.gone = true;
+    assert(!m.finish(m.begin(), false, true, suppressed));
+    m.setPower(true);
+    const auto epoch = m.begin();
+    m.setPower(false);
+    assert(m.finish(epoch, true, false, suppressed) && suppressed);
+}
+
 static void testBootAndRestartTickets() {
     using State = OpdWpssState;
     OpdWpssTickets q;
@@ -3202,6 +3254,7 @@ int main() {
     testBootAndRestartTickets();
     testWpssRestart();
     testWifiRecovery();
+    testRestartIsTold();
     testAwdlQuiesceDuringRestart();
     testScanCacheRefresh();
     testScanCoverage();

@@ -141,6 +141,7 @@ void postDriverAvailable(bool avail, bool fromOpen = false) {
     memset(&gNet.availEvTmp, 0, sizeof(gNet.availEvTmp));
     // macOS 27.3 DRIVER_AVAILABLE (event 55, 248B): offset +0 must stay 0; only +8 carries available flag.
     gNet.availEvTmp.available = avail ? 1u : 0u;
+    gNet.recovery.gone = !avail;
     postEvent(kEvDriverAvailable, &gNet.availEvTmp, sizeof(gNet.availEvTmp));
 }
 
@@ -1295,12 +1296,24 @@ extern "C" bool opd2515_wifi_net_retry_offline(void) {
     return retry;
 }
 
+// `s6 wifi rejoin [0|1]`; -1 only shows it
+extern "C" void opd2515_wifi_net_rejoin(int tell) {
+    ensureLocks();
+    IOLockLock(gNet.ioctlLock);
+    if (tell >= 0) gNet.recovery.tell = tell != 0;
+    sm8845_usbcon_printf("[wifi-net] rejoin=%u: airportd %s when the Wi-Fi processor restarts (usage: s6 wifi rejoin 0|1)\r\n",
+                         gNet.recovery.tell ? 1u : 0u, gNet.recovery.tell ? "is told" : "is not told");
+    IOLockUnlock(gNet.ioctlLock);
+}
+
 extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
     opd2515_wifi_set_recovering(true);
     const auto epoch = gNet.recovery.begin();
     __atomic_store_n(&gNet.announceDriver, false, __ATOMIC_RELEASE);
+    // Before the link goes down. Measured: airportd then asks to join 3 s after the driver is back, without it 11 s after.
+    if (gNet.recovery.sayGone(gNet.power, gNet.attached, gNet.sleeping)) postDriverAvailable(false);
     gNet.linkSuppressed = true;
     __atomic_store_n(&gNet.manualJoinActive, false, __ATOMIC_RELEASE);
     // A WPSS SSR invalidates any in-flight enterprise two-phase join; clear

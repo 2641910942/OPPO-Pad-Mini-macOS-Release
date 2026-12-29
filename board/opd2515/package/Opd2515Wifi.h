@@ -120,6 +120,7 @@ void opd2515_wifi_net_note_manual_join(void);
 void opd2515_wifi_net_on_manual_leave(void);
 bool opd2515_wifi_net_retry_pending(void);
 bool opd2515_wifi_net_retry_offline(void);
+void opd2515_wifi_net_rejoin(int tell);
 uint32_t opd2515_wifi_net_begin_recovery(void);
 void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready);
 void opd2515_wifi_set_recovering(bool active);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Source checks for the WPSS vote and AWDL quiesce wiring in the kernel drivers.
+"""Source checks for the WPSS vote, AWDL quiesce and restart notice wiring in the kernel drivers.
 
 The decisions live in Opd2515RprocProto.h and Opd2515WifiRecoveryProto.h and are tested by the host suites.
 These checks cut the calling functions out of the .cpp files and pin where those helpers are used.
@@ -31,6 +31,7 @@ def function_body(source: str, signature: str) -> str:
 class WpssVoteWiringTests(unittest.TestCase):
     rproc = (PKG / "Opd2515Rproc.cpp").read_text(encoding="utf-8")
     wifi = (PKG / "Opd2515Wifi.cpp").read_text(encoding="utf-8")
+    net = (PKG / "Opd2515WifiNet.cpp").read_text(encoding="utf-8")
 
     def test_votes_are_released_only_through_the_tracker(self) -> None:
         drop = function_body(self.rproc, "void dropWpssVotes() {")
@@ -88,6 +89,21 @@ class WpssVoteWiringTests(unittest.TestCase):
         self.assertIn("opdAwdlQuiesce(gWifi.awdlEnabled || gWifi.awdlVdevUp,", quiesce)
         self.assertIn("opd2515_wifi_awdl_configure(enable, mode, nullptr);", quiesce)
         self.assertNotRegex(quiesce, re.escape("if (!gWifi.awdlEnabled && !gWifi.awdlVdevUp) return;"))
+
+    def test_airportd_hears_of_a_restart_before_the_link_goes_down(self) -> None:
+        begin = function_body(self.net, 'extern "C" uint32_t opd2515_wifi_net_begin_recovery(void) {')
+        self.assertLess(begin.index("gNet.recovery.begin();"),
+                        begin.index("if (gNet.recovery.sayGone(gNet.power, gNet.attached, gNet.sleeping)) postDriverAvailable(false);"))
+        recover = function_body(self.wifi, "void recoverWifi() {")
+        self.assertLess(recover.index("opd2515_wifi_net_begin_recovery();"), recover.index("gWifi.cb.onLinkLost(1);"))
+        self.assertIn("gNet.recovery.gone = !avail;", function_body(self.net, "void postDriverAvailable("))
+        end = function_body(self.net, 'extern "C" void opd2515_wifi_net_end_recovery(uint32_t epoch, bool ready) {')
+        self.assertIn("opdWifiNotify(announce, ready, [](bool up) { postDriverAvailable(up); },", end)
+
+    def test_the_switch_reaches_the_rule(self) -> None:
+        self.assertIn("if (tell >= 0) gNet.recovery.tell = tell != 0;",
+                      function_body(self.net, 'extern "C" void opd2515_wifi_net_rejoin(int tell) {'))
+        self.assertIn("opd2515_wifi_net_rejoin(subcmd[6] ? subcmd[7] - '0' : -1);", self.wifi)
 
 
 if __name__ == "__main__":

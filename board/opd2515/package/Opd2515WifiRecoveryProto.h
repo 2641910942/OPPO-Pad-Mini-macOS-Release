@@ -20,6 +20,8 @@ public:
     bool offline() const { return phase == Offline; }
     uint32_t epoch = 0, intent = 0, cached = 0;
     bool cancelled = false;
+    bool tell = true;    // macOS hears when a restart begins, not only when it is over (`s6 wifi rejoin 0`: as before)
+    bool gone = false;   // the last word was "driver gone": it has to be taken back
 
     bool transient() const { return phase == Recovering || retryPending(); }
     bool powerOn(bool power, bool rawOn) const {
@@ -48,6 +50,10 @@ public:
         if (!on && retryPending()) transition(Offline);
     }
     void disconnect() { ++intent; cancelled = true; }
+    // A restart begins: does airportd hear of it now? Not while the system sleeps, and not if the network was left before.
+    bool sayGone(bool power, bool attached, bool sleeping) const {
+        return tell && attached && !sleeping && power && !cancelled && !gone;
+    }
     uint32_t selectNetwork() { return ++intent; }
 
     uint32_t begin() {
@@ -60,7 +66,7 @@ public:
     bool finish(uint32_t generation, bool ready, bool power, bool &linkSuppressed) {
         if (!current(generation)) return false;
         transition(ready ? Running : Offline);
-        if (!allowOpen(power)) return false;
+        if (!allowOpen(power)) return ready && gone;
         linkSuppressed = false;
         return true;
     }

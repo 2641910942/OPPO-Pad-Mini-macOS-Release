@@ -7364,6 +7364,10 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         sm8845_usbcon_printf("[wifi] fault injected; WPSS recovery queued on worker thread\r\n");
         return true;
     }
+    if (strcmp(subcmd, "rejoin") == 0 || strcmp(subcmd, "rejoin 0") == 0 || strcmp(subcmd, "rejoin 1") == 0) {
+        opd2515_wifi_net_rejoin(subcmd[6] ? subcmd[7] - '0' : -1);
+        return true;
+    }
     if (strcmp(subcmd, "ps") == 0 || strncmp(subcmd, "ps ", 3) == 0) {
         if (strcmp(subcmd, "ps on") == 0) {
             __atomic_store_n(&gWifi.staPsAutoEnable, true, __ATOMIC_RELEASE);
