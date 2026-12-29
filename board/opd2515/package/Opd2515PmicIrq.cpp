@@ -200,11 +200,19 @@ struct WakePin {
 };
 // The Hall sensor of the cover (BU52053NVX, output low near the magnet): the tablet's own sensor registry has "dri_irq_num 88,
 // irq_is_chip_pin 1". The audio processor reads it while awake. Both edges arrive, only an open cover wakes.
-static_assert(pdcIntid(136u) == OPD_COVER_INTID && pdcIntid(139u) == OPD_PLUG_INTID, "the pins and their interrupts");
+static_assert(pdcIntid(136u) == OPD_COVER_INTID && pdcIntid(139u) == OPD_PLUG_INTID && pdcIntid(182u) == OPD_TAP_INTID, "the pins and their interrupts");
 WakePin gCover = {88u, 136u, kPdcBothEdges, nullptr, 0u, 0u, 1, 0u, 0u};
 // The charge pump, which pulls the line low for a moment when a charger is plugged in (Opd2515FastChg.cpp). In use only for a sleep.
 WakePin gPlug = {61u, 139u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
-void onWakePin(void *pin) { WakePin *w = static_cast<WakePin *>(pin); w->hits = w->hits + 1u; }
+// The touch controller (GT9966), only while it waits for a double tap (Opd2515TouchTap.h). It pulls the line low when it has one.
+WakePin gTap = {55u, 182u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
+void (*volatile gTapFell)(void) = nullptr;
+void onWakePin(void *pin) {
+    WakePin *w = static_cast<WakePin *>(pin);
+    w->hits = w->hits + 1u;
+    void (*const fell)(void) = gTapFell;
+    if (w == &gTap && fell) fell();
+}
 
 int wakePinSet(WakePin &w, bool on) {
     const uint32_t cfg = pdcConfigReg(w.pdcPin);
@@ -256,9 +264,10 @@ int cmdPirq(const char *line) {   // pirq | pirq batt | pirq pins | pirq alarm <
     if (!line || strncmp(line, "pirq", 4) != 0 || (line[4] != '\0' && line[4] != ' ')) return 0;
     if (strncmp(line, "pirq alarm ", 11) == 0)
         sm8845_usbcon_printf("\r\n[pirq] alarm rc=%d\r\n", opd2515_pmic_alarm(static_cast<uint32_t>(strtoul(line + 11, nullptr, 0))));
-    if (strcmp(line, "pirq pins") == 0) {   // the cover and the charger, awake: the last sleep's setting, edges seen, level now
+    if (strcmp(line, "pirq pins") == 0) {   // the cover, the charger and the touch controller, awake: the last sleep's setting, edges seen, level now
         wakePinShow("cover", gCover);
         wakePinShow("plug", gPlug);
+        wakePinShow("touch", gTap);
         return 1;
     }
     if (strcmp(line, "pirq batt") == 0) {
@@ -322,6 +331,16 @@ extern "C" int opd2515_cover_should_wake(void) { return gCover.on && gCover.va &
 extern "C" int opd2515_plug_wake_set(int on) { return plugSet(on != 0); }
 
 extern "C" int opd2515_plug_should_wake(void) { return gPlug.on ? OpdPmicPlug : OpdPmicNone; }
+
+extern "C" int opd2515_tap_set(int on, void (*fell)(void)) {
+    gTapFell = fell;
+    const int rc = wakePinSet(gTap, on != 0);
+    // Switched off in the wake controller the line still gets through: 120 interrupts a second while the touch screen is in use.
+    if (gTap.rc == 0) (void)armcpu_spi_mask(OPD_TAP_INTID, on == 0);
+    return rc == 0 && on ? 1 : 0;
+}
+
+extern "C" int opd2515_tap_should_wake(void) { return gTap.on ? OpdPmicTap : OpdPmicNone; }
 
 extern "C" int opd2515_pmic_irq_armed(void) { return gArmed ? 1 : 0; }
 

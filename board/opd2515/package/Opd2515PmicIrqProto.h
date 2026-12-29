@@ -33,9 +33,10 @@ enum PdcTrigger : uint32_t { kPdcFalling = 2u, kPdcLevelHigh = 4u, kPdcBothEdges
 constexpr uint32_t kPdcEnableInConfig = 0x30200u;   // version with bit 3 in use
 constexpr uint32_t pdcConfig(uint32_t was, PdcTrigger trigger) { return (was & ~0xfu) | (1u << 3) | trigger; }
 
-// The word of a pin, and the interrupt it raises: the live device tree's qcom,pdc-ranges has 0 -> SPI 745 and 130 -> SPI 717 for the pins used here.
+// The word of a pin, and the interrupt it raises: the live device tree's qcom,pdc-ranges has 0 -> SPI 745, 130 -> SPI 717 and 180 -> SPI 504 for the pins
+// used here.
 constexpr uint32_t pdcConfigReg(uint32_t pin) { return 0x110u + 4u * pin; }
-constexpr uint32_t pdcIntid(uint32_t pin) { return 32u + (pin < 130u ? 745u + pin : 717u + pin - 130u); }
+constexpr uint32_t pdcIntid(uint32_t pin) { return 32u + (pin < 130u ? 745u + pin : pin < 180u ? 717u + pin - 130u : 504u + pin - 180u); }
 
 // A line that nobody can clear would keep a core busy for good: after so many interrupts in a row without a source of ours it is masked.
 constexpr uint32_t kStormLimit = 1000u;

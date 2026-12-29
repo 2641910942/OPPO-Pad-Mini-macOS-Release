@@ -928,6 +928,11 @@ extern "C" void opd2515_buttons_wake_by_power(void) {
     keyDown();
 }
 
+// A double tap on the dark screen. One that is lit already, by the key or by the end of a sleep, stays as it is.
+extern "C" void opd2515_buttons_wake_by_tap(void) {
+    if (opd2515_buttons_is_screen_off()) opd2515_buttons_wake_by_power();
+}
+
 // *now and seen: bit 0 = off, above it a count of changes. Returns when that differs from seen, or after timeoutMs (0 = never).
 extern "C" int opd2515_buttons_screen_wait(uint32_t seen, uint32_t timeoutMs, uint32_t *now) {
     if (!gScreenEventLock) return ENXIO;

@@ -35,10 +35,10 @@ int main() {
     assert(pdcConfig(0u, kPdcLevelHigh) == 0xcu && pdcConfig(0u, kPdcFalling) == 0xau && pdcConfig(0u, kPdcBothEdges) == 0xfu);
     assert(pdcConfig(0x00000407u, kPdcLevelHigh) == 0x0000040cu);
 
-    // IRQ_i_CFG = 0x110 + 4 * pin. Linux pinctrl-alor.c: GPIO 88 (the cover) is wake pin 136, GPIO 61 (the charge pump) is 139; the live device tree's
-    // qcom,pdc-ranges <0 745 38> .. <130 717 12> names their SPIs, the GIC counts those from 32.
-    assert(pdcConfigReg(1u) == 0x114u && pdcConfigReg(136u) == 0x330u && pdcConfigReg(139u) == 0x33cu);
-    assert(pdcIntid(1u) == 778u && pdcIntid(136u) == 755u && pdcIntid(139u) == 758u);
+    // IRQ_i_CFG = 0x110 + 4 * pin. Linux pinctrl-alor.c: GPIO 88 (the cover) is wake pin 136, GPIO 61 (the charge pump) is 139, GPIO 55 (the touch
+    // controller) is 182; the live device tree's qcom,pdc-ranges <0 745 38> .. <130 717 12> .. <180 504 9> names their SPIs, the GIC counts those from 32.
+    assert(pdcConfigReg(1u) == 0x114u && pdcConfigReg(136u) == 0x330u && pdcConfigReg(139u) == 0x33cu && pdcConfigReg(182u) == 0x3e8u);
+    assert(pdcIntid(1u) == 778u && pdcIntid(136u) == 755u && pdcIntid(139u) == 758u && pdcIntid(182u) == 538u);
 
     // 999 strange interrupts in a row are borne, one of ours in between starts the count again.
     Storm storm;

@@ -130,6 +130,7 @@ UFS_PARK_HOST_TEST_CPP = ROOT / "tests/ufs_park_host_test.cpp"
 SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
 PMIC_IRQ_HOST_TEST_CPP = ROOT / "tests/pmic_irq_host_test.cpp"
 PON_LOG_HOST_TEST_CPP = ROOT / "tests/pon_log_host_test.cpp"
+TOUCH_TAP_HOST_TEST_CPP = ROOT / "tests/touch_tap_host_test.cpp"
 UNLOCK_DIR = ROOT / "tools/tablet/OPDUnlock"
 BUILD_DIR = ROOT / "work/UniXNU/out/opd2515/macos-27.3-26C5035r/opd2515_macos/tree/build"
 KERNEL_MACHO = BUILD_DIR.parents[1] / "kernel/kernel.macho"
@@ -897,6 +898,7 @@ def gate_c_host_unit_test(
         ("sleep_votes_host_test", SLEEP_VOTES_HOST_TEST_CPP),
         ("pmic_irq_host_test", PMIC_IRQ_HOST_TEST_CPP),
         ("pon_log_host_test", PON_LOG_HOST_TEST_CPP),
+        ("touch_tap_host_test", TOUCH_TAP_HOST_TEST_CPP),
         ("orient_host_test", ORIENT_HOST_TEST_CPP),
         ("awdl_host_test", AWDL_HOST_TEST_CPP),
         ("ufs_queue_host_test", UFS_QUEUE_HOST_TEST_CPP),

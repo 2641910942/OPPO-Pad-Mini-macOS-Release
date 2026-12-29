@@ -2604,6 +2604,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
     return 0;
 }
 
+extern "C" volatile uint32_t opd2515_touch_tap_wake;  // Opd2515TouchProbe.cpp
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
@@ -2655,6 +2656,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
     { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
+    { "touch.wake", 1u,    1u,     &opd2515_touch_tap_wake, nullptr },   // 1 (default) = a double tap lights the dark screen and ends a sleep, 0 = off
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {

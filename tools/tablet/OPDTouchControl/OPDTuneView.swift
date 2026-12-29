@@ -466,6 +466,15 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Touch", zh: "触控")) {
+                Toggle(OPDL10n.s(en: "Double-tap screen to wake", zh: "双击屏幕唤醒"), isOn: Binding(get: { tune[.touchWake] == 1 }, set: { tune.set(.touchWake, $0 ? 1 : 0) }))
+                note(OPDL10n.s(
+                    en: "While the screen is off or the tablet is asleep, the touch chip only waits for a double tap. You still have to unlock after waking.",
+                    zh: "熄屏和睡眠时，触控芯片只等一个双击。唤醒后仍要解锁。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)

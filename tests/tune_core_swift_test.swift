@@ -124,8 +124,10 @@ struct TuneCoreSwiftTest {
         check(noTrailingNl[.gpuMax] == 900 && noTrailingNl[.cpuTemp] == 90, "accepts valid last line without trailing newline")
         let interiorSpaces = OPDTunePolicy.parseSettings("cpu.temp  90\n")
         check(interiorSpaces[.cpuTemp] == 90, "accepts interior spaces after separator (matches strtol)")
-        let stockOmitted = OPDTunePolicy.parseSettings("memory.auto 1\ncpu.ahead 1\ncpu.dark 1\n")
+        let stockOmitted = OPDTunePolicy.parseSettings("memory.auto 1\ncpu.ahead 1\ncpu.dark 1\nsensors.macos 1\ntouch.wake 1\n")
         check(stockOmitted.isEmpty, "stock defaults omitted on parse")
+        let touchWakeOff = OPDTunePolicy.parseSettings("touch.wake 0\n")
+        check(touchWakeOff[.touchWake] == 0, "touch.wake=0 preserved as non-stock override")
 
         // Byte-level parity edge cases: CRLF, combining mark after space, C isspace (\v/\f/\r), NUL truncation
         let crlfPrev = OPDTunePolicy.parseSettings("gpu.max 900\r\ncpu.wall 105\ncpu.temp 101\n")

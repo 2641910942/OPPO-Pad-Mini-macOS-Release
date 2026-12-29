@@ -81,13 +81,14 @@ constexpr uint32_t kOnItsWayMs = 60000u;
 constexpr bool onItsWay(uint64_t sinceMs) { return sinceMs < kOnItsWayMs; }
 constexpr bool wakesBlankScreen(bool wanted, bool screenOff, uint64_t sinceMs) { return wanted && !screenOff && !onItsWay(sinceMs); }
 
-enum class Reason : uint32_t { kNone, kKey, kTimerTest, kTimerLongest, kAgain, kAlarm };
+// kTouch: the touch controller's line fell. Whether that was a double tap is known when the touch thread has asked it; that lights the screen then.
+enum class Reason : uint32_t { kNone, kKey, kTimerTest, kTimerLongest, kAgain, kAlarm, kTouch };
 struct Wake {
     bool active;   // ask macOS for a full wake; otherwise the screen stays dark and the system goes back to sleep by itself
     bool screen;   // switch the panel on
 };
 constexpr Wake wakeOf(bool slept, bool wanted, Reason r) {
-    const bool nobody = !slept || r == Reason::kTimerLongest || r == Reason::kAgain;
+    const bool nobody = !slept || r == Reason::kTimerLongest || r == Reason::kAgain || r == Reason::kTouch;
     return {wanted || !nobody, wanted || (slept && r == Reason::kKey)};
 }
 constexpr uint32_t nextRow(uint32_t row, uint32_t cut, Reason r) { return r == Reason::kAgain && cut >= kDisplayRestless ? row + 1u : 0u; }

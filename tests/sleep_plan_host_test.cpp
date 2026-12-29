@@ -118,6 +118,11 @@ static void testWhoWakesIt() {
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerLongest).active, false);   // it used to stay awake in the dark
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerLongest).screen, false);
     EXPECT_EQ(wakeOf(true, false, Reason::kAgain).active, false);
+    // The touch controller's line fell. It may have started again by itself: nothing is lit before it has been asked for the event.
+    EXPECT_EQ(wakeOf(true, false, Reason::kTouch).active, false);
+    EXPECT_EQ(wakeOf(true, false, Reason::kTouch).screen, false);
+    EXPECT_EQ(wakeOf(true, true, Reason::kTouch).active, true);   // asked for meanwhile, and it was a double tap
+    EXPECT_EQ(wakeOf(true, true, Reason::kTouch).screen, true);
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerTest).active, true);
     EXPECT_EQ(wakeOf(true, false, Reason::kTimerTest).screen, false);
     EXPECT_EQ(wakeOf(false, false, Reason::kNone).active, false);

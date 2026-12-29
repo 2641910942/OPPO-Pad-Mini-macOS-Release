@@ -32,7 +32,9 @@
 
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchHbp.h"
+#include "Opd2515TouchTap.h"
 #include "Opd2515StylusProto.h"
+#include "Opd2515PmicIrq.h"
 
 extern "C" {
 #include "GeniSpi.h"
@@ -63,6 +65,7 @@ void opd2515_touch_hid_inject_multi(uint32_t flags, uint32_t durMs, uint32_t n,
                                     const int32_t *ids,
                                     const int32_t *x0, const int32_t *y0,
                                     const int32_t *x1, const int32_t *y1);
+void opd2515_buttons_wake_by_tap(void);
 void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 extern volatile uint32_t native_legacy_stage;
@@ -82,8 +85,19 @@ volatile uint64_t opd2515_touch_capture_abs = 0;
 volatile uint32_t opd2515_touch_max_x = 1680;
 volatile uint32_t opd2515_touch_max_y = 2520;
 static volatile uint32_t gTouchSleeping = 0;
+// 1 (default) = a double tap lights the dark screen (Opd2515TouchTap.h). 0 = the controller is only not read while the screen is dark.
+volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
+static volatile uint32_t gTapLine = 0u;          // how often its interrupt line has fallen meanwhile
+static volatile uint32_t gTapDone = 0u;          // so many of them the touch thread has dealt with
+static void tapLineFell(void) {                  // primary interrupt context
+    __atomic_add_fetch(&gTapLine, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));
+}
+// The last core asks before it waits: the line fell, but the touch thread did not get to run any more.
+int opd2515_touch_tap_pending(void) { return __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE) != __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) ? 1 : 0; }
 void opd2515_touch_set_sleep(int sleep) {
     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
+    if (!sleep && opd2515_touch_tap_wake != 0u) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
 }
 static void (*volatile gTouchHidSink)(void *) = nullptr;
 static void *volatile gTouchHidCtx = nullptr;
@@ -694,7 +708,13 @@ struct GoodixSession {
     opd2515_touch::HbpEngineState hbp = {};
     opd2515_touch::HbpFrameOutput hbpOut = {};
     int32_t  recBuf[kMaxTaxels] = {};
+    opd2515_touch::TapWatch tap;
+    opd2515_touch::PenSetup pen;
 };
+static_assert(sizeof(GoodixFwVersion) == opd2515_touch::kFwVersionLen && offsetof(GoodixFwVersion, patch_pid) == opd2515_touch::kFwPatchAt,
+              "GoodixFwVersion differs from Opd2515TouchTap.h");
+static volatile uint32_t gTapKinds[4] = {};   // what was there when the line had fallen, by opd2515_touch::Tap
+static volatile uint32_t gTapWaits = 0u, gTapRefused = 0u, gTapLost = 0u, gTapWakeFails = 0u;
 
 static uint32_t gPerfScratch[opd2515_touch::TouchPerfRing::kCap] = {};
 static volatile uint32_t gPalmRejectEnable = 1u; // Stage 1/2: 32x48 capacitive palm rejection
@@ -1062,6 +1082,7 @@ static int opd2515TouchUsbconCmd(const char *line) {
             "  touch dump | icinfo | cmddb  - dump touch/frame/cmd, ic_info, cmd-db\r\n"
             "  touch spi_rate [10|19]       - hot-switch SPI cap (default 10 MHz, opt-in 19 MHz)\r\n"
             "  touch spi r/w | cmd | rpmh | reset\r\n");
+        sm8845_usbcon_printf("  touch tapwake                - state of the double tap on the dark screen (s6 tune touch.wake)\r\n");
         return 1;
     }
     int32_t val = 0;
@@ -1445,6 +1466,13 @@ static int opd2515TouchUsbconCmd(const char *line) {
         }
         return 1;
     }
+    if (strcmp(arg, "tapwake") == 0) {
+        static const char *const kRests[] = {"scanning", "waiting for a tap", "unknown"};
+        sm8845_usbcon_printf("\r\n[touch] tapwake=%u, the controller: %s | waited %u refused %u lost %u wake failed %u | line %u: double %u other %u damaged %u nothing %u\r\n",
+                             opd2515_touch_tap_wake, gSession ? kRests[gSession->tap.is] : "not there", gTapWaits, gTapRefused, gTapLost, gTapWakeFails,
+                             gTapLine, gTapKinds[3], gTapKinds[2], gTapKinds[1], gTapKinds[0]);
+        return 1;
+    }
     if (strcmp(arg, "reset") == 0) {
         if (!gTouchReady) {
             sm8845_usbcon_printf("\r\n[touch] GT9966 not ready yet\r\n");
@@ -1715,6 +1743,129 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
     }
     if (ackOut) memcpy(ackOut, ack, 8u);
     return false;
+}
+
+__attribute__((noinline))
+static bool goodixReset(GoodixSession &s, uint8_t rbuf[4]) {
+    const uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA };
+    s.tlmmRst.wr32(0x04, 0u);
+    IOSleep(10);
+    s.tlmmRst.wr32(0x04, 2u);
+    IOSleep(5);
+    bool confirmed = false;
+    for (unsigned tries = 0; tries < 5; ++tries) {
+        goodixSpiWrite(s, kGoodixBootOptAddr, wbuf, 4);
+        IOSleep(1);
+        if (goodixSpiRead(s, kGoodixBootOptAddr, rbuf, 4, 3) && memcmp(wbuf, rbuf, 4) == 0) {
+            confirmed = true;
+            break;
+        }
+        IOSleep(2);
+    }
+    IOSleep(120);
+    return confirmed;
+}
+
+// ---- The double tap on the dark screen (Opd2515TouchTap.h), touch thread only ----
+// A reset of ours has made the controller forget the pen: it is told again, at once, with the screen lit, or when the pen is switched on the next time.
+__attribute__((noinline))
+static void penSetUpAgain(GoodixSession &s) {
+    static const uint8_t kOn[2] = {0xa4u, 0x01u}, kProtocol[2] = {0x6au, 0x02u};   // as for kActPenOn; the clock for it was not touched
+    if (!s.pen.due()) return;
+    s.pen.tries++;
+    bool ok = sendGoodixCmdSync(s, kOn, sizeof(kOn), nullptr) && sendGoodixCmdSync(s, kProtocol, sizeof(kProtocol), nullptr);
+    for (uint32_t i = 0; ok && i < opd2515_touch::PenSetup::kSlots; ++i) {
+        ok = s.pen.len[i] == 0u || sendGoodixCmdSync(s, s.pen.data[i], s.pen.len[i], nullptr);
+    }
+    s.pen.lost = !ok;
+    sm8845_usbcon_printf("\r\n[touch-pen] set up again after a reset: ok=%u\r\n", ok ? 1u : 0u);
+}
+
+struct TapChip {
+    GoodixSession &s;
+    bool version(GoodixFwVersion &v) { return goodixSpiRead(s, s.matchedFwAddr, &v, sizeof(v), s.dummyLen); }
+    bool scans() {   // the usual firmware is there
+        GoodixFwVersion v = {};
+        return version(v) && memcmp(&v, &s.refFw, sizeof(v)) == 0;
+    }
+    bool gesturesRun() {
+        GoodixFwVersion v = {};
+        return version(v) && opd2515_touch::gestureFirmwareRuns(reinterpret_cast<const uint8_t *>(&v));
+    }
+    void lineOff() { (void)opd2515_tap_set(0, tapLineFell); }
+    __attribute__((noinline)) bool reset() {
+        uint8_t back[4] = {};
+        s.pen.forgotten();
+        return goodixReset(s, back) || scans();   // the start of the driver does not insist on the answer to the four bytes either
+    }
+    __attribute__((noinline)) bool gestures() {
+        uint8_t cmd[5];
+        opd2515_touch::gestureCommand(opd2515_touch::kGestureDoubleTapBit, cmd);
+        bool runs = false;
+        if (sendGoodixCmdSync(s, cmd, sizeof(cmd), nullptr)) {
+            for (unsigned tries = 0; tries < 10u && !runs; ++tries) {
+                IOSleep(10);
+                runs = gesturesRun();
+            }
+        }
+        __atomic_store_n(&gTapDone, __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+        if (!runs || opd2515_tap_set(1, tapLineFell) == 0) return false;
+        gTapWaits = gTapWaits + 1u;
+        return true;
+    }
+    __attribute__((noinline)) bool listen() {
+        const uint32_t line = __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE);
+        if (line == gTapDone) return true;
+        uint8_t d[opd2515_touch::kGestureLen] = {};
+        const uint8_t taken = 0u;
+        bool ok = goodixSpiRead(s, kGoodixGesAddrD, d, sizeof(d), s.dummyLen) && (d[0] == 0u || goodixSpiWrite(s, kGoodixGesAddrD, &taken, 1u));
+        const opd2515_touch::Tap tap = opd2515_touch::tapOf(d);
+        gTapKinds[static_cast<uint32_t>(tap)] = gTapKinds[static_cast<uint32_t>(tap)] + 1u;
+        if (tap == opd2515_touch::Tap::kDouble) opd2515_buttons_wake_by_tap();
+        else if (tap == opd2515_touch::Tap::kNothing) ok = ok && gesturesRun();   // it has started again by itself: no gestures any more
+        if (!ok) gTapLost = gTapLost + 1u;
+        __atomic_store_n(&gTapDone, line, __ATOMIC_RELEASE);   // not before the screen is asked for: opd2515_touch_tap_pending()
+        return ok;
+    }
+    __attribute__((noinline)) bool wake() {
+        for (unsigned tries = 0; tries < 3u; ++tries) {
+            if (!reset() || !scans()) continue;
+            penSetUpAgain(s);
+            return true;
+        }
+        const uint32_t n = gTapWakeFails + 1u;
+        gTapWakeFails = n;
+        if (n <= 3u || n % 64u == 0u) sm8845_usbcon_printf("\r\n[touch] the controller does not come back after the dark, tries again (%u)\r\n", n);
+        return false;
+    }
+};
+
+__attribute__((noinline))
+static void tapDark(GoodixSession &s) {
+    TapChip chip{s};
+    const bool before = s.tap.refused;
+    s.tap.dark(chip, opd2515_touch_tap_wake != 0u);
+    if (s.tap.refused && !before) {
+        gTapRefused = gTapRefused + 1u;
+        sm8845_usbcon_printf("\r\n[touch] no double tap in this darkness, the controller goes on scanning (%u)\r\n", gTapRefused);
+    }
+}
+__attribute__((noinline))
+static void tapLit(GoodixSession &s) {
+    TapChip chip{s};
+    s.tap.lit(chip);
+    if (s.tap.is == opd2515_touch::kRunning) penSetUpAgain(s);   // when it failed
+}
+// A fifth of a second, or until the line falls or the screen is lit.
+static void tapWait(const GoodixSession &s) {
+    uint64_t until = 0;
+    clock_interval_to_deadline(200u, NSEC_PER_MSEC, &until);
+    (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)), THREAD_UNINT, until);
+    if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) == 0u ||
+        (s.tap.is == opd2515_touch::kWaitsForTap && opd2515_touch_tap_pending() != 0)) {
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    }
+    (void)thread_block(THREAD_CONTINUE_NULL);
 }
 
 bool goodixChecksumValid(const uint8_t *buf, size_t len);
@@ -2202,7 +2353,17 @@ void touchBringupThread(void *, wait_result_t) {
     bool desktopRecalDone = false;
     for (;;) {
         if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            IOSleep(200);
+            if (opd2515_touch_tap_wake == 0u && s->tap.is == opd2515_touch::kRunning) {
+                IOSleep(200);
+                continue;
+            }
+            tapDark(*s);
+            tapWait(*s);
+            continue;
+        }
+        tapLit(*s);
+        if (s->tap.is != opd2515_touch::kRunning) {   // it does not answer: nothing to read, the next look resets it again
+            IOSleep(4);
             continue;
         }
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
@@ -2276,22 +2437,8 @@ void touchBringupThread(void *, wait_result_t) {
                     pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
                     ack[0], ack[1], ack[2], ack[3], ack[4], ack[5], ack[6], ack[7]);
             } else if (act == kActReset) {
-                s->tlmmRst.wr32(0x04, 0u);
-                IOSleep(10);
-                s->tlmmRst.wr32(0x04, 2u);
-                IOSleep(5);
-                uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA }, rbuf[4] = {};
-                bool confirmed = false;
-                for (unsigned tries = 0; tries < 5; ++tries) {
-                    goodixSpiWrite(*s, kGoodixBootOptAddr, wbuf, 4);
-                    IOSleep(1);
-                    if (goodixSpiRead(*s, kGoodixBootOptAddr, rbuf, 4, 3) && memcmp(wbuf, rbuf, 4) == 0) {
-                        confirmed = true;
-                        break;
-                    }
-                    IOSleep(2);
-                }
-                IOSleep(120);
+                uint8_t rbuf[4] = {};
+                const bool confirmed = goodixReset(*s, rbuf);
                 sm8845_usbcon_printf("\r\n[touch] reset done: confirm=%u rx=%02x%02x%02x%02x irq=0x%x rst=0x%x\r\n",
                                      confirmed ? 1u : 0u, rbuf[0], rbuf[1], rbuf[2], rbuf[3],
                                      s->tlmmIrq.rd32(0x04), s->tlmmRst.rd32(0x04));
@@ -2319,6 +2466,9 @@ void touchBringupThread(void *, wait_result_t) {
                 const uint8_t c6A[2] = {0x6au, 0x02u};
                 bool a1 = sendGoodixCmdSync(*s, cA4, 2u, nullptr);
                 bool a2 = on ? sendGoodixCmdSync(*s, c6A, 2u, nullptr) : true;
+                s->pen.on = on;
+                s->pen.tries = 0u;
+                penSetUpAgain(*s);
                 sm8845_usbcon_printf("\r\n[touch-pen] pen %s: clk=%u(st=0x%x) a4=%u 6a=%u\r\n",
                                      on ? "ON" : "OFF", cok ? 1u : 0u, st, a1 ? 1u : 0u, a2 ? 1u : 0u);
             } else if (act == kActSpiRate) {
@@ -2366,6 +2516,7 @@ void touchBringupThread(void *, wait_result_t) {
             memcpy(cbuf, gPenCmdQ[h].data, clen);
             __atomic_store_n(&gPenCmdHead, gPenCmdHead + 1u, __ATOMIC_RELEASE);
             bool ok = sendGoodixCmdSync(*s, cbuf, clen, nullptr);
+            s->pen.keep(cbuf, clen);
             if (clen >= 2u) {
                 sm8845_usbcon_printf("[touch-pen] qcmd %02x %02x (%uB) -> ok=%u\r\n", cbuf[0], cbuf[1], clen, ok ? 1u : 0u);
             }
@@ -2629,6 +2780,10 @@ void touchBringupThread(void *, wait_result_t) {
 
         const uint8_t *mat = fbuf + GoodixSession::kFrameHdrLen;
         constexpr uint32_t kN = GoodixSession::kMaxTaxels; // 1536
+        if (s->tap.wasReset) {
+            if (opd2515_touch::pictureUnwritten(mat, kN)) continue;
+            s->tap.wasReset = false;
+        }
 
         if (!s->baseReady) {
             // Discard first 40 warm-up frames after reset/recal so AFE settles completely (~0.4s),
