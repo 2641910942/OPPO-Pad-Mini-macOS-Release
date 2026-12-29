@@ -58,6 +58,7 @@ TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
+OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
 UFS_QUEUE_HOST_TEST_CPP = ROOT / "tests/ufs_queue_host_test.cpp"
 EFISP_SWITCH_HOST_TEST_CPP = ROOT / "tests/efisp_switch_host_test.cpp"
@@ -1408,6 +1409,7 @@ def gate_c_host_unit_test(
             jobs.append(lambda l=label, p=src_path: _run_cpp(l, p))
             if src_path in (KEYSTORE_STATE_HOST_TEST_CPP, KEYSTORE_CONFIG_HOST_TEST_CPP):
                 jobs.append(lambda l=label, p=src_path: _run_cpp(l + "_non_macos", p, ("-DXNU_TARGET_OS_OSX=0",)))
+        jobs.append(lambda: _run_cpp("own_panel_host_test", OWN_PANEL_HOST_TEST_CPP, ("-I", str(ROOT / "tests/host_shims"))))
         if IRIS_SESSION_HOST_TEST_C.is_file():
             jobs.append(lambda: _run_iris("iris_session_host_test", IRIS_SESSION_HOST_TEST_C))
         if IRIS_CORE_REST_HOST_TEST_C.is_file():

@@ -10,7 +10,7 @@
  *   samples (22->0, 5->0).
  *
  * Usage:
- *   opd-colorspace status   # print current CGMainDisplayID & CGColorSpaceGetName
+ *   opd-colorspace status   # print the panel's display ID & CGColorSpaceGetName
  *   opd-colorspace p3       # assign /System/Library/ColorSync/Profiles/Display P3.icc
  *   opd-colorspace ensure   # assign Display P3.icc only if current colorspace is unnamed (NULL)
  *   opd-colorspace reset    # restore default synthetic EDID ICC profile (for E3 A/B)
@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include "opd-panel.h"
 
 static const char *kDisplayP3Path = "/System/Library/ColorSync/Profiles/Display P3.icc";
 
@@ -73,7 +74,11 @@ static int apply_profile(CGDirectDisplayID did, const char *path_or_null) {
 
 int main(int argc, char **argv) {
     const char *cmd = (argc >= 2) ? argv[1] : "status";
-    CGDirectDisplayID did = CGMainDisplayID();
+    CGDirectDisplayID did = opdPanel();   // not the main display: that may be a monitor, whose own profile must stay
+    if (did == kCGNullDirectDisplay) {
+        fprintf(stderr, "opd-colorspace: the tablet's own display is not online\n");
+        return 1;   // opd-colorspace-boot.sh tries again
+    }
     char cur[256];
     bool named = read_cs_name(did, cur, sizeof(cur));
 

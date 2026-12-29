@@ -241,6 +241,19 @@ static inline bool verifyOffReadback(uint8_t moduleEnVal, uint8_t strobeCtrlVal)
     return (moduleEnVal & 0x80u) == 0u && (strobeCtrlVal & kLed0ChMask) == 0u;
 }
 
+// The light is on until the PMIC says that it is off: after a try that failed the watchdog makes another at its next look.
+struct OffTries {
+    uint32_t failed = 0u;   // in a row
+
+    // After a try, with what the PMIC says now (0xff: it says nothing). Whether the light is still on.
+    bool stillOn(uint8_t moduleEnVal, uint8_t strobeCtrlVal) {
+        failed = verifyOffReadback(moduleEnVal, strobeCtrlVal) ? 0u : failed + 1u;
+        return failed != 0u;
+    }
+    bool worthALine() const { return failed < 2u; }   // the first that failed, and the one that did it
+    uint32_t pauseMs() const { return failed < 20u ? 500u : 5000u; }   // ten seconds in vain: the chip does not answer, do not wake the processor for it so often
+};
+
 } // namespace opd2515_flash
 
 #endif // OPD2515_FLASH_PROTO_H

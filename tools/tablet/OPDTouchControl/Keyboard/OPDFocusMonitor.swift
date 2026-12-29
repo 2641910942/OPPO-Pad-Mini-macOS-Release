@@ -323,8 +323,8 @@ final class OPDFocusMonitor {
         //     guarantees reliable double-tap summoning across ALL apps (0 CPU while dragging).
         bridge?.onTouchScreenEdge = { [weak self] isDown, normX, normY in
             Task { @MainActor [weak self] in
-                guard let self, let scr = (NSScreen.screens.first ?? NSScreen.main)?.frame else { return }
-                let loc = NSPoint(x: normX * scr.width, y: scr.height - normY * scr.height)
+                guard let self, let scr = opdBuiltinNSScreen()?.frame else { return }
+                let loc = NSPoint(x: scr.minX + normX * scr.width, y: scr.maxY - normY * scr.height)
                 let tNow = CACurrentMediaTime()
                 if isDown {
                     if self.debugLogging {

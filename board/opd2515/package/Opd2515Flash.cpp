@@ -106,6 +106,7 @@ struct FlashState {
     uint32_t          sleepOffCount;
     uint32_t          rejectCount;
     uint32_t          lastReject;
+    OffTries          offTries;
 };
 
 static FlashState gF = {};
@@ -208,6 +209,9 @@ int readHealthLocked(FlashHealth *out) {
     return 0;
 }
 
+void ensureWatchdogStartedLocked();
+
+// If it does not go off it stays `active`, and the watchdog tries again. Not for a chip that did not say that it is ours: no light was lit there.
 __attribute__((noinline))
 int hardwareTorchOffLocked(uint8_t *outModEn, uint8_t *outStrobe) {
     if (outModEn) *outModEn = 0xffu;
@@ -230,11 +234,17 @@ int hardwareTorchOffLocked(uint8_t *outModEn, uint8_t *outStrobe) {
     if (outModEn) *outModEn = modEn;
     if (outStrobe) *outStrobe = strobe;
 
-    gF.active = false;
+    const bool on = gF.offTries.stillOn(modEn, strobe);
+    gF.active = on && verifyIdentity(gF.id);
+    gF.timeoutSec = 0u;   // still on: its time is over
+    if (gF.active) {
+        ensureWatchdogStartedLocked();
+        IOLockWakeup(gF.lock, &gF.active, false);
+        return -5;
+    }
     gF.curMa = 0u;
     gF.curLevel = 0u;
-    gF.timeoutSec = 0u;
-    return (rc == 0 && verifyOffReadback(modEn, strobe)) ? 0 : -5;
+    return rc == 0 && !on ? 0 : -5;
 }
 
 void watchdogThreadEntry(void *, wait_result_t) {
@@ -247,10 +257,15 @@ void watchdogThreadEntry(void *, wait_result_t) {
         if (isWatchdogExpired(now, gF.onSinceMs, gF.timeoutSec)) {
             uint8_t modEn = 0u, strobe = 0u;
             const int rc = hardwareTorchOffLocked(&modEn, &strobe);
-            gF.wdogOffCount++;
+            if (!gF.active) gF.wdogOffCount++;
+            const bool tell = gF.offTries.worthALine();
+            const uint32_t pause = gF.offTries.pauseMs();
             IOLockUnlock(gF.lock);
-            sm8845_usbcon_printf("[flash] watchdog auto-OFF rc=%d modEn=0x%02x strobe=0x%02x\r\n",
-                                 rc, modEn, strobe);
+            if (tell) {
+                sm8845_usbcon_printf("[flash] watchdog auto-OFF rc=%d modEn=0x%02x strobe=0x%02x\r\n",
+                                     rc, modEn, strobe);
+            }
+            IOSleep(pause);
             continue;
         }
         // Also monitor thermal fault live while torch is ON.
@@ -258,10 +273,11 @@ void watchdogThreadEntry(void *, wait_result_t) {
         if (readHealthLocked(&h) == 0 && ((h.status2 & kSt2ThermMask) != 0u || hasLed0Fault(h.status1))) {
             uint8_t modEn = 0u, strobe = 0u;
             (void)hardwareTorchOffLocked(&modEn, &strobe);
-            gF.wdogOffCount++;
+            if (!gF.active) gF.wdogOffCount++;
             IOLockUnlock(gF.lock);
             sm8845_usbcon_printf("[flash] thermal/LED fault auto-OFF st1=0x%02x st2=0x%02x modEn=0x%02x strobe=0x%02x\r\n",
                                  h.status1, h.status2, modEn, strobe);
+            IOSleep(500);
             continue;
         }
         IOLockUnlock(gF.lock);
@@ -327,6 +343,9 @@ int applyTorchLocked(uint32_t reqMa, uint32_t reqTimeoutSec, bool logLine) {
     (void)spmiRead8(gF.obsVa, kRegLedIres, &ires);
     ires |= plan.iresOrMask;
 
+    gF.curMa    = plan.clampedMa;   // before the first write: if it goes wrong and the light cannot be switched off either, this is what may burn
+    gF.curLevel = maToNearestLevel(plan.clampedMa);
+    gF.offTries = OffTries();
     int rc = 0;
     rc |= spmiWrite8(gF.chnVa, static_cast<uint8_t>(kRegLedItargetBase + kLed0ChA), plan.itargetCode);
     rc |= spmiWrite8(gF.chnVa, static_cast<uint8_t>(kRegLedItargetBase + kLed0ChB), plan.itargetCode);
@@ -343,14 +362,12 @@ int applyTorchLocked(uint32_t reqMa, uint32_t reqTimeoutSec, bool logLine) {
     (void)spmiRead8(gF.obsVa, kRegStrobeCtrl, &strobe);
 
     if (rc != 0) {
-        (void)hardwareTorchOffLocked(nullptr, nullptr);
-        if (logLine) sm8845_usbcon_printf("[flash] torch write error rc=%d -> forced OFF\r\n", rc);
+        const int off = hardwareTorchOffLocked(nullptr, nullptr);
+        if (logLine) sm8845_usbcon_printf("[flash] torch write error rc=%d -> forced OFF rc=%d\r\n", rc, off);
         return -4;
     }
 
     gF.active     = true;
-    gF.curMa      = plan.clampedMa;
-    gF.curLevel   = maToNearestLevel(plan.clampedMa);
     gF.timeoutSec = plan.clampedTimeoutSec;
     gF.onSinceMs  = flashNowMs();
     gF.onCount++;
@@ -545,11 +562,11 @@ extern "C" void opd2515_flash_set_screen_off(int off) {
     gF.displaySleeping = (off != 0);
     if (off != 0 && gF.active) {
         uint8_t modEn = 0u, strobe = 0u;
-        (void)hardwareTorchOffLocked(&modEn, &strobe);
-        gF.sleepOffCount++;
+        const int rc = hardwareTorchOffLocked(&modEn, &strobe);
+        if (rc == 0) gF.sleepOffCount++;
         IOLockUnlock(gF.lock);
-        sm8845_usbcon_printf("[flash] display sleep forced OFF modEn=0x%02x strobe=0x%02x\r\n",
-                             modEn, strobe);
+        sm8845_usbcon_printf("[flash] display sleep forced OFF rc=%d modEn=0x%02x strobe=0x%02x\r\n",
+                             rc, modEn, strobe);
         return;
     }
     IOLockUnlock(gF.lock);

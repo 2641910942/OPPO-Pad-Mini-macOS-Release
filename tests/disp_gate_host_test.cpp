@@ -44,8 +44,9 @@ static void manyAtOnce() {
                 ++accesses;
             }
         });
+    // 3000 rounds take a few milliseconds. On a busy machine they can be over before a thread runs, so they go on until enough was tried.
     unsigned offs = 0;
-    for (int round = 0; round < 3000; ++round) {
+    while (offs < 3000 || (accesses < 5000 && offs < 3000000)) {
         close(g);
         while (!isEmpty(g)) std::this_thread::yield();
         power = false;
@@ -57,7 +58,7 @@ static void manyAtOnce() {
     }
     stop = true;
     for (auto &t : threads) t.join();
-    CHECK(hangs == 0 && offs == 3000 && accesses > 0);
+    CHECK(hangs == 0 && accesses >= 5000);
 }
 
 int main() {

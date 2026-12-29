@@ -141,7 +141,43 @@ static void testOffWatchdogAndFlashTimer() {
     EXPECT_EQ(encodeFlashTimerReg(5000u), 0xffu);
 }
 
+// The PMIC takes no write for a while when the torch's time is over: the watchdog, which looks twice a second, goes on till the light is off.
+static void testOffThatFails() {
+    static const unsigned kDeaf[] = { 0u, 1u, 5u, 19u };
+    for (const unsigned deaf : kDeaf) {
+        uint8_t module = 0x80u, strobe = 0x09u;
+        OffTries tries;
+        bool on = true;
+        uint32_t limitSec = 180u;
+        unsigned made = 0u, lines = 0u;
+        uint64_t ms = 1000ULL;
+        for (; on && ms < 300000ULL; ms += 500ULL) {
+            if (!isWatchdogExpired(ms, 1000ULL, limitSec)) continue;
+            if (made++ >= deaf) module = strobe = 0x00u;
+            on = tries.stillOn(module, strobe);
+            limitSec = 0u;
+            lines += tries.worthALine() ? 1u : 0u;
+        }
+        EXPECT_TRUE(!on && module == 0x00u);
+        EXPECT_EQ(made, deaf + 1u);
+        EXPECT_EQ(ms, 181500ULL + 500ULL * deaf);
+        EXPECT_EQ(lines, deaf ? 2u : 1u);       // not one for each try
+    }
+    OffTries tries;
+    EXPECT_TRUE(tries.stillOn(0xffu, 0xffu));   // it could not be asked
+    EXPECT_TRUE(tries.stillOn(0x00u, 0x08u));   // one of the two LEDs
+    EXPECT_TRUE(!tries.stillOn(0x00u, 0x00u));
+
+    for (unsigned i = 0u; i < 19u; ++i) EXPECT_TRUE(tries.stillOn(0x80u, 0x09u));
+    EXPECT_EQ(tries.pauseMs(), 500u);
+    EXPECT_TRUE(tries.stillOn(0x80u, 0x09u));
+    EXPECT_EQ(tries.pauseMs(), 5000u);          // a chip that does not answer for ten seconds
+    EXPECT_TRUE(!tries.stillOn(0x00u, 0x00u));
+    EXPECT_EQ(tries.pauseMs(), 500u);
+}
+
 int main() {
+    testOffThatFails();
     testStockAndroidTorchDiffVector();
     testHardSafetyClampsAndLevels();
     testFaultAndGuardrailRefusals();

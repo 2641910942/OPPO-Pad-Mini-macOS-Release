@@ -5149,6 +5149,15 @@ void opd2515_gpu_set_ifpc(int on) {
     thread_wakeup(reinterpret_cast<event_t>(&gGpuDcvsEvt));
 }
 
+// The core's own registers (RBBM, CP) may be read only while gCoreOob keeps the core's supply on, and that is given back under gSubmitLock: 0.3 ms later
+// a read of them is never answered. true = held, the caller unlocks. Never waits: the readers are the speed control and the status lines.
+static bool gxHeld() {
+    if (!gSubmitLock || !IOLockTryLock(gSubmitLock)) return false;
+    if (gCoreOob && gmuReadable() && (rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) return true;
+    IOLockUnlock(gSubmitLock);
+    return false;
+}
+
 void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
@@ -5168,10 +5177,15 @@ void opd2515_gpu_get_telemetry(Opd2515GpuTelemetry *out) {
         uint32_t cxBusy = rdG(GPU_GMU_AO_GPU_CX_BUSY_STATUS);
         if (cxBusy & kCxBusyGpu) busy = true;
         if (gxOn && gCoreOob) {
-            uint32_t rbbm = rdG(RBBM_STATUS);
-            uint32_t rptr = rdG(CP_RB_RPTR);
-            uint32_t wptr = rdG(CP_RB_WPTR);
-            if (((rbbm & ~1u) != 0u) || (rptr != wptr)) busy = true;
+            if (gxHeld()) {
+                uint32_t rbbm = rdG(RBBM_STATUS);
+                uint32_t rptr = rdG(CP_RB_RPTR);
+                uint32_t wptr = rdG(CP_RB_WPTR);
+                IOLockUnlock(gSubmitLock);
+                if (((rbbm & ~1u) != 0u) || (rptr != wptr)) busy = true;
+            } else if (gCoreOob) {
+                busy = true;   // somebody submits right now
+            }
         }
     }
     out->gxOn    = gxOn ? 1u : 0u;
@@ -5429,12 +5443,15 @@ static int opd2515GpuUsbconCmd(const char *line) {
         }
         uint32_t sc0 = 0u, sc1 = 0u, gxCfg = 0u, llccVer = 0u, banks = 0u;
         const bool cxOk = (gGpu && gmuReadable());
-        const bool gxOk = cxOk && ((rdG(GMU_PWR_CLK_STATUS) & 3u) == 0u) && gCoreOob;
+        const bool gxOk = cxOk && gxHeld();
         if (cxOk) {
             sc0 = rdG(GBIF_SCACHE_CNTL0);
             sc1 = rdG(GBIF_SCACHE_CNTL1);
         }
-        if (gxOk) gxCfg = rdG(UCHE_GBIF_GX_CONFIG);
+        if (gxOk) {
+            gxCfg = rdG(UCHE_GBIF_GX_CONFIG);
+            IOLockUnlock(gSubmitLock);
+        }
         if (gLlcc0 && gLlccOr) {
             llccVer = rd32(gLlccOr + 0x64000u);
             banks   = rd32(gLlcc0  + 0x6400cu) >> 28;
@@ -5469,12 +5486,14 @@ static int opd2515GpuUsbconCmd(const char *line) {
         uint32_t rptr = 0, wptr = 0, rbbm = 0, int0 = 0, cpInt = 0, fsr = 0, farH = 0, farL = 0;
         Opd2515GpuTelemetry gt = {};
         opd2515_gpu_get_telemetry(&gt);
-        if (up && gGpu && gt.gxOn && gCoreOob) {
+        const bool read = up && gGpu && gt.gxOn && gxHeld();
+        if (read) {
             rptr  = rdG(CP_RB_RPTR);
             wptr  = rdG(CP_RB_WPTR);
             rbbm  = rdG(RBBM_STATUS);
             int0  = rdG(RBBM_INT_0_STATUS);
             cpInt = rdG(CP_INTERRUPT_STATUS_GLOBAL);
+            IOLockUnlock(gSubmitLock);
         }
         if (up && smmuReadable()) {
             fsr  = rd32(gSmmu + smmuCb(0) + kCbFsr);
@@ -5498,6 +5517,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
             __atomic_load_n(&gDisplayWatch.fires, __ATOMIC_RELAXED),
             __atomic_load_n(&gCcLive, __ATOMIC_ACQUIRE),
             gCcProbeK[0], gCcProbeK[1], gCcProbeK[2], gCcProbeK[3]);
+        if (up && !read) sm8845_usbcon_printf("[gpu] rptr, wptr, rbbm, int0 and cpInt were not read: the core has no supply or somebody submits\r\n");
         return 1;
     }
     if (strncmp(line, "gpu idle_util", 13) == 0 && (line[13] == '\0' || line[13] == ' ')) {
