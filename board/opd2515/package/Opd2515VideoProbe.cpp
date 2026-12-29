@@ -54,7 +54,7 @@ extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_anew, vt_host_keep;
 extern vtwire::KeepCounts *vt_host_kept;
 extern volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large;
-extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies;
+extern volatile uint32_t vt_host_errors, vt_host_error_stage, vt_host_replies, vt_host_encoder_drains;
 extern volatile uint32_t vt_host_unknown, vt_host_last_unknown;
 extern volatile int32_t  vt_host_error_value;
 extern volatile uint32_t vt_host_frames_hidden;
@@ -1165,13 +1165,13 @@ static void doVideoStatus() {
     if (vt_paravirt_late) sm8845_usbcon_printf("[video] vt: %u calls on a connection that was closed already\r\n", vt_paravirt_late);
     sm8845_usbcon_printf(
         "[video] vt: stage=%u opens=%u msgs=%u sent=%u drop=%u | media: open=%u close=%u srcChg=%u lastAlone=%u "
-        "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u\r\n",
+        "inQ=%u outQ=%u outDone=%u errBuf=%u fail=%u(last=0x%x) | host: sess=%u in=%u out=%u drop=%u skip=%u err=%u(stg=%u val=%d) unk=%u(0x%x) rep=%u encStop=%u\r\n",
         vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped,
         iris_media_stats[0], iris_media_stats[1], iris_media_stats[2], iris_media_stats[14],
         iris_media_stats[9], iris_media_stats[10], iris_media_stats[11], iris_media_stats[12],
         iris_media_stats[4], iris_media_stats[5],
         vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
-        vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+        vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies, vt_host_encoder_drains);
     if (iris_media_stats[16]) sm8845_usbcon_printf("[video] media: %u pictures said to be longer than their buffer\r\n", iris_media_stats[16]);
     sm8845_usbcon_printf("[video] before the tablet's sleeps: off %u times, still at work %u, %u ms at most\r\n", gRests, gRestsRefused, gRestMostMs);
     sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u | to decode, refused as too large=%u\r\n",

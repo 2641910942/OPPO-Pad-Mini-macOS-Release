@@ -86,6 +86,7 @@ volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder'
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+volatile uint32_t vt_host_encoder_drains;   // finishes that had to stop the encoder for its frames (answerEncodeFinish)
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
@@ -234,6 +235,20 @@ constexpr uint32_t ShedMs = 500;
 constexpr uint32_t DbufPauseMs = 500;
 // vt-max-fps=N selects an explicit delivery limit. Sessions otherwise deliver
 // decoded frames at the stream's rate. Reference pictures remain in the decoder.
+// A program that encodes a file gives frames much faster than the encoder takes them. Apple's encoder makes it wait; an error for the 65th
+// frame ends the export. With more than EncodeInFlight frames not yet handed over, an efrm's answer is held until one is (releaseEncodes):
+// VideoToolbox waits for it. One held for EncodeStallMs is answered anyway, and none is held any more before the next frame is handed over.
+// A coded frame is handed over with a request, and the reply comes after the program's callback. A program may hold a lock of its own while it
+// gives a frame and want the same one in the callback: with that frame's answer held neither goes on. So while a reply is out the held answers are
+// let go every EncodeReplyMs, up to EncodeLate frames in all; up to EncodeFull, just below the 64 that are an error, once it is out for EncodeBlockedMs.
+// Such a program may take one frame for each that it gives; the number inside does not sink then, and every frame would cost EncodeBlockedMs. If
+// a reply comes within EncodeSoonMs of an answer let go above EncodeLate, twice in a row, the callbacks were waiting for just that, and the next
+// ones go on at EncodeReplyMs up to EncodeOwnLock. One that comes while an answer is still held needs no lock, and one that comes later is slow:
+// both end it.
+constexpr unsigned EncodeInFlight = 16, EncodeLate = 32, EncodeOwnLock = 48, EncodeFull = 60, MaxHeldEncodes = 16;
+constexpr uint32_t EncodeStallMs = 2000, EncodeReplyMs = 2, EncodeBlockedMs = 100, EncodeSoonMs = 10;
+// ecfr: with no coded frame for this long, those still inside are taken for ones the encoder keeps back, and it is drained (answerEncodeFinish).
+constexpr uint32_t EncodeKeptMs = 200;
 constexpr unsigned FrameTimes = 256;   // frames given to the device and not yet out: OUTPUT + the codec's delay + CAPTURE   // Qualcomm's AVC decoder asks 21 output slots at 720p
 constexpr uint32_t OutputBytes = 2u << 20;
 
@@ -598,6 +613,11 @@ struct Session {
         bool nonRefFrame;
     } frames[64];
     unsigned frameHead = 0, frameTail = 0;
+    struct HeldEncode { uint64_t request, until; } heldEncodes[MaxHeldEncodes];   // efrms not yet answered, the oldest first
+    unsigned heldEncodeCount = 0;
+    bool encStalled = false;    // no frame handed over since an efrm was held for EncodeStallMs
+    unsigned encOwnLock = 0;    // callbacks in a row that waited for a lock the program holds while it gives a frame; two are enough
+    uint64_t encDrainAt = 0;    // when the finish waited for drains the encoder; 0: it did
     // The device session failed: every frame was handed back, and the next ones are refused until esta makes a new one.
     bool encFailed = false;
     // A MediaEvtError came for the device session: kept here as well, as the event ring may have been full.
@@ -617,9 +637,10 @@ struct Session {
     FrameRateMeter encMeter;         // the rate of the frames given (the worker's)
     uint32_t encGopFrames = 0;       // MaxKeyFrameInterval (frames; 0 = unset)
     uint32_t encGopDurationMs = 0;   // MaxKeyFrameIntervalDuration (ms; 0 = unset)
-    uint32_t encProfile = 0;         // V4L2 H.264/HEVC profile enum (valid when encProfileSet)
-    int32_t encLevel = -1;           // V4L2 H.264/HEVC level enum (-1 = AutoLevel)
-    const char *encProfileLevelName = nullptr;
+    ProfileLevelSpec encAsked = {};  // ProfileLevel (valid when encProfileSet)
+    EncoderSettings encSettings;     // what this start's device session was told
+    bool encStartFailed = false;     // the last start failed: tried again before the next frame
+    uint32_t encPixels[3] = {};      // width, height, ten bits: what the last Epba said
     uint8_t encColour[3] = {};       // ColorPrimaries, TransferFunction, YCbCrMatrix as H.273 code points (0 = unset)
     bool encFullRange = false;       // what the encoder was told last: the range of the frames given
     bool encTenBit = false;          // this start's: P010 frames, a Main 10 stream (HEVC_Main10_*)
@@ -2066,7 +2087,7 @@ void workerMain(void *argument, wait_result_t) {
 // The exchange VideoToolbox's ParavirtualizedVideoEncoder has with a host (recorded by replaying a guest's messages through
 // macOS's host session): +enc, esta (,vdi the size; the host sends Epba, the pixel buffers it takes), esup, eset/emul (the app's
 // properties: never before the esta, see settleEncoder), epfr, efrm (,frm ,pts ,dur ,uui and the frame's IOSurface; answered at
-// once, asynchronous), then for each coded
+// once, or once the encoder has caught up, see EncodeInFlight), then for each coded
 // frame Efds when the stream's parameter sets are new (,cod ,wdt ,hgt ,ext with the avcC/hvcC: the guest makes the description
 // and answers with it) and Eemt (,frm ,err ,efl ,uui and ,sbf the sample buffer: atoms sbuf{opts stia sdat nsmp ssiz fdsc{mdia
 // vdim codc extn{dict}} sary{aray{dict}}}, little endian inside, keys as strings or indices; a message to the guest is at most
@@ -2175,6 +2196,8 @@ void dictionaryLeaf(AtomOut &a, const char *key, uint32_t type, char kind, const
     plistLeaf(a, type, kind, data, n);
     a.end(entry);
 }
+
+bool releaseEncodes(Session *s, int32_t error = 0, unsigned most = EncodeInFlight);
 
 // Eemt: one coded frame (length-prefixed NAL units), or a frame dropped (data null).
 __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, const uint8_t *data, uint32_t size, bool key, int32_t error) {
@@ -2291,14 +2314,26 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
             IOLockUnlock(s->lock);
             vt_host_replies = vt_host_replies + 1;
             const bool queued = s->client->send(s->client->transport, message, length);
-            bool replied = false;
+            bool replied = false, stood = false;
             IOLockLock(s->lock);
             if (queued) {
-                AbsoluteTime deadline;
+                AbsoluteTime deadline, next, blocked, soon = 0;
                 clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-                while (!s->replied && !s->stopping)
-                    if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+                clock_interval_to_deadline(EncodeReplyMs, kMillisecondScale, &next);
+                clock_interval_to_deadline(EncodeBlockedMs, kMillisecondScale, &blocked);
+                while (!s->replied && !s->stopping && mach_absolute_time() < deadline) {
+                    if (IOLockSleepDeadline(s->lock, &s->replied, next < deadline ? next : deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
+                    IOLockUnlock(s->lock);
+                    releaseEncodes(s, 0, EncodeLate);
+                    const unsigned most = mach_absolute_time() >= blocked ? EncodeFull : s->encOwnLock > 1 ? EncodeOwnLock : EncodeLate;
+                    if (most > EncodeLate && releaseEncodes(s, 0, most) && !soon) clock_interval_to_deadline(EncodeSoonMs, kMillisecondScale, &soon);
+                    clock_interval_to_deadline(EncodeReplyMs, kMillisecondScale, &next);
+                    IOLockLock(s->lock);
+                    stood = s->heldEncodeCount != 0;
+                }
                 replied = s->replied;
+                if (replied && stood) s->encOwnLock = 0;
+                else if (soon) s->encOwnLock = replied && mach_absolute_time() < soon ? s->encOwnLock + (s->encOwnLock < 2) : 0;
             }
             s->awaitedRequest = 0;
             IOLockUnlock(s->lock);
@@ -2333,20 +2368,25 @@ uint32_t effectiveEncoderBitrate(const Session *s) {
 
 void applyEncoderBitrate(Session *s) {
     if (!s || !s->open) return;
-    const uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    const uint32_t most = s->encSettings.mostBits ? s->encSettings.mostBits : ~0u;   // the level's
+    uint32_t target = s->encBitrate ? s->encBitrate : s->encDataRateBps;
+    if (effectiveEncoderBitrate(s) > most) target = most;
     if (target) (void)setEncControl(s, CidBitrate, target);
-    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+    if (s->encPeakBitrate) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate < most ? s->encPeakBitrate : most);
 }
 
-void applyEncoderProfileLevel(Session *s) {
-    if (!s || !s->open || s->outputStreaming) return;
+// The app's settings that the firmware takes only before its first buffer.
+EncoderSettings wantedSettings(const Session *s, bool tenBit) {
+    return encoderSettings(hevcSession(s), s->width, s->height, s->encExpectedRate ? s->encFps : 0, s->encProfileSet ? &s->encAsked : nullptr, tenBit, s->encEntropyMode,
+                           s->encBitrateMode == 1);
+}
+void applyEncoderSettings(Session *s) {
+    const EncoderSettings &e = s->encSettings;
     const bool hevc = hevcSession(s);
-    if (s->encProfileSet) (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, encoderProfile(hevc, s->encProfile, s->encTenBit));
-    const uint32_t level = s->encLevel >= 0 ? uint32_t(s->encLevel)
-                                            : (hevc ? autoHevcLevel(s->width, s->height, s->encFps)
-                                                    : autoH264Level(s->width, s->height, s->encFps));
-    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, level);
-    if (!hevc && s->encEntropyMode >= 0) (void)setEncControl(s, CidH264Entropy, uint32_t(s->encEntropyMode));
+    (void)setEncControl(s, hevc ? CidHevcProfile : CidH264Profile, e.profile);
+    (void)setEncControl(s, hevc ? CidHevcLevel : CidH264Level, e.level);
+    if (!hevc) (void)setEncControl(s, CidH264Entropy, e.cabac);
+    (void)setEncControl(s, CidBitrateMode, e.constantRate);
 }
 
 // The GOP the device opens with (IrisSession.c, QcomIrisCapGopSize): what a session with no key frame interval of its own
@@ -2391,7 +2431,7 @@ void applyEncoderColours(Session *s) {
 
 void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uint64_t valIdx) {
     if (!s || !key) return;
-    constexpr int64_t kMinBps = 100000, kMaxBps = 160000000;
+    constexpr int64_t kMinBps = 100000, kMaxBps = EncoderMostBits;
     if (!strcmp(key, "AverageBitRate")) {
         int64_t v = 0;
         if (bp.readInt64(valIdx, v) && v > 0) {
@@ -2408,7 +2448,6 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (v > kMaxBps) v = kMaxBps;
             s->encBitrate = uint32_t(v);
             s->encBitrateMode = 1;
-            if (s->open) (void)setEncControl(s, CidBitrateMode, 1);
             applyEncoderBitrate(s);
         }
     } else if (!strcmp(key, "DataRateLimits")) {
@@ -2450,24 +2489,20 @@ void applyEncoderProperty(Session *s, const char *key, const BplistView &bp, uin
             if (v < kMinBps) v = kMinBps;
             if (v > kMaxBps) v = kMaxBps;
             s->encPeakBitrate = uint32_t(v);
-            if (s->open) (void)setEncControl(s, CidBitratePeak, s->encPeakBitrate);
+            applyEncoderBitrate(s);
         }
     } else if (!strcmp(key, "ProfileLevel")) {
         char val[64] = "";
         ProfileLevelSpec spec = {};
         if (bp.readString(valIdx, val, sizeof val) && parseProfileLevel(val, hevcSession(s), spec)) {
-            s->encProfile = spec.profile;
-            s->encLevel = spec.level;
+            s->encAsked = spec;
             s->encProfileSet = true;
-            s->encProfileLevelName = spec.canonical;
-            applyEncoderProfileLevel(s);
         }
     } else if (!strcmp(key, "H264EntropyMode")) {
         char val[16] = "";
         if (!hevcSession(s) && bp.readString(valIdx, val, sizeof val)) {
             if (!strcmp(val, "CAVLC")) s->encEntropyMode = 0;
             else if (!strcmp(val, "CABAC")) s->encEntropyMode = 1;
-            applyEncoderProfileLevel(s);
         }
     } else if (!strcmp(key, "MasteringDisplayColorVolume")) {
         if (hevcSession(s) && bp.readData(valIdx, s->encDisplay, sizeof s->encDisplay)) s->encDisplaySet = true;
@@ -2616,6 +2651,7 @@ bool feedFrame(Session *s) {
         IOLockUnlock(s->lock);
         emitEncoded(s, *f, nullptr, 0, false, -12911);
         retireFrame(s, f);
+        releaseEncodes(s);
         IOLockLock(s->lock);
     }
     return true;
@@ -2630,9 +2666,24 @@ Session::Frame *findFrame(Session *s, int64_t frame) {
 // A frame handed over: out of the ring (whose tail moves past every frame handed over).
 void retireFrame(Session *s, Session::Frame *f) {
     IOLockLock(s->lock);
+    s->encStalled = false;
+    if (s->encDrainAt) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
     f->frame = INT64_MIN;
     while (s->frameTail != s->frameHead && s->frames[s->frameTail % 64].frame == INT64_MIN) ++s->frameTail;
     IOLockUnlock(s->lock);
+}
+
+// A coded CAPTURE buffer that is no use: the encoder says that the picture is spoilt, or there is nothing in it. No other comes for this
+// frame. It is handed over with an error; kept in the ring it would count as one the encoder still has.
+void lostPicture(Session *s, int64_t frame) {
+    IOLockLock(s->lock);
+    Session::Frame *f = findFrame(s, frame);
+    IOLockUnlock(s->lock);
+    if (!f) return;
+    failed(112, int32_t(frame));
+    emitEncoded(s, *f, nullptr, 0, false, -12911);
+    retireFrame(s, f);
+    releaseEncodes(s);
 }
 
 // One SEI message with its length before it, as the samples carry their NAL units.
@@ -2707,6 +2758,7 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
         if (avccSize > 0u && (f->attachDpb || s->encDpbEnabled)) avccSize = vtwire::appendFillerNal(avcc, avccSize, capacity, hevc);
         emitEncoded(s, *f, avcc, avccSize, key, 0);
         retireFrame(s, f);
+        releaseEncodes(s);
     }
     IOFree(avcc, capacity);
 }
@@ -2714,6 +2766,31 @@ __attribute__((noinline)) void handleCoded(Session *s, unsigned index, uint32_t 
 int encoderCommand(Session *s, uint32_t command) {
     uint32_t cmd[10] = {command};
     return ioctl(s, IocEncoderCmd, cmd, sizeof cmd, sizeof cmd);
+}
+
+void answerEncode(Client *c, const uint8_t *uuid, uint64_t request, int32_t error) {
+    uint8_t buffer[128];
+    Writer w(buffer, sizeof buffer);
+    w.header(cc("efrm"), FlagReply, uuid, request);
+    w.s32(cc(",err"), error);
+    w.u32(cc(",inf"), 1);
+    sendToGuest(c, w, buffer);
+}
+
+// The efrms held, the oldest first, answered while no more than `most` frames are in the encoder; whether there was one. The lock not held.
+bool releaseEncodes(Session *s, int32_t error, unsigned most) {
+    for (bool any = false;; any = true) {
+        IOLockLock(s->lock);
+        const bool found = s->heldEncodeCount && s->frameHead - s->frameTail <= most;
+        const uint64_t request = s->heldEncodes[0].request;
+        if (found) {
+            --s->heldEncodeCount;
+            for (unsigned i = 0; i < s->heldEncodeCount; ++i) s->heldEncodes[i] = s->heldEncodes[i + 1];
+        }
+        IOLockUnlock(s->lock);
+        if (!found) return any;
+        answerEncode(s->client, s->uuid, request, error);
+    }
 }
 
 // Every frame still out handed over with an error, in the order given. The lock held, released for each.
@@ -2726,17 +2803,27 @@ void handBackFrames(Session *s) {
         emitEncoded(s, f, nullptr, 0, false, -12911);
         IOLockLock(s->lock);
     }
+    IOLockUnlock(s->lock);
+    releaseEncodes(s);
+    IOLockLock(s->lock);
 }
 
-// ecfr's answer, once every frame given is handed over: a codec that keeps frames back is drained; at the deadline the frames
-// still out are handed over dropped. The lock held.
+// ecfr's answer, once every frame given is handed over; at the deadline those still out are handed over dropped. The encoder codes what it has
+// without being told to, so it is waited for. A drain is only for one that keeps frames back: it ends the stream for the firmware, the next picture
+// is a key frame and the rate control begins anew. A program that finishes after every frame got nothing but key frames, at 19 Mbit/s for the 1 it
+// had asked for. The lock held.
 void answerEncodeFinish(Session *s) {
     if (!s->finishWanted) return;
     bool fedAll = true;
     for (unsigned i = s->frameTail; i != s->frameHead; ++i) if (!s->frames[i % 64].fed) fedAll = false;
     const bool pending = s->frameTail != s->frameHead;
-    if (pending && fedAll && !s->draining && mach_absolute_time() < s->finishDeadline) {
+    const uint64_t now = mach_absolute_time();
+    const bool silent = s->encDrainAt && now >= s->encDrainAt;
+    if (silent) s->encDrainAt = 0;
+    if (silent && !fedAll) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
+    if (silent && pending && fedAll && !s->draining && now < s->finishDeadline) {
         s->draining = true;
+        vt_host_encoder_drains = vt_host_encoder_drains + 1;
         IOLockUnlock(s->lock);
         const int r = encoderCommand(s, EncCmdStop);
         IOLockLock(s->lock);
@@ -2744,6 +2831,12 @@ void answerEncodeFinish(Session *s) {
         return;
     }
     if (pending && mach_absolute_time() < s->finishDeadline) return;
+    // As for a decoder (answerFinish): the deadline is for a stuck device or guest, not for a slow one that still takes frames.
+    if (pending && s->frameHead - s->frameTail < s->pendingAtDeadline) {
+        s->pendingAtDeadline = s->frameHead - s->frameTail;
+        clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+        return;
+    }
     handBackFrames(s);
     Header h;
     h.type = cc("ecfr");
@@ -2759,11 +2852,32 @@ void endEncodeDrain(Session *s) {
     IOLockLock(s->lock);
     const bool draining = s->draining;
     s->draining = false;
+    // Frames given since the stop may be kept back as well.
+    if (draining && s->finishWanted) clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
     IOLockUnlock(s->lock);
     if (draining) {
         const int r = encoderCommand(s, EncCmdStart);
         if (r) failed(88, r);
     }
+}
+
+// The worker with nothing to do: until an event, a frame, or the first of its three deadlines (the lock held, released for the answers).
+void encoderSleep(Session *s) {
+    uint64_t until = s->finishWanted ? s->finishDeadline : ~0ull;
+    if (s->finishWanted && s->encDrainAt && s->encDrainAt < until) until = s->encDrainAt;
+    if (s->heldEncodeCount) {
+        if (mach_absolute_time() >= s->heldEncodes[0].until) {
+            s->encStalled = true;
+            IOLockUnlock(s->lock);
+            failed(99, 0);
+            releaseEncodes(s, 0, ~0u);
+            IOLockLock(s->lock);
+            return;
+        }
+        if (s->heldEncodes[0].until < until) until = s->heldEncodes[0].until;
+    }
+    if (until == ~0ull) IOLockSleep(s->lock, &s->events, THREAD_UNINT);
+    else IOLockSleepDeadline(s->lock, &s->events, until, THREAD_UNINT);
 }
 
 void encoderWorkerMain(void *argument, wait_result_t) {
@@ -2775,8 +2889,7 @@ void encoderWorkerMain(void *argument, wait_result_t) {
             if (feedFrame(s)) continue;
             answerEncodeFinish(s);
             if (s->stopping || s->eventHead != s->eventTail || (s->deviceFailed && !s->encFailed)) break;
-            if (s->finishWanted) IOLockSleepDeadline(s->lock, &s->events, s->finishDeadline, THREAD_UNINT);
-            else IOLockSleep(s->lock, &s->events, THREAD_UNINT);
+            encoderSleep(s);
         }
         if (s->stopping) break;
         if (s->deviceFailed && !s->encFailed) {
@@ -2797,6 +2910,7 @@ void encoderWorkerMain(void *argument, wait_result_t) {
         } else if (e.kind == MediaEvtDqbuf && e.type == TypeCaptureMplane && e.index < s->captureCount) {
             s->capture[e.index].queued = false;
             if (e.bytesused && !(e.flags & BufFlagError)) handleCoded(s, e.index, e.bytesused, e.flags, e.sec);
+            else if (e.bytesused || !(e.flags & BufFlagLast)) lostPicture(s, e.sec);   // an empty one with the last flag only ends a drain
             if (e.flags & BufFlagLast) endEncodeDrain(s);
             requeueCapture(s, e.index);
         } else if (e.kind == MediaEvtEvent && e.type == EventEos) {
@@ -2830,10 +2944,10 @@ __attribute__((noinline)) void encoderPixelBufferAttributes(Session *s) {
 }
 
 // The encoder's iris media session, both queues streaming, with the properties known so far.
-int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
-    teardown(s);
+int startEncoderDevice(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     s->width = width;
     s->height = height;
+    s->encSettings = wantedSettings(s, tenBit);
     s->encTenBit = tenBit;
     s->encStride = ((width + 127u) & ~127u) << (s->encTenBit ? 1 : 0);
     s->encScanline = (height + 31u) & ~31u;
@@ -2876,11 +2990,9 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
     if (r) { failed(92, r); return -12911; }
     if (f.planes[0].bytesperline >= s->encStride) s->encStride = f.planes[0].bytesperline;
-    // Apply profile/level/entropy, rate control, GOP & B-frame controls configured via eset/emul before STREAMON.
-    applyEncoderProfileLevel(s);
+    applyEncoderSettings(s);
     applyEncoderColours(s);
     (void)setEncControl(s, CidBFrames, 0);
-    (void)setEncControl(s, CidBitrateMode, s->encBitrateMode);
     applyEncoderBitrate(s);
     applyEncoderFrameRate(s);
     applyEncoderGop(s);
@@ -2909,17 +3021,30 @@ int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
     s->workerRunning = true;
     if (kernel_thread_start(encoderWorkerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return -12904; }
     thread_deallocate(s->worker);
-    encoderPixelBufferAttributes(s);
+    const uint32_t pixels[3] = {width, height, tenBit};
+    if (memcmp(pixels, s->encPixels, sizeof pixels)) {   // VideoToolbox makes a new pool of pixel buffers at each one
+        memcpy(s->encPixels, pixels, sizeof pixels);
+        encoderPixelBufferAttributes(s);
+    }
     trace("encoder session %u %ux%u %c%c%c%c bps=%u gop=%u prof=%s", s->v4l2, width, height, s->codec >> 24, s->codec >> 16,
           s->codec >> 8, s->codec, effectiveEncoderBitrate(s), s->encGopFrames,
-          s->encProfileLevelName ? s->encProfileLevelName : "default");
+          s->encProfileSet ? s->encAsked.canonical : "default");
     return 0;
+}
+
+// A start that fails half way leaves nothing open: frames would be queued for a device that does not run.
+int openEncoder(Session *s, uint32_t width, uint32_t height, bool tenBit) {
+    teardown(s);
+    const int r = startEncoderDevice(s, width, height, tenBit);
+    if (r) teardown(s);
+    s->encStartFailed = r != 0;
+    return r;
 }
 
 // The same at the depth the app's profile asks for, or with eight bits where the driver cannot start with ten (openAtDepth).
 int openEncoderAtDepth(Session *s, uint32_t width, uint32_t height) {
     const bool before = s->encTenRefused;
-    const int r = openAtDepth(hevcSession(s), s->encProfileSet ? s->encProfile : 0, s->encTenRefused,
+    const int r = openAtDepth(hevcSession(s), s->encAsked.profile, s->encTenRefused,
                               [s, width, height](bool tenBit) { return openEncoder(s, width, height, tenBit); });
     if (s->encTenRefused != before)
         IOLog("vt: encoder %ux%u: no start with 10 bits (stage %u: %d), encodes 8\n", width, height, vt_host_error_stage, vt_host_error_value);
@@ -2937,15 +3062,21 @@ int startEncoder(Session *s, const uint8_t *m, uint32_t n) {
     return openEncoderAtDepth(s, width, height);
 }
 
-// Before the first frame (epfr, which VideoToolbox sends ahead of it, or the frame itself): the session started again if the app
-// asked for another depth since the esta (encoderDepthMoved). Its Epba tells the guest the frames it takes now.
+// Before the first frame (epfr, which VideoToolbox sends ahead of it, or the frame itself): the session started again if the app's
+// settings since the esta make another stream (encoderMoved). Its Epba tells the guest the frames it takes now.
 int settleEncoder(Session *s) {
-    const bool wanted = encoderWantsTenBit(hevcSession(s), s->encProfileSet ? s->encProfile : 0, s->encTenRefused);
-    return encoderDepthMoved(s->outputStreaming, s->frameHead, s->encTenBit, wanted) ? openEncoderAtDepth(s, s->width, s->height) : 0;
+    const EncoderSettings wanted = wantedSettings(s, encoderWantsTenBit(hevcSession(s), s->encAsked.profile, s->encTenRefused));
+    if (!s->encStartFailed && !encoderMoved(s->outputStreaming, s->frameHead, s->encSettings, wanted)) return 0;
+    IOLockLock(s->lock);
+    answerEncodeFinish(s);   // the worker may not have come to it yet, and it goes with this start
+    IOLockUnlock(s->lock);
+    return openEncoderAtDepth(s, s->width, s->height);
 }
 
-// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker.
-int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
+// efrm: the frame's IOSurface looked up on the guest's thread, the copy left to the worker. EncodeDeferred: the answer is held. Never a
+// wait here: the worker hands each frame over with a request, and the guest answers that through this very call.
+constexpr int EncodeDeferred = 1;
+int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount, uint64_t request) {
     if (!encoderOffered()) return -12903;
     if (const int r = settleEncoder(s)) return r;
     int64_t frame = 0;
@@ -3018,10 +3149,16 @@ int queueEncodeFrame(Session *s, const uint8_t *m, uint32_t n, const uint32_t *s
     f.forceKeyFrame = forceKeyFrame;
     f.attachDpb = attachDpb;
     f.nonRefFrame = nonRefFrame;
+    const bool held = s->frameHead - s->frameTail > EncodeInFlight && s->heldEncodeCount < MaxHeldEncodes && s->workerRunning && !s->encStalled;
+    if (held) {
+        Session::HeldEncode &h = s->heldEncodes[s->heldEncodeCount++];
+        h.request = request;
+        clock_interval_to_deadline(EncodeStallMs, kMillisecondScale, &h.until);
+    }
     IOLockUnlock(s->lock);
     IOLockWakeup(s->lock, &s->events, false);
     vt_host_frames_in = vt_host_frames_in + 1;
-    return 0;
+    return held ? EncodeDeferred : 0;
 }
 
 // --- Requests from the guest -----------------------------------------------------------------------------------------------
@@ -3066,6 +3203,7 @@ void teardown(Session *s, bool ending) {
         IOLockUnlock(s->lock);
         s->stopping = false;
     }
+    releaseEncodes(s, -12903, ~0u);
     closeDevice(s);
     if (ending) dropOutstanding(s, false);
     s->decodeOrder = false;
@@ -3092,7 +3230,9 @@ void teardown(Session *s, bool ending) {
     s->steps = 0;
     s->skipLogged = false;
     s->frameHead = s->frameTail = 0;
-    s->finishWanted = s->draining = s->drained = s->encFailed = s->deviceFailed = false;
+    s->finishWanted = s->draining = s->drained = s->encFailed = s->encStalled = s->deviceFailed = false;
+    s->encOwnLock = 0;
+    s->encDrainAt = 0;
     if (s->surfaces || s->lockResultBuf) {
         IOLockLock(s->surfaceLock);
         if (s->surfaces) {
@@ -4124,13 +4264,8 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         break;
     case cc("esta"): replyStatus(c, h, s ? startEncoder(s, m, n) : -12903); break;
     case cc("efrm"): {
-        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount) : -12903;
-        uint8_t buffer[128];
-        Writer w(buffer, sizeof buffer);
-        w.header(h.type, FlagReply, h.uuid, h.request);
-        w.s32(cc(",err"), error);
-        w.u32(cc(",inf"), 1);
-        sendToGuest(c, w, buffer);
+        const int error = s ? queueEncodeFrame(s, m, n, surfaces, surfaceCount, h.request) : -12903;
+        if (error != EncodeDeferred) answerEncode(c, h.uuid, h.request, error);
         break;
     }
     case cc("ecfr"):
@@ -4138,7 +4273,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             IOLockLock(s->lock);
             s->finishWanted = true;
             s->finishRequest = h.request;
-            clock_interval_to_deadline(2000, kMillisecondScale, &s->finishDeadline);
+            s->pendingAtDeadline = s->frameHead - s->frameTail;
+            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+            clock_interval_to_deadline(EncodeKeptMs, kMillisecondScale, &s->encDrainAt);
             IOLockUnlock(s->lock);
             IOLockWakeup(s->lock, &s->events, false);
         } else {
@@ -4185,7 +4322,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
             } else {
                 const bool hevc = s && hevcSession(s);
                 if (!strcmp(name, "UsingHardwareAcceleratedVideoEncoder")) top = p->boolean(true);
-                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileLevelName && !s->encTenRefused ? s->encProfileLevelName : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
+                else if (!strcmp(name, "ProfileLevel")) top = p->string(s && s->encProfileSet && !s->encTenRefused ? s->encAsked.canonical : (hevc ? "HEVC_Main_AutoLevel" : "H264_High_AutoLevel"));
                 else if (!strcmp(name, "H264EntropyMode") && !hevc) top = p->string(s && s->encEntropyMode == 0 ? "CAVLC" : "CABAC");
                 else if (!strcmp(name, "AverageBitRate")) top = p->integer(effectiveEncoderBitrate(s));
                 else if (!strcmp(name, "ConstantBitRate") && s && s->encBitrateMode == 1) top = p->integer(effectiveEncoderBitrate(s));

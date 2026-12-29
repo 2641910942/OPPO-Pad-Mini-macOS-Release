@@ -1297,7 +1297,7 @@ static void testEncoderDepth() {
         }
         int frame() {
             const bool wanted = encoderWantsTenBit(hevc, asked.profile, refused);
-            const int r = encoderDepthMoved(running, given, tenBit, wanted) ? open() : 0;
+            const int r = encoderMoved(running, given, tenBit, wanted) ? open() : 0;
             if (r || !running) return r ? r : -12902;
             if (failed) return -12911;
             ++given;

@@ -63,12 +63,15 @@ inline void IOLockUnlock(IOLock *l) {
     if (void (*step)() = opdHostAtUnlock) step();
 }
 inline int IOLockSleep(IOLock *l, volatile void *, int) { return pthread_cond_wait(&l->wake, &l->mutex); }
+inline std::atomic<bool> opdHostSleepsThrough{false};   /* set by a test: until the deadline or a wake-up, as the kernel. A deadline that is too late or missing shows only then */
 inline int IOLockSleepDeadline(IOLock *l, volatile void *, uint64_t deadline, int) {
-    if (mach_absolute_time() >= deadline) return THREAD_TIMED_OUT;
-    timespec t;   /* a millisecond at a time: the test's clock may jump past the deadline */
+    const uint64_t now = mach_absolute_time();
+    if (now >= deadline) return THREAD_TIMED_OUT;
+    timespec t;   /* else a millisecond at a time: the test's clock may jump past the deadline */
     clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_nsec += 1000000;
-    if (t.tv_nsec >= 1000000000) { t.tv_nsec -= 1000000000; ++t.tv_sec; }
+    const uint64_t at = uint64_t(t.tv_nsec) + (opdHostSleepsThrough ? deadline - now : 1000000);
+    t.tv_sec += time_t(at / 1000000000);
+    t.tv_nsec = long(at % 1000000000);
     pthread_cond_timedwait(&l->wake, &l->mutex, &t);
     return mach_absolute_time() >= deadline ? THREAD_TIMED_OUT : THREAD_AWAKENED;
 }

@@ -32,8 +32,10 @@ uint64_t gClock;                             // mach_absolute_time
 qcom_iris_core gCore;
 qcom_iris_session *gSession;
 std::vector<Command> gCommands;              // commands, no buffers and no properties
-std::deque<qcom_iris_hfi_buffer> gPictures;  // the buffers for pictures the firmware holds: raw ones, an encoder's coded ones
-std::deque<qcom_iris_hfi_buffer> gInputs;    // the bitstream buffers it holds (decoder input)
+std::vector<Command> gBitRates;              // the encoder's rate and peak, in the order they were sent
+std::deque<qcom_iris_hfi_buffer> gPictures;  // the raw picture buffers the firmware holds
+std::deque<qcom_iris_hfi_buffer> gCoded;     // the encoder's buffers for coded pictures
+std::deque<qcom_iris_hfi_buffer> gInputs;    // the decoder's bitstream buffers it holds
 bool gStopRaw;                               // a STOP of the picture side to answer
 void (*gWhileClosing)();                     // runs during the wait for CLOSE's answer, with the lock dropped as the kernel's wait does
 int gPowered;                                // gets of the core not yet put
@@ -51,11 +53,21 @@ void deliver(uint32_t type, uint32_t port, uint32_t payloadInfo, const void *pay
     qcom_iris_session_handle(gSession, message);
 }
 void giveBack(uint32_t bytes, uint64_t timestamp, uint32_t flags, uint32_t offset = 0) {
-    assert(!gPictures.empty());
-    qcom_iris_hfi_buffer b = gPictures.front();
-    gPictures.pop_front();
+    auto &q = gSession->encoder ? gCoded : gPictures;
+    assert(!q.empty());
+    qcom_iris_hfi_buffer b = q.front();
+    q.pop_front();
     b.data_offset = offset; b.data_size = bytes; b.timestamp = timestamp; b.flags = flags;
     deliver(HFI_CMD_BUFFER, gSession->encoder ? HFI_PORT_BITSTREAM : HFI_PORT_RAW, HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
+}
+void coded(uint32_t bytes, uint64_t timestamp, uint32_t flags) {
+    IOLockLock(&gLock);
+    assert(!gCoded.empty());
+    qcom_iris_hfi_buffer b = gCoded.front();
+    gCoded.pop_front();
+    b.data_size = bytes; b.timestamp = timestamp; b.flags = flags;
+    deliver(HFI_CMD_BUFFER, HFI_PORT_BITSTREAM, HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
+    IOLockUnlock(&gLock);
 }
 void picture(uint64_t timestamp) { IOLockLock(&gLock); giveBack(1000, timestamp, 0); IOLockUnlock(&gLock); }
 void last(uint32_t flag) { IOLockLock(&gLock); giveBack(0, 0, flag); IOLockUnlock(&gLock); }
@@ -100,12 +112,13 @@ int QcomIrisDeviceAllocateInternal(uint32_t, uint64_t *address, void **handle) {
 void QcomIrisDeviceReleaseInternal(void *handle) { delete static_cast<char *>(handle); }
 int QcomIrisDeviceSend(const void *message, uint32_t) {
     for (const qcom_iris_hfi_packet *p = qcom_iris_hfi_next(message, nullptr); p; p = qcom_iris_hfi_next(message, p)) {
+        if (p->type == HFI_PROP_TOTAL_BITRATE || p->type == HFI_PROP_TOTAL_PEAK_BITRATE) gBitRates.push_back({p->type, p->port, p->payload[0]});
         if (p->type <= HFI_CMD_BEGIN || p->type >= HFI_CMD_END) continue;
         if (p->type == HFI_CMD_BUFFER) {
             qcom_iris_hfi_buffer b;
             memcpy(&b, p->payload, sizeof b);
-            if (b.type == (gSession->encoder ? HFI_BUFFER_BITSTREAM : HFI_BUFFER_RAW)) gPictures.push_back(b);
-            else if (b.type == HFI_BUFFER_BITSTREAM) gInputs.push_back(b);
+            if (b.type == HFI_BUFFER_RAW) gPictures.push_back(b);
+            else if (b.type == HFI_BUFFER_BITSTREAM) (gSession->encoder ? gCoded : gInputs).push_back(b);
             continue;
         }
         gCommands.push_back({p->type, p->port, p->size > sizeof *p ? p->payload[0] : 0});
@@ -143,7 +156,7 @@ int qcom_iris_core_close_session(qcom_iris_core *c, qcom_iris_session *s) {
 
 // --- The client --------------------------------------------------------------------------------------------------------------------
 namespace {
-enum : uint32_t { GFmt = 4, SFmt = 5, Reqbufs = 8, Querybuf = 9, Streamon = 18, Streamoff = 19, GSelection = 94, DecoderCmd = 96 };
+enum : uint32_t { GFmt = 4, SFmt = 5, Reqbufs = 8, Querybuf = 9, Streamon = 18, Streamoff = 19, EncoderCmd = 77, GSelection = 94, DecoderCmd = 96 };
 enum : uint32_t { Error = 0x40, Last = 0x100000, Eos = 2, SourceChange = 5 };
 struct Event { uint32_t kind, type, index, bytes, flags; int64_t timestamp; };   // kind 1 a dequeued buffer, 2 an event
 struct Buffer { uint32_t index, type, words[20]; uint32_t bytesused, length, rest[14]; };   // v4l2_buffer and one v4l2_plane
@@ -316,6 +329,84 @@ void drainAcross() {
     expectLast();
     expectEvent(Eos);
     d.close();
+}
+
+// A drain and the same stream again (a jump in a film): the firmware keeps the picture buffers it has, so it is given each one once.
+// OPPO's driver sends a buffer at once while both ports stream, paused or not (msm_vidc_streaming_state), and nothing again at the
+// restart (msm_vdec_start_cmd: only what was postponed, before the ports go on).
+void drainAndGoOn() {
+    Decoder d;
+    d.open(0x43564548 /* HEVC */, 1920, 1080);
+    settings(1920, 1080);
+    expectEvent(SourceChange);
+    d.capture(1920, 1088, 1920, 1080);
+    int64_t t = 0;
+    for (int jump = 0; jump < 3; ++jump) {
+        picture(++t);
+        const uint32_t late = expectPicture(t);
+        uint32_t stop[18] = {1}, start[18] = {0};
+        assert(!d.call(DecoderCmd, stop, sizeof stop));
+        last(HFI_BUF_FW_FLAG_LAST);
+        const Event end = next();
+        assert(end.kind == 1 && end.type == StreamonCapture && !end.bytes && (end.flags & Last));
+        expectEvent(Eos);
+        assert(!d.queue(late));                       // the picture before the last one, handed over meanwhile
+        if (jump & 1) assert(!d.queue(end.index));
+        const unsigned from = unsigned(gCommands.size());
+        assert(!d.call(DecoderCmd, start, sizeof start));
+        assert(at(HFI_CMD_RESUME, HFI_PORT_RAW, from) != ~0u);
+        if (!(jump & 1)) assert(!d.queue(end.index));
+        assert(gPictures.size() == 6);
+        unsigned seen = 0;
+        for (const auto &p : gPictures) { assert(!(seen & 1u << p.index)); seen |= 1u << p.index; }
+        for (int k = 0; k < 8; ++k) { picture(++t); assert(!d.queue(expectPicture(t))); }
+        assert(gPictures.size() == 6);
+    }
+    d.close();
+}
+
+// An encoder's drain and restart: a buffer for a coded picture that is queued in between is the firmware's too, and none is lost.
+void encoderDrainsAndGoesOn() {
+    uint32_t id = 0, count = 4, stop[10] = {1}, start[10] = {0};
+    gCoded.clear();
+    assert(!iris_media_open(IrisMediaEncoder, &id));
+    { std::lock_guard<std::mutex> hold(gEventLock); gOpen = id; }
+    auto call = [&](uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaEncoder, id, code, payload, size, size); };
+    uint32_t h264[52] = {StreamonCapture, 0, 1920, 1080, 0x34363248}, nv12[52] = {StreamonOutput, 0, 1920, 1080, 0x3231564e};
+    assert(!call(SFmt, h264, sizeof h264) && !call(SFmt, nv12, sizeof nv12));
+    uint32_t request[5] = {count, StreamonCapture, 2 /* USERPTR */, 0, 0};
+    assert(!call(Reqbufs, request, sizeof request) && request[0] == count);
+    Buffer b = {};
+    b.type = StreamonCapture;
+    assert(!call(Querybuf, &b, sizeof b) && b.length);
+    const uint32_t length = b.length;
+    std::vector<IOMemoryDescriptor *> memory;
+    for (uint32_t i = 0; i < count; ++i) memory.push_back(new IOMemoryDescriptor(length));
+    auto queue = [&](uint32_t index) {
+        Buffer q = {};
+        q.index = index; q.type = StreamonCapture; q.words[13] = 2; q.length = length;
+        return iris_media_qbuf(IrisMediaEncoder, id, &q, memory[index]);
+    };
+    for (uint32_t i = 0; i < count; ++i) assert(!queue(i));
+    for (uint32_t type : {StreamonOutput, StreamonCapture}) assert(!call(Streamon, &type, 4));
+    assert(gCoded.size() == count);
+    for (int64_t t = 1; t <= 3; ++t) {
+        coded(1000, uint64_t(t), 0);
+        const uint32_t late = expectPicture(t);
+        assert(!call(EncoderCmd, stop, sizeof stop));
+        coded(0, 0, HFI_BUF_FW_FLAG_LAST);
+        const Event end = next();
+        assert(end.kind == 1 && end.type == StreamonCapture && (end.flags & Last));
+        expectEvent(Eos);
+        assert(!queue(late) && !queue(end.index));
+        assert(!call(EncoderCmd, start, sizeof start));
+        assert(gCoded.size() == count);
+        unsigned seen = 0;
+        for (const auto &c : gCoded) { assert(!(seen & 1u << c.index)); seen |= 1u << c.index; }
+    }
+    { std::lock_guard<std::mutex> hold(gEventLock); assert(gEvents.empty()); gOpen = 0; }
+    assert(!iris_media_close(IrisMediaEncoder, id));
+    for (IOMemoryDescriptor *m : memory) delete m;
 }
 
 // No buffer there for the flag: the firmware's information packet says it.
@@ -579,7 +670,7 @@ void longerThanTheBuffer() {
 
     // The encoder as VtHost.cpp's openEncoder sets it up.
     uint32_t id = 0;
-    gPictures.clear();
+    gCoded.clear();
     assert(!iris_media_open(IrisMediaEncoder, &id));
     { std::lock_guard<std::mutex> hold(gEventLock); gOpen = id; }
     const auto call = [&id](uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaEncoder, id, code, payload, size, size); };
@@ -596,11 +687,38 @@ void longerThanTheBuffer() {
     IOMemoryDescriptor memory(b.length);
     const auto queue = [&](uint32_t index) { b.index = index; assert(!iris_media_qbuf(IrisMediaEncoder, id, &b, &memory)); };
     for (uint32_t i = 0; i < 4; ++i) queue(i);
-    assert(gPictures.size() == 4 && gPictures[0].buffer_size == b.length);
+    assert(gCoded.size() == 4 && gCoded[0].buffer_size == b.length);
     neverMoreThanTheBuffer(b.length, true, queue);
     { std::lock_guard<std::mutex> hold(gEventLock); assert(gEvents.empty()); gOpen = 0; }
     assert(!iris_media_close(IrisMediaEncoder, id));
-    gPictures.clear();
+    gCoded.clear();
+}
+
+// A constant rate that moves while the encoder runs takes its peak with it, up and down; one the client has set is kept while it is above the rate.
+void constantRatePeak() {
+    enum : uint32_t { SCtrl = 28, BitrateMode = 0x9909ce, Bitrate = 0x9909cf, BitratePeak = 0x9909d0 };
+    for (const uint32_t own : {0u, 6000000u}) {
+        uint32_t id = 0;
+        assert(!iris_media_open(IrisMediaEncoder, &id));
+        const auto call = [&id](uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaEncoder, id, code, payload, size, size); };
+        const auto set = [&call](uint32_t control, uint32_t value) { uint32_t c[2] = {control, value}; assert(!call(SCtrl, c, sizeof c)); };
+        uint32_t coded[52] = {StreamonCapture, 0, 1280, 720, 0x34363248 /* H264 */}, raw[52] = {StreamonOutput, 0, 1280, 720, 0x3231564e /* NV12 */};
+        assert(!call(SFmt, coded, sizeof coded) && !call(SFmt, raw, sizeof raw));
+        set(BitrateMode, 1);
+        set(Bitrate, 4000000);
+        if (own) set(BitratePeak, own);
+        for (const uint32_t type : {StreamonOutput, StreamonCapture}) {
+            uint32_t r[5] = {4, type, 2, 0, 0}, t = type;
+            assert(!call(Reqbufs, r, sizeof r) && !call(Streamon, &t, 4));
+        }
+        for (const uint32_t rate : {8000000u, 2000000u}) {
+            gBitRates.clear();
+            set(Bitrate, rate);
+            assert(gBitRates.size() == 2 && gBitRates[0].type == HFI_PROP_TOTAL_BITRATE && gBitRates[0].value == rate);
+            assert(gBitRates[1].type == HFI_PROP_TOTAL_PEAK_BITRATE && gBitRates[1].value == (own > rate ? own : rate));
+        }
+        assert(!iris_media_close(IrisMediaEncoder, id));
+    }
 }
 
 // A full ring drops notes and fails the session; the client still hears of the failure once there is room.
@@ -620,18 +738,20 @@ void ringFull() {
 int main() {
     streamSize();
     gCore.num_vpp_pipe = 1;
-    iris_media_set_sink(IrisMediaDecoder, sink, nullptr);
-    iris_media_set_sink(IrisMediaEncoder, sink, nullptr);
+    for (const unsigned device : {unsigned(IrisMediaDecoder), unsigned(IrisMediaEncoder)}) iris_media_set_sink(device, sink, nullptr);
     change(0x30395056 /* VP90 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
     change(0x30395056, 854, 480, 896, 480, 1920, 1080, 1920, 1920, 1088);
     change(0x31305641 /* AV01 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
     drainAcross();
+    drainAndGoOn();
+    encoderDrainsAndGoesOn();
     lastWithoutBuffer();
     busyTime();
     callsWhileClosing();
     stopWithoutAnswer();
     closePowered();
     longerThanTheBuffer();
+    constantRatePeak();
     ringFull();
     puts("iris_media_host_test: PASS");
 }

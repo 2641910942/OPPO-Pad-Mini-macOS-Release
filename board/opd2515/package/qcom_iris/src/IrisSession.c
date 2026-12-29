@@ -216,7 +216,6 @@ static int apply_setter(struct qcom_iris_session *s, enum qcom_iris_cap id)
         uint32_t peak = cap_value(s, id), bitrate = cap_value(s, QcomIrisCapBitrate);
         if (client_set(s, id)) {if (peak < bitrate) peak = bitrate;}
         else peak = bitrate;
-        s->caps[id].value = peak;
         return property_u32(s, c->hfi_id, port, HFI_PAYLOAD_U32, peak);
     }
     case SetBitrateModeGen2: {
@@ -1044,9 +1043,10 @@ int qcom_iris_session_set_cap(struct qcom_iris_session *s, enum qcom_iris_cap id
     if ((unsigned)id >= QcomIrisCapMax || !s->caps[id].valid || value < s->caps[id].min || value > s->caps[id].max) return -EINVAL;
     s->caps[id].value = value;
     s->caps[id].flags |= QcomIrisCapClientSet;
-    if ((input_streaming(s) || output_streaming(s)) && (s->caps[id].flags & QcomIrisCapDynamic) && s->caps[id].setter)
-        return apply_setter(s, id);
-    return 0;
+    if (!(input_streaming(s) || output_streaming(s)) || !(s->caps[id].flags & QcomIrisCapDynamic) || !s->caps[id].setter) return 0;
+    const int r = apply_setter(s, id);
+    /* At a constant rate the firmware has a peak as well, never below the rate: it goes with it (OPPO's msm_vidc_alor.c: a child of BIT_RATE). */
+    return !r && id == QcomIrisCapBitrate ? apply_setter(s, QcomIrisCapBitratePeak) : r;
 }
 int qcom_iris_encoder_request_sync_frame(struct qcom_iris_session *s)
 {

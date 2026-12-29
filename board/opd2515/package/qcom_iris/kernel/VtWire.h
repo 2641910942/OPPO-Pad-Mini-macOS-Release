@@ -584,11 +584,12 @@ inline bool parseProfileLevel(const char *name, bool hevc, ProfileLevelSpec &out
     return false;
 }
 
-// Whether an encoder's device session has to be started again for the depth of its stream. VideoToolbox starts the encoder while it
-// makes the session (VTCompressionSessionCreateWithOptions calls the encoder's StartSession: esta), so the app's ProfileLevel, an
-// eset, always comes after it; Main 10 takes other frames and other buffers. Nothing may have been given to encode yet.
-inline bool encoderDepthMoved(bool running, unsigned framesGiven, bool tenBit, bool wanted) {
-    return running && !framesGiven && tenBit != wanted;
+// Whether an encoder's device session has to be started again: it runs with other settings than the app wants by now. VideoToolbox starts the
+// encoder while it makes the session (VTCompressionSessionCreateWithOptions calls the encoder's StartSession: esta), so the app's settings,
+// each an eset, always come after it, and the firmware takes most of them only before its first buffer. Nothing may have been given to
+// encode yet.
+template <class Settings> bool encoderMoved(bool running, unsigned framesGiven, const Settings &with, const Settings &wanted) {
+    return running && !framesGiven && with != wanted;
 }
 
 // The depth wanted: ten bits for HEVC Main 10 (2), unless a start with them failed in this session (openAtDepth).
@@ -630,6 +631,56 @@ inline uint32_t autoHevcLevel(uint32_t width, uint32_t height, uint32_t fps) {
     if (samples <= 35651584ull && sps <= 1069547520ull) return 10u;  // Level 6.0
     if (samples <= 35651584ull && sps <= 2139095040ull) return 11u;  // Level 6.1
     return 12u;                                                      // Level 6.2
+}
+
+// H.264's levels, Table A-1, by V4L2's (and the firmware's) numbers: the most blocks a second and a picture, the most bits (MaxBR).
+struct H264Level { uint32_t level, blocksPerSecond, blocks, kilobits; };
+inline constexpr H264Level kH264Levels[] = {
+    {0, 1485, 99, 64},          {2, 3000, 396, 192},        {3, 6000, 396, 384},        {4, 11880, 396, 768},
+    {5, 11880, 396, 2000},      {6, 19800, 792, 4000},      {7, 20250, 1620, 4000},     {8, 40500, 1620, 10000},
+    {9, 108000, 3600, 14000},   {10, 216000, 5120, 20000},  {11, 245760, 8192, 20000},  {12, 245760, 8192, 50000},
+    {13, 522240, 8704, 50000},  {14, 589824, 22080, 135000}, {15, 983040, 36864, 240000}, {16, 2073600, 36864, 240000},
+    {17, 4177920, 139264, 240000},
+};
+// The lowest level that has room for the pictures (A.3.1: also no side longer than the root of eight times the blocks).
+inline uint32_t h264LevelFor(uint32_t width, uint32_t height, uint32_t fps) {
+    const uint64_t w = (width + 15) / 16, h = (height + 15) / 16;
+    for (const H264Level &l : kH264Levels)
+        if (w * h <= l.blocks && w * h * fps <= l.blocksPerSecond && w * w <= 8ull * l.blocks && h * h <= 8ull * l.blocks) return l.level;
+    return 17;
+}
+// The most bits a second a stream of this level may have (MaxBR, for the High profiles five quarters of it: Table A-2). 0: no such level.
+inline uint32_t h264LevelBitRate(uint32_t profile, uint32_t level) {
+    for (const H264Level &l : kH264Levels) if (l.level == level) return profile == 4 || profile == 17 ? l.kilobits * 1250 : l.kilobits * 1000;
+    return 0;
+}
+
+inline constexpr uint32_t EncoderMostBits = 160000000;   // a second, whatever the level (IrisSession.c, CABAC_MAX_BITRATE)
+
+// What an encoder's device session is started with, out of what the app has said so far.
+struct EncoderSettings {
+    uint32_t profile = 0, level = 0;
+    uint32_t mostBits = 0;      // a second, by the level the app named; 0: EncoderMostBits
+    bool tenBit = false, cabac = true, constantRate = false;
+    bool operator!=(const EncoderSettings &o) const {
+        return profile != o.profile || level != o.level || mostBits != o.mostBits || tenBit != o.tenBit || cabac != o.cabac || constantRate != o.constantRate;
+    }
+};
+// asked: the app's ProfileLevel, or null. fps: its ExpectedFrameRate, or 0. entropy: H264EntropyMode, 0 CAVLC, 1 CABAC, -1 not said.
+inline EncoderSettings encoderSettings(bool hevc, uint32_t width, uint32_t height, uint32_t fps, const ProfileLevelSpec *asked, bool tenBit, int entropy, bool constantRate) {
+    EncoderSettings e;
+    e.profile = asked ? encoderProfile(hevc, asked->profile, tenBit) : hevc ? 0 : 4;   // Main, High
+    e.tenBit = tenBit;
+    e.constantRate = constantRate;
+    if (hevc) { e.level = autoHevcLevel(width, height, fps); return e; }
+    e.cabac = entropy != 0 && e.profile != 0 && e.profile != 1;   // the Baseline profiles have no CABAC (A.2.1)
+    if (!asked || asked->level < 0) { e.level = autoH264Level(width, height, fps); return e; }
+    // A level with no room for these pictures would be a false one in the stream: the lowest that has it, then. With no rate given, by their size.
+    const uint32_t least = h264LevelFor(width, height, fps);
+    e.level = uint32_t(asked->level) < least ? least : uint32_t(asked->level);
+    const uint32_t most = h264LevelBitRate(e.profile, e.level);
+    if (most < EncoderMostBits) e.mostBits = most;
+    return e;
 }
 
 // A CMTime of a 'para' (value, timescale, flags, epoch; big endian) in microseconds: false for one that is not a number.

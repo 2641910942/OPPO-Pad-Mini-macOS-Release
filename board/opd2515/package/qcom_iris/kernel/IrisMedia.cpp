@@ -596,15 +596,8 @@ int decoderCommand(Media *m, const uint32_t *cmd) {
         m->draining = true;
         return 0;
     }
-    if (cmd[0] == DecCmdStart) {
-        if (qcom_iris_decoder_resume(&m->iris)) return Eio;
-        /* iris_vdec_start_cmd: the output buffers the client holds queued go back to the firmware. */
-        for (unsigned i = 0; i < m->outCount; ++i) {
-            Slot &slot = m->out[i];
-            if (slot.mapped && slot.queued) qcom_iris_session_queue_output(&m->iris, i, slot.map.iova + (slot.map.offset & 4095), slot.length);
-        }
-        return 0;
-    }
+    /* The firmware still has every picture buffer it was given: none is sent again, it would have two entries for one buffer. */
+    if (cmd[0] == DecCmdStart) return qcom_iris_decoder_resume(&m->iris) ? Eio : 0;
     return Einval;
 }
 int encoderCommand(Media *m, const uint32_t *cmd) {
@@ -852,8 +845,8 @@ int iris_media_qbuf(unsigned device, uint32_t session, void *v4l2_buffer, IOMemo
                             iris_media_stats[9] = iris_media_stats[9] + 1;
                             if (!m->encoder) iris_media_work[3] = iris_media_work[3] + b->plane.bytesused;
                         }
-                    } else if (!m->outputOn || (m->iris.sub_state & QcomIrisSubOutputPause)) {
-                        slot.queued = true;   /* held until the port streams or the decoder resumes */
+                    } else if (!m->outputOn) {
+                        slot.queued = true;   /* held until the port streams (streamOn); a paused port takes it, as in OPPO's driver */
                         noteBusy();
                     } else if (qcom_iris_session_queue_output(&m->iris, b->index, address, need)) r = Eio;
                     else { slot.queued = true; noteBusy(); iris_media_stats[10] = iris_media_stats[10] + 1; }

@@ -124,7 +124,7 @@ IRIS_CORE_HOST_TEST_C = ROOT / "tests/iris_core_host_test.c"
 IRIS_MEDIA_HOST_TEST_CPP = ROOT / "tests/iris_media_host_test.cpp"
 VT_PARAVIRT_HOST_TEST_CPP = ROOT / "tests/vt_paravirt_host_test.cpp"
 # Each comes with the change it tests; those that are there run.
-VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_host_close_host_test.cpp", "vt_host_jump_host_test.cpp")]
+VT_HOST_TESTS_CPP = [ROOT / "tests" / name for name in ("vt_encode_settings_host_test.cpp", "vt_host_close_host_test.cpp", "vt_host_jump_host_test.cpp", "vt_host_export_host_test.cpp")]
 BUTTONS_HOST_TEST_CPP = ROOT / "tests/buttons_host_test.cpp"
 BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
