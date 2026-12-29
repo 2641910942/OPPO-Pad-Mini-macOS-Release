@@ -73,6 +73,7 @@ uint32_t opd2515_fb_perf_get_snapshot(uint16_t *outFpsX10, uint16_t *outDistinct
 uint32_t opd2515_fb_perf_get_mode(void);
 void     opd2515_fb_perf_set_mode(uint32_t mode);
 extern volatile uint32_t opd2515_touch_rotation;
+extern volatile uint32_t opd2515_touch_pointer_first;
 
 void     opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void     opd2515_battery_get_charge_limit(uint8_t *outOn, uint8_t *outPct, uint8_t *outPaused);
@@ -192,6 +193,7 @@ static struct sysctl_oid       gOidCmd = {};
 static struct sysctl_oid       gOidBootGuardConfirm = {};
 static struct sysctl_oid       gOidTorchLevel = {};
 static struct sysctl_oid       gOidTorchMa = {};
+static struct sysctl_oid       gOidTouchPointerFirst = {};
 static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
@@ -1113,6 +1115,16 @@ static int sysctlTorchLevel(struct sysctl_oid *, void *, int, struct sysctl_req 
     return err;
 }
 
+static int sysctlTouchPointerFirst(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int32_t val = static_cast<int32_t>(__atomic_load_n(&opd2515_touch_pointer_first, __ATOMIC_RELAXED));
+    const int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
+    if (err == 0 && req->newptr != USER_ADDR_NULL) {
+        if (val < 0 || val > 1) return EINVAL;
+        __atomic_store_n(&opd2515_touch_pointer_first, static_cast<uint32_t>(val), __ATOMIC_RELAXED);
+    }
+    return err;
+}
+
 static int sysctlTorchMa(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int32_t val = static_cast<int32_t>(opd2515_flash_get_torch_ma());
     int err = sysctl_io_number(req, val, sizeof(val), &val, nullptr);
@@ -1255,6 +1267,7 @@ static void registerSysctls() {
     regChild(&gOidSwitchStatus, "switch_status", kRoString, sysctlSwitchStatus, "A", "OPD2515 0-button dual-OS switch status (efisp tail store & BDS.efi capabilities)");
     regChild(&gOidBootGuardConfirm, "boot_guard_confirm", kRwIntRoot, sysctlBootGuardConfirm, "I", "OPD2515 Dual-Slot Boot Guard control (1=confirm healthy, 2=reset cell)");
     regChild(&gOidTorchLevel,  "torch_level",  kRwInt,    sysctlTorchLevel,  "I", "PM8550 rear torch brightness level (0=off, 1..4 = 50..250mA)");
+    regChild(&gOidTouchPointerFirst, "touch_pointer_first", kRwInt, sysctlTouchPointerFirst, "I", "Direct touch: 1 = the pointer goes to a finger when it lands (default), 0 = with the click");
     regChild(&gOidTorchMa,     "torch_ma",     kRwInt,    sysctlTorchMa,     "I", "PM8550 rear torch current in mA (0=off, 10..250mA)");
     regChild(&gOidTorchStatus, "torch_status", kRoString, sysctlTorchStatus, "A", "PM8550 rear flash/torch live status and safety counters");
     regChild(&gOidDpEnable,    "dp_enable",    kRwInt,    sysctlDpEnable,    "I", "USB-C DisplayPort Alt-Mode hot-toggle (0=off, 1=S1, 2=S2a TPG, 3=S2b DPU bars, 4=S3 macOS)");

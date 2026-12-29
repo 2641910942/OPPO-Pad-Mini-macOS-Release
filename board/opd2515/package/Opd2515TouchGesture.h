@@ -726,6 +726,17 @@ inline void initGestureEngine(TouchGestureEngine &g) {
     g.cfg = defaultGestureConfig();
 }
 
+// Direct touch: macOS turns a tap into "pointer arrives, moves, button down, button up" within one millisecond, when the finger has left. A
+// control that wants to see the pointer for a moment before it takes a click misses that one. So the pointer can be sent to the finger when
+// it lands: only for the first finger, once per touch, and not when the frame is kept from macOS (`given`
+// false: called all the same, or a finger that lifts meanwhile would count as down for ever).
+struct PointerFirst { bool down; };
+inline bool pointerFirst(PointerFirst &p, uint32_t count, bool given) {
+    const bool lands = count == 1u && !p.down;
+    p.down = count > 0u;
+    return lands && given;
+}
+
 inline void resetGestureCandidates(TouchGestureEngine &g) {
     g.prevFingers = 0;
     g.peakFingers = 0;

@@ -1688,6 +1688,22 @@ static void testVirtualTrackpadTapPolicyPreventsMacosClickingLockout() {
     }
 }
 
+// Issue 255: the pointer goes to the finger once, when the first finger lands and macOS gets the frame.
+static void testPointerFirstOncePerTouch() {
+    PointerFirst p = {};
+    assert(!pointerFirst(p, 0u, true));                                      // nothing on the glass
+    assert(pointerFirst(p, 1u, true));                                       // lands
+    for (int i = 0; i < 20; ++i) assert(!pointerFirst(p, 1u, true));         // rests or moves: a drag must not drag the pointer along
+    assert(!pointerFirst(p, 2u, true) && !pointerFirst(p, 1u, true));        // a second finger comes and goes: still the same touch
+    assert(!pointerFirst(p, 0u, true));                                      // lifts
+    assert(pointerFirst(p, 1u, true));                                       // the next tap
+    assert(!pointerFirst(p, 0u, true) && !pointerFirst(p, 2u, true) && !pointerFirst(p, 1u, true));   // two at once: a gesture
+    assert(!pointerFirst(p, 0u, true));
+    assert(!pointerFirst(p, 1u, false) && !pointerFirst(p, 1u, true));       // kept from macOS when it landed: not later either
+    assert(!pointerFirst(p, 0u, true) && pointerFirst(p, 1u, true));
+    assert(!pointerFirst(p, 1u, false) && !pointerFirst(p, 0u, false) && pointerFirst(p, 1u, true));   // lifted while a pen was near: the next tap counts
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1710,6 +1726,7 @@ int main() {
     testGoodixHbpHeaderResetAndSpiPlan();
     testKernelGestureActionSeqNoStaleReplay();
     testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
-    printf("PASS: touch_host_test (21/21 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
+    testPointerFirstOncePerTouch();
+    printf("PASS: touch_host_test (22/22 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first 100%% GREEN)\n");
     return 0;
 }

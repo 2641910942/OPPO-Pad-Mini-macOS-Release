@@ -66,6 +66,7 @@ extern volatile uint8_t  opd2515_touch_ew[10];
 extern volatile uint8_t  opd2515_touch_eh[10];
 extern volatile uint32_t opd2515_touch_cancel_mask;
 extern volatile uint32_t opd2515_touch_rotation;
+volatile uint32_t opd2515_touch_pointer_first = 1u;   // kern.opd2515.touch_pointer_first
 extern volatile uint64_t opd2515_touch_capture_abs;
 void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
 void opd2515_touch_hid_tick(void);
@@ -1650,6 +1651,8 @@ static void syncGestureConfigIfNeeded() {
     }
 }
 
+static opd2515_touch::PointerFirst gPointerFirst = {};
+
 static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const int32_t *ys,
                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
                                        uint64_t captureAbs = 0ULL,
@@ -1658,6 +1661,7 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
     const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
     syncGestureConfigIfNeeded();
+    if (mode != opd2515_touch::kModeTouch) (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);
 
     if (mode == opd2515_touch::kModeTrackpad) {
         const opd2515_kbd::KbdDirectRect rect1 = opd2515_kbd::unpackDirectRect(
@@ -1680,6 +1684,10 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
     } else if (mode == opd2515_touch::kModeTouch) {
         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
             gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
+        if (opd2515_touch::pointerFirst(gPointerFirst, count, !go.cancelDirectTouch && !go.suppressDirectTouch && go.edgeDropMask == 0u) &&
+            __atomic_load_n(&opd2515_touch_pointer_first, __ATOMIC_RELAXED) != 0u) {
+            if (Opd2515TouchHid *m = __atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) m->sendMouseReport(0u, xs[0], ys[0]);
+        }
         if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
             if (go.cancelDirectTouch) {
                 t->sendTouchCancelFrame(captureAbs);
@@ -1769,6 +1777,7 @@ void dispatchTouchSink(void *) {
                 resetGestureAndReleaseTrackpad();
             }
             if (count > 0) __atomic_fetch_add(&gStylusPalmDrops, 1u, __ATOMIC_RELAXED);
+            (void)opd2515_touch::pointerFirst(gPointerFirst, count, false);   // the finger may lift meanwhile
             return;
         }
         __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
