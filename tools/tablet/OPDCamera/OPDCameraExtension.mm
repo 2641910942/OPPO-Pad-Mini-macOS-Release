@@ -274,7 +274,7 @@ private:
     dispatch_queue_t ispQueue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
     const uint32_t blackLevel = (_camId == kCamFront) ? 65u : 64u;
-    const bool mirrorX        = (_camId == kCamFront);
+    const bool mirrorX        = false;   // as from a Mac's own camera: programs mirror the front picture in their own preview, the others in a call get it as it is
     uint64_t lastSeq = 0ULL;
     initIspState(&_isp);
 
