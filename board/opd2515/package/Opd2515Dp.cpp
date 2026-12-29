@@ -14,6 +14,7 @@
 #include "Opd2515Dp.h"
 #include "Opd2515IdleDisplayProto.h"
 #include "Opd2515DpProto.h"
+#include "Opd2515DpWide.h"
 #include "Opd2515FastChg.h"
 #include "Opd2515Rproc.h"
 #include "Opd2515Usb.h"
@@ -22,6 +23,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -80,6 +82,8 @@ enum DpCmdMask : uint32_t {
     kDpCmdSetMode   = 1u << 7,
     kDpCmdRetrain   = 1u << 8,
     kDpCmdAudioUp   = 1u << 9,
+    kDpCmdWide      = 1u << 10,
+    kDpCmdErrors    = 1u << 11,
 };
 
 struct DpState {
@@ -187,6 +191,22 @@ struct DpState {
     EdidSummary       edid;
     char              lastStage[32];
     char              statusTmp[320];
+
+    // Wide modes (Opd2515DpWide.h). With the setting off the plan is "one mixer, old bus" and the rest stays zero.
+    volatile uint32_t      wideLevel;
+    opd2515_dpwide::Limits limits;          // that mode's, for the list macOS gets: the mode on the link must be in it
+    opd2515_dpwide::Plan   plan;            // of the mode on the link
+    opd2515_dpwide::Extras extras;
+    uint8_t                edidMore[256];   // blocks 2 and 3
+    uint32_t               edidMoreLen;
+    uint32_t               segmentFails;
+    uint32_t               refused[opd2515_dpwide::kWhyCount];   // the screen's modes by verdict, from the last publication
+    uint32_t               switchBack;      // a mode switch ended in the old mode because the link was not good enough
+    uint8_t                sinkDsc, sinkFec, sinkVscSdp;
+
+    // Link errors, counted by the screen, collected by `dp errors`
+    uint32_t               symErr[4];
+    uint32_t               errReads, errAuxFails, errLaneLost;
 };
 
 DpState gDp;
@@ -231,6 +251,27 @@ void setStage(const char *s) {
     size_t i = 0u;
     for (; i + 1u < sizeof(gDp.lastStage) && s[i]; ++i) gDp.lastStage[i] = s[i];
     gDp.lastStage[i] = '\0';
+}
+
+// The setting, and with it on the display clock as the hardware has it now. Off, or with the screen off, nothing is read: the display's
+// clock block may be without power then. The caller holds the lock, and the power goes only after opd2515_dp_rest() had it.
+__attribute__((noinline))
+opd2515_dpwide::Limits wideLimits() {
+    opd2515_dpwide::Limits l = { __atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE), 0u };
+    if (l.level != opd2515_dpwide::kOff && gDp.wDispcc.va && __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) == 0u) {
+        l.mdpKhz = opd2515_dpwide::mdpClockKhz(mmioRd32(gDp.wDispcc.va, kCcPll0L), mmioRd32(gDp.wDispcc.va, kCcPll0Alpha), mmioRd32(gDp.wDispcc.va, kCcMdpRcgCfg));
+    }
+    return l;
+}
+
+// The most the link can do with this screen and cable: rate index and lanes.
+__attribute__((noinline))
+void linkCapability(int *rateIdx, uint8_t *lanes) {
+    const int ri = findDpPllRateIndex(gDp.dpcd.maxBwCode);
+    uint8_t ln = gDp.dpcd.maxLanes;
+    if (gDp.panMode != 1u && ln > 2u) ln = 2u;   // the other two carry USB 3
+    *rateIdx = (ri < 0) ? 1 : ri;
+    *lanes   = ln ? ln : 2u;
 }
 
 // ---- Pure Read-Only Gated Census (`dp regs`) ----
@@ -474,9 +515,11 @@ void publishLinkLocked(bool up, const char *why) {
     if (up && gDp.s2Active && gDp.trainedRateIdx >= 0 && gDp.trainedRateIdx < 4 &&
         gDp.chosenEdidIdx >= 0 && static_cast<uint32_t>(gDp.chosenEdidIdx) < gDp.edid.modeCount) {
         const DpPllRateCfg &rc = kDpPllRates[gDp.trainedRateIdx];
-        const uint32_t maxW = opd2515_dpout_max_width();
+        const opd2515_dpwide::Limits lim = gDp.limits;
+        memset(gDp.refused, 0, sizeof(gDp.refused));
         gDp.lk.up      = 1u;
-        gDp.lk.wideBus = 0u;
+        gDp.lk.wideBus = gDp.plan.wideBus ? 1u : 0u;
+        gDp.lk.mixers  = gDp.plan.mixers;
         gDp.lk.lanes   = gDp.trainedLanes;
         gDp.lk.rateKhz = rc.linkKhz;
         const uint64_t linkMaxPclk = (static_cast<uint64_t>(rc.linkKhz) * gDp.trainedLanes * 8ULL * 994ULL) / 24000ULL;
@@ -493,7 +536,9 @@ void publishLinkLocked(bool up, const char *why) {
 
         for (uint32_t i = 0u; i < gDp.edid.modeCount && n < OPD2515_DP_LINK_MODES; ++i) {
             const DpTimingMode &em = gDp.edid.modes[i];
-            if (!dpModeFitsAll(em, gDp.edid, capBw, capLn, maxW, gDp.tmdsMaxKhz)) continue;
+            const opd2515_dpwide::Why verdict = opd2515_dpwide::checkMode(em, gDp.edid, capBw, capLn, gDp.tmdsMaxKhz, lim);
+            if (lim.level != opd2515_dpwide::kOff) gDp.refused[verdict]++;
+            if (verdict != opd2515_dpwide::kFits) continue;
             Opd2515DpMode &dm = gDp.lk.modes[n];
             dm.pclkKhz     = em.pclkKhz;
             dm.vrefreshMhz = em.vrefreshMhz;
@@ -934,18 +979,47 @@ bool s2TrainLinkLocked(int startRateIdx, int maxRateIdx, uint8_t startLanes, boo
     return false;
 }
 
+// Asks the screen what it received: lane state and symbol errors since the last question. Does not disturb the picture.
+__attribute__((noinline))
+void readErrorsLocked() {
+    uint8_t st[6] = {}, raw[8] = {};
+    if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u) return;
+    if (auxTry(true, true, false, 0x00202u, st, 6u, 4u) != 0u || auxTry(true, true, false, 0x00210u, raw, 8u, 4u) != 0u) {
+        gDp.errAuxFails++;
+        return;
+    }
+    gDp.errReads++;
+    if (!dpEqOk(st, gDp.trainedLanes)) gDp.errLaneLost++;
+    (void)opd2515_dpwide::addSymbolErrors(raw, gDp.trainedLanes, gDp.symErr);
+}
+
+// Training itself leaves errors behind; the count starts with the picture.
+__attribute__((noinline))
+void clearErrorsLocked() {
+    uint8_t raw[8] = {};
+    (void)auxTry(true, true, false, 0x00210u, raw, 8u, 4u);
+    memset(gDp.symErr, 0, sizeof(gDp.symErr));
+    gDp.errReads = gDp.errAuxFails = gDp.errLaneLost = 0u;
+}
+
 __attribute__((noinline))
 bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
     if (edidIdx < 0 || static_cast<uint32_t>(edidIdx) >= gDp.edid.modeCount) return false;
     const DpTimingMode &m = gDp.edid.modes[edidIdx];
     const DpPllRateCfg &rc = kDpPllRates[gDp.trainedRateIdx];
 
-    Pixel0Mnd mnd = {};
-    if (!s2PixelClkOnLocked(gDp.trainedRateIdx, m.pclkKhz, &mnd)) return false;
+    gDp.limits = wideLimits();
+    gDp.plan = opd2515_dpwide::planMode(m, gDp.limits);
+    if (gDp.plan.why != opd2515_dpwide::kFits) return false;
+    const bool wideBus = gDp.plan.wideBus;
 
-    const DpTuResult tu = calcDpTu(m, rc.bwCode, gDp.trainedLanes);
+    Pixel0Mnd mnd = {};
+    if (!s2PixelClkOnLocked(gDp.trainedRateIdx, gDp.plan.pixelKhz, &mnd)) return false;
+
+    const DpTuResult tu = (gDp.plan.mixers == 2u) ? opd2515_dpwide::wideTu(m, rc.bwCode, gDp.trainedLanes)
+                                                  : calcDpTu(m, rc.bwCode, gDp.trainedLanes);
     uint32_t mvid = 0u, nvid = 0u;
-    computeDpMvidNvid(mnd.m, mnd.n, rc.bwCode, false, &mvid, &nvid);
+    computeDpMvidNvid(mnd.m, mnd.n, rc.bwCode, wideBus, &mvid, &nvid);
 
     const uint32_t htot = static_cast<uint32_t>(m.hdisplay) + m.hfp + m.hsync + m.hbp;
     const uint32_t vtot = static_cast<uint32_t>(m.vdisplay) + m.vfp + m.vsync + m.vbp;
@@ -963,7 +1037,7 @@ bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
              (m.vsyncNeg ? (1u << 31) : 0u) | (static_cast<uint32_t>(m.vsync) << 16) |
              (m.hsyncNeg ? (1u << 15) : 0u) | static_cast<uint32_t>(m.hsync));
     mmioWr32(dp, kDpOffLink + kLinkActiveHorVer, (static_cast<uint32_t>(m.vdisplay) << 16) | m.hdisplay);
-    mmioWr32(dp, kDpOffP0 + kP0IntfConfig, mmioRd32(dp, kDpOffP0 + kP0IntfConfig) & ~0x10u); // widebus=0
+    mmioWr32(dp, kDpOffP0 + kP0IntfConfig, (mmioRd32(dp, kDpOffP0 + kP0IntfConfig) & ~0x10u) | (wideBus ? 0x10u : 0u)); // DATABUS_WIDEN
     mmioWr32(dp, kDpOffLink + kLinkMvid, mvid);
     mmioWr32(dp, kDpOffLink + kLinkNvid, nvid);
     mmioWr32(dp, kDpOffP0 + kP0CompressionDto, 0u);
@@ -972,17 +1046,16 @@ bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
     mmioWr32(dp, kDpOffLink + kLinkValidBoundary2, tu.validBoundary2);
 
     if (enableTpg) {
-        const uint32_t vstart = (vtot - vss) * htot + (htot - hss);
-        const uint32_t vend   = (vtot - (vss - m.vdisplay)) * htot - 1u - (hss - m.hdisplay);
-        mmioWr32(dp, kDpOffP0 + kP0HsyncCtl,        (htot << 16) | m.hsync);
-        mmioWr32(dp, kDpOffP0 + kP0VsyncPeriodF0,   vtot * htot);
-        mmioWr32(dp, kDpOffP0 + kP0VsyncPulseF0,    static_cast<uint32_t>(m.vsync) * htot);
+        const opd2515_dpwide::TpgTiming t = opd2515_dpwide::tpgTiming(m, wideBus);
+        mmioWr32(dp, kDpOffP0 + kP0HsyncCtl,        t.hsyncCtl);
+        mmioWr32(dp, kDpOffP0 + kP0VsyncPeriodF0,   t.vperiod);
+        mmioWr32(dp, kDpOffP0 + kP0VsyncPulseF0,    t.vpulse);
         mmioWr32(dp, kDpOffP0 + kP0VsyncPeriodF1,   0u);
         mmioWr32(dp, kDpOffP0 + kP0VsyncPulseF1,    0u);
-        mmioWr32(dp, kDpOffP0 + kP0DisplayHctl,     ((htot - (hss - m.hdisplay) - 1u) << 16) | (htot - hss));
+        mmioWr32(dp, kDpOffP0 + kP0DisplayHctl,     t.hctl);
         mmioWr32(dp, kDpOffP0 + kP0ActiveHctl,      0u);
-        mmioWr32(dp, kDpOffP0 + kP0DisplayVStartF0, vstart);
-        mmioWr32(dp, kDpOffP0 + kP0DisplayVEndF0,   vend);
+        mmioWr32(dp, kDpOffP0 + kP0DisplayVStartF0, t.vstart);
+        mmioWr32(dp, kDpOffP0 + kP0DisplayVEndF0,   t.vend);
         for (uint32_t o = 0x30u; o <= 0x48u; o += 4u) {
             if (o != kP0DisplayVEndF0) mmioWr32(dp, kDpOffP0 + o, 0u);
         }
@@ -1012,6 +1085,11 @@ bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
                          enableTpg ? 1u : 0u, rdy ? 1u : 0u,
                          mmioRd32(dp, kDpOffLink + kLinkMainlinkReady));
     (void)mlRdy;
+    if (gDp.plan.mixers == 2u || wideBus) {
+        sm8845_usbcon_printf("[dp] s2 wide: mixers=%u bus=%u pixel=%ukHz needs mdp=%ukHz mem=%ukB/s\r\n",
+                             gDp.plan.mixers, wideBus ? 1u : 0u, gDp.plan.pixelKhz, gDp.plan.mixerKhz, gDp.plan.busKBps);
+        clearErrorsLocked();
+    }
     return true;
 }
 
@@ -1077,14 +1155,19 @@ bool s2BringupLocked(const char *why) {
         }
     }
 
-    int maxRi = findDpPllRateIndex(gDp.dpcd.maxBwCode);
-    if (maxRi < 0) maxRi = 1; // fallback HBR
-    uint8_t maxLanes = gDp.dpcd.maxLanes;
-    if (gDp.panMode != 1u && maxLanes > 2u) maxLanes = 2u; // Pin D / USB3+DP 2-lane combo
-    if (maxLanes == 0u) maxLanes = 2u;
+    const opd2515_dpwide::Limits lim = wideLimits();
+    // An HDMI screen behind a converter: its own limit counts too
+    if (lim.level != opd2515_dpwide::kOff && (gDp.dpcd.raw[5] & 0x05u) == 0x05u && gDp.extras.tmdsKhz != 0u &&
+        (gDp.tmdsMaxKhz == 0u || gDp.extras.tmdsKhz < gDp.tmdsMaxKhz)) {
+        gDp.tmdsMaxKhz = gDp.extras.tmdsKhz;
+    }
+
+    int maxRi = 1;          // HBR if the screen names no rate we know
+    uint8_t maxLanes = 2u;  // Pin D / USB3+DP 2-lane combo, or all four
+    linkCapability(&maxRi, &maxLanes);
 
     const uint32_t maxW = opd2515_dpout_max_width();
-    const int bestIdx = pickBestDpMode(gDp.edid, kDpPllRates[maxRi].bwCode, maxLanes, maxW, gDp.tmdsMaxKhz);
+    const int bestIdx = opd2515_dpwide::pickBest(gDp.edid, kDpPllRates[maxRi].bwCode, maxLanes, gDp.tmdsMaxKhz, lim);
     if (bestIdx < 0) {
         setStage("s2-no-mode");
         sm8845_usbcon_printf("[dp] s2: no fitting mode (maxW=%u maxBw=0x%02x ln=%u tmds=%u)\r\n",
@@ -1109,8 +1192,8 @@ bool s2BringupLocked(const char *why) {
     // Re-pick mode in case training fell back to a lower rate or lane count
     int useIdx = bestIdx;
     const DpPllRateCfg &trainedRc = kDpPllRates[gDp.trainedRateIdx];
-    if (!dpModeFitsAll(gDp.edid.modes[useIdx], gDp.edid, trainedRc.bwCode, gDp.trainedLanes, maxW, gDp.tmdsMaxKhz)) {
-        useIdx = pickBestDpMode(gDp.edid, trainedRc.bwCode, gDp.trainedLanes, maxW, gDp.tmdsMaxKhz);
+    if (opd2515_dpwide::checkMode(gDp.edid.modes[useIdx], gDp.edid, trainedRc.bwCode, gDp.trainedLanes, gDp.tmdsMaxKhz, lim) != opd2515_dpwide::kFits) {
+        useIdx = opd2515_dpwide::pickBest(gDp.edid, trainedRc.bwCode, gDp.trainedLanes, gDp.tmdsMaxKhz, lim);
         if (useIdx < 0) {
             setStage("s2-fallback-nomode");
             s2TeardownLocked("fallback-nomode");
@@ -1177,6 +1260,42 @@ void s1TeardownLocked(const char *reason) {
     __atomic_store_n(&gDp.s1Active, 0u, __ATOMIC_RELEASE);
     setStage(reason ? reason : "teardown");
     sm8845_usbcon_printf("[dp] s1: teardown (%s)\r\n", reason ? reason : "-");
+}
+
+// With wide modes on: EDID blocks 2 and 3, the modes the first parser leaves out, and what the screen says about compression and 4:2:0.
+// `there`: false when the first blocks ended with the screen unplugged, or with a system sleep that has shut the port down (dpEdidDelayMs).
+__attribute__((noinline))
+void wideProbeLocked(const EdidBlockIo &io, bool there) {
+    memset(&gDp.extras, 0, sizeof(gDp.extras));
+    memset(gDp.edidMore, 0, sizeof(gDp.edidMore));
+    gDp.edidMoreLen = 0u;
+    gDp.sinkDsc = gDp.sinkFec = gDp.sinkVscSdp = 0u;
+    if (!there || __atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE) == opd2515_dpwide::kOff) return;
+
+    int ri = 1;
+    uint8_t ln = 2u;
+    linkCapability(&ri, &ln);
+    const uint8_t bw = kDpPllRates[ri].bwCode;
+    opd2515_dpwide::completeModes(gDp.edidBuf, gDp.edidLen, bw, ln, &gDp.edid, &gDp.extras);
+
+    for (uint32_t b = 2u; b < 4u && b <= gDp.edidBuf[126] && gDp.edidLen == 256u; ++b) {
+        uint8_t segment = 1u;   // the segment holds until the transfer stops, so it is set again for each block
+        uint8_t *dst = gDp.edidMore + (b - 2u) * 128u;
+        if (auxTry(false, false, true, 0x30u, &segment, 1u, 4u) != 0u || !readEdidBlockLegacyMot(io, (b & 1u) ? 0x80u : 0x00u, dst, false)) {
+            gDp.segmentFails++;
+            break;
+        }
+        gDp.edidMoreLen = (b - 1u) * 128u;
+        opd2515_dpwide::completeBlock(dst, bw, ln, &gDp.edid, &gDp.extras);
+    }
+    if (gDp.dpcd.rev >= 0x14u) {
+        (void)auxTry(true, true, false, 0x00060u, &gDp.sinkDsc, 1u, 4u);
+        (void)auxTry(true, true, false, 0x00090u, &gDp.sinkFec, 1u, 4u);
+        (void)auxTry(true, true, false, 0x02210u, &gDp.sinkVscSdp, 1u, 4u);
+    }
+    sm8845_usbcon_printf("[dp] s1 wide: edid blocks=%u added=%u faster-dropped=%u full=%u bad=%u segfail=%u hdmi=%ukHz 420-only=%u 420-too=%u dsc=%u fec=%u\r\n",
+                         (gDp.edidLen + gDp.edidMoreLen) / 128u, gDp.extras.added, gDp.extras.swapped, gDp.extras.full, gDp.extras.badBlocks,
+                         gDp.segmentFails, gDp.extras.tmdsKhz, gDp.extras.y420Only, gDp.extras.y420Too, gDp.sinkDsc & 1u, gDp.sinkFec & 1u);
 }
 
 // ---- S1 Bringup: Clocks -> QMP COM -> WAS4783 SBU -> DP AUX Init -> DPCD + EDID ----
@@ -1358,6 +1477,7 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
                          edidStats.segRetries, edidCtx.hpdAborts);
     parseEdidInto(gDp.edidBuf, gDp.edidLen, &gDp.edid);
     if (gDp.edid.valid) {
+        wideProbeLocked(edidIo, edidCtx.hpdAborts == 0u);
         setStage("edid-ok");
         const uint32_t pw = gDp.edid.modeCount ? gDp.edid.modes[0].hdisplay : 0u;
         const uint32_t ph = gDp.edid.modeCount ? gDp.edid.modes[0].vdisplay : 0u;
@@ -1451,6 +1571,39 @@ void reconcileLocked(const char *why) {
     }
 }
 
+// The second half of a mode switch with wide modes on. The published modes are those of the best link; if training ends below what the
+// new mode needs, the link would send a broken picture. Then the old mode comes back, or the best one that still fits.
+__attribute__((noinline))
+void wideModeSwitchLocked(int req) {
+    const int old = gDp.chosenEdidIdx;
+    const opd2515_dpwide::Limits lim = wideLimits();
+    if (!dpModeFitsLink(gDp.edid.modes[req].pclkKhz, kDpPllRates[gDp.trainedRateIdx].bwCode, gDp.trainedLanes, 24u)) {
+        int maxRi = 1;
+        uint8_t lanes = 2u;
+        linkCapability(&maxRi, &lanes);
+        s2TeardownLocked("retrain-mode");
+        if (!s2TrainLinkLocked(pickMinRateIdxForMode(gDp.edid.modes[req].pclkKhz, maxRi, lanes), maxRi, lanes, gDp.panOrient == 2u)) {
+            setStage("s2-retrain-fail");
+            s2TeardownLocked("train-fail");
+            return;
+        }
+    }
+    const uint8_t bw = kDpPllRates[gDp.trainedRateIdx].bwCode;
+    if (opd2515_dpwide::checkMode(gDp.edid.modes[req], gDp.edid, bw, gDp.trainedLanes, gDp.tmdsMaxKhz, lim) != opd2515_dpwide::kFits) {
+        gDp.switchBack++;
+        req = (old >= 0 && opd2515_dpwide::checkMode(gDp.edid.modes[old], gDp.edid, bw, gDp.trainedLanes, gDp.tmdsMaxKhz, lim) == opd2515_dpwide::kFits)
+                  ? old : opd2515_dpwide::pickBest(gDp.edid, bw, gDp.trainedLanes, gDp.tmdsMaxKhz, lim);
+    }
+    if (req >= 0 && s2ConfigureStreamLocked(req, true)) {
+        publishLinkLocked(true, "mode-switched");
+    } else {
+        setStage("s2-switch-fail");
+        s2TeardownLocked("switch-fail");
+    }
+}
+
+void queueDpCmd(uint32_t bits);
+
 __attribute__((noinline))
 void applyPendingModeSwitchLocked() {
     const int32_t req = __atomic_exchange_n(&gDp.pendingEdidMode, -1, __ATOMIC_ACQ_REL);
@@ -1471,6 +1624,11 @@ void applyPendingModeSwitchLocked() {
         IOSleep(10);
     }
 
+    if (__atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE) != opd2515_dpwide::kOff) {
+        wideModeSwitchLocked(req);
+        if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u) queueDpCmd(kDpCmdReconcile);   // no link: once more from the start, with the best mode
+        return;
+    }
     const DpTimingMode &nm = gDp.edid.modes[req];
     const DpPllRateCfg &curRc = kDpPllRates[gDp.trainedRateIdx];
     if (!dpModeFitsLink(nm.pclkKhz, curRc.bwCode, gDp.trainedLanes, 24u)) {
@@ -1492,6 +1650,40 @@ __attribute__((noinline))
 void dumpStatus() {
     opd2515_dp_format_status(gDp.statusTmp, static_cast<uint32_t>(sizeof(gDp.statusTmp)));
     sm8845_usbcon_printf("[dp] %s\r\n", gDp.statusTmp);
+}
+
+__attribute__((noinline))
+void dumpWide() {
+    IOLockLock(gDp.lock);
+    const opd2515_dpwide::Limits lim = wideLimits();
+    sm8845_usbcon_printf("[dp] wide: level=%u mdp=%ukHz now(mixers=%u bus=%u pixel=%ukHz needs=%ukHz mem=%ukB/s) back=%u segfail=%u\r\n",
+                         lim.level, lim.mdpKhz, gDp.plan.mixers, gDp.plan.wideBus ? 1u : 0u, gDp.plan.pixelKhz, gDp.plan.mixerKhz,
+                         gDp.plan.busKBps, gDp.switchBack, gDp.segmentFails);
+    sm8845_usbcon_printf("[dp] wide: modes");
+    for (uint32_t i = 0u; i < opd2515_dpwide::kWhyCount; ++i) sm8845_usbcon_printf(" %s=%u", opd2515_dpwide::whyName(i), gDp.refused[i]);
+    sm8845_usbcon_printf("\r\n");
+    int ri = 1;
+    uint8_t ln = 2u;
+    linkCapability(&ri, &ln);
+    for (uint32_t i = 0u; i < gDp.edid.modeCount && gDp.edid.valid; ++i) {
+        const DpTimingMode &m = gDp.edid.modes[i];
+        const opd2515_dpwide::Why w = opd2515_dpwide::checkMode(m, gDp.edid, kDpPllRates[ri].bwCode, ln, gDp.tmdsMaxKhz, lim);
+        const opd2515_dpwide::Plan p = opd2515_dpwide::planMode(m, lim);
+        sm8845_usbcon_printf("[dp]  %c %ux%u@%u.%03u %ukHz %s mixers=%u bus=%u\r\n", static_cast<int>(i) == gDp.chosenEdidIdx ? '*' : ' ',
+                             m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000u, m.vrefreshMhz % 1000u, m.pclkKhz,
+                             opd2515_dpwide::whyName(w), p.mixers, p.wideBus ? 1u : 0u);
+    }
+    IOLockUnlock(gDp.lock);
+}
+
+__attribute__((noinline))
+void dumpErrors() {
+    IOLockLock(gDp.lock);
+    readErrorsLocked();
+    sm8845_usbcon_printf("[dp] errors: reads=%u aux-fails=%u lane-lost=%u symbols=%u %u %u %u (%uMbps x%u)\r\n",
+                         gDp.errReads, gDp.errAuxFails, gDp.errLaneLost, gDp.symErr[0], gDp.symErr[1], gDp.symErr[2], gDp.symErr[3],
+                         (gDp.trainedRateIdx >= 0 && gDp.trainedRateIdx < 4) ? kDpPllRates[gDp.trainedRateIdx].linkKhz / 100u : 0u, gDp.trainedLanes);
+    IOLockUnlock(gDp.lock);
 }
 
 void onDpWork(thread_call_param_t, thread_call_param_t) {
@@ -1535,6 +1727,8 @@ void onDpWork(thread_call_param_t, thread_call_param_t) {
             IOLockUnlock(gDp.lock);
         }
         if (mask & kDpCmdStatus) dumpStatus();
+        if (mask & kDpCmdWide) dumpWide();
+        if (mask & kDpCmdErrors) dumpErrors();
     }
 }
 
@@ -1590,13 +1784,22 @@ int cmdDp(const char *line) {
         (void)opd2515_dp_set_enable_mode(3);
     } else if (strcmp(arg, "enable 4") == 0 || strcmp(arg, "on") == 0 || strcmp(arg, "s3") == 0) {
         (void)opd2515_dp_set_enable_mode(4);
+    } else if (strcmp(arg, "errors") == 0) {
+        queueDpCmd(kDpCmdErrors);
+    } else if (strcmp(arg, "wide") == 0) {
+        queueDpCmd(kDpCmdWide);
+    } else if (strncmp(arg, "wide ", 5) == 0 && arg[5] >= '0' && arg[5] < static_cast<char>('0' + opd2515_dpwide::kLevels) && arg[6] == '\0') {
+        opd2515_dp_set_wide(static_cast<uint32_t>(arg[5] - '0'));
+        sm8845_usbcon_printf("[dp] wide=%u\r\n", opd2515_dp_get_wide());
     } else {
-        sm8845_usbcon_printf("[dp] usage: dp <status|regs|sbu [status|norm|rev|off]|retrain|enable <0..4>>\r\n");
+        sm8845_usbcon_printf("[dp] usage: dp <status|regs|sbu [status|norm|rev|off]|retrain|enable <0..4>|wide [0..4]|errors>\r\n");
     }
     return 1;
 }
 
 } // namespace
+
+extern "C" int opd2515_dp_console(const char *line) { return cmdDp(line); }
 
 extern "C" void opd2515_dp_init(void) {
     if (gDp.inited) return;
@@ -1605,6 +1808,8 @@ extern "C" void opd2515_dp_init(void) {
     gDp.trainedRateIdx = -1;
     gDp.chosenEdidIdx = -1;
     gDp.pendingEdidMode = -1;
+    uint32_t wide = 0u;
+    if (PE_parse_boot_argn("dp-wide", &wide, sizeof(wide)) && wide < opd2515_dpwide::kLevels) gDp.wideLevel = wide;
     setStage("idle");
     gDp.lock = IOLockAlloc();
     gDp.streamLock = IOLockAlloc();
@@ -1667,6 +1872,15 @@ extern "C" int opd2515_dp_is_active(void) {
 extern "C" int opd2515_dp_wants_4lane(void) {
     if (!gDp.inited) return 0;
     return (gDp.panPin != 0u && gDp.panMode == 1u) ? 1 : 0;
+}
+
+extern "C" uint32_t opd2515_dp_get_wide(void) {
+    return __atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_dp_set_wide(uint32_t level) {
+    if (level >= opd2515_dpwide::kLevels) return;
+    if (__atomic_exchange_n(&gDp.wideLevel, level, __ATOMIC_ACQ_REL) != level && gDp.inited) queueDpCmd(kDpCmdRetrain);
 }
 
 extern "C" int opd2515_dp_get_enable_mode(void) {

@@ -2705,6 +2705,19 @@ inline const char *consoleWordAllowed(const char *line) {
     return nullptr;
 }
 
+// Two lines about the external screen go the same way: the screen has the only USB-C port, so there is no cable for the console. They change
+// nothing: one prints the list of modes, the other asks the screen for its error counters. The whole line has to match: `dp wide <level>`
+// changes something and stays with the cable (here it is `s6 tune display.wide`).
+inline bool screenLineAllowed(const char *line) {
+    static constexpr const char *kLines[] = { "dp wide", "dp errors" };
+    for (const char *l : kLines) {
+        uint32_t n = 0u;
+        while (l[n] != '\0' && line[n] == l[n]) ++n;
+        if (l[n] == '\0' && line[n] == '\0') return true;
+    }
+    return false;
+}
+
 // ============================================================================
 // 17. Battery TimeRemaining / AvgTimeToEmpty / AvgTimeToFull / AtWarnLevel
 //     Pure integer, zero kernel deps; matches powerd & AppleSmartBattery semantics:

@@ -22,6 +22,7 @@ struct Opd2515DpLink {
     struct Opd2515DpMode modes[OPD2515_DP_LINK_MODES];
     uint32_t edidLen;
     uint8_t  edid[256];
+    uint32_t mixers;    // of the chosen mode: 1, or 2 joined (Opd2515DpWide.h)
 };
 
 typedef int  (*opd2515_dpo_prep_t)(void *ctx, const struct Opd2515DpLink *l,
@@ -53,6 +54,12 @@ int opd2515_dp_wants_4lane(void);
 int  opd2515_dp_get_enable_mode(void);
 int  opd2515_dp_set_enable_mode(int mode);
 void opd2515_dp_set_screen_off(int off);
+
+// Wide modes, up to 3840x2160 at 60 Hz: 0 = off (default), 1 = two mixers where one is not enough, 2..4 = tests (Opd2515DpWide.h).
+// Console `dp wide <0..4>`, boot argument `dp-wide=`, `s6 tune display.wide 0|1`. A connected screen is set up again.
+uint32_t opd2515_dp_get_wide(void);
+void     opd2515_dp_set_wide(uint32_t level);
+int      opd2515_dp_console(const char *line);   // a console line "dp ...": 0 = not one
 void opd2515_dp_format_status(char *buf, uint32_t bufSize);
 
 // Link contract between Opd2515Dp.cpp <-> Opd2515DpuProbe.cpp <-> NativeLegacyDisplay.cpp

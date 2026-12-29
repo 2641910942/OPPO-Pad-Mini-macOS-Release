@@ -39,6 +39,9 @@ constexpr uint64_t kTcsrUsb3Clkref     = 0x01fd504cULL; // tcsr_usb3_clkref_en
 // DISPCC (`clock-controller@9ba2000`, `qcom,alor-dispcc`)
 constexpr uint64_t kDispccPhys         = 0x09ba2000ULL;
 constexpr uint32_t kDispccSize         = 0x00010000u;
+constexpr uint32_t kCcPll0L            = 0x0010u; // disp_cc_pll0: integer and fraction
+constexpr uint32_t kCcPll0Alpha        = 0x0014u;
+constexpr uint32_t kCcMdpRcgCfg        = 0x8168u; // disp_cc_mdss_mdp_clk_src
 constexpr uint32_t kCcMdpCbcr          = 0x8010u;
 constexpr uint32_t kCcDptx0LinkCbcr    = 0x805cu;
 constexpr uint32_t kCcDptx0LinkIntfCbcr= 0x8064u;

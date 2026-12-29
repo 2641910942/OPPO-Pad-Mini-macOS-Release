@@ -82,6 +82,7 @@ TELEMETRY_HOST_TEST_CPP = ROOT / "tests/telemetry_host_test.cpp"
 COLOUR_HOST_TEST_CPP = ROOT / "tests/colour_host_test.cpp"
 USB_HOST_TEST_CPP = ROOT / "tests/usb_host_test.cpp"
 DP_HOST_TEST_CPP = ROOT / "tests/dp_host_test.cpp"
+DP_WIDE_HOST_TEST_CPP = ROOT / "tests/dp_wide_host_test.cpp"
 LPM_HOST_TEST_CPP = ROOT / "tests/lpm_host_test.cpp"
 DOG_HOST_TEST_CPP = ROOT / "tests/dog_host_test.cpp"
 BOOT_GUARD_HOST_TEST_CPP = ROOT / "tests/boot_guard_host_test.cpp"
@@ -918,6 +919,7 @@ def gate_c_host_unit_test(
         ("colour_host_test", COLOUR_HOST_TEST_CPP),
         ("usb_host_test", USB_HOST_TEST_CPP),
         ("dp_host_test", DP_HOST_TEST_CPP),
+        ("dp_wide_host_test", DP_WIDE_HOST_TEST_CPP),
         ("lpm_host_test", LPM_HOST_TEST_CPP),
         ("dog_host_test", DOG_HOST_TEST_CPP),
         ("boot_guard_host_test", BOOT_GUARD_HOST_TEST_CPP),

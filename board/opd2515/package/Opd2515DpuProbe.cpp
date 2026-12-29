@@ -34,6 +34,7 @@
 #include "Opd2515Backlight.h"
 #include "Opd2515Colour.h"
 #include "Opd2515Dp.h"
+#include "Opd2515DpWide.h"
 #include "Opd2515DpProto.h"
 
 extern "C" void opd2515_backlight_publish(int pct);
@@ -121,7 +122,6 @@ constexpr uint32_t kDpoIova        = kDpoDirBase + kDpoDirSlots * kSlotBytes; //
 constexpr uint32_t kDpoHalfBytes   = 32u << 20;
 constexpr uint32_t kDpoL3Count     = (2u * kDpoHalfBytes) >> 21; // 32 L3 tables (0x90000000..0x93ffffff)
 constexpr uint32_t kDpoPagesMax    = kDpoHalfBytes / 4096u;      // 8192 x 4 KiB pages per slot/half
-constexpr uint32_t kDpoMaxWidth    = 2560u;                      // SM8845P single LM width (live.dts 0xa00)
 constexpr uint32_t kSplashL3Count  = 22u; // 0xfc800000..0xff3fffff = 22 x 2 MiB
 constexpr uint32_t kTotalTables    = 3u + kSlotL3Count + kDpoDirL3Count + kDpoL3Count + kSplashL3Count; // 185 x 4 KiB pages
 
@@ -129,15 +129,10 @@ constexpr uint32_t kTotalTables    = 3u + kSlotL3Count + kDpoDirL3Count + kDpoL3
 constexpr uint32_t kDpoTopStatus = 0x001014u;
 constexpr uint32_t kDpoTopClear  = 0x001018u;
 constexpr uint32_t kDpoUnderBit  = 1u << 24;
-constexpr uint32_t kDpoCtl1Off   = 0x021000u;
-constexpr uint32_t kDpoVig0Off   = 0x02c000u;
-constexpr uint32_t kDpoDma0Off   = 0x098000u; // REC0 at +0x1000 = 0x099000
-constexpr uint32_t kDpoLm4Off    = 0x124000u;
-constexpr uint32_t kDpoIntf0Off  = 0x18e000u;
-constexpr uint32_t kDpoPipeIdx   = 0u;        // DMA_0 -> flush bit 11
-constexpr uint32_t kDpoLmIdx     = 4u;        // LM_4  -> flush bit 10, PP_4
-constexpr uint32_t kDpoFlushMask = (1u << 11) | (1u << 10) | (1u << 17) | (1u << 31);
-constexpr uint32_t kDpoJournalCap = 96u;
+constexpr uint32_t kDpoCtl1Off   = opd2515_dpwide::kCtlOff;
+constexpr uint32_t kDpoIntf0Off  = opd2515_dpwide::kIntfOff;
+constexpr uint32_t kDpoUnderrunCount = 0x268u; // INTF: counts while the interface runs dry
+constexpr uint32_t kDpoJournalCap = opd2515_dpwide::kJournalCap;
 
 // DSI 6G v2.10 register offsets
 constexpr uint32_t kDsiCtrl      = 0x004u;
@@ -2015,6 +2010,7 @@ void opd2515_dpu_probe_init(void) {
 
 // ===========================================================================
 // DPU 13.0 Second Display Pipeline for DP Alt-Mode (`CTL_1` / `DMA_0` / `LM_4` / `INTF_0`)
+// With `dp wide` on, a mode that one mixer cannot carry also takes `DMA_1` / `LM_5` / `MERGE_3D_2` (Opd2515DpWide.h).
 // Uses CB3 `kDpoIova = 0x88000000` (2 x 32 MiB halves, zero SMR/S2CR writes).
 // ===========================================================================
 namespace {
@@ -2032,6 +2028,8 @@ struct DpoState {
     uint32_t             failedSeq;
     uint32_t             failedWant;
     uint32_t             underCnt;
+    uint32_t             mixers;     // 1, or 2 joined for a mode one cannot carry (Opd2515DpWide.h)
+    uint32_t             wideStarts, notCut;
     uint32_t             lastFrame;
     uint32_t             directFlips;
     uint32_t             directFaults;
@@ -2084,6 +2082,13 @@ void dpoJournalWrite(uint32_t off, uint32_t val) {
     mmioWr32(gDir.mdss, off, val);
 }
 
+// The display registers for the sequences in Opd2515DpWide.h.
+struct DpoIo {
+    uint32_t rd(uint32_t off) const { return mmioRd32(gDir.mdss, off); }
+    void wr(uint32_t off, uint32_t val) const { dpoJournalWrite(off, val); }
+    void raw(uint32_t off, uint32_t val) const { mmioWr32(gDir.mdss, off, val); }
+};
+
 __attribute__((noinline))
 void dpoUndoJournal(bool quiet) {
     const uint32_t n = gDpo.jn;
@@ -2091,24 +2096,23 @@ void dpoUndoJournal(bool quiet) {
         mmioWr32(gDir.mdss, gDpo.jo[i], gDpo.jv[i]);
     }
     gDpo.jn = 0u;
-    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x110u, 1u);
-    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, kDpoFlushMask);
+    DpoIo io;
+    opd2515_dpwide::commit(io, gDpo.mixers == 2u ? 2u : 1u);
     if (!quiet) {
         sm8845_usbcon_printf("[dpout] undo: %u regs restored, CTL_1 flushed\r\n", n);
     }
 }
 
 __attribute__((noinline))
-bool dpoCheckBusy() {
+bool dpoCheckBusy(uint32_t mixers) {
     for (uint32_t c = 0u; c < 6u; ++c) {
         const uint32_t b     = 0x20000u + c * 0x1000u;
         const uint32_t intf  = mmioRd32(gDir.mdss, b + 0xf4u);
         const uint32_t layer = mmioRd32(gDir.mdss, b + 0x130u);
         const uint32_t pipe  = mmioRd32(gDir.mdss, b + 0x12cu);
         const uint32_t fetch = mmioRd32(gDir.mdss, b + 0xfcu);
-        if (intf == ~0u || (intf & 1u) || (layer & (1u << kDpoLmIdx)) ||
-            ((pipe | fetch) & (1u << kDpoPipeIdx)) ||
-            (c == 1u && (intf | layer | pipe | fetch) != 0u)) {
+        const uint32_t merge = (mixers == 2u) ? mmioRd32(gDir.mdss, b + 0xe4u) : 0u;
+        if (opd2515_dpwide::controllerBusy(c, intf, layer, pipe, fetch, merge, mixers)) {
             sm8845_usbcon_printf("[dpout] REFUSED: CTL%u busy (intf=0x%x layer=0x%x pipe=0x%x fetch=0x%x)\r\n",
                                  c, intf, layer, pipe, fetch);
             return true;
@@ -2177,14 +2181,14 @@ bool dpoStartPipeLocked(uint32_t half, uint32_t pageCount) {
     }
     const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
     const uint32_t w = m.hdisplay, h = m.vdisplay;
-    const uint32_t size = (h << 16) | w;
-    if (w == 0u || h == 0u || w > kDpoMaxWidth || m.interlaced ||
+    const uint32_t mixers = (gDpo.curLink.mixers == 2u) ? 2u : 1u;
+    if (w == 0u || h == 0u || w > opd2515_dpwide::kMixerWidth * mixers || m.interlaced ||
         static_cast<uint64_t>(w) * h * 4ULL > kDpoHalfBytes ||
         pageCount < (static_cast<uint64_t>(w) * h * 4ULL) / 4096ULL) {
         sm8845_usbcon_printf("[dpout] REFUSED: invalid mode %ux%u pages=%u\r\n", w, h, pageCount);
         return false;
     }
-    if (dpoCheckBusy()) return false;
+    if (dpoCheckBusy(mixers)) return false;
 
     const uint32_t iova = dpoMapHalf(half, gDpo.pages, pageCount);
     if (iova == 0u) return false;
@@ -2194,80 +2198,13 @@ bool dpoStartPipeLocked(uint32_t half, uint32_t pageCount) {
         m.vdisplay, m.vfp, m.vsync, m.vbp,
         m.hsyncNeg, m.vsyncNeg, gDpo.curLink.wideBus != 0u);
 
-    const uint32_t sb = kDpoDma0Off, r0 = sb + 0x1000u, lm = kDpoLm4Off, c1 = kDpoCtl1Off, in = kDpoIntf0Off;
-
-    // 1. SSPP DMA_0 + REC0 (copy QoS & CDP from live VIG_0)
-    dpoJournalWrite(sb + 0x10u, 0u);
-    for (uint32_t q = 0x28u; q <= 0x38u; q += 4u) {
-        dpoJournalWrite(sb + q, mmioRd32(gDir.mdss, kDpoVig0Off + q));
-    }
-    dpoJournalWrite(r0 + 0x00u, 0x000236ffu); // XRGB8888
-    dpoJournalWrite(r0 + 0x04u, 0x03020001u); // BGRA unpack
-    dpoJournalWrite(r0 + 0x08u, 0x80000000u); // PE_OVERRIDE
-    dpoJournalWrite(r0 + 0x14u, size);
-    dpoJournalWrite(r0 + 0x18u, 0u);
-    dpoJournalWrite(r0 + 0x1cu, size);
-    dpoJournalWrite(r0 + 0x20u, 0u);
-    dpoJournalWrite(r0 + 0x24u, 0u);
-    dpoJournalWrite(r0 + 0x28u, 0u);
-    dpoJournalWrite(r0 + 0x40u, 0u);
-    dpoJournalWrite(r0 + 0x44u, 0u);
-    dpoJournalWrite(r0 + 0x4cu, iova);
-    dpoJournalWrite(r0 + 0x50u, 0u);
-    dpoJournalWrite(r0 + 0x54u, 0u);
-    dpoJournalWrite(r0 + 0x58u, 0u);
-    dpoJournalWrite(r0 + 0x5cu, w * 4u);
-    dpoJournalWrite(r0 + 0x60u, 0u);
-    dpoJournalWrite(r0 + 0x78u, mmioRd32(gDir.mdss, kVigRec0[0] + 0x78u)); // CDP_CNTL
-
-    // 2. LM_4: single stage 0 = DMA_0, opaque
-    dpoJournalWrite(lm + 0x00u, mmioRd32(gDir.mdss, lm) & ~(1u << 31));
-    dpoJournalWrite(lm + 0x04u, size);
-    dpoJournalWrite(lm + 0x14u, 0xc0c0u);
-    dpoJournalWrite(lm + 0x1cu, 0u);
-    dpoJournalWrite(lm + 0x20u, 0u);
-    dpoJournalWrite(lm + 0x40u, 0x100u);
-    dpoJournalWrite(lm + 0x44u, 0xc000u | kDpoPipeIdx);
-    dpoJournalWrite(lm + 0x48u, 0x03ff0000u);
-    for (uint32_t s = 1u; s <= 10u; ++s) {
-        if (mmioRd32(gDir.mdss, lm + 0x44u + s * 0x30u) != 0xc0c0u) {
-            dpoJournalWrite(lm + 0x44u + s * 0x30u, 0xc0c0u);
-        }
-    }
-
-    // 3. INTF_0 timing engine (still disabled) + PP_4 mux
-    dpoJournalWrite(in + 0x08u, t.hsync);
-    dpoJournalWrite(in + 0x0cu, t.vper);
-    dpoJournalWrite(in + 0x14u, t.vpw);
-    dpoJournalWrite(in + 0x3cu, t.dhctl);
-    dpoJournalWrite(in + 0x1cu, t.dvs);
-    dpoJournalWrite(in + 0x24u, t.dve);
-    dpoJournalWrite(in + 0x40u, t.dhctl);
-    dpoJournalWrite(in + 0x2cu, t.avs);
-    dpoJournalWrite(in + 0x34u, t.ave);
-    dpoJournalWrite(in + 0x44u, 0u);
-    dpoJournalWrite(in + 0x48u, 0xffu);
-    dpoJournalWrite(in + 0x4cu, 0u);
-    dpoJournalWrite(in + 0x50u, t.pol);
-    dpoJournalWrite(in + 0xa8u, 3u);
-    if (t.fetch) dpoJournalWrite(in + 0x170u, t.fetch);
-    dpoJournalWrite(in + 0x04u,
-                    (mmioRd32(gDir.mdss, in + 0x04u) & ~(1u << 31)) | (1u << 29) | (1u << 30) |
-                    (t.fetch ? (1u << 31) : 0u));
-    dpoJournalWrite(in + 0x90u, 0x213fu);
-    dpoJournalWrite(in + 0x60u, t.cfg2);
-    dpoJournalWrite(in + 0x64u, t.ddhctl);
-    dpoJournalWrite(in + 0x68u, 0u);
-    dpoJournalWrite(in + 0x25cu, (mmioRd32(gDir.mdss, in + 0x25cu) & ~0xfu) | kDpoLmIdx);
-
-    // 4. CTL_1 video mode (NO CTL_START on DPU 13.0!) + flush + enable INTF_0 + switch DP off TPG
-    dpoJournalWrite(c1 + 0x14u, 0xfu << 28);
-    dpoJournalWrite(c1 + 0xf4u, 1u);
-    dpoJournalWrite(c1 + 0xfcu, 1u << kDpoPipeIdx);
-    dpoJournalWrite(c1 + 0x12cu, 1u << kDpoPipeIdx);
-    dpoJournalWrite(c1 + 0x130u, 1u << kDpoLmIdx);
-    mmioWr32(gDir.mdss, c1 + 0x110u, 1u);
-    mmioWr32(gDir.mdss, c1 + 0x018u, kDpoFlushMask);
+    // Pipe(s), mixer(s), INTF_0 timing engine (still disabled), CTL_1; then flush, enable INTF_0 and switch DP off its test picture.
+    const uint32_t c1 = kDpoCtl1Off, in = kDpoIntf0Off;
+    DpoIo io;
+    gDpo.mixers = mixers;
+    if (mixers == 2u) gDpo.wideStarts++;
+    if (!opd2515_dpwide::setScreen(io, mixers, w, h, iova, t)) return false;
+    opd2515_dpwide::commit(io, mixers);
 
     const uint32_t f0 = mmioRd32(gDir.mdss, in + 0xacu);
     mmioWr32(gDir.mdss, in, 1u);
@@ -2277,7 +2214,7 @@ bool dpoStartPipeLocked(uint32_t half, uint32_t pageCount) {
     opd2515_dp_stream(true);
 
     uint32_t ms = 0u;
-    for (; ms < 100u && (mmioRd32(gDir.mdss, c1 + 0x018u) & kDpoFlushMask); ++ms) {
+    for (; ms < 100u && (mmioRd32(gDir.mdss, c1 + 0x018u) & opd2515_dpwide::kFlushAll[mixers]); ++ms) {
         IOSleep(1);
     }
     const uint32_t f1  = mmioRd32(gDir.mdss, in + 0xacu);
@@ -2287,6 +2224,9 @@ bool dpoStartPipeLocked(uint32_t half, uint32_t pageCount) {
                          w, h, (m.vrefreshMhz + 500u) / 1000u, half, iova,
                          mmioRd32(gDir.mdss, c1 + 0x018u), ms, f0, f1,
                          mmioRd32(gDir.mdss, kDpoTopStatus), fsr);
+    if (mixers == 2u || gDpo.curLink.wideBus) {
+        sm8845_usbcon_printf("[dpout] wide: mixers=%u bus=%u\r\n", mixers, gDpo.curLink.wideBus);
+    }
     return true;
 }
 
@@ -2297,17 +2237,14 @@ bool dpoFlipHalfLocked(uint32_t half, uint32_t pageCount) {
     if (iova == 0u) return false;
     const Opd2515DpMode &m = gDpo.curLink.modes[gDpo.curLink.chosen];
     const uint32_t w = m.hdisplay, h = m.vdisplay;
-    const uint32_t size = (h << 16) | w;
-    const uint32_t r0 = kDpoDma0Off + 0x1000u;
-    const uint32_t dmaBit = 1u << 11;
+    const uint32_t mixers = (gDpo.mixers == 2u) ? 2u : 1u;
+    const uint32_t dmaBit = opd2515_dpwide::kFlushPipe[mixers];
+    const opd2515_dpwide::Rect all = { 0u, 0u, w, h };
+    opd2515_dpwide::Part part[2] = {};
+    if (!opd2515_dpwide::cutPicture(all, all, mixers, part)) return false;
+    DpoIo io;
     if (gDpo.flipLock) IOLockLock(gDpo.flipLock);
-    mmioWr32(gDir.mdss, r0 + 0x14u, size);
-    mmioWr32(gDir.mdss, r0 + 0x18u, 0u);
-    mmioWr32(gDir.mdss, r0 + 0x1cu, size);
-    mmioWr32(gDir.mdss, r0 + 0x20u, 0u);
-    mmioWr32(gDir.mdss, r0 + 0x4cu, iova);
-    mmioWr32(gDir.mdss, r0 + 0x5cu, w * 4u);
-    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, dmaBit);
+    opd2515_dpwide::showPicture(io, mixers, part, iova, w * 4u);
     if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
     uint32_t ms = 0u;
     for (; ms < 100u && (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & dmaBit); ++ms) {
@@ -2333,7 +2270,7 @@ void dpoOffLocked(bool quiet) {
         IODelay(1000);
     }
     dpoUndoJournal(quiet);
-    IODelay(2000); // let any final DMA_0 AXI bursts drain before clearing CB3 PTEs
+    IODelay(2000); // let any final DMA_0 / DMA_1 AXI bursts drain before clearing CB3 PTEs
     if (gDir.live) {
         for (uint32_t s = 0u; s < kDpoDirSlots; ++s) {
             (void)opd2515_dpout_map_slot(s, nullptr, 0u);
@@ -2472,10 +2409,13 @@ void dpoPrintStatus(void) {
         gDpo.activeHalf, gDpo.seq, fr, ln, fl, gDpo.underCnt, fsr, gDpo.dispPrep ? 1u : 0u,
         gDpo.directFlips, gDpo.directFaults, gDpo.lastIova, gDpo.lastStride,
         gDpo.lastDstW, gDpo.lastDstH, gDpo.lastDstX, gDpo.lastDstY);
+    sm8845_usbcon_printf("[dpout] wide: mixers=%u bus=%u starts=%u notcut=%u dry=%u\r\n",
+                         hw ? gDpo.mixers : 0u, hw ? gDpo.curLink.wideBus : 0u, gDpo.wideStarts, gDpo.notCut,
+                         (hw && gDir.mdss) ? mmioRd32(gDir.mdss, kDpoIntf0Off + kDpoUnderrunCount) : 0u);
 }
 
 uint32_t opd2515_dpout_max_width(void) {
-    return kDpoMaxWidth;
+    return opd2515_dp_get_wide() != 0u ? opd2515_dpwide::kMaxWidth : opd2515_dpwide::kMixerWidth;
 }
 
 void opd2515_dpout_start(void) {
@@ -2526,14 +2466,15 @@ bool opd2515_dpout_flip(uint32_t iova, uint32_t stride,
                              gDpo.directFlips, gDir.bank, fsr, farHi, farLo);
         return false;
     }
-    const uint32_t r0 = kDpoDma0Off + 0x1000u;
-    mmioWr32(gDir.mdss, r0 + 0x14u, (srcH << 16) | (srcW & 0xffffu));
-    mmioWr32(gDir.mdss, r0 + 0x18u, (srcY << 16) | (srcX & 0xffffu));
-    mmioWr32(gDir.mdss, r0 + 0x1cu, (dstH << 16) | (dstW & 0xffffu));
-    mmioWr32(gDir.mdss, r0 + 0x20u, (dstY << 16) | (dstX & 0xffffu));
-    mmioWr32(gDir.mdss, r0 + 0x4cu, iova);
-    mmioWr32(gDir.mdss, r0 + 0x5cu, stride & 0xffffu);
-    mmioWr32(gDir.mdss, kDpoCtl1Off + 0x018u, 1u << 11); // DMA_0 flush
+    const uint32_t mixers = (gDpo.mixers == 2u) ? 2u : 1u;
+    opd2515_dpwide::Part part[2] = {};
+    if (!opd2515_dpwide::cutPicture({ srcX, srcY, srcW, srcH }, { dstX, dstY, dstW, dstH }, mixers, part)) {
+        gDpo.notCut++;      // two pipes do not scale, and share no strip this narrow
+        if (gDpo.flipLock) IOLockUnlock(gDpo.flipLock);
+        return false;
+    }
+    DpoIo io;
+    opd2515_dpwide::showPicture(io, mixers, part, iova, stride);
     gDpo.directFlips++;
     gDpo.lastIova   = iova;
     gDpo.lastStride = stride;
@@ -2550,7 +2491,7 @@ bool opd2515_dpout_flushed(void) {
         __atomic_load_n(&gDpo.hwOn, __ATOMIC_ACQUIRE) == 0u) {
         return true;
     }
-    return (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & (1u << 11)) == 0u;
+    return (mmioRd32(gDir.mdss, kDpoCtl1Off + 0x018u) & opd2515_dpwide::kFlushPipe[gDpo.mixers == 2u ? 2u : 1u]) == 0u;
 }
 
 uint32_t opd2515_dpout_boot_iova(void) {

@@ -1281,6 +1281,12 @@ static void testConsoleWords() {
     for (const char *no : { "", "s", "s6", "s6 ", "s6 wal", "s6 walls", "s6  wall", " s6 wall", "S6 wall", "wall", "thermal gov off", "s6 thermal gov off",
                             "s6 freq gov off", "s6 gpu dcvs off", "s6 pm chg_suspend", "s6 pm", "s6 all", "s6 wifi step power", "swr w 0 0 0", "s6 wall\nthermal gov off" })
         assert(consoleWordAllowed(no) == nullptr);
+    // The external screen: what reads and prints passes, what changes something does not.
+    assert(screenLineAllowed("dp wide") && screenLineAllowed("dp errors"));
+    for (const char *no : { "", "d", "dp", "dp ", "dp wid", "dp wide 1", "dp wide ", "dp errors 1", "dp  wide", " dp wide", "DP wide", "dp off", "dp enable 0",
+                            "dp retrain", "dp sbu rev", "wide", "errors", "s6 dp wide", "dp wide\ndp off" })
+        assert(!screenLineAllowed(no));
+    assert(consoleWordAllowed("dp wide") == nullptr);
 }
 
 static void testHeatLimits() {
