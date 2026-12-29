@@ -33,12 +33,12 @@ kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t) { return KERN_
 // guest's surfaces are not part of these tests.
 namespace {
 enum : uint32_t { GFmt = 4, SFmt = 5, Querybuf = 9, SCtrl = 28, EnumFramesizes = 74, DecoderCmd = 96, Capture = 9, Output = 10 };
-enum : int { Enomem = 12, Einval = 22 };
+enum : int { Eio = 5, Enomem = 12, Einval = 22 };
 struct Buffer { uint32_t index, type, bytesused, flags, field, pad; int64_t sec; uint32_t more[14], used, length, rest[14]; };
 static_assert(sizeof(Buffer) == 88 + 64);
 struct Stream {
     uint32_t width = 0, height = 0, inside = 0;
-    bool read = false, wentOn = false, stuck = false, draining = false, stopped = false;
+    bool read = false, wentOn = false, stuck = false, draining = false, stopped = false, failed = false;
     std::vector<Buffer> kept, inputs;
 };
 std::recursive_mutex gDevice;
@@ -55,6 +55,7 @@ bool gKeepsInputs;                        // the buffers of the compressed pictu
 unsigned gSlow;                           // milliseconds for a picture, one after the other, on threads of the device's own
 bool gKeepsBack;                          // the last two pictures stay inside till a drain, as in display order
 unsigned gOpenings;                       // sessions opened
+bool gDecodes;                            // the pictures come back decoded (the guest has no pixel buffer for them: handed over without)
 constexpr uint32_t InputBytes = 4096;     // a buffer for a compressed picture
 void (*gSink)(void *, const uint8_t *, uint32_t);
 void *gSinkContext;
@@ -68,6 +69,7 @@ void tell(uint32_t kind, uint32_t session, const void *body, uint32_t size) {
 }
 void giveBack(uint32_t session, Buffer b, uint32_t flags) {
     b.type = Capture; b.index = 0; b.flags = flags; b.used = 0;
+    if (gDecodes && flags == 0x40) { b.flags = 0; b.used = 1; }
     tell(1, session, &b, sizeof b);
 }
 void sendInputs() {
@@ -110,9 +112,11 @@ const char *iris_media_card(unsigned device) { return device ? "iris encoder" : 
 void iris_media_set_sink(unsigned device, void (*sink)(void *, const uint8_t *, uint32_t), void *context) {
     if (!device) { gSink = sink; gSinkContext = context; }   // the encoder is given no picture here
 }
+bool gRefuses;                            // it opens no session
 int iris_media_open(unsigned, uint32_t *session) {
     static uint32_t next;
     std::lock_guard<std::recursive_mutex> l(gDevice);
+    if (gRefuses) return Enomem;
     gOpen[*session = ++next] = {};
     ++gOpenings;
     return 0;
@@ -129,6 +133,7 @@ int iris_media_close(unsigned, uint32_t session) {
 int iris_media_ioctl(unsigned, uint32_t session, uint32_t code, void *payload, uint32_t, uint32_t) {
     std::lock_guard<std::recursive_mutex> l(gDevice);
     Stream &s = gOpen.at(session);
+    if (s.failed && code == DecoderCmd) return Eio;   // IrisMedia.cpp: nothing more goes to a stream that failed
     uint32_t *w = static_cast<uint32_t *>(payload);
     if (code == SFmt) {
         s.width = w[2];
@@ -156,6 +161,7 @@ static int queued(uint32_t session, void *buffer, IOMemoryDescriptor *memory) {
     if (b.type == Capture && gBackTakes) usleep(gBackTakes);
     std::lock_guard<std::recursive_mutex> l(gDevice);
     Stream &s = gOpen.at(session);
+    if (s.failed) return Eio;
     if (b.type != Output) return 0;
     const uint8_t *bytes = static_cast<const uint8_t *>(static_cast<IOBufferMemoryDescriptor *>(memory)->getBytesNoCopy());
     gFed.push_back({b.sec, (bytes[5] & 7u) - 1u});   // the NAL unit's header, after its start code

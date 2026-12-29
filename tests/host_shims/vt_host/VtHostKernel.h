@@ -56,7 +56,12 @@ inline void IOLockFree(IOLock *l) {   /* kept: a worker's last wake-up may come 
     pthread_mutex_unlock(&mutex);
 }
 inline void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->mutex); }
-inline void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(&l->mutex); }
+/* What else happens when a thread has let go of a lock: a test's step, on every thread. */
+inline std::atomic<void (*)()> opdHostAtUnlock{nullptr};
+inline void IOLockUnlock(IOLock *l) {
+    pthread_mutex_unlock(&l->mutex);
+    if (void (*step)() = opdHostAtUnlock) step();
+}
 inline int IOLockSleep(IOLock *l, volatile void *, int) { return pthread_cond_wait(&l->wake, &l->mutex); }
 inline int IOLockSleepDeadline(IOLock *l, volatile void *, uint64_t deadline, int) {
     if (mach_absolute_time() >= deadline) return THREAD_TIMED_OUT;

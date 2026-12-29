@@ -226,6 +226,10 @@ constexpr unsigned MaxBacklog = 32;
 // ahead with its first frame, then let go for a third -- the clip's one sync sample gone with it, the clip was black (11-04).
 constexpr unsigned MaxReplay = 16;
 constexpr uint32_t MaxReplayBytes = 16 << 20;
+// So many device sessions failed with no frame back in between: from then on a new one with a sync sample, or with 1, 2, 4, 8 or 16 frames kept. One
+// for every frame given would most likely fail at the same place each time, and the device has other films to decode. But the film may be a good
+// one: a firmware that crashes fails every session there is.
+constexpr unsigned MaxFailures = 3;
 constexpr uint32_t ShedMs = 500;
 constexpr uint32_t DbufPauseMs = 500;
 // vt-max-fps=N selects an explicit delivery limit. Sessions otherwise deliver
@@ -548,10 +552,12 @@ struct Session {
     // For the life log at its end (logEnd): frames given to the device, handed over with pixels, handed over dropped; when the
     // last went out with pixels.
     uint32_t statIn = 0, statOut = 0, statDropped = 0;
+    bool begun = false;             // a frame came since the dsta: AV1's first is a sync sample, whatever it looks like (syncSample)
     uint64_t lastOutAt = 0;
     uint64_t backAt = 0;            // when the device last gave a picture back, decoded or not (the worker's)
     uint8_t shed = 0;          // temporal layers given up below keptLayer's own choice because the session fell behind
     uint64_t shedAfter = 0;    // the next shedding not before this (mach_absolute_time)
+    unsigned failures = 0;      // device sessions the device failed since it last gave a frame back (MaxFailures)
     uint64_t resumeAfter = 0;   // a start again the device refused: the next try not before this (mach_absolute_time)
     uint64_t dbufPauseUntil = 0;   // emitFrame: no Dbuf before this, after one went unanswered
     uint8_t *startMessage = nullptr;
@@ -1439,6 +1445,7 @@ void forgetFrame(Session *s, int64_t frame) {
     IOLockLock(s->lock);
     for (unsigned i = 0; i < s->outstandingCount; ++i)
         if (s->outstanding[i] == frame) { s->outstanding[i] = s->outstanding[--s->outstandingCount]; break; }
+    s->failures = 0;
     IOLockUnlock(s->lock);
 }
 
@@ -1896,7 +1903,7 @@ bool evictNow(Session *s) {
             IOLockUnlock(s->lock);
             const int r = decoderCommand(s, DecCmdStop);
             IOLockLock(s->lock);
-            if (r) { failed(57, r); s->draining = false; return true; }
+            if (r) { failed(57, r); s->draining = false; s->evictDrainUntil = mach_absolute_time(); }   // now, and whoever asks again hears the same
         }
     }
     return mach_absolute_time() >= s->evictDrainUntil;
@@ -1969,10 +1976,11 @@ void workerMain(void *argument, wait_result_t) {
             // frame that is a sync sample starts a new one (queueFrame); those before it are dropped.
             const bool evicted = !idle;
             discardInputs(s, nullptr, 0);
-            if (s->outstandingCount) {
+            while (s->outstandingCount) {   // again for one that came while the lock was let go
                 IOLockUnlock(s->lock);
                 dropOutstanding(s);
                 IOLockLock(s->lock);
+                discardInputs(s, nullptr, 0);
             }
             s->pendingFrames = 0;
             s->drained = false;
@@ -2041,6 +2049,7 @@ void workerMain(void *argument, wait_result_t) {
             // The device session is gone (the firmware failed it): let it go as when evicted, a new one at the next sync.
             failed(70, 0);
             IOLockLock(s->lock);
+            if (!s->evict) ++s->failures;   // not once more for its second error
             s->evict = true;
             IOLockUnlock(s->lock);
         }
@@ -3036,6 +3045,10 @@ void closeDevice(Session *s) {
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
         if (vt_host_kept) s->kept.releaseAll(*vt_host_kept);   // after it: till then the device may write to one
+        // What it still said, an error after an error, the next device session's worker would take for that one's.
+        IOLockLock(s->lock);
+        s->eventTail = s->eventHead;
+        IOLockUnlock(s->lock);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
     s->captureCount = 0;
@@ -3474,8 +3487,8 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh = true);
 
 // A frame for a session whose device session went idle (workerMain): a new one, started as the last dsta did. A stream goes on
 // from a sync sample after a dfin (a seek, a loop); a frame before one decodes wrong until the next.
-void resumeSession(Session *s) {
-    if (!s->startMessage) return;
+bool resumeSession(Session *s) {
+    if (!s->startMessage) return false;
     // The same stream: the layers kept stay as they were (frames above them were never given, and nothing can refer to them).
     const int64_t minStepUs = s->minStepUs, lastInputUs = s->lastInputUs;
     const unsigned steps = s->steps;
@@ -3488,6 +3501,7 @@ void resumeSession(Session *s) {
     s->steps = steps;
     s->waits = waits;
     s->sinceFinish = sinceFinish;
+    return !error;
 }
 
 // Room for `self`'s device session (deviceRoom): the least recently fed other sessions told to let
@@ -3569,6 +3583,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     trace("vt configuration: codec %08x NAL bytes %u length %u temporal layers %u delivery limit %u",
           d.codec, s->parameterSetsSize, s->nalLength, s->temporalLayers, s->deliveryLimitFps);
     teardown(s);
+    if (fresh) { s->begun = false; s->failures = 0; }
     s->lastInputAt = mach_absolute_time();
     s->width = d.width;
     s->height = d.height;
@@ -3662,7 +3677,7 @@ bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
         return !showExisting && !interFrame;
     }
     if (s->codec == cc("av01")) {
-        if (s->statIn == 0) return true;
+        if (!s->begun) return true;
         return av1HasSequenceHeader(p, end);
     }
     while (uint32_t(end - p) > s->nalLength) {
@@ -3787,6 +3802,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         return named ? refuseFrame(s, frame, -12902) : -12902;
     }
     const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    s->begun = true;
     const bool on = !sync || goesOn(s, sbuf);
     if (afterFinish) {
         s->waits = on;
@@ -3802,9 +3818,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             vt_host_frames_in = vt_host_frames_in + 1;
             return 0;
         }
-        if (s->idleClosed) {
-            if (s->lastInputAt >= s->resumeAfter) resumeSession(s);
-            if (!s->outputStreaming) {   // the device would not: a sync sample a second later tries again
+        if (s->idleClosed && (sync || s->failures < MaxFailures || !(s->replayCount & (s->replayCount - 1)))) {   // otherwise the frame is only kept, below
+            if (s->lastInputAt < s->resumeAfter || !resumeSession(s)) {   // the device would not: a sync sample a second later tries again
                 s->idleClosed = s->resync = true;
                 if (s->lastInputAt >= s->resumeAfter) {
                     uint64_t second;
@@ -3823,9 +3838,11 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
                   sync ? 0 : s->replayCount);
         }
-        s->resync = false;
+        IOLockLock(s->lock);
+        if (!s->idleClosed) s->resync = false;   // otherwise its worker has let the new one go already: the next frame starts another
+        IOLockUnlock(s->lock);
     }
-    if (!s->outputStreaming) return refuseFrame(s, frame, -12902);
+    if (!s->outputStreaming && !s->resync) return refuseFrame(s, frame, -12902);
     const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return refuseFrame(s, frame, -12904);
@@ -3922,6 +3939,15 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         } else {
             clearReplay(s);
         }
+    }
+    if (s->resync) {
+        // It has no device session: let go since the look at it above, or none is started yet (MaxFailures). No worker takes a frame then, and left
+        // for one all the same VideoToolbox waited for it for ever. A later frame starts a device session, from those kept for that.
+        IOLockUnlock(s->lock);
+        IOFree(bytes, capacity);
+        handOverDropped(s, frame, false);
+        vt_host_frames_in = vt_host_frames_in + 1;
+        return 0;
     }
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid, hidden, blank};
     ++s->pendingFrames;
