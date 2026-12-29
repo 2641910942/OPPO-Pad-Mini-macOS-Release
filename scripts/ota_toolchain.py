@@ -157,6 +157,13 @@ FIRMWARE_MAGICS: dict[str, bytes] = {
     "regdb.bin": bytes.fromhex("14ba1400"),
 }
 
+# Alternate known header prefixes for newer ColorOS releases (kept separate so
+# FIRMWARE_MAGICS stays dict[str, bytes] for existing callers/tests).
+FIRMWARE_ALT_MAGICS: dict[str, tuple[bytes, ...]] = {
+    # ColorOS OPD2515_17.0.0.104(CN01) gen80900_sqe.fw (124,948 B)
+    "gen80900_sqe.fw": (bytes.fromhex("0000000007013101047a0001"),),
+}
+
 FALLBACK_TARGET_CONDITIONALS_H = """\
 #ifndef __TARGETCONDITIONALS__
 #define __TARGETCONDITIONALS__
@@ -1182,8 +1189,9 @@ def extract_firmwares_from_kernel(
     blob = kernel_path.read_bytes()
     extracted: list[str] = []
     for fname, dst, variants in needed:
-        magic = FIRMWARE_MAGICS.get(fname)
-        if not magic:
+        primary_magic = FIRMWARE_MAGICS.get(fname)
+        magics = tuple(m for m in (primary_magic, *FIRMWARE_ALT_MAGICS.get(fname, ())) if m)
+        if not magics:
             continue
         sizes = sorted({
             int(v[1])
@@ -1193,21 +1201,24 @@ def extract_firmwares_from_kernel(
         if not sizes:
             continue
         found_bytes: bytes | None = None
-        pos = 0
-        while True:
-            pos = blob.find(magic, pos)
-            if pos < 0:
-                break
-            for sz in sizes:
-                if pos + sz <= len(blob):
-                    cand = blob[pos : pos + sz]
-                    digest = hashlib.sha256(cand).hexdigest()
-                    if matches_pin_fn(variants, digest, sz):
-                        found_bytes = cand
-                        break
+        for magic in magics:
+            pos = 0
+            while True:
+                pos = blob.find(magic, pos)
+                if pos < 0:
+                    break
+                for sz in sizes:
+                    if pos + sz <= len(blob):
+                        cand = blob[pos : pos + sz]
+                        digest = hashlib.sha256(cand).hexdigest()
+                        if matches_pin_fn(variants, digest, sz):
+                            found_bytes = cand
+                            break
+                if found_bytes is not None:
+                    break
+                pos += 1
             if found_bytes is not None:
                 break
-            pos += 1
         if found_bytes is not None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")

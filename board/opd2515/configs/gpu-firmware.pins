@@ -18,3 +18,9 @@ c5d6aa500f7c1f3b64bbb185dbf61f82fb34d923932e9b754864878abd27d2e5    122452   gen
 # ColorOS OPD2515_16.0.10.500(CN01), extracted and cloud-built by Issue #40 reporter.
 # Other build firmware pins are unchanged; macOS device validation is still pending.
 faf5692a085d6e41a93d86273b14fbc7146af45b1d8a0299e3115edb8c05ed95     12088   gen80900_zap.mbn
+
+# ColorOS OPD2515_17.0.0.104(CN01), extracted read-only from OPD2515 /vendor/firmware/
+# and verified on-device (v0.5.3 / v0.5.4). GMU 0x50030030 (5.3.48); SQE magic 0000000007013101047a0001.
+259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c    114231   gen80900_gmu.bin
+3fd1691917e673b7fecfe8d9ac23799f7e96b647b9a28543a1dfae0718b578c1    124948   gen80900_sqe.fw
+3fb47f2205187b36c06ef9dcbd92905e1c1fee8af92828ab7394ff914ea5296e     12088   gen80900_zap.mbn

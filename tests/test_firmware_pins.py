@@ -153,6 +153,23 @@ class FirmwarePinsTests(unittest.TestCase):
                 self.assertFalse(firmware_pins.matches_pin(pins[self.zap.name], digest, 12087))
                 self.assertFalse(firmware_pins.matches_pin(pins[self.zap.name], digest, 12089))
 
+    def test_repository_keeps_coloros_17_gpu_firmware_pins(self) -> None:
+        pins = firmware_pins.read_pins(ROOT / "board/opd2515/configs/gpu-firmware.pins")
+        # Baseline 16.0.8.310(CN01) + ColorOS 17.0.0.104(CN01) exact (sha256, size) pairs.
+        expected = (
+            ("16.0.8.310(CN01)", "gen80900_gmu.bin", "13c46730ff4a0e1e5ce9afe5e98c3600854d151caef81dc7c9cc38ce47b5bdcf", 111686),
+            ("16.0.8.310(CN01)", "gen80900_sqe.fw", "c5d6aa500f7c1f3b64bbb185dbf61f82fb34d923932e9b754864878abd27d2e5", 122452),
+            ("17.0.0.104(CN01)", "gen80900_gmu.bin", "259c6a9f3b59333da4d99a966dc313853b571989b35022464ceb38e9aaef4e8c", 114231),
+            ("17.0.0.104(CN01)", "gen80900_sqe.fw", "3fd1691917e673b7fecfe8d9ac23799f7e96b647b9a28543a1dfae0718b578c1", 124948),
+            ("17.0.0.104(CN01)", "gen80900_zap.mbn", "3fb47f2205187b36c06ef9dcbd92905e1c1fee8af92828ab7394ff914ea5296e", 12088),
+        )
+        for version, fname, digest, size in expected:
+            with self.subTest(coloros=version, file=fname):
+                self.assertIn((digest, size), pins[fname])
+                self.assertTrue(firmware_pins.matches_pin(pins[fname], digest, size))
+                self.assertFalse(firmware_pins.matches_pin(pins[fname], digest, size - 1))
+                self.assertFalse(firmware_pins.matches_pin(pins[fname], digest, size + 1))
+
     def test_repository_keeps_both_vpu_fingerprints_for_310_and_500(self) -> None:
         pins = firmware_pins.read_pins(ROOT / "board/opd2515/configs/video-firmware.pins")
         vpu_key = "video-firmware/vpu40_1v.mbn"

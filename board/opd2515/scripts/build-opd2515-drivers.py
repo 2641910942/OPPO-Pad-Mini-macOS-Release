@@ -2945,7 +2945,11 @@ if gpu_fw_pins.is_file():
             gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
             total_fw_bytes += len(blob)
             fw_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
-            fw_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
+            # ColorOS 17 gen80900_gmu.bin + gen80900_sqe.fw are +5,041 B larger than ColorOS 16,
+            # pushing native __DATA_CONST past 0x1c8000 during XnuPrelink; place the read-only
+            # 12 KiB ZAP shader blob in __TEXT,__const to preserve __DATA_CONST headroom.
+            fw_sec = '__TEXT,__const' if fname == 'gen80900_zap.mbn' else '__DATA_CONST,__const'
+            fw_c_lines.append(f'__attribute__((section("{fw_sec}"), used, visibility("hidden")))')
             fw_c_lines.append(f'const uint8_t {sym}_image[] = {{')
             for off in range(0, len(blob), 16):
                 fw_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')

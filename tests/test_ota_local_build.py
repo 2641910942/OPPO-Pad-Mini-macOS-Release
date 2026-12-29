@@ -1009,6 +1009,45 @@ class OtaToolchainSelfContainedTests(unittest.TestCase):
             self.assertEqual((ws / "inputs/gpu-firmware/gen80900_gmu.bin").read_bytes(), gmu_blob)
             self.assertFalse((ws / "inputs/wifi-bdf/regdb.bin").exists(), "tampered blob must be rejected")
 
+    def test_extract_firmwares_from_kernel_supports_coloros_17_sqe_magic(self) -> None:
+        import firmware_pins as fp
+        import ota_toolchain as otc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "ws"
+            pins_dir = root / "pins"
+            pins_dir.mkdir()
+
+            alt_sqe_magic = otc.FIRMWARE_ALT_MAGICS["gen80900_sqe.fw"][0]
+            sqe17_blob = alt_sqe_magic + b"COLOROS17_SQE_PAYLOAD_TEST_BYTES"
+            sqe16_dummy = otc.FIRMWARE_MAGICS["gen80900_sqe.fw"] + b"COLOROS16_SQE_UNUSED"
+
+            def pin_line(name: str, data: bytes) -> str:
+                return f"{hashlib.sha256(data).hexdigest()} {len(data)} {name}\n"
+
+            (pins_dir / "gpu-firmware.pins").write_text(
+                pin_line("gen80900_sqe.fw", sqe16_dummy)
+                + pin_line("gen80900_sqe.fw", sqe17_blob),
+                encoding="utf-8",
+            )
+
+            kernel = root / "kernel-stable.macho"
+            kernel.write_bytes(
+                b"\xcf\xfa\xed\xfe"
+                + alt_sqe_magic + b"DECOY_WRONG_HASH________________"
+                + b"\x00" * 16 + sqe17_blob
+                + b"\x00" * 16
+            )
+
+            extracted = otc.extract_firmwares_from_kernel(
+                kernel, ws, pins_dir,
+                read_pins_fn=fp.read_pins,
+                matches_pin_fn=fp.matches_pin,
+            )
+            self.assertEqual(extracted, ["gen80900_sqe.fw"])
+            self.assertEqual((ws / "inputs/gpu-firmware/gen80900_sqe.fw").read_bytes(), sqe17_blob)
+
     def test_check_builder_reports_clt_shim_and_missing_deps_honestly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
