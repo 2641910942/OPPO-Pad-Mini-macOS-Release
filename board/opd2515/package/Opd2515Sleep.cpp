@@ -169,8 +169,8 @@ volatile uint32_t gBlankHeld;          // meanwhile the screen was blanked, and 
 volatile uint32_t gCharging;           // a fast charging session did not end before this sleep
 volatile uint32_t gDepthNow;           // what goDown() took of it: the plan of a sleep is made and carried out for the same depth
 volatile uint32_t gDeepWaits, gDeepRefused;
-volatile int32_t  gDeepLastErr, gOsiRc = 1, gVotesRc;
-bool gOsiOurs = false;
+volatile int32_t  gDeepLastErr, gVotesRc;
+opd2515_sleep::SuspendMode gSuspendMode;
 volatile uint32_t gCaps;         // last capability change: from << 16 | to << 8 | flags
 
 int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
@@ -362,19 +362,13 @@ void prepare(void) {
     }
     gUfsRc[0] = gUfsGroups && gCut == 0u ? opd2515_ufs_park(gUfsGroups) : 1;
     gVotesRc = 0;
-    gOsiRc = 1;
+    gSuspendMode.begin();
     if (gDepthNow < 2u || gCut != 0u) return;
-    // OS-initiated mode is refused while another core is on its way out, so it is asked for a few times.
-    for (uint32_t i = 0; i < 200u; ++i) {
-        gOsiRc = psci(kPsciSetMode, 1u);
-        if (gOsiRc == 0) break;
-        const uint64_t t0 = nowTicks();
-        while (nowTicks() - t0 < 1920u) {}   // 100 us
-    }
-    gOsiOurs = gOsiRc == 0;
+    gSuspendMode.enter([](uint32_t mode) { return psci(kPsciSetMode, mode); },
+                        [] { const uint64_t t0 = nowTicks(); while (nowTicks() - t0 < 1920u) {} });   // 100 us
     // Never under a storage controller that still works: with the main rail gone it lost its link, and the disk with it.
     // Nor under a video core that is on: goDown() could not switch it off, or somebody has switched it on since.
-    if (opd2515_sleep::votesMayGo(gOsiOurs, gDepthNow, rest, gUfsRc[0], gVideoRest != 0u && opd2515_video_powered() != 0)) gVotesRc = opd2515_rpmh_sleep_votes_write();
+    if (opd2515_sleep::votesMayGo(gSuspendMode.ours(), gDepthNow, rest, gUfsRc[0], gVideoRest != 0u && opd2515_video_powered() != 0)) gVotesRc = opd2515_rpmh_sleep_votes_write();
     if (gDepthNow == 3u && (gVotesRc <= 0 || gParkRc < 0 || gDispRc[0] < 0)) gCut = opd2515_sleep::kPartRefused;
 }
 // The next wake for the power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
@@ -386,7 +380,7 @@ void tellNextWake(void) {
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
 int deepWait(void) {
     const uint32_t depth = gDepthNow;
-    if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gOsiOurs) || gDeepRefused >= 64u) return 0;
+    if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gSuspendMode.ours()) || gDeepRefused >= 64u) return 0;
     if (depth == 3u) tellNextWake();
     const int32_t rc = psci(kPsciSuspend, kStates[depth]);
     if (rc == 0) { gDeepWaits = gDeepWaits + 1u; return 1; }
@@ -399,7 +393,6 @@ void restore(void) {
     if (gAlarmRc != 1) (void)opd2515_pmic_alarm(0u);
     if (gVotesRc > 0) opd2515_rpmh_sleep_votes_drop();
     opd2515_video_slept();   // here, with the other cores off: afterwards somebody may switch it on at any time
-    if (gOsiOurs) { (void)psci(kPsciSetMode, 0u); gOsiOurs = false; }   // the kernel's own idle code runs platform-coordinated
     gUfsRc[1] = opd2515_ufs_unpark();
     const uint64_t t0 = nowTicks();
     do { gUfsLink = opd2515_ufs_link(); } while (diskLost() && gUfsRc[1] >= 0 && nowTicks() - t0 < 19200u * 50u);   // 50 ms
@@ -958,7 +951,7 @@ extern "C" void opd2515_sleep_format_status(char *buf, size_t cap) {
     snprintf(buf + n, cap - static_cast<size_t>(n),
         "depth=%u deep=%u refused=%u err=%d osi=%d votes=%d rest=%ums/0x%x gpu=%d/%d ufs=%d/%d disp=%d/%d audio=%d bt=%d pcie=%d guard=%u/%d "
         "caps=0x%x cut=%u/%u aosd=+%u cxsd=+%u ddr=+%u ibat=%d,%d,%d/100x%u video=%d",
-        gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gOsiRc, gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDispRc[0],
+        gDepth, gDeepWaits, gDeepRefused, gDeepLastErr, gSuspendMode.rc(), gVotesRc, gRestMs, gRestAwake, gGpuRc, gParkRc, gUfsRc[0], gUfsRc[1], gDispRc[0],
         gDispRc[1], gAudioRc, gBtRc, gPcieRc, gGuard, gGuardRc, gCaps, gCut, gCutRow, gModeAfter[0].count - gModeBefore[0].count, gModeAfter[1].count - gModeBefore[1].count,
         gModeAfter[2].count - gModeBefore[2].count, drainAverage(0), drainAverage(1), drainAverage(2), gDrain.n, gVideoRc);
 }
