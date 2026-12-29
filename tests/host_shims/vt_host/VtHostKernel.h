@@ -29,6 +29,7 @@ enum : int { kIOReturnSuccess = 0, kIOReturnUnsupported = -1 };
 enum : IOOptionBits {
     kIODirectionIn = 1, kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10, kIOMemoryPageable = 0x20,
     kIOMemoryMapperNone = 0x800, kIOMemoryPersistent = 0x10000, kIOMapAnywhere = 1, kIOMemoryIncoherentIOFlush = 1,
+    kIOMapPrefault = 0x10000000,
 };
 
 /* The clock: a tick is a nanosecond. */

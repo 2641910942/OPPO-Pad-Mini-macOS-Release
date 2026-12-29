@@ -1280,12 +1280,19 @@ __attribute__((noinline)) void changeCapture(Session *s) {
     IOLockUnlock(s->lock);
 }
 
+// A picture that is copied is mapped with all its pages at once. Without that each page came in with a fault at the first touch, about 3000 of them for
+// one 4K picture of 8 bits, which took longer than the copy itself.
+constexpr IOOptionBits kCopyMapping = kIOMapAnywhere | kIOMapPrefault;
+// Persistent: the memory is looked up once, here. Otherwise prepare() and the mapping each look into the task's map, and between the two the task can put
+// something else at the address: the pages to enter would not be there, which an XNU with assertions does not survive.
+constexpr IOOptionBits kCopyMemory = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPersistent);
+
 void copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     // Wired and mapped for this frame only: the pool frees a surface it no longer needs, and one the kernel still wired (kept
     // from frame to frame) took the player down when it did.
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kIODirectionInOut, s->client->task);
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(to.base, to.size, kCopyMemory, s->client->task);
     if (!memory || memory->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(memory); failed(60, 0); return; }
-    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kCopyMapping);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
     if (surface) {
@@ -2548,8 +2555,9 @@ bool feedFrame(Session *s) {
     const uint32_t stride = s->encStride, scanline = s->encScanline;
     const uint32_t uvScanlines = (((h + 1u) >> 1) + 15u) & ~15u;
     const uint32_t need = (stride * scanline + stride * uvScanlines + 4095u) & ~4095u;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionInOut, s->client->task);
-    IOMemoryMap *map = memory && memory->prepare() == kIOReturnSuccess ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base, view.size, kCopyMemory, s->client->task);
+    if (memory && memory->prepare() != kIOReturnSuccess) OSSafeReleaseNULL(memory);   // not wired: nothing to complete() below
+    IOMemoryMap *map = memory ? memory->createMappingInTask(kernel_task, 0, kCopyMapping) : nullptr;
     const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (surface && need <= out.length && (ten == s->encTenBit || widen) && view.plane[0].bytesPerRow >= w && view.plane[1].bytesPerRow >= w) {
         const auto line = [w, widen](uint8_t *to, const uint8_t *from) {
