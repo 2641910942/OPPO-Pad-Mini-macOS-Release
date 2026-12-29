@@ -16,6 +16,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -729,6 +730,7 @@ static void frpcRecvCb(void *, const uint8_t *data, uint32_t len) {
     gSns->frpcRsp[pd].ctx = ctx;
     gSns->frpcRsp[pd].ret = ret;
     __atomic_fetch_add(&gSns->frpcRsp[pd].seq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gSns->frpcRsp[pd].seq)));
 }
 
 // ---- SMMU compute-cb@1 (CB9+, dma-coherent AttrIndx=1, SID 0x1003/0x80 & 0x1043/0x20) ----
@@ -1085,7 +1087,15 @@ static int32_t frpcInvokePd(uint32_t pd, uint32_t clientId, uint32_t handle, uin
         }
         if (stopReqPtr && __atomic_load_n(stopReqPtr, __ATOMIC_ACQUIRE)) return INT32_MIN;
         if (!keepWaitingOnStop && (nowMs() - t0) >= waitMs) return INT32_MIN;
-        IOSleep(keepWaitingOnStop ? 5 : 2);
+        // frpcRecvCb wakes this when an answer has come. The time limit is for the stop request and for waitMs; the listener, which waits day and
+        // night (keepWaitingOnStop), needs only the first.
+        const event_t come = reinterpret_cast<event_t>(const_cast<uint32_t *>(&rsp.seq));
+        assert_wait_timeout(come, THREAD_UNINT, keepWaitingOnStop ? 250 : 2, NSEC_PER_MSEC);
+        if (__atomic_load_n(&rsp.seq, __ATOMIC_ACQUIRE) != seq) {   // between the look above and here: nobody wakes us for that one again
+            (void)clear_wait(current_thread(), THREAD_AWAKENED);
+            continue;
+        }
+        (void)thread_block(THREAD_CONTINUE_NULL);
     }
 }
 

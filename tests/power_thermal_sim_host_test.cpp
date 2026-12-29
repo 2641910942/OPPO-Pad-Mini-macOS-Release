@@ -381,7 +381,19 @@ void testAllStandardWorkloadsAndShutdownFault() {
 
 } // namespace
 
+// The governor and its temperature limits soon after the drivers' start, the rest at 75 s as ever, whatever the boot argument says.
+static void testPolicyStart() {
+    static_assert(kPolicyGovernorMs >= 3000u && kPolicyGovernorMs <= 10000u, "");
+    static constexpr uint32_t kAsked[] = { 0u, 1u, kPolicyGovernorMs, 75000u, 75001u, 0xffffffffu };
+    for (const uint32_t asked : kAsked) {
+        const PolicyStart s = policyStart(asked);
+        assert(s.governorMs + s.thenMs == 75000u);
+        assert(s.governorMs == (asked == 0u || asked > 75000u ? 75000u : asked));
+    }
+}
+
 int main() {
+    testPolicyStart();
     testAllStandardWorkloadsAndShutdownFault();
     testJumpingReadingIsNoTrend();
     return 0;

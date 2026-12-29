@@ -2909,4 +2909,13 @@ struct BatteryTimeEstimator {
     }
 };
 
+// The waits of the policy that starts by itself (opd-stage7): the governor with the CPU and case limits first, the rest when the desktop has
+// settled. Without the governor the cores stay at the clock the firmware left them at, through the whole start of the system. `asked`: the
+// boot argument opd-gov-early in ms; 0, or longer than the rest waits, = together with the rest.
+struct PolicyStart { uint32_t governorMs, thenMs; };
+constexpr uint32_t kPolicyRestMs = 75000u, kPolicyGovernorMs = 6000u;
+static constexpr PolicyStart policyStart(uint32_t asked) {
+    return asked == 0u || asked > kPolicyRestMs ? PolicyStart{ kPolicyRestMs, 0u } : PolicyStart{ asked, kPolicyRestMs - asked };
+}
+
 } // namespace opd2515_power

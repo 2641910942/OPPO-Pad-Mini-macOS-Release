@@ -462,10 +462,10 @@ static void scmiRefreshCurLocked() {
 }
 
 __attribute__((noinline))
-static bool scmiProbeReadOnly() {
+static bool scmiProbeReadOnly(bool again = false) {   // again: asked once more if the first answers were not good enough for the governor
     if (!gScmi.lock) return false;
     IOLockLock(gScmi.lock);
-    if (!gScmi.probed) {
+    if (!gScmi.probed || (again && !(gScmi.ok && gScmi.dom[0].fcTrusted && gScmi.dom[1].fcTrusted))) {
         gScmi.probed = true;
         uint32_t nw = 0;
         int rcBase = scmiXferLocked(kScmiProtoBase, kScmiMsgProtoVer, nullptr, 0u, &nw);
@@ -607,6 +607,7 @@ static DiskFloor gDiskFloor;           // mutated solely by govTickOnce
 static volatile uint32_t gTuneDark = 1u, gTuneAhead = 1u;   // these two are on by themselves, 0 = off
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
 static ThermalPolicyParams gPolicyTuned;
+static volatile uint32_t gPolicyRestWaits;   // the governor runs already, the rest of the policy not yet (policyStart)
 static volatile uint32_t gPolicyUse;
 static const ThermalPolicyParams &policyNow(uint8_t profile) {
     return __atomic_load_n(&gPolicyUse, __ATOMIC_ACQUIRE) != 0u ? gPolicyTuned : thermalPolicyParams(profile);
@@ -1252,8 +1253,8 @@ static void govTickOnce() {
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
-    opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1], (inputActive || fastSwapActive) ? 1 : 0, off ? 1 : 0);
-    {
+    if (__atomic_load_n(&gPolicyRestWaits, __ATOMIC_ACQUIRE) == 0u) {   // the panel's rate for a still picture and the slower drivers come with the rest
+        opd2515_quiet_tick(busiest[0] > busiest[1] ? busiest[0] : busiest[1], (inputActive || fastSwapActive) ? 1 : 0, off ? 1 : 0);
         const uint64_t lastInputAbs = touchAbs > hidAbs ? touchAbs : hidAbs;
         const uint64_t agoMs = lastInputAbs != 0ULL ? absDeltaMs(nowAbs, lastInputAbs) : ~0ULL;
         opd2515_dpu_idle_tick(static_cast<uint32_t>(absDeltaMs(nowAbs, 0ULL)),
@@ -1405,8 +1406,8 @@ static void govThreadMain(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
-static bool ensureGovThreadStarted() {
-    if (!scmiProbeReadOnly()) return false;
+static bool ensureGovThreadStarted(bool again = false) {
+    if (!scmiProbeReadOnly(again)) return false;
     if (!gScmi.dom[0].fcTrusted || !gScmi.dom[1].fcTrusted) {
         sm8845_usbcon_printf("\r\n[s7] REFUSED: FastChannel addresses not verified\r\n");
         return false;
@@ -2807,14 +2808,25 @@ extern "C" int opd2515_stage7_handle_s6_cmd(const char *arg) {
 // Strictly OFF when boot-arg is absent (preserves Hot-Toggle Default OFF bring-up invariant!).
 static uint32_t gStage7BootLevel = 0u;
 static void stage7AutoEnableThread(void *, wait_result_t) {
-    // Wait 75s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
-    IOSleep(75000);
-    const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
-    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
+    uint32_t asked = opd2515_power::kPolicyGovernorMs;
+    (void)PE_parse_boot_argn("opd-gov-early", &asked, sizeof(asked));
+    const opd2515_power::PolicyStart start = opd2515_power::policyStart(asked);
+    IOSleep(start.governorMs);
+    __atomic_store_n(&gPolicyRestWaits, start.thenMs != 0u ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.thermGovOn, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGov.freqGovOn, 1u, __ATOMIC_RELEASE);
-    (void)ensureGovThreadStarted();
+    const bool governs = ensureGovThreadStarted();
     opd2515_wall_apply();
+    if (!governs) IOLog("opd2515 power: the governor did not start after %u ms\n", start.governorMs);
+    sm8845_usbcon_printf("\r\n[s7] governor, CPU and case temperature limits: %s, %u ms after the driver start\r\n", governs ? "on" : "FAILED", start.governorMs);
+    // The rest waits 75 s so boot, desktop login, Wi-Fi/BT, and USB-C serial settle cleanly first
+    IOSleep(start.thenMs);
+    const uint32_t lvl = __atomic_load_n(&gStage7BootLevel, __ATOMIC_ACQUIRE);
+    sm8845_usbcon_printf("\r\n[s7] opd-stage7=%u auto-activating verified Stage 7 policy...\r\n", lvl);
+    __atomic_store_n(&gPolicyRestWaits, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGov.ntcRefreshReq, 1u, __ATOMIC_RELEASE);   // the case sensors are given up after three failed looks: the early ones do not count
+    if (start.thenMs != 0u && __atomic_load_n(&gGov.thermGovOn, __ATOMIC_ACQUIRE) != 0u && !ensureGovThreadStarted(true))   // again if it was too early
+        IOLog("opd2515 power: no governor, no CPU and case temperature limits\n");
     opd2515_gpu_set_dcvs(1);
     if (lvl >= 2u) {
         opd2515_gpu_set_ifpc(1);
@@ -2825,6 +2837,7 @@ static void stage7AutoEnableThread(void *, wait_result_t) {
             if (__atomic_load_n(&gDdrAutoKeepOff, __ATOMIC_ACQUIRE) == 0u) {
                 __atomic_store_n(&gDdr.pendingOffDownshift, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gDdr.autoOn, 1u, __ATOMIC_RELEASE);
+                (void)ensureGovThreadStarted();   // its thread lowers the memory clock again
             }
         }
     }
