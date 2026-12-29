@@ -2598,6 +2598,7 @@ extern "C" int opd2515_power_mode_set(uint32_t mode) {
 extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
+extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2640,6 +2641,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "gpu.mem",    1u,    2u,     nullptr,       opd2515_gpu_tune_mem },   // memory clock with the GPU: 1 less, 2 stock also in the saver mode
     { "mem.high",   1u,    1u,     &gTuneMemHigh, nullptr },       // memory at its full clock while the screen is on
     { "display.wide", 1u,  1u,     nullptr,       opd2515_dp_set_wide },   // an external screen may be wider than 2560, up to 4K at 60 Hz (Opd2515DpWide.h)
+    { "camera.af",  1u,    1u,     nullptr,       opd2515_camera_set_af },   // the rear camera focuses by itself (it does without the setting), 0 = no autofocus
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {

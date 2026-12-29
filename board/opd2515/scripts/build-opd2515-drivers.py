@@ -3361,6 +3361,7 @@ sources = [
     KITS / 'Opd2515Flash.h',
     KITS / 'Opd2515FlashProto.h',
     KITS / 'Opd2515Camera.h',
+    KITS / 'Opd2515CameraAf.h',
     KITS / 'Opd2515CameraProto.h',
     KITS / 'Opd2515CameraSensorTables.h',
     KITS / 'Opd2515CameraUse.h',

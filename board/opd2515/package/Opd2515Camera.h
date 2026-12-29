@@ -13,6 +13,8 @@ extern "C" {
 void opd2515_camera_init(void);
 void opd2515_camera_set_screen_off(int off);
 void opd2515_camera_emergency_off(void);
+// The setting camera.af: 1 (default) = the rear camera focuses by itself, 0 = its focus motor is not used.
+void opd2515_camera_set_af(uint32_t on);
 
 // Bridge for Opd2515CameraService (IOUserClient -> kernel streaming engine)
 int  opd2515_camera_uc_get_caps(uint64_t out[4]);
