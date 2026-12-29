@@ -20,6 +20,10 @@ typedef void (^OPDUnlockVerifyCallback)(BOOL ok,
 
 typedef void (^OPDUnlockStatusCallback)(NSString *jsonStatus);
 
+// Face unlock UI state push callback (invoked on main thread by OPDUnlockMechanism).
+// state values: "hidden" | "need_pin" | "idle" | "scanning" | "verified" | "unlocked" | "failed" | "spoof" | "unavailable"
+typedef void (^OPDUnlockFaceStateSink)(NSString *state, NSString * _Nullable message);
+
 // Create the fullscreen Liquid Glass unlock root view for SecurityAgentHelper-arm64.
 NSView *OPDCreateUnlockRootView(
     NSString *initialStatusJson,
@@ -27,7 +31,12 @@ NSView *OPDCreateUnlockRootView(
     void (^onVerifyPattern)(NSString *pattern, OPDUnlockVerifyCallback done),
     void (^onVerifyNative)(NSString *username, NSString *password, OPDUnlockVerifyCallback done),
     void (^onUpdatePrefs)(NSString *defaultMode, NSString *handedness, BOOL hidePattern),
-    void (^onFetchStatus)(OPDUnlockStatusCallback done)
+    void (^onFetchStatus)(OPDUnlockStatusCallback done),
+    void (^onFaceBind)(OPDUnlockFaceStateSink sink),
+    void (^onFaceRetry)(void),
+    void (^onFaceSwipeUnlock)(void),
+    void (^onFaceHeartbeat)(void),
+    void (^onFaceCancel)(void)
 );
 
 #ifdef __cplusplus

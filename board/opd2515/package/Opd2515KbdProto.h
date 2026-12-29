@@ -56,11 +56,12 @@ constexpr uint16_t kMaxConsumerUsage     = 0x03FFu;
     0xc0,                   /* End Collection (Application) */
 
 enum KbdInjectOp : uint8_t {
-    kKbdOpSetKeyState   = 1u, // Real-time 6KRO state: mods + keys[6]
-    kKbdOpConsumerTap   = 2u, // Consumer Control tap (e.g., 0x029D Globe / volume / brightness)
-    kKbdOpClearAll      = 3u, // Immediately release all modifiers & keys
-    kKbdOpSetDirectRect = 4u, // 2D GT9966 sensor physical direct-touch rect [x0, y0, x1, y1]
-    kKbdOpUserInputPing = 5u, // External HID user-activity ping (refreshes ui_hid_abs; zero key/rect side effects)
+    kKbdOpSetKeyState    = 1u, // Real-time 6KRO state: mods + keys[6]
+    kKbdOpConsumerTap    = 2u, // Consumer Control tap (e.g., 0x029D Globe / volume / brightness)
+    kKbdOpClearAll       = 3u, // Immediately release all modifiers & keys
+    kKbdOpSetDirectRect  = 4u, // 2D GT9966 sensor physical direct-touch rect [x0, y0, x1, y1]
+    kKbdOpUserInputPing  = 5u, // External HID user-activity ping (refreshes ui_hid_abs; zero key/rect side effects)
+    kKbdOpSetCurtainLock = 6u, // Pause kernel system edge gestures while Curtain Lock is active (1:1 full-edge swipe)
 };
 
 // Standard USB HID Modifier bitmask (Report byte 1)
@@ -90,6 +91,7 @@ struct KbdInjectDecoded {
     uint16_t      consumerUsage;
     KbdDirectRect rect;
     uint8_t       rectFlags;
+    bool          curtainLocked;
 };
 
 struct KbdWatchdogState {
@@ -221,6 +223,14 @@ inline void encodeKbdUserInputPing(uint8_t out[kKbdInjectReportLen]) {
     out[11] = computeKbdChecksum(out);
 }
 
+inline void encodeKbdSetCurtainLock(bool locked, uint8_t out[kKbdInjectReportLen]) {
+    memset(out, 0, kKbdInjectReportLen);
+    out[0]  = kKbdInjectReportId;
+    out[1]  = static_cast<uint8_t>((kKbdInjectVersion << 4) | static_cast<uint8_t>(kKbdOpSetCurtainLock));
+    out[2]  = locked ? 1u : 0u;
+    out[11] = computeKbdChecksum(out);
+}
+
 inline void encodeKbdSetDirectRect(
     const KbdDirectRect &rect,
     uint8_t rectFlags,
@@ -263,6 +273,9 @@ inline bool encodeKbdInjectReport(
             return true;
         case kKbdOpUserInputPing:
             encodeKbdUserInputPing(out);
+            return true;
+        case kKbdOpSetCurtainLock:
+            encodeKbdSetCurtainLock(in.curtainLocked, out);
             return true;
         default:
             return false;
@@ -331,6 +344,15 @@ inline bool decodeKbdInjectReport(
                 if (in[i] != 0u) return false;
             }
             out.op = kKbdOpUserInputPing;
+            return true;
+        }
+        case kKbdOpSetCurtainLock: {
+            if (in[2] > 1u) return false;
+            for (uint32_t i = 3u; i <= 10u; ++i) {
+                if (in[i] != 0u) return false;
+            }
+            out.op = kKbdOpSetCurtainLock;
+            out.curtainLocked = (in[2] != 0u);
             return true;
         }
         default:

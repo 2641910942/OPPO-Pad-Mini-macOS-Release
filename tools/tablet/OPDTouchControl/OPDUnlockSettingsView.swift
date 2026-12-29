@@ -17,7 +17,7 @@ private let kUnlockGlassTint = Color.black.opacity(0.18)
 final class OPDUnlockDaemonClient {
     static let sockPath = "/var/run/org.unixnu.opdunlock.sock"
 
-    static func send(_ payload: [String: Any]) -> [String: Any]? {
+    static func send(_ payload: [String: Any], timeoutSec: Int = 4) -> [String: Any]? {
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
               var jsonStr = String(data: jsonData, encoding: .utf8) else {
             return nil
@@ -30,7 +30,7 @@ final class OPDUnlockDaemonClient {
 
         var one: Int32 = 1
         Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 4, tv_usec: 0)
+        var tv = timeval(tv_sec: max(1, timeoutSec), tv_usec: 0)
         Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -88,6 +88,23 @@ final class OPDUnlockDaemonClient {
     static var preferNativeAquaLockScreen: Bool {
         get { OPDLockScreenPreference.isNativeAquaPreferred() }
         set { OPDLockScreenPreference.setNativeAquaPreferred(newValue) }
+    }
+
+    private static let hotCurtainDefaultsKey = "OPDPreferHotCurtainLock"
+
+    /// Plan B Hybrid Dual-Track: when enabled (default true), daily short-press power/cover
+    /// locks mount the 120Hz GPU Curtain Lock while keeping Aqua desktop alive (0ms unlock,
+    /// zero SecurityAgentHelper / audiomxd spin). Cold boot & manual hard lock still use Path 2B.
+    static var preferHotCurtainLock: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: hotCurtainDefaultsKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: hotCurtainDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: hotCurtainDefaultsKey)
+        }
     }
 
     private static let cacheLock = NSLock()
@@ -257,6 +274,11 @@ final class OPDUnlockDaemonClient {
     static func primeCacheAsync() {
         _ = sacSwitchToLoginWindowFn
         _ = sacLockScreenImmediateFn
+        if #available(macOS 26.0, *) {
+            Task { @MainActor in
+                OPDCurtainLockController.shared.startObservingHardwareScreenState()
+            }
+        }
         OPDObserveIdleLock {
             // The daemon binds the one-shot claim to this executable, UID and
             // audit session. Never do socket I/O on the main dispatch queue.
@@ -281,7 +303,7 @@ final class OPDUnlockDaemonClient {
     // Decision is frozen per lock cycle until unlock to prevent mid-cycle re-entry or hijacking,
     // with automatic rollback on missing/failed SAC calls and live CGSession reconciliation for
     // stale confirmed native cycles after missed unlock notifications.
-    static func triggerLockScreen() {
+    static func triggerLockScreen(forceHardLock: Bool = false) {
         let snapshot = currentSessionLockSnapshot()
         // Reconcile timed-out `.pending` or stale `.confirmed` `.nativeAqua` cycles before
         // checking off-console or daemon cache, so locked/off-console snapshots promote timed-out
@@ -299,6 +321,37 @@ final class OPDUnlockDaemonClient {
         }()
         if needDaemonQuery {
             _ = send(["cmd": "status"])
+        }
+
+        // Plan B Hybrid Dual-Track: daily lock uses 120Hz GPU Hot Curtain (zero UID 0 hard switch)
+        // when OPDUnlock is active, unless user explicitly requested Native Aqua or Hard Lock.
+        if #available(macOS 26.0, *), !forceHardLock, !preferNative, preferHotCurtainLock {
+            let authdbNow: Bool = {
+                cacheLock.lock()
+                defer { cacheLock.unlock() }
+                return cachedAuthDBEnabled ?? false
+            }()
+            if authdbNow {
+                OPDKeySoundAudioCore.suspendAllSync(timeout: 0.3)
+                var lockedOnCurtain = false
+                if Thread.isMainThread {
+                    lockedOnCurtain = MainActor.assumeIsolated {
+                        OPDCurtainLockController.shared.lockNow(reason: "power_or_idle")
+                    }
+                } else {
+                    DispatchQueue.main.sync {
+                        lockedOnCurtain = MainActor.assumeIsolated {
+                            OPDCurtainLockController.shared.lockNow(reason: "power_or_idle")
+                        }
+                    }
+                }
+                if lockedOnCurtain {
+                    print(String(format: "[%.3f] [kbd-lock] triggerLockScreen action=hotCurtain120Hz authdb=1",
+                                 CACurrentMediaTime()))
+                    fflush(stdout)
+                    return
+                }
+            }
         }
 
         let authdbEnabled: Bool
@@ -445,7 +498,14 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var failCount: Int = 0
     @Published var cooldownRemaining: Int = 0
     @Published var forceNativePassword: Bool = false
+    @Published var faceEnrolled: Bool = false
+    @Published var faceEnabled: Bool = false
+    @Published var faceRequireLiveness: Bool = true
+    @Published var faceTemplateCount: Int = 0
+    @Published var faceRamArmed: Bool = false
+    @Published var faceAssetsReady: Bool = false
     @Published var preferNativeAquaLockScreen: Bool = OPDUnlockDaemonClient.preferNativeAquaLockScreen
+    @Published var preferHotCurtainLock: Bool = OPDUnlockDaemonClient.preferHotCurtainLock
     @Published var feedbackText: String = ""
     @Published var feedbackIsError: Bool = false
     @Published var busy: Bool = false
@@ -457,10 +517,21 @@ final class OPDUnlockSettingsStore: ObservableObject {
         }
     }
 
+    func setPreferHotCurtainLock(_ enabled: Bool) {
+        OPDUnlockDaemonClient.preferHotCurtainLock = enabled
+        if preferHotCurtainLock != enabled {
+            preferHotCurtainLock = enabled
+        }
+    }
+
     func refresh() {
         let latestPreferNative = OPDUnlockDaemonClient.preferNativeAquaLockScreen
         if preferNativeAquaLockScreen != latestPreferNative {
             preferNativeAquaLockScreen = latestPreferNative
+        }
+        let latestCurtain = OPDUnlockDaemonClient.preferHotCurtainLock
+        if preferHotCurtainLock != latestCurtain {
+            preferHotCurtainLock = latestCurtain
         }
         Task.detached(priority: .userInitiated) {
             let resp = OPDUnlockDaemonClient.send(["cmd": "status"])
@@ -488,6 +559,107 @@ final class OPDUnlockSettingsStore: ObservableObject {
         failCount = (resp["failCount"] as? Int) ?? 0
         cooldownRemaining = (resp["cooldownRemaining"] as? Int) ?? 0
         forceNativePassword = (resp["forceNativePassword"] as? Bool) ?? false
+        faceEnrolled = (resp["faceEnrolled"] as? Bool) ?? false
+        faceEnabled = (resp["faceEnabled"] as? Bool) ?? false
+        faceRequireLiveness = (resp["faceRequireLiveness"] as? Bool) ?? true
+        faceTemplateCount = (resp["faceTemplateCount"] as? Int) ?? 0
+        faceRamArmed = (resp["faceRamArmed"] as? Bool) ?? false
+        faceAssetsReady = (resp["faceAssetsReady"] as? Bool) ?? false
+    }
+
+    func updateFacePrefs(enabled: Bool? = nil,
+                         requireLiveness: Bool? = nil,
+                         password: String? = nil,
+                         completion: ((Bool, String) -> Void)? = nil) {
+        var req: [String: Any] = ["cmd": "set_face_prefs"]
+        if let e = enabled { req["faceEnabled"] = e }
+        if let l = requireLiveness { req["faceRequireLiveness"] = l }
+        if let pw = password {
+            req["username"] = username
+            req["password"] = pw
+        }
+        busy = true
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send(req)
+            await MainActor.run {
+                self.busy = false
+                if (resp?["ok"] as? Bool) == true {
+                    self.apply(resp)
+                    completion?(true, "")
+                } else {
+                    let err = (resp?["error"] as? String) ?? "daemon_unreachable"
+                    let msg = (err == "invalid_macos_password")
+                        ? OPDL10n.s(en: "Incorrect macOS login password", zh: "系统登录密码错误")
+                        : OPDL10n.s(en: "Update failed: \(Self.formatDaemonError(resp))", zh: "修改失败：\(Self.formatDaemonError(resp))")
+                    self.feedbackIsError = true
+                    self.feedbackText = msg
+                    completion?(false, msg)
+                }
+            }
+        }
+    }
+
+    func saveFaceTemplates(templatesHex: String,
+                           templateCount: Int,
+                           password: String,
+                           requireLiveness: Bool,
+                           completion: @escaping (Bool, String) -> Void) {
+        let user = username
+        busy = true
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send([
+                "cmd": "setup_face",
+                "username": user,
+                "password": password,
+                "templatesHex": templatesHex,
+                "templateCount": templateCount,
+                "requireLiveness": requireLiveness,
+            ])
+            await MainActor.run {
+                self.busy = false
+                if (resp?["ok"] as? Bool) == true {
+                    self.apply(resp)
+                    self.feedbackIsError = false
+                    self.feedbackText = OPDL10n.s(en: "Face unlock enrolled (\(templateCount) poses)", zh: "已录入面容解锁（\(templateCount) 组多角度特征）")
+                    completion(true, self.feedbackText)
+                } else {
+                    let msg = OPDL10n.s(en: "Face save failed: \(Self.formatDaemonError(resp))",
+                                        zh: "保存面容失败：\(Self.formatDaemonError(resp))")
+                    self.feedbackIsError = true
+                    self.feedbackText = msg
+                    completion(false, msg)
+                }
+            }
+        }
+    }
+
+    func deleteFace(password: String, completion: @escaping (Bool, String) -> Void) {
+        let user = username
+        busy = true
+        Task.detached(priority: .userInitiated) {
+            let resp = OPDUnlockDaemonClient.send([
+                "cmd": "delete_face",
+                "username": user,
+                "password": password,
+            ])
+            await MainActor.run {
+                self.busy = false
+                if (resp?["ok"] as? Bool) == true {
+                    self.apply(resp)
+                    self.feedbackIsError = false
+                    self.feedbackText = OPDL10n.s(en: "Face data deleted", zh: "已删除面容解锁数据")
+                    completion(true, self.feedbackText)
+                } else {
+                    let err = (resp?["error"] as? String) ?? "daemon_unreachable"
+                    let msg = (err == "invalid_macos_password")
+                        ? OPDL10n.s(en: "Incorrect macOS login password", zh: "系统登录密码错误")
+                        : OPDL10n.s(en: "Delete failed: \(Self.formatDaemonError(resp))", zh: "删除失败：\(Self.formatDaemonError(resp))")
+                    self.feedbackIsError = true
+                    self.feedbackText = msg
+                    completion(false, msg)
+                }
+            }
+        }
     }
 
     func updatePrefs(defaultMode: String? = nil, handedness: String? = nil, hidePattern: Bool? = nil) {
@@ -796,6 +968,9 @@ enum OPDUnlockEditorMode {
     case enableAuth
     case disableAuth
     case syncPassword
+    case enableFace
+    case disableFaceLiveness
+    case deleteFace
 }
 
 @available(macOS 26.0, *)
@@ -1007,6 +1182,115 @@ struct OPDUnlockControlCard: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
+                    }
+
+                    // Plan B Hybrid Dual-Track 120Hz Curtain Lock toggle (available for all OPDUnlock users)
+                    if unlockStore.authdbEnabled && !unlockStore.preferNativeAquaLockScreen {
+                        HStack {
+                            Text(OPDL10n.s(en: "120Hz smooth curtain lock (0ms resume)", zh: "120Hz 丝滑帷幕热锁屏（零切会话）"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.86))
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { unlockStore.preferHotCurtainLock },
+                                set: { unlockStore.setPreferHotCurtainLock($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    // Face Unlock section (iOS Face ID style enrollment + low-power sleep-aware unlock)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(height: 0.5)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "faceid")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(unlockStore.faceEnabled ? Color.green : .white.opacity(0.86))
+                            Text(OPDL10n.s(en: "Face Unlock (2D)", zh: "面容解锁"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.95))
+                            if unlockStore.faceEnrolled {
+                                Text(OPDL10n.s(en: "\(unlockStore.faceTemplateCount) poses", zh: "已录 \(unlockStore.faceTemplateCount) 组特征"))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
+                            Spacer()
+                            if unlockStore.faceEnrolled {
+                                Toggle("", isOn: Binding(
+                                    get: { unlockStore.faceEnabled },
+                                    set: { wantOn in
+                                        if wantOn {
+                                            editor = .enableFace
+                                            macosPassword = ""
+                                            localMsg = ""
+                                        } else {
+                                            unlockStore.updateFacePrefs(enabled: false)
+                                        }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        if unlockStore.faceEnrolled {
+                            HStack {
+                                Text(OPDL10n.s(en: "Anti-spoofing liveness check", zh: "活体防伪保护（防照片 / 屏幕）"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.84))
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { unlockStore.faceRequireLiveness },
+                                    set: { wantOn in
+                                        if wantOn {
+                                            unlockStore.updateFacePrefs(requireLiveness: true)
+                                        } else {
+                                            editor = .disableFaceLiveness
+                                            macosPassword = ""
+                                            localMsg = ""
+                                        }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            actionPill(icon: "faceid",
+                                       label: unlockStore.faceEnrolled
+                                           ? OPDL10n.s(en: "Re-enroll Face", zh: "重新录入面容")
+                                           : OPDL10n.s(en: "Set Up Face Unlock", zh: "设置面容解锁")) {
+                                onDismissPanel()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                    OPDFaceEnrollWindowController.shared.present(unlockStore: unlockStore)
+                                }
+                            }
+                            if unlockStore.authdbEnabled {
+                                actionPill(icon: "lock.shield",
+                                           label: OPDL10n.s(en: "Hard Lock", zh: "彻底硬锁")) {
+                                    onDismissPanel()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                        OPDUnlockDaemonClient.triggerLockScreen(forceHardLock: true)
+                                    }
+                                }
+                            }
+                            if unlockStore.faceEnrolled {
+                                actionPill(icon: "trash",
+                                           label: OPDL10n.s(en: "Delete Face", zh: "删除面容")) {
+                                    editor = (editor == .deleteFace) ? .none : .deleteFace
+                                    macosPassword = ""
+                                    localMsg = ""
+                                }
+                            }
+                        }
                     }
 
                     // Lockout status indicator if non-zero
@@ -1267,6 +1551,9 @@ struct OPDUnlockControlCard: View {
         case .enableAuth:   return OPDL10n.s(en: "Verify your macOS password to enable touch unlock", zh: "校验系统密码以启用触控锁屏")
         case .disableAuth:  return OPDL10n.s(en: "Verify your macOS password to disable touch unlock", zh: "校验系统密码以停用触控锁屏")
         case .syncPassword: return OPDL10n.s(en: "Re-encrypt and synchronize the Vault after changing your macOS password", zh: "系统改密后重新加密同步 Vault")
+        case .enableFace:   return OPDL10n.s(en: "Verify your macOS password to enable Face Unlock", zh: "校验系统密码以启用面容解锁")
+        case .disableFaceLiveness: return OPDL10n.s(en: "Verify your macOS password to disable anti-spoofing liveness check", zh: "校验系统密码以关闭活体防伪保护（不建议）")
+        case .deleteFace:   return OPDL10n.s(en: "Verify your macOS password to delete Face Unlock data", zh: "校验系统密码以删除面容数据")
         case .none:         return ""
         }
     }
@@ -1304,6 +1591,21 @@ struct OPDUnlockControlCard: View {
         case .disableAuth:
             unlockStore.disableUnlock(password: pw) { ok, msg in
                 if ok { editor = .none; macosPassword = "" }
+                else { localErr = true; localMsg = msg }
+            }
+        case .enableFace:
+            unlockStore.updateFacePrefs(enabled: true, password: pw) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
+                else { localErr = true; localMsg = msg }
+            }
+        case .disableFaceLiveness:
+            unlockStore.updateFacePrefs(requireLiveness: false, password: pw) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
+                else { localErr = true; localMsg = msg }
+            }
+        case .deleteFace:
+            unlockStore.deleteFace(password: pw) { ok, msg in
+                if ok { focusedField = nil; editor = .none; macosPassword = "" }
                 else { localErr = true; localMsg = msg }
             }
         case .none:

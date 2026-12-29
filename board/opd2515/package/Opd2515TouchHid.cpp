@@ -320,6 +320,8 @@ static volatile uint32_t gKbdActiveMods    = 0;
 static volatile uint64_t gKbdActiveKeysPacked  = 0;
 static volatile uint64_t gKbdDirectRectPacked  = 0;
 static volatile uint64_t gKbdDirectRect2Packed = 0;
+static volatile uint32_t gCurtainEdgeSuppress  = 0; // 1 = Hot Curtain Lock active -> pause system edge gestures
+static uint32_t          gAppliedCurtainSuppress = 0;
 
 // Forward declarations for async keyboard / mode notifications via kbdWorkerThread
 static bool kbdEnqueue(uint8_t type, uint8_t mods, uint16_t usage);
@@ -1069,6 +1071,10 @@ static IOReturn handleKbdInjectSetReport(IOMemoryDescriptor *report) {
             }
             return kIOReturnSuccess;
         }
+        case opd2515_kbd::kKbdOpSetCurtainLock: {
+            __atomic_store_n(&gCurtainEdgeSuppress, dec.curtainLocked ? 1u : 0u, __ATOMIC_RELEASE);
+            return kIOReturnSuccess;
+        }
         default:
             __atomic_fetch_add(&gKbdInjectErrCnt, 1u, __ATOMIC_RELAXED);
             return kIOReturnBadArgument;
@@ -1409,7 +1415,7 @@ int opd2515KbdUsbconCmd(const char *line) {
         opd2515_kbd::unpackKeys6(__atomic_load_n(&gKbdActiveKeysPacked, __ATOMIC_ACQUIRE), ak);
         opd2515_kbd::KbdDirectRect r = opd2515_kbd::unpackDirectRect(__atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
         sm8845_usbcon_printf(
-            "\r\n[kbd] inject: setCnt=%u dropCnt=%u errCnt=%u activeMods=0x%02x activeKeys=%02x,%02x,%02x,%02x,%02x,%02x wdogReleases=%u rect=[%u,%u,%u,%u] directHits=%u/%u\r\n",
+            "\r\n[kbd] inject: setCnt=%u dropCnt=%u errCnt=%u activeMods=0x%02x activeKeys=%02x,%02x,%02x,%02x,%02x,%02x wdogReleases=%u rect=[%u,%u,%u,%u] directHits=%u/%u curtainEdgeSup=%u\r\n",
             __atomic_load_n(&gKbdInjectSetCnt, __ATOMIC_RELAXED),
             __atomic_load_n(&gKbdInjectDropCnt, __ATOMIC_RELAXED),
             __atomic_load_n(&gKbdInjectErrCnt, __ATOMIC_RELAXED),
@@ -1417,12 +1423,14 @@ int opd2515KbdUsbconCmd(const char *line) {
             ak[0], ak[1], ak[2], ak[3], ak[4], ak[5],
             __atomic_load_n(&gKbdWdogReleases, __ATOMIC_RELAXED),
             r.x0, r.y0, r.x1, r.y1,
-            gKbdTouchSplit.directRoutedContacts, gKbdTouchSplit.directRoutedFrames);
+            gKbdTouchSplit.directRoutedContacts, gKbdTouchSplit.directRoutedFrames,
+            __atomic_load_n(&gCurtainEdgeSuppress, __ATOMIC_ACQUIRE));
         return 1;
     }
     if (strcmp(arg, "clear") == 0) {
         __atomic_store_n(&gKbdDirectRectPacked, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gKbdDirectRect2Packed, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCurtainEdgeSuppress, 0u, __ATOMIC_RELEASE);
         kbdEnqueue(7u, 0u, 0u);
         sm8845_usbcon_printf("\r\n[kbd] cleared all keys and directRect\r\n");
         return 1;
@@ -1644,10 +1652,19 @@ static void applyGestureOutput(const opd2515_touch::GestureOutput &go) {
 }
 
 static void syncGestureConfigIfNeeded() {
-    uint32_t seq = __atomic_load_n(&gCfgSeq, __ATOMIC_ACQUIRE);
-    if (seq != gAppliedCfgSeq) {
+    const uint32_t seq = __atomic_load_n(&gCfgSeq, __ATOMIC_ACQUIRE);
+    const uint32_t sup = __atomic_load_n(&gCurtainEdgeSuppress, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (seq != gAppliedCfgSeq || sup != gAppliedCurtainSuppress) {
         gGesture.cfg = gActiveCfg;
+        if (sup != 0u) {
+            gGesture.cfg.enableDirectSystemGestures = false;
+            gGesture.directEdgeZone = 0;
+            gGesture.directEdgeClaimed = false;
+            gGesture.directEdgeFired = false;
+            gGesture.directHomePauseMs = 0;
+        }
         gAppliedCfgSeq = seq;
+        gAppliedCurtainSuppress = sup;
     }
 }
 

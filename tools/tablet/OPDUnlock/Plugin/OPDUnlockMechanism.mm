@@ -18,17 +18,21 @@
 #import <Security/AuthorizationTags.h>
 #import <os/log.h>
 
+#include <atomic>
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
+#include <memory>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
 
 #include "OPDUnlockCore.h"
+#include "OPDIdleDisplayStatus.h"
 #include "Opd2515OrientProto.h"
 #include "OPDUnlockBridge.h"
+#include "../../OPDFace/OPDFaceCore.h"
 
 using namespace opd_unlock;
 
@@ -46,14 +50,14 @@ void pluginLog(const char *fmt, ...) {
     os_log(OS_LOG_DEFAULT, "[OPDUnlockPlugin] %{public}s", msg);
 }
 
-bool daemonRpc(const std::string &reqJson, std::string &respJson) {
+bool daemonRpcWithTimeout(const std::string &reqJson, std::string &respJson, int timeoutSec) {
     respJson.clear();
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return false;
 
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-    struct timeval tv = { 4, 0 };
+    struct timeval tv = { timeoutSec, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -87,6 +91,10 @@ bool daemonRpc(const std::string &reqJson, std::string &respJson) {
     secureZero(buf, sizeof(buf));
     close(fd);
     return !respJson.empty();
+}
+
+bool daemonRpc(const std::string &reqJson, std::string &respJson) {
+    return daemonRpcWithTimeout(reqJson, respJson, 4);
 }
 
 typedef CGError (*SLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
@@ -285,17 +293,218 @@ struct OPDUnlockMechCtx {
     char mechId[64];
     OPDUnlockWindow * __strong window;
     id __strong screenObserver;
-    bool completed;
-    bool touchAcquired;
+    id __strong wakeObserver;
+    id __strong sleepObserver;
+    OPDUnlockFaceStateSink __strong faceStateSink;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::atomic<bool> completed{false};
+    std::atomic<bool> deactivated{false};
+    std::atomic<bool> touchAcquired{false};
+    bool faceEnabled;
+    bool faceEnrolled;
+    bool faceRamArmed;
+    bool faceAssetsReady;
+    std::atomic<bool> faceScanInProgress{false};
+    uint64_t faceScanGen = 0ULL;
+    opd_unlock::PendingFaceUnlockHold pendingFaceHold;
+    uint64_t pendingFaceGen = 0ULL;
+    opd_face::FaceWakePolicy faceWakePolicy;
     DisplayAlignState targetDisplayState;
     uint32_t realignRetries;
     uint32_t scaleRealignRetries;
     std::vector<id<OPDUnlockProvider>> extraProviders;
 };
 
+static std::shared_ptr<std::string> makeSecureSecretPtr(std::string &&secret) {
+    auto *p = new std::string(std::move(secret));
+    return std::shared_ptr<std::string>(p, [](std::string *s) {
+        if (s) {
+            secureZeroString(*s);
+            delete s;
+        }
+    });
+}
+
+static void cancelFaceScanAsync(OPDUnlockMechCtx *m) {
+    if (!m) return;
+    if (!m->faceScanInProgress.load(std::memory_order_acquire)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        std::string resp;
+        daemonRpcWithTimeout("{\"cmd\":\"cancel_face\"}", resp, 2);
+    });
+}
+
+static void pushFaceState(OPDUnlockMechCtx *m, NSString *state, NSString *msg) {
+    if (!m) return;
+    OPDUnlockFaceStateSink sink = m->faceStateSink;
+    if (!sink) return;
+    if ([NSThread isMainThread]) {
+        sink(state, msg);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            sink(state, msg);
+        });
+    }
+}
+
+static void completeUnlock(OPDUnlockMechCtx *m,
+                           const std::string &username,
+                           std::string &password,
+                           const char *providerTag);
+
+static void clearPendingFaceHoldOnMain(OPDUnlockMechCtx *m, bool resetUiToIdle) {
+    if (!m) return;
+    const bool wasArmed = m->pendingFaceHold.isArmed();
+    m->pendingFaceHold.clear();
+    m->pendingFaceGen++;
+    if (resetUiToIdle && wasArmed &&
+        !m->completed.load(std::memory_order_acquire) &&
+        !m->deactivated.load(std::memory_order_acquire)) {
+        pushFaceState(m, @"idle", @"轻点刷脸");
+    }
+}
+
+static void startFaceScanOnMain(OPDUnlockMechCtx *m, const char *reason) {
+    if (!m || !m->alive || !m->alive->load(std::memory_order_acquire) ||
+        m->completed.load(std::memory_order_acquire) ||
+        m->deactivated.load(std::memory_order_acquire)) return;
+    if (!m->faceEnabled || !m->faceEnrolled || !m->faceRamArmed || !m->faceAssetsReady) return;
+    if (m->pendingFaceHold.isValid(opd_idle::uptimeMs())) return; // already verified, waiting for swipe-up
+    bool expected = false;
+    if (!m->faceScanInProgress.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+    const uint64_t myScanGen = ++m->faceScanGen;
+    const uint32_t liveDispRot = readLiveDisplayRotationDeg(resolveBuiltinDisplayID());
+    pushFaceState(m, @"scanning", @"正在识别面容...");
+    pluginLog("Face scan started (reason=%s dispRot=%u)", reason, liveDispRot);
+
+    std::shared_ptr<std::atomic<bool>> alive = m->alive;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!alive->load(std::memory_order_acquire)) return;
+        std::string resp;
+        std::string req = "{\"cmd\":\"verify_face\",\"displayRotDeg\":" + std::to_string(liveDispRot) + "}";
+        bool rpcOk = daemonRpcWithTimeout(req, resp, 8);
+
+        bool ok = false;
+        bool stillArmed = true;
+        std::string errCode = rpcOk ? "timeout" : "daemon_unreachable";
+        std::string user = "macos";
+        std::string pass;
+        if (rpcOk) {
+            (void)json_detail::findJsonBool(resp, "ok", ok);
+            (void)json_detail::findJsonString(resp, "error", errCode);
+            (void)json_detail::findJsonString(resp, "username", user);
+            (void)json_detail::findJsonString(resp, "password", pass);
+            (void)json_detail::findJsonBool(resp, "faceRamArmed", stillArmed);
+        }
+        secureZeroString(resp);
+
+        auto secretPass = makeSecureSecretPtr(std::move(pass));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!alive->load(std::memory_order_acquire)) return;
+            m->faceScanInProgress.store(false, std::memory_order_release);
+            if (m->completed.load(std::memory_order_acquire) ||
+                m->deactivated.load(std::memory_order_acquire)) return;
+            // Reject stale/cancelled scan results or results arriving after display turned off!
+            opd_idle::Hardware hwNow = {};
+            const bool screenNowOff = opd_idle::readHardware(hwNow) && (hwNow.screenOff != 0u);
+            if (myScanGen != m->faceScanGen || screenNowOff) {
+                pluginLog("Face scan result discarded (stale=%d screenOff=%d)",
+                          (myScanGen != m->faceScanGen) ? 1 : 0, screenNowOff ? 1 : 0);
+                if (screenNowOff) {
+                    clearPendingFaceHoldOnMain(m, false);
+                    pushFaceState(m, @"idle", @"轻点刷脸");
+                }
+                return;
+            }
+            if (ok && secretPass && !secretPass->empty()) {
+                // iOS Face ID UX: hold verified credentials securely in RAM and wait for upward swipe.
+                // Auto-expire after 30s or immediately on display sleep / PIN entry / teardown.
+                const uint64_t nowMs = opd_idle::uptimeMs();
+                m->pendingFaceHold.arm(user, std::move(*secretPass), nowMs);
+                const uint64_t myGen = ++m->pendingFaceGen;
+                pushFaceState(m, @"verified", @"已识别面容 · 向上轻扫以解锁");
+                pluginLog("Face verified OK (iOS swipe-to-open ready, auto-expire=30s)");
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             static_cast<int64_t>(opd_unlock::kPendingFaceSwipeTimeoutMs) *
+                                                 static_cast<int64_t>(NSEC_PER_MSEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    if (m->pendingFaceGen == myGen &&
+                        !m->completed.load(std::memory_order_acquire) &&
+                        !m->deactivated.load(std::memory_order_acquire)) {
+                        pluginLog("Pending face unlock expired after 30s without swipe");
+                        clearPendingFaceHoldOnMain(m, true);
+                    }
+                });
+            } else {
+                if (errCode == "system_password_changed") {
+                    m->faceRamArmed = false;
+                    pushFaceState(m, @"need_pin", @"系统密码已变更，请输入系统登录密码");
+                } else if (!stillArmed || errCode == "face_requires_pin_first") {
+                    m->faceRamArmed = false;
+                    pushFaceState(m, @"need_pin", @"需输入 PIN 以重新启用面容");
+                } else if (errCode == "locked_out") {
+                    pushFaceState(m, @"need_pin", @"已锁定，请稍后或输 PIN");
+                } else if (errCode == "screen_off" || errCode == "cancelled") {
+                    pushFaceState(m, @"idle", @"轻点刷脸");
+                } else if (errCode == "spoof") {
+                    pushFaceState(m, @"spoof", @"未通过活体检测，请输 PIN");
+                } else if (errCode == "bridge_unavailable" || errCode == "camera_busy" ||
+                           errCode == "bridge_untrusted_server") {
+                    pushFaceState(m, @"unavailable", @"摄像头暂不可用，请输 PIN");
+                } else {
+                    pushFaceState(m, @"failed", @"未能识别，轻点重试");
+                }
+            }
+        });
+    });
+}
+
+static void evaluateFaceWakeOnMain(OPDUnlockMechCtx *m, const char *source) {
+    if (!m || !m->alive || !m->alive->load(std::memory_order_acquire) ||
+        m->completed.load(std::memory_order_acquire) ||
+        m->deactivated.load(std::memory_order_acquire)) return;
+    const bool ready = m->faceEnabled && m->faceEnrolled && m->faceRamArmed && m->faceAssetsReady;
+    opd_idle::Hardware hw = {};
+    const bool hwOk = opd_idle::readHardware(hw);
+    const bool isOff = hwOk ? (hw.screenOff != 0u) : false;
+
+    // Display turned off while waiting for swipe or scanning -> invalidate scan gen & wipe secret.
+    if (isOff) {
+        m->faceScanGen++;
+        clearPendingFaceHoldOnMain(m, true);
+    }
+
+    opd_face::FaceWakeObservation obs;
+    obs.nowMs          = opd_idle::uptimeMs();
+    obs.hwValid        = hwOk;
+    obs.screenOff      = isOff;
+    obs.hwEpoch        = hwOk ? hw.epoch : 0ULL;
+    obs.faceReady      = ready;
+    obs.scanInProgress = m->faceScanInProgress.load(std::memory_order_acquire) ||
+                         m->pendingFaceHold.isValid(obs.nowMs);
+
+    const auto act = m->faceWakePolicy.evaluate(obs);
+    if (!ready) {
+        if (m->faceEnabled && m->faceEnrolled && !m->faceRamArmed) {
+            pushFaceState(m, @"need_pin", @"开机后需先输入 PIN");
+        }
+        return;
+    }
+    if (act == opd_face::FaceWakeAction::AbortActiveScan) {
+        pluginLog("Face scan aborted on screenOff (src=%s)", source);
+        cancelFaceScanAsync(m);
+        clearPendingFaceHoldOnMain(m, false);
+        pushFaceState(m, @"idle", @"轻点刷脸");
+    } else if (act == opd_face::FaceWakeAction::StartAutoScan) {
+        startFaceScanOnMain(m, source);
+    }
+}
+
 static void releaseTouchAsync(OPDUnlockMechCtx *m) {
-    if (!m || !m->touchAcquired) return;
-    m->touchAcquired = false;
+    if (!m) return;
+    if (!m->touchAcquired.exchange(false, std::memory_order_acq_rel)) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         std::string resp;
         daemonRpc("{\"cmd\":\"touch_release\"}", resp);
@@ -304,15 +513,25 @@ static void releaseTouchAsync(OPDUnlockMechCtx *m) {
 
 static void teardownUnlockWindow(OPDUnlockMechCtx *m) {
     if (!m) return;
-    OPDUnlockWindow *win = m->window;
-    id obs = m->screenObserver;
-    m->window = nil;
-    m->screenObserver = nil;
-    if (!win && !obs) return;
-
     void (^closeBlock)(void) = ^{
+        OPDUnlockWindow *win = m->window;
+        id obs = m->screenObserver;
+        id wakeObs = m->wakeObserver;
+        id sleepObs = m->sleepObserver;
+        m->window = nil;
+        m->screenObserver = nil;
+        m->wakeObserver = nil;
+        m->sleepObserver = nil;
+        m->faceStateSink = nil;
+        clearPendingFaceHoldOnMain(m, false);
         if (obs) {
             [[NSNotificationCenter defaultCenter] removeObserver:obs];
+        }
+        if (wakeObs) {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:wakeObs];
+        }
+        if (sleepObs) {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:sleepObs];
         }
         if (win) {
             [win orderOut:nil];
@@ -330,11 +549,14 @@ static void completeUnlock(OPDUnlockMechCtx *m,
                            const std::string &username,
                            std::string &password,
                            const char *providerTag) {
-    if (!m || m->completed) {
+    if (!m || m->completed.exchange(true, std::memory_order_acq_rel)) {
         secureZeroString(password);
         return;
     }
-    m->completed = true;
+    m->pendingFaceHold.clear();
+    m->pendingFaceGen++;
+    m->faceScanGen++;
+    cancelFaceScanAsync(m);
 
     for (auto &prov : m->extraProviders) {
         [prov stop];
@@ -400,7 +622,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     // 1. Acquire direct touch mode (switches trackpad -> touch inside root opd-unlockd)
     std::string acqResp;
     if (daemonRpc("{\"cmd\":\"touch_acquire\"}", acqResp)) {
-        m->touchAcquired = true;
+        m->touchAcquired.store(true, std::memory_order_release);
         pluginLog("touch_acquire OK: %s", acqResp.c_str());
     } else {
         pluginLog("touch_acquire skipped (daemon unreachable)");
@@ -437,9 +659,29 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
     m->realignRetries = 0u;
     m->scaleRealignRetries = 0u;
 
+    // Parse Face Unlock status & arm sleep/wake low-power policy
+    m->faceEnabled = false;
+    m->faceEnrolled = false;
+    m->faceRamArmed = false;
+    m->faceAssetsReady = false;
+    m->faceScanInProgress.store(false, std::memory_order_release);
+    (void)json_detail::findJsonBool(statusResp, "faceEnabled", m->faceEnabled);
+    (void)json_detail::findJsonBool(statusResp, "faceEnrolled", m->faceEnrolled);
+    (void)json_detail::findJsonBool(statusResp, "faceRamArmed", m->faceRamArmed);
+    (void)json_detail::findJsonBool(statusResp, "faceAssetsReady", m->faceAssetsReady);
+    {
+        opd_idle::Hardware hw = {};
+        const bool hwOk = opd_idle::readHardware(hw);
+        m->faceWakePolicy.onLockScreenInvoked(opd_idle::uptimeMs(), hwOk,
+                                              hwOk ? (hw.screenOff != 0u) : false,
+                                              hwOk ? hw.epoch : 0ULL);
+    }
+
     NSString *initialJson = [NSString stringWithUTF8String:statusResp.c_str()] ?: @"{}";
+    std::shared_ptr<std::atomic<bool>> invokeAlive = m->alive;
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!invokeAlive->load(std::memory_order_acquire) || m->completed.load(std::memory_order_acquire)) return;
         // 3. Strictly align loginwindow built-in display rotation & HiDPI scale to the pre-shutdown/pre-lock
         //    desktop orientation BEFORE creating OPDUnlockWindow so the very first frame is aligned.
         CGDirectDisplayID mainDisp = resolveBuiltinDisplayID();
@@ -501,10 +743,12 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                                  NSWindowCollectionBehaviorStationary |
                                  NSWindowCollectionBehaviorFullScreenAuxiliary;
 
+        std::shared_ptr<std::atomic<bool>> verifyAlive = m->alive;
         auto makeVerifyBlock = ^(const char *rpcCmd, const char *providerTag) {
             return ^(NSString *secret, OPDUnlockVerifyCallback done) {
                 std::string secStr = secret ? [secret UTF8String] : "";
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    if (!verifyAlive->load(std::memory_order_acquire)) return;
                     std::string req = std::string("{\"cmd\":\"") + rpcCmd +
                                       "\",\"secret\":\"" + json_detail::escape(secStr) + "\"}";
                     std::string sCopy = secStr;
@@ -534,17 +778,18 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                     secureZeroString(resp);
 
                     if (ok && !pass.empty()) {
-                        std::string passMove = std::move(pass);
+                        auto passPtr = makeSecureSecretPtr(std::move(pass));
                         dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!verifyAlive->load(std::memory_order_acquire)) return;
                             if (done) done(YES, nil, 0, 0, 5, NO);
-                            std::string pLocal = passMove;
+                            std::string pLocal = passPtr ? *passPtr : std::string();
                             completeUnlock(m, user, pLocal, providerTag);
                         });
-                        secureZeroString(passMove);
                     } else {
                         secureZeroString(pass);
                         NSString *nsErr = [NSString stringWithUTF8String:errCode.c_str()];
                         dispatch_async(dispatch_get_main_queue(), ^{
+                            if (!verifyAlive->load(std::memory_order_acquire)) return;
                             if (done) {
                                 done(NO, nsErr,
                                      static_cast<uint32_t>(failCnt),
@@ -565,6 +810,7 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             std::string uStr = (username && username.length > 0) ? [username UTF8String] : "macos";
             std::string pStr = password ? [password UTF8String] : "";
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                if (!verifyAlive->load(std::memory_order_acquire)) return;
                 std::string req = "{\"cmd\":\"verify_native\",\"username\":\"" +
                                   json_detail::escape(uStr) + "\",\"password\":\"" +
                                   json_detail::escape(pStr) + "\"}";
@@ -581,15 +827,16 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                 // Even if opd-unlockd is dead, allow direct credential handoff to builtin:authenticate
                 // so a crashed daemon can NEVER lock the user out!
                 if (ok || !rpcOk) {
-                    std::string pLocal = pStr;
+                    auto passPtr = makeSecureSecretPtr(std::string(pStr));
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!verifyAlive->load(std::memory_order_acquire)) return;
                         if (done) done(YES, nil, 0, 0, 5, NO);
-                        std::string pPass = pLocal;
+                        std::string pPass = passPtr ? *passPtr : std::string();
                         completeUnlock(m, uStr, pPass, rpcOk ? "native_password" : "native_direct_fallback");
                     });
-                    secureZeroString(pLocal);
                 } else {
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!verifyAlive->load(std::memory_order_acquire)) return;
                         if (done) done(NO, @"wrong_password", 0, 0, 0, YES);
                     });
                 }
@@ -621,12 +868,99 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
             });
         };
 
+        std::shared_ptr<std::atomic<bool>> mechAlive = m->alive;
+        auto onFaceBind = ^(OPDUnlockFaceStateSink sink) {
+            if (!mechAlive->load(std::memory_order_acquire)) return;
+            m->faceStateSink = sink;
+            if (!m->faceEnabled || !m->faceEnrolled) {
+                pushFaceState(m, @"hidden", nil);
+            } else if (!m->faceAssetsReady) {
+                pushFaceState(m, @"unavailable", @"面容组件未就绪");
+            } else if (!m->faceRamArmed) {
+                pushFaceState(m, @"need_pin", @"开机后需先输入 PIN");
+            } else {
+                pushFaceState(m, @"idle", @"准备识别面容");
+                // Re-check after initial 380ms power-key lock grace window (0 camera power-up if screen turned off!)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 380LL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    if (!mechAlive->load(std::memory_order_acquire)) return;
+                    evaluateFaceWakeOnMain(m, "initial_grace");
+                });
+            }
+        };
+
+        auto onFaceRetry = ^{
+            if (!mechAlive->load(std::memory_order_acquire) || m->completed.load(std::memory_order_acquire)) return;
+            opd_idle::Hardware hw = {};
+            const bool hwOk = opd_idle::readHardware(hw);
+            const bool off = hwOk ? (hw.screenOff != 0u) : false;
+            const bool ready = m->faceEnabled && m->faceEnrolled && m->faceRamArmed && m->faceAssetsReady;
+            if (m->faceWakePolicy.canManualRetry(opd_idle::uptimeMs(), off, ready,
+                                                 m->faceScanInProgress.load(std::memory_order_acquire))) {
+                startFaceScanOnMain(m, "manual_tap");
+            }
+        };
+
+        auto onFaceSwipeUnlock = ^{
+            if (!mechAlive->load(std::memory_order_acquire) || m->completed.load(std::memory_order_acquire)) return;
+            std::string user, pass;
+            if (m->pendingFaceHold.consume(opd_idle::uptimeMs(), user, pass)) {
+                m->pendingFaceGen++;
+                pushFaceState(m, @"unlocked", @"正在进入桌面...");
+                completeUnlock(m, user, pass, "face_swipe");
+            } else {
+                // Expired right before swipe -> return to idle so user can tap retry or enter PIN
+                pushFaceState(m, @"idle", @"已过期，轻点重新刷脸");
+            }
+        };
+
+        auto onFaceHeartbeat = ^{
+            if (!mechAlive->load(std::memory_order_acquire)) return;
+            // Reuses the existing 1Hz lockscreen clock tick (zero extra timers; frozen in sleep)
+            evaluateFaceWakeOnMain(m, "clock_1hz");
+        };
+
+        auto onFaceCancel = ^{
+            if (!mechAlive->load(std::memory_order_acquire)) return;
+            m->faceScanGen++;
+            cancelFaceScanAsync(m);
+            clearPendingFaceHoldOnMain(m, false);
+        };
+
         NSView *rootView = OPDCreateUnlockRootView(
-            initialJson, onVerifyPin, onVerifyPattern, onVerifyNative, onUpdatePrefs, onFetchStatus);
+            initialJson, onVerifyPin, onVerifyPattern, onVerifyNative, onUpdatePrefs, onFetchStatus,
+            onFaceBind, onFaceRetry, onFaceSwipeUnlock, onFaceHeartbeat, onFaceCancel);
         rootView.frame = NSMakeRect(0, 0, scrFrame.size.width, scrFrame.size.height);
         rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         win.contentView = rootView;
         m->window = win;
+
+        // Event-driven display sleep/wake observers (zero high-frequency polling)
+        m->wakeObserver = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceScreensDidWakeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (!mechAlive->load(std::memory_order_acquire)) return;
+            evaluateFaceWakeOnMain(m, "screens_did_wake");
+        }];
+        m->sleepObserver = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceScreensDidSleepNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (!mechAlive->load(std::memory_order_acquire)) return;
+            m->faceScanGen++;
+            m->faceWakePolicy.onScreenSleep();
+            clearPendingFaceHoldOnMain(m, true);
+            if (!m->completed.load(std::memory_order_acquire) &&
+                m->faceScanInProgress.load(std::memory_order_acquire)) {
+                pluginLog("Face scan aborted on NSWorkspaceScreensDidSleep");
+                cancelFaceScanAsync(m);
+                pushFaceState(m, @"idle", @"轻点刷脸");
+            }
+        }];
 
         // Track display scale & rotation parameter updates (and guard against late loginwindow reset)
         __weak OPDUnlockWindow *weakWin = win;
@@ -636,8 +970,9 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
+            if (!mechAlive->load(std::memory_order_acquire)) return;
             OPDUnlockWindow *w = weakWin;
-            if (!w || m->completed) return;
+            if (!w || m->completed.load(std::memory_order_acquire)) return;
             CGDirectDisplayID d = resolveBuiltinDisplayID();
             uint32_t curDeg = readLiveDisplayRotationDeg(d);
             double savedHz = 0.0;
@@ -699,7 +1034,10 @@ static OSStatus opdMechInvoke(AuthorizationMechanismRef inMechanism) {
 static OSStatus opdMechDeactivate(AuthorizationMechanismRef inMechanism) {
     OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
     pluginLog("DEACTIVATE mech=%s", m->mechId);
+    m->deactivated.store(true, std::memory_order_release);
+    cancelFaceScanAsync(m);
     dispatch_async(dispatch_get_main_queue(), ^{
+        m->faceScanGen++;
         releaseTouchAsync(m);
         teardownUnlockWindow(m);
         m->plugin->callbacks->DidDeactivate(m->engine);
@@ -710,12 +1048,18 @@ static OSStatus opdMechDeactivate(AuthorizationMechanismRef inMechanism) {
 static OSStatus opdMechDestroy(AuthorizationMechanismRef inMechanism) {
     OPDUnlockMechCtx *m = static_cast<OPDUnlockMechCtx *>(inMechanism);
     pluginLog("DESTROY mech=%s", m->mechId);
+    if (m->alive) m->alive->store(false, std::memory_order_release);
+    cancelFaceScanAsync(m);
     releaseTouchAsync(m);
     // Critical: on Allow, authd invokes Destroy directly without Deactivate.
     // Explicitly orderOut + close the window so AppKit/WindowServer do not keep
     // the NSScreenSaverWindowLevel+10 window covering the desktop until SecurityAgent exits (~11s).
     teardownUnlockWindow(m);
-    delete m;
+    // Defer delete onto main queue after any already-enqueued main-queue UI blocks drain
+    // with alive == false, guaranteeing zero use-after-free.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        delete m;
+    });
     return errAuthorizationSuccess;
 }
 
@@ -726,8 +1070,14 @@ static OSStatus opdMechCreate(AuthorizationPluginRef inPlugin,
     OPDUnlockMechCtx *m = new OPDUnlockMechCtx();
     m->plugin = static_cast<OPDUnlockPluginCtx *>(inPlugin);
     m->engine = inEngine;
-    m->completed = false;
-    m->touchAcquired = false;
+    m->alive = std::make_shared<std::atomic<bool>>(true);
+    m->completed.store(false, std::memory_order_relaxed);
+    m->touchAcquired.store(false, std::memory_order_relaxed);
+    m->faceEnabled = false;
+    m->faceEnrolled = false;
+    m->faceRamArmed = false;
+    m->faceAssetsReady = false;
+    m->faceScanInProgress.store(false, std::memory_order_relaxed);
     strlcpy(m->mechId, mechanismId ? mechanismId : "", sizeof(m->mechId));
     *outMechanism = m;
     return errAuthorizationSuccess;

@@ -57,6 +57,7 @@ TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
+FACE_HOST_TEST_CPP = ROOT / "tests/face_host_test.cpp"
 ORIENT_HOST_TEST_CPP = ROOT / "tests/orient_host_test.cpp"
 OWN_PANEL_HOST_TEST_CPP = ROOT / "tests/own_panel_host_test.cpp"
 AWDL_HOST_TEST_CPP = ROOT / "tests/awdl_host_test.cpp"
@@ -889,6 +890,7 @@ def gate_c_host_unit_test(
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
+        ("face_host_test", FACE_HOST_TEST_CPP),
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
@@ -1490,6 +1492,16 @@ def gate_c_host_unit_test(
     swift_display_scale_test = ROOT / "tests/display_scale_swift_test.swift"
     if run_macos and swift_display_scale.is_file() and swift_display_scale_test.is_file():
         jobs.append(lambda: _run_swift("display_scale_swift_test", [swift_display_scale, swift_display_scale_test]))
+
+    swift_face_enroll = ROOT / "tools/tablet/OPDTouchControl/OPDFaceEnrollCore.swift"
+    swift_face_enroll_test = ROOT / "tests/face_enroll_host_test.swift"
+    if run_macos and swift_face_enroll.is_file() and swift_face_enroll_test.is_file():
+        jobs.append(lambda: _run_swift("face_enroll_host_test", [swift_face_enroll, swift_face_enroll_test]))
+
+    swift_curtain = ROOT / "tools/tablet/OPDTouchControl/OPDCurtainCore.swift"
+    swift_curtain_test = ROOT / "tests/curtain_host_test.swift"
+    if run_macos and swift_curtain.is_file() and swift_curtain_test.is_file():
+        jobs.append(lambda: _run_swift("curtain_host_test", [swift_curtain, swift_curtain_test]))
 
     swift_sanitizer = ROOT / "tools/tablet/OPDTouchControl/OPDLogSanitizer.swift"
     swift_sanitizer_test = ROOT / "tests/log_sanitizer_swift_test.swift"

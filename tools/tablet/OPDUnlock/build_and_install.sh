@@ -111,6 +111,20 @@ source "$REPO_ROOT/scripts/codesign_identity.sh"
 opd_codesign_identity "$REPO_ROOT"
 echo "    Signing identity: $SIGN_ID ($SIGN_DESC)"
 
+# Optionally include opd-face-worker + MNN face models when already built in work/face_s1
+FACE_WORKER_SRC="${OPD_FACE_WORKER_BIN:-$REPO_ROOT/work/face_s1/bin/opd-face-worker}"
+FACE_MODELS_SRC="${OPD_FACE_MODELS_DIR:-$REPO_ROOT/work/face_s1/models}"
+if [ -x "$FACE_WORKER_SRC" ]; then
+  cp "$FACE_WORKER_SRC" "$OUT_DIR/opd-face-worker"
+  codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-face-worker"
+fi
+if [ -f "$FACE_MODELS_SRC/yunet.mnn" ] && [ -f "$FACE_MODELS_SRC/sface.mnn" ]; then
+  mkdir -p "$OUT_DIR/models"
+  cp "$FACE_MODELS_SRC/yunet.mnn" "$OUT_DIR/models/yunet.mnn"
+  cp "$FACE_MODELS_SRC/sface.mnn" "$OUT_DIR/models/sface.mnn"
+  [ -f "$FACE_MODELS_SRC/minifasnet.mnn" ] && cp "$FACE_MODELS_SRC/minifasnet.mnn" "$OUT_DIR/models/minifasnet.mnn"
+fi
+
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlock-ctl"
 codesign --force --sign "$SIGN_ID" "$OUT_DIR/opd-unlockd"
 codesign --force --sign "$SIGN_ID" "$BUNDLE"
@@ -139,6 +153,10 @@ try:
         tf.add(f"{out_dir}/opd-unlock-ctl", arcname="opd-unlock-ctl")
         tf.add(f"{script_dir}/org.unixnu.opd-unlockd.plist", arcname="org.unixnu.opd-unlockd.plist")
         tf.add(f"{script_dir}/restore_authdb.sh", arcname="restore_authdb.sh")
+        if Path(f"{out_dir}/opd-face-worker").is_file():
+            tf.add(f"{out_dir}/opd-face-worker", arcname="opd-face-worker")
+        if Path(f"{out_dir}/models").is_dir():
+            tf.add(f"{out_dir}/models", arcname="models")
     cmd = r'''
 rm -rf /tmp/opd_unlock_stage && mkdir -p /tmp/opd_unlock_stage && tar -xf - -C /tmp/opd_unlock_stage
 echo macos | sudo -S sh -c '
@@ -206,6 +224,23 @@ echo macos | sudo -S sh -c '
   chown root:wheel "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
   chmod 0700 "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new"
   mv -f "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd.new" "/Library/Application Support/org.unixnu.OPDUnlock/opd-unlockd"
+
+  if [ -f /tmp/opd_unlock_stage/opd-face-worker ]; then
+    mkdir -p "/Library/Application Support/org.unixnu.OPDFace"
+    chown root:wheel "/Library/Application Support/org.unixnu.OPDFace"
+    chmod 0755 "/Library/Application Support/org.unixnu.OPDFace"
+    cp /tmp/opd_unlock_stage/opd-face-worker "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker.new"
+    chown root:wheel "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker.new"
+    chmod 0755 "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker.new"
+    mv -f "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker.new" "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker"
+  fi
+  if [ -d /tmp/opd_unlock_stage/models ]; then
+    mkdir -p "/Library/Application Support/org.unixnu.OPDFace/models"
+    cp /tmp/opd_unlock_stage/models/*.mnn "/Library/Application Support/org.unixnu.OPDFace/models/"
+    chown -R root:wheel "/Library/Application Support/org.unixnu.OPDFace/models"
+    chmod 0755 "/Library/Application Support/org.unixnu.OPDFace/models"
+    chmod 0644 "/Library/Application Support/org.unixnu.OPDFace/models"/*.mnn
+  fi
 
   cp /tmp/opd_unlock_stage/org.unixnu.opd-unlockd.plist /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist
   chown root:wheel /Library/LaunchDaemons/org.unixnu.opd-unlockd.plist

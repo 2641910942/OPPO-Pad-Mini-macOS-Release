@@ -266,3 +266,4 @@ source (`docs/BUILD_FROM_SOURCE.md`) or builds optional companion tools:
 - **Mesa / Freedreno Turnip** (inside `AdrenoMetal` builds) — `MIT`.
 - **gbl_root_canoe** (`https://github.com/SuperTurtleDev/gbl_root_canoe`, fork `https://github.com/GuangYiDing/gbl_root_canoe`) — `GPL-3.0-only` (full text in [`LICENSES/GPL-3.0-only.txt`](LICENSES/GPL-3.0-only.txt)).
 - **librime** (`BSD-3-Clause`) & **rime-ice** (`GPL-3.0-only`) — used only when a user locally builds the optional `tools/tablet/OPDInputMethod/` Chinese IME.
+- **Alibaba MNN 2.9.2** (`https://github.com/alibaba/MNN`, `Apache-2.0`) — statically linked into the optional local 2D Face Unlock helper (`opd-face-worker`, built from `tools/tablet/OPDFace/` and bundled in `releases/companion/OPDUnlock-kit.tar.zst`). Face recognition / liveness model weights (`.mnn` / `.onnx`) are **not** redistributed in this repository.

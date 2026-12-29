@@ -1664,7 +1664,7 @@ inline GestureOutput processGestureFrame(
             if (g.liftLocked) {
                 // Suppress residual 1-finger cursor drift during staggered multi-finger liftoff
                 resetTrackpadAnchor(g);
-            } else if (g.startedAtBottom && !g.gestureFired && totalDy <= -140 && iabs32(totalDx) < 120) {
+            } else if (g.cfg.enableDirectSystemGestures && g.startedAtBottom && !g.gestureFired && totalDy <= -140 && iabs32(totalDx) < 120) {
                 g.gestureFired = true;
                 g.stats.dockSwipes++;
                 out.keyAction = kGestKeyDockToggle;

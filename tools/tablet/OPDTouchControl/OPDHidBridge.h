@@ -138,6 +138,10 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 // A cancelled frame means a system gesture took ownership; never treat it as a normal lift.
 @property (nonatomic, copy, nullable) void (^onDirectTouchFrame)(const OPDTouchContact *contacts, NSUInteger count, BOOL cancelled);
 
+// Dedicated 120Hz lock-screen curtain touch observer (independent of OPDTouchSession protection
+// pause, so the 120Hz GPU Curtain Lock tracks 1-finger upward swipes across 100% of the screen).
+@property (nonatomic, copy, nullable) void (^onCurtainTouchFrame)(const OPDTouchContact *contacts, NSUInteger count, BOOL cancelled);
+
 // Virtual Keyboard zero-TCC Feature Report ID 7 injection & 2D physical sensor direct-touch rect
 - (BOOL)sendKeyStateMods:(uint8_t)mods keys:(nullable const uint8_t *)keys count:(uint32_t)count;
 - (BOOL)sendConsumerTap:(uint16_t)usage;
@@ -146,6 +150,8 @@ FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 - (BOOL)syncLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
 - (BOOL)syncSecondaryLogicalPanelFrame:(NSRect)panelFrame inScreenFrame:(NSRect)screenFrame rotationDeg:(int32_t)rotationDeg;
 - (BOOL)clearDirectTouchRect;
+// Pause/resume kernel direct-touch edge system gestures while Curtain Lock is active (Feature Report 7 op=6).
+- (BOOL)setCurtainLockActive:(BOOL)locked;
 
 + (void)postRemoteCommand:(NSString *)notificationName object:(nullable NSString *)obj;
 - (void)syncControlWidgetStateWithKeyboardVisible:(BOOL)kbdVis

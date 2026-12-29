@@ -492,6 +492,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     uint8_t  _directRectPrimary[opd2515_kbd::kKbdInjectReportLen];
     BOOL     _hasDirectRectSecondary;
     uint8_t  _directRectSecondary[opd2515_kbd::kKbdInjectReportLen];
+    BOOL     _curtainLockActive;
     BOOL     _hasExternalHardwareKeyboard;
     BOOL     _suppressPrefLoop;
     opd2515_touch::GestureConfig _cfg;
@@ -600,6 +601,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self pushConfigToKernelWithMode:0];
     [self clearAllKeys];
     [self clearDirectTouchRect];
+    [self setCurtainLockActive:NO];
     [self writeSharedModeState];
     [self writeSharedRotationState];
     [self reconcileDisplayStateFromUnlockDaemon];
@@ -622,6 +624,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)stop {
     [self clearAllKeys];
     [self clearDirectTouchRect];
+    [self setCurtainLockActive:NO];
     [_pollTimer invalidate];
     _pollTimer = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -1067,12 +1070,14 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
 - (void)handleRawTouchReport:(const uint8_t *)report length:(size_t)length {
     (void)length;
     auto frame = self.onDirectTouchFrame;
+    auto curtainFrame = self.onCurtainTouchFrame;
+    const BOOL needContacts = (frame != nil || curtainFrame != nil);
     OPDTouchContact contacts[opd2515_touch::kMaxContacts];
     NSUInteger count = 0;
     bool cancelled = false;
     const uint8_t rotation = static_cast<uint8_t>((_displayRotDeg / 90) & 3);
     int32_t maxX = 0, maxY = 0;
-    if (frame) opd2515_touch::logicalBoundsForRotation(rotation, maxX, maxY);
+    if (needContacts) opd2515_touch::logicalBoundsForRotation(rotation, maxX, maxY);
     uint32_t mask = 0u;
     int32_t firstX = 0, firstY = 0;
     BOOL haveFirst = NO;
@@ -1091,7 +1096,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
                 firstY = y;
                 haveFirst = YES;
             }
-            if (frame) {
+            if (needContacts) {
                 int32_t lx = 0, ly = 0;
                 opd2515_touch::physToLogicalPx(x, y, rotation, lx, ly);
                 contacts[count++] = {slot[1], double(lx) / maxX, double(ly) / maxY};
@@ -1100,6 +1105,9 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     }
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
+    if (curtainFrame && (mask || prev)) {
+        curtainFrame(contacts, count, cancelled);
+    }
     if (frame && _mode == opd2515_touch::kModeTouch && (mask || prev)) {
         frame(contacts, count, cancelled);
     }
@@ -1166,6 +1174,11 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         [self pushConfigToKernelWithMode:0];
         if (_hasDirectRectPrimary) [self sendKbdInjectPacket:_directRectPrimary];
         if (_hasDirectRectSecondary) [self sendKbdInjectPacket:_directRectSecondary];
+        {
+            uint8_t cpkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+            opd2515_kbd::encodeKbdSetCurtainLock(_curtainLockActive ? true : false, cpkt);
+            [self sendKbdInjectPacket:cpkt];
+        }
         [self notifyStateChanged];
     }
 }
@@ -1498,6 +1511,13 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     opd2515_kbd::encodeKbdSetDirectRect(zero, opd2515_kbd::kKbdRectFlagSecondary, pkt);
     BOOL secondaryOk = [self sendKbdInjectPacket:pkt];
     return primaryOk && secondaryOk;
+}
+
+- (BOOL)setCurtainLockActive:(BOOL)locked {
+    _curtainLockActive = locked ? YES : NO;
+    uint8_t pkt[opd2515_kbd::kKbdInjectReportLen] = {0};
+    opd2515_kbd::encodeKbdSetCurtainLock(locked ? true : false, pkt);
+    return [self sendKbdInjectPacket:pkt];
 }
 
 // -----------------------------------------------------------------------------

@@ -270,6 +270,11 @@ struct OPDUnlockRootView: View {
     let onVerifyNative: (String, String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void
     let onUpdatePrefs: (String, String, Bool) -> Void
     let onFetchStatus: (@escaping (String) -> Void) -> Void
+    let onFaceBind: (@escaping (String, String?) -> Void) -> Void
+    let onFaceRetry: () -> Void
+    let onFaceSwipeUnlock: () -> Void
+    let onFaceHeartbeat: () -> Void
+    let onFaceCancel: () -> Void
 
     @State private var backdrop: NSImage? = loadLockscreenBackdrop()
     @State private var now: Date = Date()
@@ -288,6 +293,14 @@ struct OPDUnlockRootView: View {
     @State private var cooldownSec: Int = 0
     @State private var forceNative: Bool = false
 
+    // Face Unlock UI state (driven by OPDUnlockMechanism)
+    @State private var faceState: String = "hidden"
+    @State private var faceMessage: String = ""
+    @State private var facePulse: Bool = false
+    @State private var swipeOffsetY: CGFloat = 0
+    @State private var swipeHintBounce: Bool = false
+    @State private var swipeDispatched: Bool = false
+
     private let clockTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     init(initialStatus: OPDUnlockStatusModel,
@@ -295,13 +308,23 @@ struct OPDUnlockRootView: View {
          onVerifyPattern: @escaping (String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void,
          onVerifyNative: @escaping (String, String, @escaping (Bool, String?, UInt32, UInt32, UInt32, Bool) -> Void) -> Void,
          onUpdatePrefs: @escaping (String, String, Bool) -> Void,
-         onFetchStatus: @escaping (@escaping (String) -> Void) -> Void) {
+         onFetchStatus: @escaping (@escaping (String) -> Void) -> Void,
+         onFaceBind: @escaping (@escaping (String, String?) -> Void) -> Void,
+         onFaceRetry: @escaping () -> Void,
+         onFaceSwipeUnlock: @escaping () -> Void,
+         onFaceHeartbeat: @escaping () -> Void,
+         onFaceCancel: @escaping () -> Void) {
         self.initialStatus = initialStatus
         self.onVerifyPin = onVerifyPin
         self.onVerifyPattern = onVerifyPattern
         self.onVerifyNative = onVerifyNative
         self.onUpdatePrefs = onUpdatePrefs
         self.onFetchStatus = onFetchStatus
+        self.onFaceBind = onFaceBind
+        self.onFaceRetry = onFaceRetry
+        self.onFaceSwipeUnlock = onFaceSwipeUnlock
+        self.onFaceHeartbeat = onFaceHeartbeat
+        self.onFaceCancel = onFaceCancel
 
         _status = State(initialValue: initialStatus)
         _handedness = State(initialValue: OPDHandedness(rawValue: initialStatus.handedness) ?? .center)
@@ -342,7 +365,7 @@ struct OPDUnlockRootView: View {
         let isLandscape = size.width > size.height
         let physicalTarget = max(74.0, min(94.0, 188.0 / effectiveScale(for: size)))
         if isLandscape {
-            return min(physicalTarget, max(72.0, (size.height - 230.0) / 4.8))
+            return min(physicalTarget, max(66.0, (size.height - 230.0) / 4.8))
         }
         return min(physicalTarget, max(74.0, (size.width - 120.0) / 3.9))
     }
@@ -373,11 +396,27 @@ struct OPDUnlockRootView: View {
 
     private func handleDigit(_ d: String) {
         guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return }
+        if faceState == "scanning" || faceState == "verified" {
+            onFaceCancel()
+            faceState = "idle"
+            faceMessage = "轻点刷脸"
+            swipeOffsetY = 0
+            swipeDispatched = false
+        }
         guard enteredPin.count < status.pinLength else { return }
         enteredPin.append(d)
         if enteredPin.count == status.pinLength {
             submitPin(enteredPin)
         }
+    }
+
+    private func triggerFaceSwipeToDesktop() {
+        guard faceState == "verified", !isUnlocked, !swipeDispatched else { return }
+        swipeDispatched = true
+        withAnimation(.easeOut(duration: 0.16)) {
+            swipeOffsetY = -180
+        }
+        onFaceSwipeUnlock()
     }
 
     private func submitPin(_ pin: String) {
@@ -397,6 +436,13 @@ struct OPDUnlockRootView: View {
 
     private func submitPattern(_ nodes: [Int]) {
         guard !isVerifying, !isUnlocked, cooldownSec <= 0, !forceNative else { return }
+        if faceState == "scanning" || faceState == "verified" {
+            onFaceCancel()
+            faceState = "idle"
+            faceMessage = "轻点刷脸"
+            swipeOffsetY = 0
+            swipeDispatched = false
+        }
         if nodes.count < 4 {
             triggerErrorShake("至少连接 4 个点")
             return
@@ -417,6 +463,13 @@ struct OPDUnlockRootView: View {
 
     private func submitNativePassword() {
         guard !isVerifying, !nativePassword.isEmpty else { return }
+        if faceState == "scanning" || faceState == "verified" {
+            onFaceCancel()
+            faceState = "idle"
+            faceMessage = "轻点刷脸"
+            swipeOffsetY = 0
+            swipeDispatched = false
+        }
         isVerifying = true
         let pw = nativePassword
         onVerifyNative(status.username, pw) { ok, _, _, _, _, _ in
@@ -495,16 +548,93 @@ struct OPDUnlockRootView: View {
                     )
                 }
 
-                // Foreground content
-                if isLandscape {
-                    landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
-                } else {
-                    portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                // Foreground content (tracks finger smoothly upward when Face ID is verified)
+                Group {
+                    if isLandscape {
+                        landscapeLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    } else {
+                        portraitLayout(geo: geo, btnDia: btnDia, keyGap: keyGap)
+                    }
+                }
+                .offset(y: swipeOffsetY)
+                .opacity(max(0.25, 1.0 - Double(-swipeOffsetY) / 360.0))
+
+                // iOS-style Home Indicator & "向上轻扫以解锁" bar when Face ID is verified
+                if faceState == "verified" && !isUnlocked {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        faceSwipeUpIndicator
+                            .padding(.bottom, 12)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { v in
+                        guard faceState == "verified", !isUnlocked, !swipeDispatched else { return }
+                        let dy = v.translation.height
+                        let dx = v.translation.width
+                        if dy < 0 && abs(dy) > abs(dx) * 1.1 {
+                            swipeOffsetY = max(-220.0, dy * 0.72)
+                        } else {
+                            swipeOffsetY = 0
+                        }
+                    }
+                    .onEnded { v in
+                        guard faceState == "verified", !isUnlocked, !swipeDispatched else {
+                            swipeOffsetY = 0
+                            return
+                        }
+                        let dy = v.translation.height
+                        let dx = v.translation.width
+                        let predDy = v.predictedEndTranslation.height
+                        let isVerticalUp = (dy < 0) && (abs(dy) > abs(dx) * 1.15)
+                        if isVerticalUp && (-dy >= 65.0 || -predDy >= 100.0) {
+                            triggerFaceSwipeToDesktop()
+                        } else {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                                swipeOffsetY = 0
+                            }
+                        }
+                    }
+            )
         }
         .ignoresSafeArea()
+        .onAppear {
+            onFaceBind { st, msg in
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    faceState = st
+                    faceMessage = msg ?? ""
+                }
+                if st != "verified" && st != "unlocked" {
+                    swipeOffsetY = 0
+                    swipeDispatched = false
+                }
+                if st == "verified" {
+                    swipeOffsetY = 0
+                    swipeDispatched = false
+                    withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                        swipeHintBounce = true
+                    }
+                } else {
+                    swipeHintBounce = false
+                }
+                if st == "unlocked" {
+                    isUnlocked = true
+                    bannerMessage = ""
+                }
+                if st == "scanning" {
+                    withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                        facePulse = true
+                    }
+                } else {
+                    facePulse = false
+                }
+            }
+        }
         .onReceive(clockTimer) { t in
             now = t
             if cooldownSec > 0 {
@@ -514,6 +644,9 @@ struct OPDUnlockRootView: View {
                 } else {
                     bannerMessage = ""
                 }
+            }
+            if !isUnlocked {
+                onFaceHeartbeat()
             }
         }
     }
@@ -540,6 +673,8 @@ struct OPDUnlockRootView: View {
             Spacer(minLength: 18)
 
             bottomActionBar
+                .opacity(faceState == "verified" && !isUnlocked ? 0.0 : 1.0)
+                .allowsHitTesting(!(faceState == "verified" && !isUnlocked))
                 .padding(.bottom, max(28, geo.size.height * 0.035))
         }
     }
@@ -570,6 +705,8 @@ struct OPDUnlockRootView: View {
             .padding(.horizontal, 28)
             Spacer(minLength: 12)
             bottomActionBar
+                .opacity(faceState == "verified" && !isUnlocked ? 0.0 : 1.0)
+                .allowsHitTesting(!(faceState == "verified" && !isUnlocked))
                 .padding(.bottom, 22)
         }
     }
@@ -589,8 +726,11 @@ struct OPDUnlockRootView: View {
                 .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
 
             HStack(spacing: 8) {
-                Image(systemName: isUnlocked ? "lock.open.fill" : "lock.fill")
+                Image(systemName: (isUnlocked || faceState == "verified") ? "lock.open.fill" : "lock.fill")
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(faceState == "verified" ? Color.green : Color.white.opacity(0.92))
+                    .scaleEffect(faceState == "verified" ? 1.12 : 1.0)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.62), value: faceState)
                 Text(status.username)
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
             }
@@ -598,11 +738,118 @@ struct OPDUnlockRootView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
             .glassEffect(.clear.tint(.black.opacity(0.18)), in: Capsule())
+
+            if faceState != "hidden" {
+                faceStatusPill
+                    .padding(.top, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var faceStatusPill: some View {
+        let canTapRetry = (faceState == "idle" || faceState == "failed" || faceState == "spoof" || faceState == "unavailable") && !isUnlocked && cooldownSec <= 0
+        let canTapOpen = (faceState == "verified") && !isUnlocked
+        let iconName: String = {
+            switch faceState {
+            case "verified", "unlocked": return "checkmark.circle.fill"
+            case "spoof":                return "exclamationmark.shield.fill"
+            default:                     return "faceid"
+            }
+        }()
+        let tintColor: Color = {
+            switch faceState {
+            case "verified", "unlocked": return .green
+            case "scanning":             return Color(red: 0.25, green: 0.72, blue: 1.0)
+            case "spoof":                return .orange
+            case "failed":               return Color(red: 1.0, green: 0.45, blue: 0.42)
+            default:                     return .white.opacity(0.9)
+            }
+        }()
+        let labelText = faceMessage.isEmpty ? "面容解锁" : faceMessage
+
+        Button(action: {
+            if canTapOpen {
+                triggerFaceSwipeToDesktop()
+            } else if canTapRetry {
+                onFaceRetry()
+            }
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tintColor)
+                    .scaleEffect(faceState == "scanning" && facePulse ? 1.12 : 1.0)
+                Text(labelText)
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .contentShape(Capsule())
+            .glassEffect(.clear.tint((faceState == "verified" || faceState == "unlocked") ? Color.green.opacity(0.24) : Color.black.opacity(0.22)).interactive(), in: Capsule())
+            .overlay(Capsule().strokeBorder(tintColor.opacity((faceState == "scanning" || faceState == "verified") ? 0.58 : 0.24), lineWidth: 0.9))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(!(canTapRetry || canTapOpen))
+    }
+
+    @ViewBuilder
+    private var faceSwipeUpIndicator: some View {
+        VStack(spacing: 8) {
+            Button(action: {
+                onFaceCancel()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    faceState = "idle"
+                    faceMessage = "轻点刷脸"
+                    swipeOffsetY = 0
+                    swipeDispatched = false
+                }
+            }) {
+                Text("改用密码输入")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.76))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .glassEffect(.clear.tint(.black.opacity(0.20)).interactive(), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+
+            Button(action: {
+                triggerFaceSwipeToDesktop()
+            }) {
+                VStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.compact.up")
+                            .font(.system(size: 14, weight: .bold))
+                        Text("向上轻扫以解锁")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundStyle(.white.opacity(0.94))
+                    .shadow(color: .black.opacity(0.45), radius: 4, y: 1)
+                    .offset(y: swipeHintBounce ? -4.0 : 0.0)
+
+                    Capsule()
+                        .fill(Color.white.opacity(0.92))
+                        .frame(width: 138, height: 5)
+                        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
         }
     }
 
     @ViewBuilder
     private func unlockCluster(geo: GeometryProxy, btnDia: CGFloat, keyGap: CGFloat) -> some View {
+        let isFaceSwipeWaiting = (faceState == "verified" && !isUnlocked)
         VStack(spacing: 16) {
             // Status / Cooldown / Error Pill
             if !bannerMessage.isEmpty || cooldownSec > 0 {
@@ -637,12 +884,22 @@ struct OPDUnlockRootView: View {
                 .padding(.vertical, 24)
                 .glassEffect(.clear.tint(.black.opacity(0.18)), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if mode == .pin {
-                pinPadContent(btnDia: btnDia, keyGap: keyGap)
-            } else if mode == .pattern {
-                patternContent(geo: geo)
             } else {
-                nativePasswordContent(geo: geo)
+                // While Face ID is verified and waiting for iOS swipe-up, disable hit-testing on
+                // PIN touch-down keys and Pattern drag grid so swiping up anywhere unlocks cleanly
+                // with zero accidental PIN digits or simultaneous pattern strokes.
+                Group {
+                    if mode == .pin {
+                        pinPadContent(btnDia: btnDia, keyGap: keyGap)
+                    } else if mode == .pattern {
+                        patternContent(geo: geo)
+                    } else {
+                        nativePasswordContent(geo: geo)
+                    }
+                }
+                .opacity(isFaceSwipeWaiting ? 0.34 : 1.0)
+                .allowsHitTesting(!isFaceSwipeWaiting)
+                .animation(.easeInOut(duration: 0.2), value: isFaceSwipeWaiting)
             }
         }
         .modifier(OPDShakeEffect(animatableData: shakeTrigger))
@@ -891,7 +1148,12 @@ public func OPDCreateUnlockRootView(
     _ onVerifyPattern: @escaping @convention(block) (NSString, @escaping @convention(block) (ObjCBool, NSString?, UInt32, UInt32, UInt32, ObjCBool) -> Void) -> Void,
     _ onVerifyNative: @escaping @convention(block) (NSString, NSString, @escaping @convention(block) (ObjCBool, NSString?, UInt32, UInt32, UInt32, ObjCBool) -> Void) -> Void,
     _ onUpdatePrefs: @escaping @convention(block) (NSString, NSString, ObjCBool) -> Void,
-    _ onFetchStatus: @escaping @convention(block) (@escaping @convention(block) (NSString) -> Void) -> Void
+    _ onFetchStatus: @escaping @convention(block) (@escaping @convention(block) (NSString) -> Void) -> Void,
+    _ onFaceBind: @escaping @convention(block) (@escaping @convention(block) (NSString, NSString?) -> Void) -> Void,
+    _ onFaceRetry: @escaping @convention(block) () -> Void,
+    _ onFaceSwipeUnlock: @escaping @convention(block) () -> Void,
+    _ onFaceHeartbeat: @escaping @convention(block) () -> Void,
+    _ onFaceCancel: @escaping @convention(block) () -> Void
 ) -> Unmanaged<NSView> {
     let model = OPDUnlockStatusModel.parse(json: initialStatusJson as String)
     let root = OPDUnlockRootView(
@@ -918,7 +1180,16 @@ public func OPDCreateUnlockRootView(
             onFetchStatus { json in
                 cb(json as String)
             }
-        }
+        },
+        onFaceBind: { sink in
+            onFaceBind { st, msg in
+                sink(st as String, msg as String?)
+            }
+        },
+        onFaceRetry: onFaceRetry,
+        onFaceSwipeUnlock: onFaceSwipeUnlock,
+        onFaceHeartbeat: onFaceHeartbeat,
+        onFaceCancel: onFaceCancel
     )
     let hv = NSHostingView(rootView: root)
     hv.appearance = NSAppearance(named: .darkAqua)

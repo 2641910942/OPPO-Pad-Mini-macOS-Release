@@ -425,6 +425,47 @@ static void testUserInputPingCodecAndStrictValidation() {
     }
 }
 
+static void testCurtainLockEdgeSuppressCodecAndStrictValidation() {
+    uint8_t pkt[kKbdInjectReportLen] = {};
+    KbdInjectDecoded dec = {};
+
+    // Locked = true round-trip
+    encodeKbdSetCurtainLock(true, pkt);
+    assert(pkt[0] == kKbdInjectReportId);
+    assert(pkt[1] == static_cast<uint8_t>((kKbdInjectVersion << 4) | kKbdOpSetCurtainLock));
+    assert(pkt[2] == 1u);
+    for (uint32_t i = 3u; i <= 10u; ++i) assert(pkt[i] == 0u);
+    assert(decodeKbdInjectReport(pkt, dec));
+    assert(dec.op == kKbdOpSetCurtainLock && dec.curtainLocked == true);
+
+    // Locked = false round-trip via generic dispatcher
+    uint8_t pkt2[kKbdInjectReportLen] = {};
+    KbdInjectDecoded in = {};
+    in.op = kKbdOpSetCurtainLock;
+    in.curtainLocked = false;
+    assert(encodeKbdInjectReport(in, pkt2));
+    assert(decodeKbdInjectReport(pkt2, dec));
+    assert(dec.op == kKbdOpSetCurtainLock && dec.curtainLocked == false);
+
+    // Invalid boolean value (> 1) MUST be rejected
+    pkt[2] = 2u;
+    pkt[11] = computeKbdChecksum(pkt);
+    assert(!decodeKbdInjectReport(pkt, dec));
+
+    // Non-zero reserved bytes [3..10] MUST be rejected
+    for (uint32_t i = 3u; i <= 10u; ++i) {
+        encodeKbdSetCurtainLock(true, pkt);
+        pkt[i] = 0x01u;
+        pkt[11] = computeKbdChecksum(pkt);
+        assert(!decodeKbdInjectReport(pkt, dec));
+    }
+
+    // Corrupted checksum MUST be rejected
+    encodeKbdSetCurtainLock(true, pkt);
+    pkt[11] ^= 0x04u;
+    assert(!decodeKbdInjectReport(pkt, dec));
+}
+
 int main() {
     testDescriptorLayout();
     testEncodeDecodeRoundTripAndChecksumRejection();
@@ -435,6 +476,7 @@ int main() {
     testFiveFingerKeyboardToggleNoConflictWithFourFinger();
     testSplitKeyboardDualDirectRects();
     testUserInputPingCodecAndStrictValidation();
-    printf("PASS: kbd_host_test (9/9 suites: ReportID7 desc, codec+csum, 6KRO norm/filter, 4-way 2D rect, 3000ms watchdog, K3 2D+Split router, 5f toggle, UserInputPing)\n");
+    testCurtainLockEdgeSuppressCodecAndStrictValidation();
+    printf("PASS: kbd_host_test (10/10 suites: ReportID7 desc, codec+csum, 6KRO norm/filter, 4-way 2D rect, 3000ms watchdog, K3 2D+Split router, 5f toggle, UserInputPing, CurtainLockEdgeSuppress)\n");
     return 0;
 }

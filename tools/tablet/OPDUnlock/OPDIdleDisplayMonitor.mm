@@ -272,6 +272,7 @@ struct Monitor {
     Policy policy;
     Owner owner{};
     AwakeJob job{};
+    uint64_t lastCurtainOffSubmitMs = 0ULL;
 
     // One fresh sample per timer fire, including the final post-confirmation pass.
     PollInterval poll() {
@@ -293,6 +294,9 @@ struct Monitor {
             return {2000, 200};
         }
         Owner current{};
+        bool curtainLocked = false;
+        bool curtainShouldAutoOff = false;
+        uint64_t curtainLeftSec = UINT64_MAX;
         if (!s.hw.screenOff) {
             s.timeout = readTimeout(s.supply);
             s.clear = readIdle(s.hidIdle);
@@ -301,6 +305,17 @@ struct Monitor {
                 s.clear = readAssertions(job);
             }
             s.session = readConsole(pending ? owner : Owner{}, current);
+            // Plan B Hot Curtain Lock: evaluate via shared OPDCurtainPolicy (same-source Gate C).
+            // Never match unknown console (current.uid == 0).
+            if (current.uid != 0u) {
+                const bool hwClear = s.clear && (guardHardware(s.hw) == Reject::None);
+                evaluateCurtainForIdle(current.uid, s.hw.screenOff, hwClear,
+                                       s.hw.wakeAge, s.hidIdle, s.hw.inputAge,
+                                       curtainLocked, curtainShouldAutoOff, curtainLeftSec);
+                if (curtainLocked && s.session == Session::Desktop) {
+                    s.session = Session::Locked;
+                }
+            }
             if (pending) {
                 Identity ui = claimant();
                 s.uiClaimed = ui.birth != 0;
@@ -309,8 +324,12 @@ struct Monitor {
         }
         const uint64_t now = uptimeMs();
         // Bound sample staleness independently of the kernel queue TTL.
-        if (now - s.nowMs >= 500) s.clear = false;
+        if (now - s.nowMs >= 500) {
+            s.clear = false;
+            curtainShouldAutoOff = false;
+        }
         s.nowMs = now;
+
         const Action action = policy.step(s);
         if (pending && !policy.confirming()) publish({});
         if (action == Action::WouldOff) {
@@ -326,12 +345,48 @@ struct Monitor {
                 report("kernel rejected request", s);
             else os_log(OS_LOG_DEFAULT, "[idle] enqueued seq=%llu epoch=%llu",
                         policy.pending.seq, policy.pending.epoch);
+        } else if (curtainLocked && curtainShouldAutoOff && s.clear &&
+                   s.session == Session::Locked && mode == 2 &&
+                   !s.hw.screenOff && guardHardware(s.hw) == Reject::None) {
+            // Iron Rule #4: iOS-style ~12s auto-screen-off while Hot Curtain lockscreen is lit & idle
+            // (after normal policy.step has cleaned up any pending intent).
+            if (now - lastCurtainOffSubmitMs >= 2000ULL) {
+                Request req{s.hw.epoch, s.hw.activity, s.hw.modeToken, now, now, 500u, 1u};
+                if (sysctlbyname("kern.opd2515.idle_display_request", nullptr, nullptr,
+                                 &req, sizeof(req)) == 0) {
+                    lastCurtainOffSubmitMs = now;
+                    os_log(OS_LOG_DEFAULT,
+                           "[idle] curtain auto screen-off submitted seq=%llu epoch=%llu",
+                           req.seq, req.epoch);
+                } else {
+                    report("curtain auto screen-off rejected", s);
+                }
+            }
         } else if (pending && !policy.confirming()) {
             report("lock not confirmed or policy changed, cancelled", s);
         } else if (!s.hw.screenOff && (!s.clear || s.timeout == UINT64_MAX)) {
             report("display assertion or unavailable sample", s);
         }
-        return nextPoll(policy.confirming(), s);
+        PollInterval iv = nextPoll(policy.confirming(), s);
+        // Schedule accurate ~12s curtain auto-screen-off while lit:
+        // - If hw is clear, wake cleanly right at the 12s deadline.
+        // - If transiently blocked by Camera (3s face scan) or Input, re-check in 2s instead of 60s.
+        // - If blocked by external DP, keep standard slow poll (0 spin).
+        if (curtainLocked && !s.hw.screenOff && mode == 2 && curtainLeftSec != UINT64_MAX) {
+            const Reject hwRej = guardHardware(s.hw);
+            if (hwRej == Reject::None) {
+                const uint32_t curtainDelayMs = static_cast<uint32_t>(
+                    curtainLeftSec == 0ULL ? 1500ULL : (curtainLeftSec <= 2ULL ? 1000ULL : (curtainLeftSec * 500ULL)));
+                if (curtainDelayMs < iv.delayMs) {
+                    iv = {curtainDelayMs, curtainDelayMs / 10u};
+                }
+            } else if (hwRej == Reject::Camera || hwRej == Reject::Input) {
+                if (2000u < iv.delayMs) {
+                    iv = {2000u, 200u};
+                }
+            }
+        }
+        return iv;
     }
 };
 
@@ -380,6 +435,13 @@ void startIdleDisplayMonitor() {
         NSArray *keys = @[@"State:/IOKit/PowerManagement/CurrentSettings"];
         if (store && SCDynamicStoreSetNotificationKeys(store, (__bridge CFArrayRef)keys, nullptr))
             SCDynamicStoreSetDispatchQueue(store, gQueue);
+    });
+}
+
+void kickIdleDisplayMonitor() {
+    if (!gQueue || !gTimer) return;
+    dispatch_async(gQueue, ^{
+        schedule({0, 0});
     });
 }
 

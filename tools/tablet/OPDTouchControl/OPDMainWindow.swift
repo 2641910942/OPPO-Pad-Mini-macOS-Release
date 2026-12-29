@@ -12,6 +12,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case overview
     case touch
     case keyboard
+    case unlock
     case display
     case tune
     case audio
@@ -24,6 +25,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .overview: return OPDL10n.s(en: "Hardware Overview", zh: "硬件总览")
         case .touch:    return OPDL10n.s(en: "Touch & Gestures", zh: "触控与手势")
         case .keyboard: return OPDL10n.s(en: "Virtual Keyboard", zh: "虚拟键盘")
+        case .unlock:   return OPDL10n.s(en: "Face & Touch Unlock", zh: "面容与触控解锁")
         case .display:  return OPDL10n.s(en: "Display & Sensors", zh: "显示与传感")
         case .tune:     return OPDL10n.s(en: "Performance & Hardware", zh: "性能与硬件")
         case .audio:    return OPDL10n.s(en: "Audio Settings", zh: "音效设置")
@@ -36,6 +38,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         case .overview: return "gauge.with.dots.needle.67percent"
         case .touch:    return "hand.point.up.left.and.text"
         case .keyboard: return "keyboard"
+        case .unlock:   return "faceid"
         case .display:  return "display"
         case .tune:     return "slider.horizontal.3"
         case .audio:    return "hifispeaker.2"
@@ -234,6 +237,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             }
             if section == .audio {
                 audioStore.refresh()
+            } else if section == .unlock {
+                store.unlockStore.refresh()
             } else if section == .power {
                 telemetry.refreshRecorderStatus()
                 store.unlockStore.refresh()
@@ -251,6 +256,8 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
             return NSHostingController(rootView: AnyView(OPDTouchSettingsView(store: store, kbd: kbd)))
         case .keyboard:
             return NSHostingController(rootView: AnyView(OPDKeyboardSettingsView(store: store, kbd: kbd)))
+        case .unlock:
+            return NSHostingController(rootView: AnyView(OPDUnlockMainSettingsView(store: store, kbd: kbd)))
         case .display:
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
         case .tune:

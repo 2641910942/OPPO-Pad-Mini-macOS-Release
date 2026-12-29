@@ -124,8 +124,11 @@ if want_kit "unlock"; then
   cp -a "$REPO_ROOT/tools/tablet/OPDUnlock/restore_authdb.sh" "$UL_OUT/"
   chmod 0644 "$UL_OUT/org.unixnu.opd-unlockd.plist"
   chmod 0755 "$UL_OUT/restore_authdb.sh"
-  tar -C "$UL_OUT" -cf - \
-    OPDUnlockPlugin.bundle opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh \
+  UL_FILES=(OPDUnlockPlugin.bundle opd-unlockd opd-unlock-ctl org.unixnu.opd-unlockd.plist restore_authdb.sh)
+  if [[ -x "$UL_OUT/opd-face-worker" ]]; then
+    UL_FILES+=(opd-face-worker)
+  fi
+  tar -C "$UL_OUT" -cf - "${UL_FILES[@]}" \
     | zstd -19 -T0 -f -o "$STAGED_COMP_DIR/OPDUnlock-kit.tar.zst"
 fi
 

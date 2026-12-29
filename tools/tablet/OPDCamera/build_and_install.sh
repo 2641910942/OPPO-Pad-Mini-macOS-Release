@@ -30,14 +30,17 @@ done
 rm -rf "$OUT_DIR"
 mkdir -p "$SYSEX/Contents/MacOS"
 
-echo "==> Compiling OPDCameraExtension.mm (arm64 macOS 27.3 CoreMediaIO + IOKit)..."
+echo "==> Compiling OPDCameraExtension.mm (arm64 macOS 27.3 CoreMediaIO + IOKit + Lockscreen Face Bridge)..."
 clang++ -std=c++17 -O3 -arch arm64 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
+    -I"$SCRIPT_DIR/../../../board/opd2515/package" \
     "$SCRIPT_DIR/OPDCameraExtension.mm" \
     -framework Foundation \
     -framework CoreMedia \
     -framework CoreMediaIO \
     -framework CoreVideo \
     -framework IOKit \
+    -framework SystemConfiguration \
+    -lbsm \
     -o "$BIN"
 
 cat > "$SYSEX/Contents/Info.plist" <<EOF
@@ -105,8 +108,12 @@ cat > "$OUT_DIR/${BUNDLE_ID}.user.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>EnablePressuredExit</key>
+    <key>RunAtLoad</key>
     <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnablePressuredExit</key>
+    <false/>
     <key>EnableTransactions</key>
     <true/>
     <key>Label</key>

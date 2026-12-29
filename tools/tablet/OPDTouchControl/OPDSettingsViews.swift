@@ -711,6 +711,53 @@ struct OPDDisplaySensorsSettingsView: View {
     }
 }
 
+// MARK: - 3b. Face & Touch Unlock
+
+@available(macOS 26.0, *)
+struct OPDUnlockMainSettingsView: View {
+    @ObservedObject var store: TouchControlStore
+    @ObservedObject var kbd: OPDKeyboardController
+    @State private var unlockExpanded = true
+
+    var body: some View {
+        Form {
+            Section(OPDL10n.s(en: "Face Unlock, 120Hz Curtain & Touch Passcode", zh: "面容解锁、120Hz 锁屏帷幕与触控密码")) {
+                OPDUnlockControlCard(
+                    unlockStore: store.unlockStore,
+                    expanded: $unlockExpanded,
+                    onDismissPanel: {},
+                    onRequestKeyboard: { explicit in
+                        if explicit {
+                            kbd.toggle()
+                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
+                            kbd.show(animated: true)
+                        }
+                    }
+                )
+                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .environment(\.colorScheme, .dark)
+                .padding(.vertical, 4)
+            }
+
+            Section(OPDL10n.s(en: "Cold-Boot Auto-Login", zh: "冷开机自动登录")) {
+                HStack {
+                    Text(OPDL10n.s(en: "Cold-boot auto-login (opd-unlockd)", zh: "冷开机自动登录（opd-unlockd）"))
+                    Spacer()
+                    Text(store.unlockStore.autoLoginEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "Disabled", zh: "未开启"))
+                        .foregroundStyle(store.unlockStore.autoLoginEnabled ? .green : .secondary)
+                }
+                Text(OPDL10n.s(en: "To modify cold start automatic login, please execute `sudo opd-unlock-ctl autologin on|off` in the terminal.", zh: "修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            store.unlockStore.refresh()
+        }
+    }
+}
+
 // MARK: - 4. Power & System
 
 @available(macOS 26.0, *)
@@ -718,7 +765,6 @@ struct OPDPowerSystemSettingsView: View {
     @ObservedObject var store: TouchControlStore
     @ObservedObject var kbd: OPDKeyboardController
     @ObservedObject var telemetry: OPDTelemetryStore
-    @State private var unlockExpanded = true
     @State private var switchStatus = OPDSwitchStatus()
 
     var body: some View {
@@ -833,32 +879,14 @@ struct OPDPowerSystemSettingsView: View {
                 }
             }
 
-            Section(OPDL10n.s(en: "Touch Unlock & Cold-Boot Auto-Login", zh: "触控锁屏与冷启自动登录")) {
+            Section(OPDL10n.s(en: "Face & Touch Unlock", zh: "面容与触控解锁")) {
                 HStack {
-                    Text(OPDL10n.s(en: "Cold-boot auto-login (opd-unlockd)", zh: "冷开机自动登录（opd-unlockd）"))
+                    Label(OPDL10n.s(en: "Face Unlock, 120Hz Curtain & PIN/Pattern", zh: "面容解锁、120Hz 锁屏帷幕与 PIN / 手势"), systemImage: "faceid")
                     Spacer()
-                    Text(store.unlockStore.autoLoginEnabled ? OPDL10n.s(en: "Enabled", zh: "已开启") : OPDL10n.s(en: "Disabled", zh: "未开启"))
-                        .foregroundStyle(store.unlockStore.autoLoginEnabled ? .green : .secondary)
-                }
-                Text(OPDL10n.s(en: "To modify cold start automatic login, please execute `sudo opd-unlock-ctl autologin on|off` in the terminal.", zh: "修改冷启自动登录请在终端执行 `sudo opd-unlock-ctl autologin on|off`。"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                OPDUnlockControlCard(
-                    unlockStore: store.unlockStore,
-                    expanded: $unlockExpanded,
-                    onDismissPanel: {},
-                    onRequestKeyboard: { explicit in
-                        if explicit {
-                            kbd.toggle()
-                        } else if !kbd.isVisible && !(kbd.silenceOnExternalKeyboard && store.hasExternalHardwareKeyboard) {
-                            kbd.show(animated: true)
-                        }
+                    Button(OPDL10n.s(en: "Open Settings…", zh: "前往设置…")) {
+                        OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.OpenWindow", object: "unlock")
                     }
-                )
-                .background(Color.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .environment(\.colorScheme, .dark)
-                .padding(.vertical, 4)
+                }
             }
 
             Section(OPDL10n.s(en: "Setup Guide", zh: "初次使用引导")) {

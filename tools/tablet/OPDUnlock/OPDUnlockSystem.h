@@ -34,6 +34,9 @@ namespace opd_unlock_sys {
 static constexpr const char *kBaseDir         = "/Library/Application Support/org.unixnu.OPDUnlock";
 static constexpr const char *kBackupDir       = "/Library/Application Support/org.unixnu.OPDUnlock/backup";
 static constexpr const char *kVaultPath       = "/Library/Application Support/org.unixnu.OPDUnlock/vault.json";
+static constexpr const char *kFaceVaultPath   = "/Library/Application Support/org.unixnu.OPDUnlock/face_vault.json";
+static constexpr const char *kFaceModelsDir   = "/Library/Application Support/org.unixnu.OPDFace/models";
+static constexpr const char *kFaceWorkerPath  = "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker";
 static constexpr const char *kLockoutPath     = "/Library/Application Support/org.unixnu.OPDUnlock/lockout.json";
 static constexpr const char *kDisplayStatePath = "/Library/Application Support/org.unixnu.OPDUnlock/display_state.json";
 static constexpr const char *kIdleDisplayPath  = "/Library/Application Support/org.unixnu.OPDUnlock/idle_display.json";
@@ -137,6 +140,32 @@ inline bool loadVault(opd_unlock::VaultEnvelope &out) {
 
 inline bool saveVault(const opd_unlock::VaultEnvelope &v) {
     return writeTextFileAtomic(kVaultPath, opd_unlock::serializeVaultJson(v), 0600);
+}
+
+inline bool loadFaceVault(opd_unlock::FaceVaultEnvelope &out) {
+    std::string json;
+    if (!readTextFile(kFaceVaultPath, json)) return false;
+    return opd_unlock::parseFaceVaultJson(json, out);
+}
+
+inline bool saveFaceVault(const opd_unlock::FaceVaultEnvelope &v) {
+    return writeTextFileAtomic(kFaceVaultPath, opd_unlock::serializeFaceVaultJson(v), 0600);
+}
+
+inline bool deleteFaceVault() {
+    return (unlink(kFaceVaultPath) == 0 || errno == ENOENT);
+}
+
+inline bool faceAssetsReady(bool requireLiveness = true) {
+    if (access(kFaceWorkerPath, X_OK) != 0) return false;
+    std::string yunet = std::string(kFaceModelsDir) + "/yunet.mnn";
+    std::string sface = std::string(kFaceModelsDir) + "/sface.mnn";
+    if (access(yunet.c_str(), R_OK) != 0 || access(sface.c_str(), R_OK) != 0) return false;
+    if (requireLiveness) {
+        std::string live = std::string(kFaceModelsDir) + "/minifasnet.mnn";
+        if (access(live.c_str(), R_OK) != 0) return false;
+    }
+    return true;
 }
 
 inline opd_unlock::LockoutState loadLockout() {

@@ -1458,4 +1458,309 @@ inline AuthDbBackupPlan planConsoleBackup(bool backupExists,
             "stock login mechanism absent from current authdb"};
 }
 
+// -----------------------------------------------------------------------------
+// Face Unlock Vault (AES-256-GCM Integrity-Protected Templates) & RAM-Only Session
+// -----------------------------------------------------------------------------
+constexpr uint32_t kFaceVaultVersion       = 1u;
+constexpr uint32_t kFaceMaxTemplates       = 16u;
+constexpr uint32_t kFaceEmbedFloats        = 128u;
+constexpr size_t   kFaceEmbedBytes         = kFaceEmbedFloats * sizeof(float); // 512 B
+constexpr int64_t  kFaceRamDefaultTtlSec   = 24 * 3600;
+constexpr uint32_t kFaceMaxConsecutiveFails = 5u;
+
+struct FaceVaultEnvelope {
+    uint32_t             version         = kFaceVaultVersion;
+    std::string          username;
+    bool                 enabled         = false;
+    bool                 requireLiveness = true;
+    uint32_t             templateCount   = 0u;
+    uint8_t              salt[kSaltLen]  = {};
+    uint8_t              iv[kIvLen]      = {};
+    std::vector<uint8_t> ciphertext;
+    uint8_t              tag[kTagLen]    = {};
+};
+
+// Derives a hardware-bound AES-256-GCM key for tamper/copy detection of the root-only
+// (0600 root:wheel) face_vault.json file. Confidentiality relies on root:wheel 0600 DAC;
+// GCM prevents offline template swapping or cross-machine copying.
+inline void deriveFaceTemplateKey(const std::string &username,
+                                  const std::string &hwUuid,
+                                  const uint8_t salt[kSaltLen],
+                                  uint8_t outKey[kKeyLen]) {
+    std::string material = "opd-face-tpl-v1|" + username + "|" + hwUuid + "|";
+    detail::Sha256Ctx ctx;
+    detail::sha256Init(ctx);
+    detail::sha256Update(ctx, reinterpret_cast<const uint8_t *>(material.data()), material.size());
+    detail::sha256Update(ctx, salt, kSaltLen);
+    detail::sha256Final(ctx, outKey);
+    secureZeroString(material);
+}
+
+inline bool encryptFaceTemplates(const std::vector<uint8_t> &rawTemplatesBlob,
+                                 uint32_t templateCount,
+                                 const std::string &username,
+                                 const std::string &hwUuid,
+                                 bool enabled,
+                                 bool requireLiveness,
+                                 const uint8_t salt[kSaltLen],
+                                 const uint8_t iv[kIvLen],
+                                 FaceVaultEnvelope &outEnv) {
+    outEnv = FaceVaultEnvelope{};
+    if (username.empty() || hwUuid.empty() || templateCount == 0u ||
+        templateCount > kFaceMaxTemplates ||
+        rawTemplatesBlob.size() != static_cast<size_t>(templateCount) * kFaceEmbedBytes) {
+        return false;
+    }
+    uint8_t key[kKeyLen];
+    deriveFaceTemplateKey(username, hwUuid, salt, key);
+    std::string aad = makeVaultAad(username, hwUuid, kFaceVaultVersion, "face_templates");
+
+    outEnv.version         = kFaceVaultVersion;
+    outEnv.username        = username;
+    outEnv.enabled         = enabled;
+    outEnv.requireLiveness = requireLiveness;
+    outEnv.templateCount   = templateCount;
+    std::memcpy(outEnv.salt, salt, kSaltLen);
+    std::memcpy(outEnv.iv, iv, kIvLen);
+
+    const bool ok = aes256GcmEncrypt(
+        key, iv,
+        reinterpret_cast<const uint8_t *>(aad.data()), aad.size(),
+        rawTemplatesBlob.data(), rawTemplatesBlob.size(),
+        outEnv.ciphertext, outEnv.tag);
+    secureZero(key, sizeof(key));
+    return ok;
+}
+
+inline bool decryptFaceTemplates(const FaceVaultEnvelope &env,
+                                 const std::string &hwUuid,
+                                 std::vector<uint8_t> &outBlob) {
+    outBlob.clear();
+    if (env.version != kFaceVaultVersion || env.username.empty() || hwUuid.empty() ||
+        env.templateCount == 0u || env.templateCount > kFaceMaxTemplates ||
+        env.ciphertext.size() != static_cast<size_t>(env.templateCount) * kFaceEmbedBytes) {
+        return false;
+    }
+    uint8_t key[kKeyLen];
+    deriveFaceTemplateKey(env.username, hwUuid, env.salt, key);
+    std::string aad = makeVaultAad(env.username, hwUuid, env.version, "face_templates");
+
+    const bool ok = aes256GcmDecrypt(
+        key, env.iv,
+        reinterpret_cast<const uint8_t *>(aad.data()), aad.size(),
+        env.ciphertext.data(), env.ciphertext.size(),
+        env.tag, outBlob);
+    secureZero(key, sizeof(key));
+    if (!ok || outBlob.size() != static_cast<size_t>(env.templateCount) * kFaceEmbedBytes) {
+        if (!outBlob.empty()) secureZero(outBlob.data(), outBlob.size());
+        outBlob.clear();
+        return false;
+    }
+    return true;
+}
+
+inline std::string serializeFaceVaultJson(const FaceVaultEnvelope &v) {
+    std::string out = "{\n";
+    out += "  \"version\": " + std::to_string(v.version) + ",\n";
+    out += "  \"username\": \"" + json_detail::escape(v.username) + "\",\n";
+    out += "  \"enabled\": " + std::string(v.enabled ? "true" : "false") + ",\n";
+    out += "  \"requireLiveness\": " + std::string(v.requireLiveness ? "true" : "false") + ",\n";
+    out += "  \"templateCount\": " + std::to_string(v.templateCount) + ",\n";
+    out += "  \"salt\": \"" + toHex(v.salt, kSaltLen) + "\",\n";
+    out += "  \"iv\": \"" + toHex(v.iv, kIvLen) + "\",\n";
+    out += "  \"ciphertext\": \"" + toHex(v.ciphertext.data(), v.ciphertext.size()) + "\",\n";
+    out += "  \"tag\": \"" + toHex(v.tag, kTagLen) + "\"\n";
+    out += "}\n";
+    return out;
+}
+
+inline bool parseFaceVaultJson(const std::string &json, FaceVaultEnvelope &out) {
+    out = FaceVaultEnvelope{};
+    uint64_t ver = 0, cnt = 0;
+    bool en = false, live = true;
+    if (!json_detail::findJsonU64(json, "version", ver) || ver != kFaceVaultVersion) return false;
+    if (!json_detail::findJsonString(json, "username", out.username) || out.username.empty()) return false;
+    if (!json_detail::findJsonBool(json, "enabled", en)) return false;
+    (void)json_detail::findJsonBool(json, "requireLiveness", live);
+    if (!json_detail::findJsonU64(json, "templateCount", cnt) || cnt == 0u || cnt > kFaceMaxTemplates) return false;
+
+    std::string saltHex, ivHex, ctHex, tagHex;
+    if (!json_detail::findJsonString(json, "salt", saltHex) ||
+        !json_detail::findJsonString(json, "iv", ivHex) ||
+        !json_detail::findJsonString(json, "ciphertext", ctHex) ||
+        !json_detail::findJsonString(json, "tag", tagHex)) {
+        return false;
+    }
+    std::vector<uint8_t> saltB, ivB, ctB, tagB;
+    if (!fromHex(saltHex, saltB) || saltB.size() != kSaltLen) return false;
+    if (!fromHex(ivHex, ivB)     || ivB.size()   != kIvLen)   return false;
+    if (!fromHex(ctHex, ctB)     || ctB.size()   != static_cast<size_t>(cnt) * kFaceEmbedBytes) return false;
+    if (!fromHex(tagHex, tagB)   || tagB.size()  != kTagLen)  return false;
+
+    out.version         = static_cast<uint32_t>(ver);
+    out.enabled         = en;
+    out.requireLiveness = live;
+    out.templateCount   = static_cast<uint32_t>(cnt);
+    std::memcpy(out.salt, saltB.data(), kSaltLen);
+    std::memcpy(out.iv, ivB.data(), kIvLen);
+    out.ciphertext = std::move(ctB);
+    std::memcpy(out.tag, tagB.data(), kTagLen);
+    return true;
+}
+
+// RAM-only session secret for Face Unlock (never persisted to disk).
+// Enforces iOS/Android security model: cold boot always requires PIN/password;
+// face unlock is armed only after an authenticated PIN/pattern/password unlock,
+// and disarms automatically on TTL expiry, clock rollback, or consecutive failures.
+class RamFaceSession {
+public:
+    ~RamFaceSession() { disarm(); }
+
+    void arm(const std::string &username, const std::string &password, int64_t nowEpoch) {
+        disarm();
+        if (username.empty() || password.empty()) return;
+        username_         = username;
+        password_         = password;
+        armedAtEpoch_     = nowEpoch;
+        consecutiveFails_ = 0u;
+        armed_            = true;
+    }
+
+    void disarm() {
+        secureZeroString(password_);
+        username_.clear();
+        armedAtEpoch_     = 0;
+        consecutiveFails_ = 0u;
+        armed_            = false;
+    }
+
+    bool isArmed(const std::string &expectedUser, int64_t nowEpoch,
+                 int64_t ttlSec = kFaceRamDefaultTtlSec) {
+        if (!armed_ || password_.empty() || username_ != expectedUser) return false;
+        if (consecutiveFails_ >= kFaceMaxConsecutiveFails) {
+            disarm();
+            return false;
+        }
+        // Clock rollback or expiry invalidates the RAM session safely.
+        if (nowEpoch < armedAtEpoch_ || (nowEpoch - armedAtEpoch_) >= ttlSec) {
+            disarm();
+            return false;
+        }
+        return true;
+    }
+
+    bool copyPasswordIfArmed(const std::string &expectedUser, int64_t nowEpoch,
+                             std::string &outPassword,
+                             int64_t ttlSec = kFaceRamDefaultTtlSec) {
+        secureZeroString(outPassword);
+        if (!isArmed(expectedUser, nowEpoch, ttlSec)) return false;
+        outPassword = password_;
+        return true;
+    }
+
+    void recordFaceSuccess(int64_t nowEpoch) {
+        if (!armed_) return;
+        consecutiveFails_ = 0u;
+        if (nowEpoch > armedAtEpoch_) armedAtEpoch_ = nowEpoch;
+    }
+
+    // Returns true if session was disarmed due to reaching max consecutive failures.
+    bool recordFaceFailure() {
+        if (!armed_) return true;
+        consecutiveFails_++;
+        if (consecutiveFails_ >= kFaceMaxConsecutiveFails) {
+            disarm();
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t consecutiveFails() const { return consecutiveFails_; }
+
+private:
+    std::string username_;
+    std::string password_;
+    int64_t     armedAtEpoch_     = 0;
+    uint32_t    consecutiveFails_ = 0u;
+    bool        armed_            = false;
+};
+
+// Authorization gate for `set_face_prefs`:
+//   - root is always allowed.
+//   - Security-hardening actions (disabling face unlock or enabling liveness) may be performed
+//     by controlCentre without re-entering the password.
+//   - Security-weakening or arming actions (enabling face unlock or disabling anti-spoofing
+//     liveness) ALWAYS require verified macOS password authentication.
+inline bool mayMutateFacePrefs(PeerRights may,
+                               bool wantsEnableFace,
+                               bool wantsDisableLiveness,
+                               bool passwordVerified) {
+    if (may.root) return true;
+    if (!may.controlCentre) return false;
+    if (wantsEnableFace || wantsDisableLiveness) return passwordVerified;
+    return true;
+}
+
+// Ephemeral lockscreen-side hold state after Face Unlock succeeds while waiting for the
+// iOS-style upward swipe gesture to dismiss the lockscreen.
+// Guarantees:
+//   - Automatically expires & zeroes secret after kPendingFaceSwipeTimeoutMs (30 s).
+//   - Immediately zeroes secret on display sleep, PIN/Pattern fallback, or teardown.
+constexpr uint64_t kPendingFaceSwipeTimeoutMs = 30000ULL;
+
+class PendingFaceUnlockHold {
+public:
+    ~PendingFaceUnlockHold() { clear(); }
+
+    void arm(const std::string &username, std::string &&password, uint64_t nowMs) {
+        clear();
+        if (username.empty() || password.empty()) {
+            secureZeroString(password);
+            return;
+        }
+        username_   = username;
+        password_   = password;
+        secureZeroString(password);
+        verifiedMs_ = nowMs;
+        armed_      = true;
+    }
+
+    void clear() {
+        secureZeroString(password_);
+        username_.clear();
+        verifiedMs_ = 0ULL;
+        armed_      = false;
+    }
+
+    bool isArmed() const { return armed_; }
+
+    bool isValid(uint64_t nowMs, uint64_t timeoutMs = kPendingFaceSwipeTimeoutMs) const {
+        if (!armed_ || username_.empty() || password_.empty()) return false;
+        if (nowMs < verifiedMs_) return false;
+        return (nowMs - verifiedMs_) < timeoutMs;
+    }
+
+    // Consumes and clears the held credentials if still within timeout.
+    // Copies before clear() so libc++ SSO inline buffers in password_ are always overwritten.
+    bool consume(uint64_t nowMs, std::string &outUser, std::string &outPass,
+                 uint64_t timeoutMs = kPendingFaceSwipeTimeoutMs) {
+        outUser.clear();
+        secureZeroString(outPass);
+        if (!isValid(nowMs, timeoutMs)) {
+            clear();
+            return false;
+        }
+        outUser = username_;
+        outPass = password_;
+        clear();
+        return true;
+    }
+
+private:
+    std::string username_;
+    std::string password_;
+    uint64_t    verifiedMs_ = 0ULL;
+    bool        armed_      = false;
+};
+
 } // namespace opd_unlock

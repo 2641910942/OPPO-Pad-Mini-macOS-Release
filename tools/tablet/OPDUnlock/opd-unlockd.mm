@@ -8,20 +8,27 @@
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #import <os/log.h>
+#include <dlfcn.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <bsm/libbsm.h>
+#include <notify.h>
+#include "OPDCurtainPolicy.h"
 #include "OPDIdleDisplayMonitor.h"
 #include "OPDIdleDisplayPreferences.h"
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -30,8 +37,11 @@
 #include <vector>
 
 #include "OPDAudioSpinGuard.h"
+#include "OPDIdleDisplayStatus.h"
 #include "OPDUnlockCore.h"
 #include "OPDUnlockSystem.h"
+
+extern char **environ;
 
 using namespace opd_unlock;
 using namespace opd_unlock_sys;
@@ -40,7 +50,249 @@ namespace {
 
 std::mutex gStateMutex;
 HidTouchModeGuard gHidGuard;
+RamFaceSession gFaceRamSession;
+std::mutex gFaceWorkerMutex;
+pid_t gActiveFaceWorkerPid = -1;
+bool gFaceAuthInProgress = false;
+bool gFaceCancelRequested = false;
 volatile sig_atomic_t gRunning = 1;
+
+// Plan B Hybrid Dual-Track Curtain Lock state + zero-polling PROC_EXIT crash watchdog.
+// Lock ordering invariant: NEVER dispatch_sync onto gCurtainWatchdogQueue while holding gStateMutex!
+std::mutex gCurtainMutex;
+opd_curtain::CurtainPolicy gCurtainPolicy;
+dispatch_queue_t gCurtainWatchdogQueue = nullptr;
+dispatch_source_t gCurtainWatchdogSrc = nullptr;
+std::atomic<uint64_t> gCurtainWatchdogGen{0ULL};
+
+inline uint64_t monoRawMs() {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1000000ULL;
+}
+
+uint64_t procBirthUs(pid_t pid, uid_t expectedUid, const char *expectedPath) {
+    if (pid <= 1) return 0ULL;
+    struct proc_bsdinfo bi = {};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != static_cast<int>(sizeof(bi))) return 0ULL;
+    if (bi.pbi_uid != expectedUid || bi.pbi_status == SZOMB) return 0ULL;
+    if (expectedPath) {
+        char pathBuf[PROC_PIDPATHINFO_MAXSIZE] = {};
+        if (proc_pidpath(pid, pathBuf, sizeof(pathBuf)) <= 0 || std::strcmp(pathBuf, expectedPath) != 0) {
+            return 0ULL;
+        }
+    }
+    return static_cast<uint64_t>(bi.pbi_start_tvsec) * 1000000ULL +
+           static_cast<uint64_t>(bi.pbi_start_tvusec);
+}
+
+void writeCurtainStateFile(bool active, int32_t pid, uint32_t uid, uint64_t epoch) {
+    if (!active) {
+        unlink(opd_curtain::kCurtainStateFilePath);
+        return;
+    }
+    const std::string body = opd_curtain::serializeCurtainStateFile(true, pid, uid, epoch);
+    (void)writeTextFileAtomic(opd_curtain::kCurtainStateFilePath, body, 0644);
+}
+
+// Asynchronous watchdog disarm (never blocks caller -> eliminates ABBA deadlock with gStateMutex!).
+void cancelCurtainWatchdogAsync() {
+    gCurtainWatchdogGen.fetch_add(1ULL, std::memory_order_acq_rel);
+    dispatch_queue_t q = gCurtainWatchdogQueue;
+    if (!q) return;
+    dispatch_async(q, ^{
+        if (gCurtainWatchdogSrc) {
+            dispatch_source_cancel(gCurtainWatchdogSrc);
+            gCurtainWatchdogSrc = nullptr;
+        }
+    });
+}
+
+void invokeHardLockFallback(uint32_t ownerUid, const char *reason) {
+    // Guard: do not stack loginwindows if console is already at loginwindow/off-console.
+    uid_t conUid = 0;
+    CFStringRef cfUser = SCDynamicStoreCopyConsoleUser(nullptr, &conUid, nullptr);
+    bool atUserConsole = false;
+    if (cfUser) {
+        char buf[128] = {};
+        if (CFStringGetCString(cfUser, buf, sizeof(buf), kCFStringEncodingUTF8) &&
+            buf[0] != '\0' && std::strcmp(buf, "loginwindow") != 0) {
+            atUserConsole = true;
+        }
+        CFRelease(cfUser);
+    }
+    if (!atUserConsole) {
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] Curtain watchdog: already off-console (reason=%{public}s), skipping", reason);
+        return;
+    }
+    os_log_error(OS_LOG_DEFAULT,
+                 "[opd-unlockd] Curtain watchdog escalation -> opd-unlock-ctl switch (uid=%u reason=%{public}s)",
+                 ownerUid, reason);
+    // Execute `opd-unlock-ctl switch` (SACSwitchToLoginWindow) inside the owner's Aqua Mach
+    // bootstrap domain via `launchctl asuser <uid>` (CGSession was removed in macOS 27.3).
+    if (ownerUid >= 500u) {
+        std::string uidStr = std::to_string(ownerUid);
+        char *argv[] = {
+            const_cast<char *>("/bin/launchctl"),
+            const_cast<char *>("asuser"),
+            const_cast<char *>(uidStr.c_str()),
+            const_cast<char *>("/usr/local/bin/opd-unlock-ctl"),
+            const_cast<char *>("switch"),
+            nullptr,
+        };
+        pid_t cpid = -1;
+        if (posix_spawn(&cpid, argv[0], nullptr, nullptr, argv, environ) == 0 && cpid > 1) {
+            int st = 0;
+            bool reaped = false;
+            const uint64_t dl = opd_idle::uptimeMs() + 2500ULL;
+            while (opd_idle::uptimeMs() < dl) {
+                pid_t wr = waitpid(cpid, &st, WNOHANG);
+                if (wr == cpid) {
+                    reaped = true;
+                    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return;
+                    break;
+                }
+                if (wr < 0 && errno != EINTR) {
+                    reaped = true;
+                    break;
+                }
+                usleep(20000);
+            }
+            if (!reaped) {
+                kill(cpid, SIGKILL);
+                while (waitpid(cpid, &st, 0) < 0 && errno == EINTR) {}
+            }
+        }
+    }
+    void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY);
+    typedef void (*VoidFn)(void);
+    VoidFn fn = h ? reinterpret_cast<VoidFn>(dlsym(h, "SACSwitchToLoginWindow")) : nullptr;
+    if (fn) fn();
+}
+
+void cancelActiveFaceWorker();
+void notifyAudioSpinTouchRelease();
+
+void armCurtainWatchdog(pid_t ownerPid, uint32_t ownerUid, uint64_t ownerBirthUs) {
+    dispatch_queue_t q = gCurtainWatchdogQueue;
+    if (!q || ownerPid <= 1) return;
+    const uint64_t myGen = gCurtainWatchdogGen.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    dispatch_async(q, ^{
+        if (gCurtainWatchdogGen.load(std::memory_order_acquire) != myGen) return;
+        if (gCurtainWatchdogSrc) {
+            dispatch_source_cancel(gCurtainWatchdogSrc);
+            gCurtainWatchdogSrc = nullptr;
+        }
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC,
+                                                       static_cast<uintptr_t>(ownerPid),
+                                                       DISPATCH_PROC_EXIT,
+                                                       q);
+        if (!src) return;
+        dispatch_source_set_event_handler(src, ^{
+            if (gCurtainWatchdogGen.load(std::memory_order_acquire) != myGen) return;
+            bool needEscalate = false;
+            {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                if (gCurtainPolicy.isOwner(ownerPid, ownerUid, ownerBirthUs)) {
+                    gCurtainPolicy.deactivate();
+                    needEscalate = true;
+                }
+            }
+            if (needEscalate) {
+                writeCurtainStateFile(false, -1, 0u, 0ULL);
+                cancelActiveFaceWorker();
+                {
+                    std::lock_guard<std::mutex> lk(gStateMutex);
+                    notifyAudioSpinTouchRelease();
+                    (void)gHidGuard.releaseDirectTouch();
+                }
+                kickIdleDisplayMonitor();
+                invokeHardLockFallback(ownerUid, "curtain_owner_exited");
+            }
+            if (gCurtainWatchdogSrc == src) {
+                dispatch_source_cancel(src);
+                gCurtainWatchdogSrc = nullptr;
+            }
+        });
+        gCurtainWatchdogSrc = src;
+        dispatch_activate(src);
+    });
+}
+
+// Iron Rule #1 & #2: Root blocking listener on kern.opd2515.screen_wait (0 polling, 0 CPU wakeups).
+// Broadcasts exact hardware (epoch, screenOff) to OPDTouchControl via Darwin notify_set_state + notify_post,
+// and immediately cancels in-flight face scans + curtain face tokens on screenOff == 1.
+void startScreenWaitBridge() {
+    std::thread([]() {
+        int notifyTok = NOTIFY_TOKEN_INVALID;
+        (void)notify_register_check(opd_curtain::kScreenStateNotifyName, &notifyTok);
+
+        uint32_t seen = ~0u;
+        uint32_t cur = 0u;
+        size_t len = sizeof(cur);
+        // Retry briefly on early boot in case kern.opd2515.screen_wait registers slightly after launchd.
+        bool ready = false;
+        for (int tries = 0; tries < 20 && gRunning; ++tries) {
+            uint32_t initAsk[2] = {~0u, 1u};
+            len = sizeof(cur);
+            if (sysctlbyname("kern.opd2515.screen_wait", &cur, &len, initAsk, sizeof(initAsk)) == 0) {
+                ready = true;
+                break;
+            }
+            usleep(500000);
+        }
+        if (!ready) {
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] kern.opd2515.screen_wait unavailable; screen bridge disabled");
+            if (notifyTok != NOTIFY_TOKEN_INVALID) notify_cancel(notifyTok);
+            return;
+        }
+        seen = cur;
+        auto publishHw = [&](bool isInitial) {
+            if (!gRunning) return;
+            opd_idle::Hardware hw = {};
+            const bool hwOk = opd_idle::readHardware(hw);
+            const bool off = hwOk ? hw.screenOff : ((cur & 1u) != 0u);
+            const uint64_t ep = hwOk ? hw.epoch : static_cast<uint64_t>(cur >> 1);
+            if (notifyTok != NOTIFY_TOKEN_INVALID) {
+                (void)notify_set_state(notifyTok, opd_curtain::packScreenNotifyState(ep, off));
+                if (!isInitial) {
+                    (void)notify_post(opd_curtain::kScreenStateNotifyName);
+                }
+            }
+            if (!isInitial) {
+                if (off) {
+                    cancelActiveFaceWorker();
+                    std::lock_guard<std::mutex> lk(gCurtainMutex);
+                    gCurtainPolicy.onScreenOff();
+                }
+                kickIdleDisplayMonitor();
+            }
+        };
+        publishHw(true);
+
+        while (gRunning) {
+            uint32_t ask[2] = {seen, 0u}; // timeoutMs=0: pure kernel sleep, 0 polling
+            len = sizeof(cur);
+            if (sysctlbyname("kern.opd2515.screen_wait", &cur, &len, ask, sizeof(ask)) != 0) {
+                if (!gRunning) break;
+                if (errno == EINTR) continue;
+                usleep(200000);
+                continue;
+            }
+            if (!gRunning) break;
+            if (cur == seen) continue;
+            seen = cur;
+            publishHw(false);
+        }
+        if (notifyTok != NOTIFY_TOKEN_INVALID) notify_cancel(notifyTok);
+    }).detach();
+}
+
+void cancelActiveFaceWorker() {
+    std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+    gFaceCancelRequested = true;
+    if (gActiveFaceWorkerPid > 1) {
+        (void)kill(gActiveFaceWorkerPid, SIGTERM);
+    }
+}
 
 void onSignal(int) {
     gRunning = 0;
@@ -330,6 +582,10 @@ private:
 
 AudioSpinGuardRuntime gAudioSpinGuard;
 
+void notifyAudioSpinTouchRelease() {
+    gAudioSpinGuard.notifyTouchRelease();
+}
+
 struct PeerInfo {
     pid_t pid = -1;
     uid_t uid = 65534;
@@ -406,8 +662,13 @@ std::string buildStatusJson() {
     bool vaultExists = (access(kVaultPath, F_OK) == 0);
     bool vaultOk = vaultExists && loadVault(env);
     bool vaultCorrupt = vaultExists && !vaultOk;
+    FaceVaultEnvelope faceEnv;
+    bool faceEnrolled = loadFaceVault(faceEnv) && faceEnv.templateCount > 0u;
+    const int64_t nowEpoch = static_cast<int64_t>(std::time(nullptr));
+    const std::string activeUser = vaultOk ? env.username : (faceEnrolled ? faceEnv.username : "macos");
+    const bool faceRamArmed = faceEnrolled && gFaceRamSession.isArmed(activeUser, nowEpoch);
     LockoutState lst = loadLockout();
-    LockoutDecision dec = evaluateLockout(lst, static_cast<int64_t>(std::time(nullptr)));
+    LockoutDecision dec = evaluateLockout(lst, nowEpoch);
     DisplayAlignState dst;
     bool dstPresent = loadDisplayState(dst);
 
@@ -419,10 +680,17 @@ std::string buildStatusJson() {
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
     resp += ",\"vaultPresent\":" + jsonBool(vaultOk);
     resp += ",\"vaultCorrupt\":" + jsonBool(vaultCorrupt);
-    resp += ",\"username\":\"" + json_detail::escape(vaultOk ? env.username : "macos") + "\"";
+    resp += ",\"username\":\"" + json_detail::escape(activeUser) + "\"";
     resp += ",\"pinEnabled\":" + jsonBool(vaultOk && env.pinSlot.enabled);
     resp += ",\"pinLength\":" + std::to_string(vaultOk && env.pinSlot.enabled ? env.pinSlot.pinLength : 4u);
     resp += ",\"patternEnabled\":" + jsonBool(vaultOk && env.patternSlot.enabled);
+    resp += ",\"faceEnrolled\":" + jsonBool(faceEnrolled);
+    resp += ",\"faceEnabled\":" + jsonBool(faceEnrolled && faceEnv.enabled);
+    resp += ",\"faceRequireLiveness\":" + jsonBool(!faceEnrolled || faceEnv.requireLiveness);
+    resp += ",\"faceTemplateCount\":" + std::to_string(faceEnrolled ? faceEnv.templateCount : 0u);
+    resp += ",\"faceRamArmed\":" + jsonBool(faceRamArmed);
+    resp += ",\"faceAssetsReady\":" + jsonBool(faceAssetsReady(faceEnrolled ? faceEnv.requireLiveness : true));
+    resp += ",\"faceConsecutiveFails\":" + std::to_string(gFaceRamSession.consecutiveFails());
     resp += ",\"defaultMode\":\"" + json_detail::escape(vaultOk ? env.defaultMode : "pin") + "\"";
     resp += ",\"handedness\":\"" + json_detail::escape(vaultOk ? env.handedness : "center") + "\"";
     resp += ",\"hidePattern\":" + jsonBool(vaultOk && env.hidePattern);
@@ -463,10 +731,456 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     return r;
 }
 
+bool isVerifiedCurtainOwner(const PeerInfo &peer, uint32_t *outOwnerUid = nullptr) {
+    if (!peer.may.controlCentre || peer.uid < 500u) return false;
+    const uint64_t birthUs = procBirthUs(peer.pid, peer.uid, kControlCentreProgram);
+    if (birthUs == 0ULL) return false;
+    std::lock_guard<std::mutex> lk(gCurtainMutex);
+    if (!gCurtainPolicy.isOwner(peer.pid, peer.uid, birthUs)) return false;
+    if (outOwnerUid) *outOwnerUid = gCurtainPolicy.state().ownerUid;
+    return true;
+}
+
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     std::string cmd;
     if (!json_detail::findJsonString(req, "cmd", cmd)) {
         return errJson("bad_request", "missing cmd");
+    }
+
+    if (cmd == "curtain_lock") {
+        // Only the logged-in user's verified OPDTouchControl (uid >= 500) may lock a curtain session.
+        if (!peer.may.controlCentre || peer.uid < 500u) {
+            return errJson("unauthorized");
+        }
+        const uint64_t birthUs = procBirthUs(peer.pid, peer.uid, kControlCentreProgram);
+        if (birthUs == 0ULL) {
+            return errJson("invalid_owner");
+        }
+        opd_idle::Hardware hw = {};
+        const bool hwOk = opd_idle::readHardware(hw);
+        const uint64_t nowMono = monoRawMs();
+        const uint64_t ep = hwOk ? hw.epoch : 0ULL;
+        const bool screenOff = hwOk ? hw.screenOff : false;
+        {
+            std::lock_guard<std::mutex> lk(gCurtainMutex);
+            if (gCurtainPolicy.isActive()) {
+                // Never overwrite lockedMonoMs (preserves Iron Rule #6 4h passive escalation) or hijack owner!
+                if (!gCurtainPolicy.isOwner(peer.pid, peer.uid, birthUs)) {
+                    return errJson("curtain_already_owned");
+                }
+                return "{\"ok\":true,\"curtainActive\":true,\"alreadyActive\":true,\"epoch\":" +
+                       std::to_string(ep) + ",\"screenOff\":" + jsonBool(screenOff) + "}";
+            }
+            gCurtainPolicy.activate(peer.pid, peer.uid, birthUs, nowMono, ep);
+        }
+        writeCurtainStateFile(true, peer.pid, peer.uid, ep);
+        armCurtainWatchdog(peer.pid, peer.uid, birthUs);
+        uint32_t prevMode = 0u;
+        std::string statusJson;
+        {
+            std::lock_guard<std::mutex> lk(gStateMutex);
+            prevMode = gHidGuard.acquireDirectTouch();
+            statusJson = buildStatusJson();
+        }
+        kickIdleDisplayMonitor();
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] curtain_lock active pid=%d uid=%u epoch=%llu screenOff=%d prevTouch=%u",
+               peer.pid, peer.uid, ep, screenOff ? 1 : 0, prevMode);
+        // Merge status fields into the single curtain_lock reply so @MainActor avoids a second
+        // sequential blocking RPC during lock activation.
+        std::string merged = "{\"ok\":true,\"curtainActive\":true,\"epoch\":" + std::to_string(ep) +
+                             ",\"screenOff\":" + jsonBool(screenOff) +
+                             ",\"prevMode\":" + std::to_string(prevMode);
+        if (statusJson.size() > 2u && statusJson.front() == '{' && statusJson.back() == '}') {
+            // Strip leading `{"ok":true,` (or `{`) and trailing `}` cleanly
+            size_t bodyPos = statusJson.find("\"ok\":true,");
+            size_t start = (bodyPos != std::string::npos) ? (bodyPos + 10u) : 1u;
+            if (start < statusJson.size() - 1u) {
+                merged += ",";
+                merged.append(statusJson, start, statusJson.size() - 1u - start);
+            }
+        }
+        merged += "}";
+        return merged;
+    }
+
+    if (cmd == "curtain_touch_ping") {
+        if (!peer.may.root && !isVerifiedCurtainOwner(peer)) {
+            return errJson("unauthorized");
+        }
+        std::lock_guard<std::mutex> lk(gCurtainMutex);
+        if (gCurtainPolicy.isActive()) {
+            gCurtainPolicy.recordTouch(monoRawMs());
+        }
+        return "{\"ok\":true}";
+    }
+
+    if (cmd == "curtain_unlock") {
+        const bool ownerOk = isVerifiedCurtainOwner(peer);
+        if (!peer.may.root && !ownerOk) {
+            return errJson("unauthorized");
+        }
+        uint64_t faceToken = 0ULL;
+        (void)json_detail::findJsonU64(req, "faceToken", faceToken);
+        const uint64_t nowMono = monoRawMs();
+        bool allowed = peer.may.root;
+        bool wasActive = false;
+        {
+            std::lock_guard<std::mutex> lk(gCurtainMutex);
+            wasActive = gCurtainPolicy.isActive();
+            if (wasActive) {
+                if (!allowed && faceToken != 0ULL) {
+                    allowed = gCurtainPolicy.consumeFaceVerifiedToken(faceToken, nowMono);
+                }
+                if (!allowed) {
+                    return errJson("curtain_unlock_unauthorized");
+                }
+                gCurtainPolicy.deactivate();
+            }
+        }
+        cancelCurtainWatchdogAsync();
+        writeCurtainStateFile(false, -1, 0u, 0ULL);
+        cancelActiveFaceWorker();
+        uint32_t restoredMode = 0u;
+        if (wasActive) {
+            std::lock_guard<std::mutex> lk(gStateMutex);
+            gAudioSpinGuard.notifyTouchRelease();
+            restoredMode = gHidGuard.releaseDirectTouch();
+        }
+        kickIdleDisplayMonitor();
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] curtain_unlock OK pid=%d wasActive=%d restoredTouch=%u",
+               peer.pid, wasActive ? 1 : 0, restoredMode);
+        return "{\"ok\":true,\"curtainActive\":false,\"restoredMode\":" + std::to_string(restoredMode) + "}";
+    }
+
+    if (cmd == "cancel_face") {
+        const bool curtainOk = isVerifiedCurtainOwner(peer);
+        if (!peer.may.lockScreen && !peer.may.root && !curtainOk) {
+            return errJson("unauthorized");
+        }
+        cancelActiveFaceWorker();
+        return "{\"ok\":true}";
+    }
+
+    if (cmd == "verify_face") {
+        const bool isCurtainCaller = isVerifiedCurtainOwner(peer);
+        if (!peer.may.lockScreen && !peer.may.root && !isCurtainCaller) {
+            return errJson("unauthorized");
+        }
+        // Iron Rule #6: Zero-wakeup passive sleep-duration & failure escalation check on wake.
+        if (isCurtainCaller) {
+            uint32_t consecFails = 0u;
+            {
+                std::lock_guard<std::mutex> lk(gStateMutex);
+                consecFails = gFaceRamSession.consecutiveFails();
+            }
+            opd_curtain::EscalationReason esc = opd_curtain::EscalationReason::None;
+            {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                esc = gCurtainPolicy.checkPassiveEscalation(monoRawMs(), consecFails);
+            }
+            if (esc != opd_curtain::EscalationReason::None) {
+                {
+                    std::lock_guard<std::mutex> lk(gStateMutex);
+                    gFaceRamSession.disarm();
+                }
+                os_log(OS_LOG_DEFAULT, "[opd-unlockd] Passive escalation disarmed face (reason=%u)",
+                       static_cast<unsigned>(esc));
+                return "{\"ok\":false,\"error\":\"face_requires_pin_first\",\"faceRamArmed\":false}";
+            }
+        }
+        // Snapshot policy, decrypted templates, and RAM session under gStateMutex, then release
+        // gStateMutex BEFORE spawning the worker so PIN/Pattern/status RPCs never block!
+        std::string user;
+        bool requireLive = true;
+        std::vector<uint8_t> rawTplBlob;
+        uint32_t tplCount = 0u;
+        bool hasDispRot = false;
+        uint32_t dispRotDeg = 0u;
+        {
+            uint64_t reqRot = 0u;
+            if (json_detail::findJsonU64(req, "displayRotDeg", reqRot)) {
+                hasDispRot = true;
+                dispRotDeg = normalizeDisplayRotationDeg(static_cast<int>(reqRot));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(gStateMutex);
+            if (!hasDispRot) {
+                DisplayAlignState dst;
+                if (loadDisplayState(dst)) {
+                    hasDispRot = true;
+                    dispRotDeg = normalizeDisplayRotationDeg(static_cast<int>(dst.rotationDeg));
+                }
+            }
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            LockoutState lst = loadLockout();
+            LockoutDecision pre = evaluateLockout(lst, now);
+            if (!pre.allowed) {
+                return "{\"ok\":false,\"error\":\"locked_out\",\"forceNativePassword\":" +
+                       jsonBool(pre.forceNativePassword) + "}";
+            }
+            FaceVaultEnvelope fenv;
+            if (!loadFaceVault(fenv) || !fenv.enabled || fenv.templateCount == 0u) {
+                return errJson("face_not_enabled");
+            }
+            if (!faceAssetsReady(fenv.requireLiveness)) {
+                return errJson("face_assets_missing");
+            }
+            if (!gFaceRamSession.isArmed(fenv.username, now)) {
+                return errJson("face_requires_pin_first");
+            }
+            std::string hwUuid = getHardwareUuid();
+            if (hwUuid.empty() || !decryptFaceTemplates(fenv, hwUuid, rawTplBlob)) {
+                return errJson("face_vault_corrupt");
+            }
+            user = fenv.username;
+            requireLive = fenv.requireLiveness;
+            tplCount = fenv.templateCount;
+        }
+
+        // Fast hardware screenOff pre-check (0 camera power-up if screen is off).
+        opd_idle::Hardware hw0 = {};
+        if (opd_idle::readHardware(hw0) && hw0.screenOff) {
+            if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
+            return errJson("screen_off");
+        }
+
+        // Prevent overlapping face scans and clear any stale cancel latch for this fresh session.
+        {
+            std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            if (gFaceAuthInProgress) {
+                if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
+                return errJson("face_busy");
+            }
+            gFaceAuthInProgress = true;
+            gFaceCancelRequested = false;
+        }
+
+        struct WorkerSessionGuard {
+            std::string tmpPath;
+            ~WorkerSessionGuard() {
+                if (!tmpPath.empty()) unlink(tmpPath.c_str());
+                {
+                    std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+                    gActiveFaceWorkerPid = -1;
+                    gFaceAuthInProgress = false;
+                    gFaceCancelRequested = false;
+                }
+                kickIdleDisplayMonitor();
+            }
+        } wsGuard;
+
+        // Write decrypted templates to a 0600 root:wheel ephemeral file for opd-face-worker.
+        char tmpTpl[] = "/var/run/org.unixnu.opdface.tpl.XXXXXX";
+        int tfd = mkstemp(tmpTpl);
+        if (tfd < 0) {
+            if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
+            return errJson("tmp_template_failed");
+        }
+        wsGuard.tmpPath = tmpTpl;
+        (void)fchown(tfd, 0, 0);
+        (void)fchmod(tfd, 0600);
+        const uint32_t hdr[4] = { 0x4f464143u, 1u, tplCount, kFaceEmbedFloats };
+        auto writeAllFd = [](int fd, const void *buf, size_t len) -> bool {
+            const uint8_t *p = static_cast<const uint8_t *>(buf);
+            size_t off = 0;
+            while (off < len) {
+                ssize_t wn = write(fd, p + off, len - off);
+                if (wn < 0 && errno == EINTR) continue;
+                if (wn <= 0) return false;
+                off += static_cast<size_t>(wn);
+            }
+            return true;
+        };
+        const bool wOk = writeAllFd(tfd, hdr, sizeof(hdr)) &&
+                         writeAllFd(tfd, rawTplBlob.data(), rawTplBlob.size());
+        close(tfd);
+        if (!rawTplBlob.empty()) secureZero(rawTplBlob.data(), rawTplBlob.size());
+        if (!wOk) return errJson("tmp_template_write_failed");
+
+        // Check if cancel arrived before spawning worker (closes TOCTOU window).
+        {
+            std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            if (gFaceCancelRequested) return errJson("cancelled");
+        }
+
+        int pipefd[2];
+        if (pipe(pipefd) != 0) return errJson("pipe_failed");
+
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&fa, pipefd[0]);
+        posix_spawn_file_actions_addclose(&fa, pipefd[1]);
+
+        std::string liveArg = requireLive ? "1" : "0";
+        std::string rotArg  = std::to_string(dispRotDeg);
+        std::vector<char *> argvVec = {
+            const_cast<char *>(kFaceWorkerPath),
+            const_cast<char *>("--mode"), const_cast<char *>("auth"),
+            const_cast<char *>("--models"), const_cast<char *>(kFaceModelsDir),
+            const_cast<char *>("--templates"), const_cast<char *>(wsGuard.tmpPath.c_str()),
+            const_cast<char *>("--user"), const_cast<char *>(user.c_str()),
+            const_cast<char *>("--require-live"), const_cast<char *>(liveArg.c_str()),
+            const_cast<char *>("--timeout-ms"), const_cast<char *>("3500"),
+        };
+        if (hasDispRot) {
+            argvVec.push_back(const_cast<char *>("--display-rot"));
+            argvVec.push_back(const_cast<char *>(rotArg.c_str()));
+        }
+        argvVec.push_back(nullptr);
+        pid_t wpid = -1;
+        int rc = posix_spawn(&wpid, kFaceWorkerPath, &fa, nullptr, argvVec.data(), environ);
+        posix_spawn_file_actions_destroy(&fa);
+        close(pipefd[1]);
+        if (rc != 0 || wpid <= 1) {
+            close(pipefd[0]);
+            return errJson("worker_spawn_failed");
+        }
+        {
+            std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            gActiveFaceWorkerPid = wpid;
+            if (gFaceCancelRequested) {
+                (void)kill(wpid, SIGTERM);
+            }
+        }
+
+        // Bounded poll()+read() with SIGTERM -> SIGKILL escalation so a hung worker can NEVER wedge gFaceAuthInProgress.
+        std::string workerOut;
+        const uint64_t deadlineMs = opd_idle::uptimeMs() + 4800ULL;
+        bool timedOutHard = false;
+        for (;;) {
+            const uint64_t nowMs = opd_idle::uptimeMs();
+            if (nowMs >= deadlineMs) {
+                timedOutHard = true;
+                (void)kill(wpid, SIGTERM);
+                break;
+            }
+            struct pollfd pfd = { pipefd[0], POLLIN, 0 };
+            const int waitMs = static_cast<int>(std::min<uint64_t>(250ULL, deadlineMs - nowMs));
+            int pr = poll(&pfd, 1, waitMs);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+            if (pfd.revents & (POLLIN | POLLHUP)) {
+                char rbuf[1024];
+                ssize_t rn = read(pipefd[0], rbuf, sizeof(rbuf));
+                if (rn < 0 && errno == EINTR) continue;
+                if (rn <= 0) break;
+                workerOut.append(rbuf, static_cast<size_t>(rn));
+                if (workerOut.size() > 8192) break;
+            } else {
+                break;
+            }
+        }
+        close(pipefd[0]);
+
+        // Reap worker with bounded waitpid + SIGKILL escalation.
+        int status = 0;
+        bool reaped = false;
+        const uint64_t reapDeadlineMs = opd_idle::uptimeMs() + 500ULL;
+        while (opd_idle::uptimeMs() < reapDeadlineMs) {
+            pid_t wr = waitpid(wpid, &status, WNOHANG);
+            if (wr == wpid || (wr < 0 && errno != EINTR)) {
+                reaped = true;
+                break;
+            }
+            usleep(15000);
+        }
+        if (!reaped) {
+            (void)kill(wpid, SIGKILL);
+            while (waitpid(wpid, &status, 0) < 0 && errno == EINTR) {}
+        }
+
+        bool wasCancelled = false;
+        {
+            std::lock_guard<std::mutex> lk(gFaceWorkerMutex);
+            gActiveFaceWorkerPid = -1;
+            wasCancelled = gFaceCancelRequested;
+        }
+
+        bool workerOk = false;
+        std::string verdict = wasCancelled ? "cancelled" : (timedOutHard ? "timeout" : "timeout");
+        if (!wasCancelled) {
+            (void)json_detail::findJsonBool(workerOut, "ok", workerOk);
+            (void)json_detail::findJsonString(workerOut, "verdict", verdict);
+        }
+
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+
+        if (!workerOk || verdict != "unlocked") {
+            bool disarmed = false;
+            if (verdict == "spoof" || verdict == "mismatch") {
+                disarmed = gFaceRamSession.recordFaceFailure();
+            }
+            os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_face failed verdict=%{public}s consecFails=%u disarmed=%d",
+                   verdict.c_str(), gFaceRamSession.consecutiveFails(), disarmed ? 1 : 0);
+            std::string r = "{\"ok\":false,\"error\":\"" + json_detail::escape(verdict) + "\"";
+            r += ",\"faceRamArmed\":" + jsonBool(!disarmed && gFaceRamSession.isArmed(user, now));
+            r += ",\"faceConsecutiveFails\":" + std::to_string(gFaceRamSession.consecutiveFails());
+            r += "}";
+            return r;
+        }
+
+        std::string plainPass;
+        if (!gFaceRamSession.copyPasswordIfArmed(user, now, plainPass)) {
+            return errJson("face_requires_pin_first");
+        }
+        if (!verifyMacOSPassword(user, plainPass)) {
+            secureZeroString(plainPass);
+            gFaceRamSession.disarm();
+            return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true,\"faceRamArmed\":false}";
+        }
+        gFaceRamSession.recordFaceSuccess(now);
+        LockoutState lst = loadLockout();
+        recordSuccessfulAuth(lst, now);
+        saveLockout(lst);
+        if (peer.may.lockScreen) {
+            bool clearedStaleCurtain = false;
+            {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                if (gCurtainPolicy.isActive()) {
+                    gCurtainPolicy.deactivate();
+                    clearedStaleCurtain = true;
+                }
+            }
+            if (clearedStaleCurtain) {
+                cancelCurtainWatchdogAsync();
+                writeCurtainStateFile(false, -1, 0u, 0ULL);
+                kickIdleDisplayMonitor();
+                os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_face (SecurityAgentHelper) cleared preempted curtain state");
+            }
+        }
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_face OK for user=%{public}s", user.c_str());
+
+        std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(user) + "\"";
+        if (peer.may.lockScreen) {
+            resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
+        } else if (isCurtainCaller) {
+            // Hot Curtain Lock NEVER receives the plaintext macOS password; only a one-shot
+            // CSPRNG RAM-bound faceToken consumed by curtain_unlock (wiped on screenOff).
+            uint64_t nonce = 0ULL;
+            if (!randomBytes(reinterpret_cast<uint8_t *>(&nonce), sizeof(nonce)) || nonce == 0ULL) {
+                secureZeroString(plainPass);
+                return errJson("rng_failed");
+            }
+            uint64_t tok = 0ULL;
+            {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                tok = gCurtainPolicy.issueFaceVerifiedToken(monoRawMs(), nonce);
+            }
+            if (tok == 0ULL) {
+                secureZeroString(plainPass);
+                return errJson("curtain_not_active");
+            }
+            resp += ",\"faceToken\":" + std::to_string(tok);
+        }
+        resp += "}";
+        secureZeroString(plainPass);
+        return resp;
     }
 
     if (cmd == "claim_idle_lock") {
@@ -596,6 +1310,7 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         }
         // Mark BEFORE returning so subsequent power-button locks / logouts ALWAYS show lockscreen UI.
         (void)markBootAutoLoginDone();
+        gFaceRamSession.arm(user, plainPass, now);
         LockoutState lst = loadLockout();
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
@@ -611,6 +1326,26 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
     if (cmd == "touch_acquire") {
         if (!peer.may.screenControls) {
             return errJson("unauthorized");
+        }
+        // If Path 2B SecurityAgentHelper preempts an active Hot Curtain Lock (external hard lock),
+        // deactivate the orphaned root curtain state immediately so the watchdog, 12s auto-off,
+        // and /var/run/opd-unlock-curtain.state never linger onto the unlocked desktop.
+        if (peer.may.lockScreen) {
+            bool clearedCurtain = false;
+            {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                if (gCurtainPolicy.isActive()) {
+                    gCurtainPolicy.deactivate();
+                    clearedCurtain = true;
+                }
+            }
+            if (clearedCurtain) {
+                cancelCurtainWatchdogAsync();
+                writeCurtainStateFile(false, -1, 0u, 0ULL);
+                cancelActiveFaceWorker();
+                kickIdleDisplayMonitor();
+                os_log(OS_LOG_DEFAULT, "[opd-unlockd] touch_acquire (SecurityAgentHelper) deactivated preempted curtain state");
+            }
         }
         uint32_t prev = gHidGuard.acquireDirectTouch();
         gAudioSpinGuard.notifyTouchAcquire();
@@ -634,7 +1369,8 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         if (!json_detail::findJsonString(req, "secret", rawSecret)) {
             return errJson("bad_request", "missing secret");
         }
-        if (!mayTrySecret(peer.may)) {
+        const bool isCurtainOwner = isVerifiedCurtainOwner(peer);
+        if (!mayTrySecret(peer.may) && !isCurtainOwner) {
             // Not an attempt. If this is the lock screen after all, at a place we do not know, it goes to the macOS password (verify_native).
             secureZeroString(rawSecret);
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s refused: uid=%u program=%{public}s",
@@ -706,14 +1442,35 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         // Verify decrypted password still matches live macOS OpenDirectory password (self-healing!)
         if (!verifyMacOSPassword(env.username, plainPass)) {
             secureZeroString(plainPass);
+            gFaceRamSession.disarm();
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] Vault decrypted OK but macOS password has changed!");
-            return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
+            return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true,\"faceRamArmed\":false}";
         }
 
+        gFaceRamSession.arm(env.username, plainPass, now);
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
+        if (isCurtainOwner || peer.may.lockScreen) {
+            bool hadCurtain = false;
+            {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                hadCurtain = gCurtainPolicy.isActive();
+                if (hadCurtain) gCurtainPolicy.deactivate();
+            }
+            if (hadCurtain || isCurtainOwner) {
+                cancelCurtainWatchdogAsync();
+                writeCurtainStateFile(false, -1, 0u, 0ULL);
+                cancelActiveFaceWorker();
+                if (isCurtainOwner) {
+                    gAudioSpinGuard.notifyTouchRelease();
+                    (void)gHidGuard.releaseDirectTouch();
+                }
+                kickIdleDisplayMonitor();
+            }
+        }
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s OK for user=%{public}s (peer=%{public}s)",
-               cmd.c_str(), env.username.c_str(), peer.may.lockScreen ? "SecurityAgentHelper" : "root");
+               cmd.c_str(), env.username.c_str(),
+               peer.may.lockScreen ? "SecurityAgentHelper" : (isCurtainOwner ? "curtain" : "root"));
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
         // ONLY release decrypted password to verified SecurityAgentHelper-arm64 (never to normal userland apps!)
@@ -733,14 +1490,54 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("bad_request");
         }
         bool ok = verifyMacOSPassword(user, pass);
-        secureZeroString(pass);
         if (ok) {
+            bool clearedCurtain = false;
+            bool isCurtainCaller = false;
+            uint32_t curtainOwnerUid = 0u;
+            if (isVerifiedCurtainOwner(peer, &curtainOwnerUid)) {
+                isCurtainCaller = true;
+                // Security: verify that the authenticated macOS username actually belongs to the locked
+                // curtain owner UID BEFORE mutating gFaceRamSession or clearing global lockout!
+                struct passwd *pw = getpwnam(user.c_str());
+                if (!pw || static_cast<uint32_t>(pw->pw_uid) != curtainOwnerUid) {
+                    secureZeroString(pass);
+                    os_log_error(OS_LOG_DEFAULT,
+                                 "[opd-unlockd] verify_native user=%{public}s does not match curtain ownerUid=%u; curtain kept locked",
+                                 user.c_str(), curtainOwnerUid);
+                    return errJson("wrong_user_for_curtain");
+                }
+            }
+            // Only arm gFaceRamSession if no enrolled face_vault belongs to a different user.
+            FaceVaultEnvelope fenvCheck;
+            const bool canArmFaceForUser = !loadFaceVault(fenvCheck) || fenvCheck.username.empty() || fenvCheck.username == user;
+            if (canArmFaceForUser) {
+                gFaceRamSession.arm(user, pass, now);
+            }
+            secureZeroString(pass);
             LockoutState lst = loadLockout();
             recordSuccessfulAuth(lst, now);
             saveLockout(lst);
+            if (isCurtainCaller || peer.may.lockScreen) {
+                std::lock_guard<std::mutex> lk(gCurtainMutex);
+                if (gCurtainPolicy.isActive() && (!isCurtainCaller || gCurtainPolicy.state().ownerUid == curtainOwnerUid)) {
+                    gCurtainPolicy.deactivate();
+                    clearedCurtain = true;
+                }
+            }
+            if (clearedCurtain) {
+                cancelCurtainWatchdogAsync();
+                writeCurtainStateFile(false, -1, 0u, 0ULL);
+                cancelActiveFaceWorker();
+                if (isCurtainCaller) {
+                    gAudioSpinGuard.notifyTouchRelease();
+                    (void)gHidGuard.releaseDirectTouch();
+                }
+                kickIdleDisplayMonitor();
+            }
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] verify_native OK for user=%{public}s; lockout cleared", user.c_str());
             return "{\"ok\":true}";
         }
+        secureZeroString(pass);
         return errJson("wrong_password");
     }
 
@@ -815,6 +1612,144 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s saved for user=%{public}s", cmd.c_str(), user.c_str());
+        return buildStatusJson();
+    }
+
+    if (cmd == "setup_face") {
+        if (!peer.may.root && !peer.may.controlCentre) {
+            return errJson("unauthorized");
+        }
+        std::string user, pass, tplHex;
+        uint64_t tplCount = 0;
+        bool requireLive = true;
+        if (!json_detail::findJsonString(req, "username", user) ||
+            !json_detail::findJsonString(req, "password", pass) ||
+            !json_detail::findJsonString(req, "templatesHex", tplHex) ||
+            !json_detail::findJsonU64(req, "templateCount", tplCount)) {
+            secureZeroString(pass);
+            return errJson("bad_request");
+        }
+        (void)json_detail::findJsonBool(req, "requireLiveness", requireLive);
+        if (!verifyMacOSPassword(user, pass)) {
+            secureZeroString(pass);
+            return errJson("invalid_macos_password");
+        }
+        if (tplCount == 0u || tplCount > kFaceMaxTemplates) {
+            secureZeroString(pass);
+            return errJson("invalid_template_count");
+        }
+        std::vector<uint8_t> rawBlob;
+        if (!fromHex(tplHex, rawBlob) || rawBlob.size() != static_cast<size_t>(tplCount) * kFaceEmbedBytes) {
+            secureZeroString(pass);
+            return errJson("invalid_template_blob");
+        }
+        constexpr size_t kDim = kFaceEmbedBytes / sizeof(float);
+        for (uint64_t t = 0; t < tplCount; ++t) {
+            double normSq = 0.0;
+            for (size_t i = 0; i < kDim; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, rawBlob.data() + (static_cast<size_t>(t) * kDim + i) * sizeof(float), sizeof(float));
+                if (!std::isfinite(v)) {
+                    secureZero(rawBlob.data(), rawBlob.size());
+                    secureZeroString(pass);
+                    return errJson("invalid_template_values");
+                }
+                normSq += static_cast<double>(v) * static_cast<double>(v);
+            }
+            if (!(normSq > 1e-12)) {
+                secureZero(rawBlob.data(), rawBlob.size());
+                secureZeroString(pass);
+                return errJson("invalid_template_values");
+            }
+        }
+        std::string hwUuid = getHardwareUuid();
+        if (hwUuid.empty()) {
+            secureZeroString(pass);
+            return errJson("hw_uuid_missing");
+        }
+        uint8_t salt[kSaltLen], iv[kIvLen];
+        if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) {
+            secureZeroString(pass);
+            return errJson("rng_failed");
+        }
+        FaceVaultEnvelope fenv;
+        const bool encOk = encryptFaceTemplates(rawBlob, static_cast<uint32_t>(tplCount),
+                                                user, hwUuid, /*enabled=*/true, requireLive,
+                                                salt, iv, fenv);
+        if (!rawBlob.empty()) secureZero(rawBlob.data(), rawBlob.size());
+        if (!encOk || !saveFaceVault(fenv)) {
+            secureZeroString(pass);
+            return errJson("face_vault_save_failed");
+        }
+        // Immediately arm RAM session so user can test face unlock on next lock without re-entering PIN.
+        gFaceRamSession.arm(user, pass, now);
+        secureZeroString(pass);
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] setup_face saved %llu templates for user=%{public}s live=%d",
+               static_cast<unsigned long long>(tplCount), user.c_str(), requireLive ? 1 : 0);
+        return buildStatusJson();
+    }
+
+    if (cmd == "delete_face") {
+        if (!peer.may.root) {
+            FaceVaultEnvelope fenv;
+            const bool hasVault = loadFaceVault(fenv);
+            std::string user, pass;
+            if (!json_detail::findJsonString(req, "username", user) ||
+                !json_detail::findJsonString(req, "password", pass) ||
+                (hasVault && user != fenv.username) ||
+                !verifyMacOSPassword(user, pass)) {
+                secureZeroString(pass);
+                return errJson("invalid_macos_password");
+            }
+            secureZeroString(pass);
+        }
+        cancelActiveFaceWorker();
+        gFaceRamSession.disarm();
+        if (!deleteFaceVault()) return errJson("face_vault_delete_failed");
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] delete_face OK");
+        return buildStatusJson();
+    }
+
+    if (cmd == "set_face_prefs") {
+        FaceVaultEnvelope fenv;
+        if (!loadFaceVault(fenv)) return errJson("face_not_enrolled");
+
+        bool hasEnabled = false, reqEnabled = fenv.enabled;
+        bool hasLive = false, reqLive = fenv.requireLiveness;
+        hasEnabled = json_detail::findJsonBool(req, "faceEnabled", reqEnabled);
+        hasLive    = json_detail::findJsonBool(req, "faceRequireLiveness", reqLive);
+        const bool wantsEnableFace      = hasEnabled && reqEnabled && !fenv.enabled;
+        const bool wantsDisableLiveness = hasLive && !reqLive && fenv.requireLiveness;
+
+        bool passwordOk = false;
+        std::string pass;
+        if (!peer.may.root && (wantsEnableFace || wantsDisableLiveness)) {
+            std::string user;
+            if (json_detail::findJsonString(req, "username", user) &&
+                json_detail::findJsonString(req, "password", pass) &&
+                user == fenv.username) {
+                passwordOk = verifyMacOSPassword(user, pass);
+            }
+        }
+        if (!mayMutateFacePrefs(peer.may, wantsEnableFace, wantsDisableLiveness, passwordOk)) {
+            secureZeroString(pass);
+            return errJson((wantsEnableFace || wantsDisableLiveness) ? "invalid_macos_password" : "unauthorized");
+        }
+
+        if (hasEnabled) {
+            fenv.enabled = reqEnabled;
+            if (!reqEnabled) {
+                cancelActiveFaceWorker();
+                gFaceRamSession.disarm();
+            } else if (passwordOk && !pass.empty()) {
+                gFaceRamSession.arm(fenv.username, pass, now);
+            }
+        }
+        secureZeroString(pass);
+        if (hasLive) {
+            fenv.requireLiveness = reqLive;
+        }
+        if (!saveFaceVault(fenv)) return errJson("face_vault_save_failed");
         return buildStatusJson();
     }
 
@@ -915,7 +1850,7 @@ void handleClient(int cfd) {
     ssize_t n;
     while ((n = read(cfd, buf, sizeof(buf))) > 0) {
         req.append(buf, static_cast<size_t>(n));
-        if (req.find('\n') != std::string::npos || req.size() > 16384) break;
+        if (req.find('\n') != std::string::npos || req.size() > 65536) break;
     }
     secureZero(buf, sizeof(buf));
 
@@ -986,7 +1921,12 @@ int main() {
 
     os_log(OS_LOG_DEFAULT, "[opd-unlockd] Listening on %{public}s (pid=%d)", kSockPath, getpid());
 
+    // Clean any stale curtain state file from a previous daemon crash/reboot before serving.
+    writeCurtainStateFile(false, -1, 0u, 0ULL);
+    gCurtainWatchdogQueue = dispatch_queue_create("org.unixnu.opdunlock.curtain-watchdog", DISPATCH_QUEUE_SERIAL);
+
     startIdleDisplayMonitor();
+    startScreenWaitBridge();
     while (gRunning) {
         int cfd = accept(sfd, nullptr, nullptr);
         if (cfd < 0) {
@@ -996,8 +1936,50 @@ int main() {
         std::thread(handleClient, cfd).detach();
     }
 
+    cancelCurtainWatchdogAsync();
+    writeCurtainStateFile(false, -1, 0u, 0ULL);
+    cancelActiveFaceWorker();
+    {
+        std::lock_guard<std::mutex> lock(gStateMutex);
+        gFaceRamSession.disarm();
+    }
     gAudioSpinGuard.shutdown();
     close(sfd);
     unlink(kSockPath);
-    return 0;
+    _exit(0); // Clean fast exit so detached kernel-blocking screen_wait thread never touches destroyed globals.
+}
+
+void evaluateCurtainForIdle(uint32_t expectedUid,
+                            bool screenOff,
+                            bool hwClear,
+                            uint64_t wakeAgeSec,
+                            uint64_t hidIdleSec,
+                            uint64_t inputAgeSec,
+                            bool &outCurtainLocked,
+                            bool &outShouldAutoOff,
+                            uint64_t &outSecondsLeft) {
+    outCurtainLocked = false;
+    outShouldAutoOff = false;
+    outSecondsLeft = UINT64_MAX;
+    if (expectedUid == 0u) return;
+
+    opd_curtain::CurtainSnapshot snap;
+    bool shouldOff = false;
+    uint64_t leftSec = UINT64_MAX;
+    {
+        std::lock_guard<std::mutex> lk(gCurtainMutex);
+        if (!gCurtainPolicy.isActive()) return;
+        snap = gCurtainPolicy.state();
+        if (snap.ownerUid != expectedUid) return;
+        const uint64_t nowMono = monoRawMs();
+        shouldOff = gCurtainPolicy.shouldAutoScreenOff(screenOff, hwClear, wakeAgeSec, hidIdleSec, inputAgeSec, nowMono);
+        leftSec = gCurtainPolicy.secondsUntilAutoScreenOff(wakeAgeSec, hidIdleSec, inputAgeSec, nowMono);
+    }
+    // Independently verify owner process is still alive (prevents stale state if exit races).
+    if (procBirthUs(snap.ownerPid, snap.ownerUid, kControlCentreProgram) != snap.ownerBirthUs) {
+        return;
+    }
+    outCurtainLocked = true;
+    outShouldAutoOff = shouldOff;
+    outSecondsLeft = leftSec;
 }
