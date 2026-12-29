@@ -35,6 +35,7 @@ bash scripts/check_prereqs.sh
 2. **按住「音量上键」进入 Boot Menu**：
    - 关机状态下，**先按住「音量上键（Vol+）」不放，再按「电源键」开机**（重启时则在屏幕黑屏/刚亮起时持续按住「音量上键」）。
    - 待屏幕黑底白字出现 **`Entering Boot Menu`** 时**立即松开所有按键**，静等约 3 秒保护延时（避免按住的按键误触菜单）。
+   - **冷启动漏检时的备选时机**：如果关机按键直接出现 `Booting Normal Boot` 进了 ColorOS，可先正常进入 Android，再在**触发正常重启前就按住「音量上键」**，看到 `Entering Boot Menu` 立刻松手（无需切换 Android A/B 槽位）。
 3. **选中 `Enter Fastboot`**：
    - 屏幕出现 **`Boot Menu`** 后，使用 **音量上 / 下键** 移动光标至 **`Enter Fastboot`**，按 **电源键** 确认。
    - 屏幕切换为黑底白字 **`FASTBOOT MODE`**，此时用 USB-C 数据线连接电脑。
@@ -153,6 +154,14 @@ zstd -dc releases/companion/opd-hw-check.tar.zst | tar -xf - -C /tmp/
 
 2. **免路由器 USB-C 直连 SSH（IPv6 Link-Local）**：
    - 插入 USB-C 线后，Mac 宿主机将自动出现 `OPD2515` 以太网口（无需配置 IPv4、不抢默认上网路由），可直接用 `ping6 ff02::1%<enX>` 发现平板 IPv6 地址并 `ssh -6 macos@fe80::...%<enX>` 登录。
+   - **注意**：USB 网卡就绪与平板 SSH 服务开启是两个独立前提。若首次连接提示 `Connection refused`，请先在平板 **「系统设置 → 通用 → 共享」** 中临时开启 **「远程登录」**（限制授权用户，用完可关闭）。
+
+3. **无实体键盘时通过 Mac USB 实时转发键盘输入**：
+   - 首次开机尚未安装 `OPDTouchControl` 虚拟键盘且停留在锁屏密码框时，可在宿主机仓库根目录运行：
+     ```bash
+     python3 scripts/usb_console.py --kbd
+     ```
+   - 确认平板输入框已获得焦点、宿主机切至英文输入法并保持终端在前台即可直接打字；完成后按 **`Ctrl + ]`**，松开再按 **`q`** 退出。
 
 ---
 

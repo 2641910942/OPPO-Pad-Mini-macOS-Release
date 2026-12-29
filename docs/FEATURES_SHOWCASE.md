@@ -54,6 +54,7 @@
 - **四档真硬件高刷动态热切**：落地 BOE XN254 `v2` DCS 切频指令与 4 组 `TimingElements`，在 macOS 原生「系统设置 → 显示器」即可零闪烁热切 **`60 / 90 / 120 / 144 Hz`**！
 - **点对点 Retina HiDPI 与 DCI-P3 广色域**：发布原厂 BOE XN254 DCI-P3 D65 色域与 `124×186 mm` 物理尺寸（`OPPO Pad Mini 8.8 Retina`），支持 True Tone 与 HBM 高亮模式。
 - **3nm DSI PHY v7.2 5 通道硬件 ULPS**：息屏自动进入 5-lane ULPS 深度省电态，实测 6 秒息屏功耗骤降至 **`539 mW`**，唤醒逐像素无损一致。
+- **USB-C DisplayPort Alt-Mode 外接双屏 + DP 音频**：3nm QMP DP PHY 支持 RBR/HBR/HBR2/**HBR3**（无 DSC、无 Thunderbolt），内屏与外接屏同时输出（扩展/镜像）；默认单 mixer 最高 `2560×1440 @ 60 Hz`，`v0.5.4` 起开启 `s6 tune display.wide 1`（双 mixer 3D Merge + 宽总线）最高支持 **`3840×2160 @ 60 Hz`**（详参 [FAQ_AND_RECOVERY.md · Q3.5](FAQ_AND_RECOVERY.md)）。
 
 ![144Hz OLED 设置](../assets/screenshots/02-display-144hz-oled-hidpi.png)
 

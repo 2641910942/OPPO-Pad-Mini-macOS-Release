@@ -130,8 +130,15 @@ macOS 27.3:UniXNU.efi
 
 ## 六、日常脱线双系统使用与安全防护（`scale=4` / `0x3e` / Boot Guard）
 
+- **两层启动菜单辨认对照（拔线开机时如何确认自己在哪一层）**：
+
+  | 层级 | 触发方式 / 出现时机 | 屏幕典型选项 | 作用说明 |
+  |---|---|---|---|
+  | **第一层：GBL SuperFb Boot Menu** | 关机/重启时按住「音量上键」，看到 `Entering Boot Menu` 后松手 | `Normal Boot`、`macOS 27.3`、`Enter Fastboot`、`Android Tools` | 选择启动 **ColorOS（`Normal Boot`）**、进入 **macOS 引导器（`macOS 27.3`）**，或进入 **GBL Fastboot（`Enter Fastboot`）** 用于联机引导；**SuperFb 会记住你上次的选择**，之后直接按电源键默认进该系统 |
+  | **第二层：UniXNU 内核槽位菜单** | 选中 `macOS 27.3`（或默认项已是 macOS）后进入 | `Stable`、`Next`、`Restart`、`Power off`、`UEFI Tools` | **`Stable` 与 `Next` 都是 macOS 双槽内核**（用于 OTA 试飞与自动回退），不负责切回 ColorOS |
+
 - **竖屏完整菜单（`[ui] scale = 4`）**：最新 `releases/efi/unixnu.toml.template` 已内置 `[ui] scale = 4`，解决 OPD2515 `1680×2520` 竖屏默认 `scale=7` 一屏仅显示 2 项且标题截断的问题，所有菜单项（`Stable`、`Next`、`Restart`、`Power off`、`UEFI Tools`）一屏完整可见。老用户直接向 `p17` 上的 `\EFI\UniXNU\unixnu.toml` 补入 `[ui]` + `scale = 4` 即可生效，无需重编 `UniXNU.efi`。
-- **拔线冷开机切换系统**：不插 USB 线，关机状态下**按电源键开机并同时按住「音量上键」约 1 秒**，进入 SuperFb **Boot Menu**，用音量键选择 **`macOS 27.3`** 或 **`Normal Boot`（Android）** 按电源键启动（SuperFb 会自动记住上次选择作为下次直接按电源键的默认系统）。
+- **拔线冷开机切换系统**：不插 USB 线，关机状态下**先按住「音量上键」再按电源键开机**，看到 `Entering Boot Menu` 立刻松手进入第一层 SuperFb **Boot Menu**，用音量键选择 **`macOS 27.3`** 或 **`Normal Boot`（Android）** 按电源键启动（SuperFb 会自动记住上次选择作为下次直接按电源键的默认系统）。若冷启动偶发漏检直接显示 `Booting Normal Boot` 进入 ColorOS，可在 ColorOS 下**先按住「音量上键」再触发正常重启**，看到 `Entering Boot Menu` 即松手，无需切换 Android A/B 槽位。
 - **macOS 原生关机 / 重启 / 0 按键双向互切（Android ↔ macOS）与 GBL Fastboot（`0x3d`）**：
   - **重启保持当前系统**：点击左上角苹果菜单 **「重新启动…」/「关机…」**（或 `sysctl -w kern.opd2515_reboot_gbl=3` / 串口 `reboot`），通过 XNU `PE_halt_restart` → PSCI `SYSTEM_RESET/SYSTEM_OFF` 干净重启并继续进入当前 BDS 默认系统；
   - **macOS → Android（0 按键，全版本 `BDS.efi` 通用）**：在菜单栏 **`OPDTouchControl.app`** 点击底部 **「重启到 Android」**（或 SSH 执行 `sysctl -w kern.opd2515_reboot_gbl=2` / 串口输入 `reboot android`），内核先通过 `kern.opd2515.switch_status` 核验 LUN4/5 `efisp`（`EF00` + `MZ` + `SFB1` + 无 LUN0 `EF00` 冲突 + 非异物槽位），仅对尾 4 KiB 扇区槽位 0 执行单扇区 FUA 原子写回校验（保留 `[0..2048)` 与自定义槽位 1，绝不触碰前部 `BDS.efi`；若当前已是 Android 则 0 写盘），同时写入 `0x3e` 兜底，**无需任何用户重刷 `BDS.efi`** 即可 0 按键直进原厂 Android！（新版 `BDS.efi` 如需保留 macOS 默认项做一次性切 Android，可使用 `sysctl -w kern.opd2515_reboot_gbl=4` 或串口 `reboot android oneshot`）；

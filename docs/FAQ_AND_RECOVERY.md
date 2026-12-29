@@ -16,7 +16,7 @@
 
 | 模块 | 当前状态 | 说明与规划 |
 |---|---|---|
-| **USB-C Host (xHCI)、DisplayPort 外接屏与有线音频** | ✅ 已完备 | 冷启默认保持 USB-C 串口 + `en1` 高速直连网卡并自动监听只读 UCSI 2.1 / AltMode PAN：插**有源 PD-IN / DP 扩展坞**时**免开 OTG 自动即插即用**拉起外接双屏（扩展/镜像、正反插自适应、息屏唤醒恢复）+ 扩展坞键鼠/U 盘 + DP 音频（ADSP `DISPLAY_PORT-RX-0`）+ PD 边充边用（零 5V 升压、无 10 分钟超时）；插**无源外设 / Type-C 耳机**（原生 `AppleUSBAudio`）时在 **OPPO Pad 控制中心** 开启 **USB-C OTG** 提供 5V 反向供电；拔线自动干净回退单屏、内置扬声器与串口/`en1` |
+| **USB-C Host (xHCI)、DisplayPort 外接屏与有线音频** | ✅ 已完备 | 冷启默认保持 USB-C 串口 + `en1` 高速直连网卡并自动监听只读 UCSI 2.1 / AltMode PAN：插**有源 PD-IN / DP 扩展坞**时**免开 OTG 自动即插即用**拉起外接双屏（扩展/镜像、正反插自适应、息屏唤醒恢复，默认最高 `2560×1440@60Hz`，`v0.5.4` 起开启 `s6 tune display.wide 1` 最高 **`3840×2160@60Hz`**；暂不支持 5K / DSC / 外接 HiDPI，详见下文 Q3.5）+ 扩展坞键鼠/U 盘 + DP 音频（ADSP `DISPLAY_PORT-RX-0`）+ PD 边充边用（零 5V 升压、无 10 分钟超时）；插**无源外设 / Type-C 耳机**（原生 `AppleUSBAudio`）时在 **OPPO Pad 控制中心** 开启 **USB-C OTG** 提供 5V 反向供电；拔线自动干净回退单屏、内置扬声器与串口/`en1` |
 | **真深度休眠（`CL5/SS3` `< 800 mW`）与 DDR 动态调频** | 🟡 持续调优中 | `v0.2.5` 已默认开启 OLED 面板真休眠（`0x28/0x10` + 5-lane DSI ULPS，短时最低 `539 mW`）与锁屏节流；`v0.3.0` 已落盘 CPU/DDR 解耦调频（含 UFS 4.0 DDR QoS 护栏）、Wi-Fi STA PS 与 `CL5` 深睡底座，断充持续息屏已由早期 `2028 mW` 降至 **`1291–1550 mW`**；后续将继续推进完整 `s2idle/SS3` 压至 `< 800 mW` |
 | **SuperVOOC v5 & 第三方 USB-PD/PPS 快充** | ✅ 已完备 | `v0.2.0` 已打通原厂 **SuperVOOC v5 67W 快充**（`WAS4783` + 双并联 `SC8547D`，默认 `opd-fastchg=61`），`v0.2.5`（PR #14）已补齐**第三方标准 USB-PD PPS 双电荷泵直充 + Fixed 9V/12V 降压回退**，均带 USB Host/OTG fail-closed 互锁与 **80% 充电上限滞回护电池** |
 | **主动手写笔与磁吸无线笔充** | ✅ 已完备 | `v0.2.1` 已打通 **OPPO Pencil 3** 原生 Stylus HID（Goodix GT9966 压感/倾斜/手掌防误触 + 150 ms 笔优先 + 16× 亚像素 + 双模式单击镜像）与 **`MT5806@0x2b` 磁吸无线笔充**（100% 停充 / 80% 回充），配套 `OPDPenBridge-kit.tar.zst`（液态玻璃灵动岛 HUD + BLE 电量/双击侧键） |
@@ -72,6 +72,21 @@
 - 在原生 **系统设置 → 显示器** 中可直接选择 **`144 / 120 / 90 / 60 Hertz`** 与分辨率、`0°/90°/180°/270°` 旋转。
 - 也可在菜单栏点击 `OPDTouchControl.app` 一键切换自动旋转、方向锁定与手动旋转。
 
+### Q3.5：外接显示器最高支持什么分辨率与刷新率？DP 链路规格如何？支持 Apple Studio Display（5K60）吗？
+
+外接显示通过 OPPO Pad Mini 的 **USB-C DisplayPort Alt-Mode** 硬件输出（设备**无 Thunderbolt / USB4 控制器**），当前驱动能力与硬上限如下：
+
+| 规格项 | 当前支持状态 | 说明 |
+|---|---|---|
+| **默认最高分辨率** | `2560×1440 @ 60 Hz`（1×） | 默认单 Layer Mixer（`display.wide = 0`），单 mixer 宽度上限 `2560 px` |
+| **宽屏模式最高分辨率（`v0.5.4+`）** | **`3840×2160 @ 60 Hz`（4K60，1×）** | 默认关闭；在终端/串口执行 `s6 tune display.wide 1`（或启动参数 `dp-wide=1`）启用双 Layer Mixer（3D Merge）+ 宽总线 |
+| **5K60（如 `5120×2880@60Hz`）** | ❌ **不支持** | 受三重硬上限约束：① 驱动暂不支持 **DSC 压缩**；② SM8845P `dptx0_pixel0_clk` 上限 `675 MHz`；③ 外接直扫帧缓冲槽位上限 **`32 MiB`**（4K `3840×2160×4 B = 31.64 MiB` 刚好落入，5K `5120×2880×4 B = 56.25 MiB` 超出上限） |
+| **DP 链路速率 / 通道 / DSC** | **RBR / HBR / HBR2 / HBR3**（2/4-lane），**无 DSC** | 依显示器与线材/扩展坞自动训练链路；仅只读记录 DPCD `dsc`/`fec`，不启用压缩输出 |
+| **双屏与外接 HiDPI** | ✅ 内屏 + 外屏同时显示（扩展/镜像） | 暂不支持仅外接息内屏（Clamshell，见 `#309`）与外接 2× HiDPI 缩放（见 `#308`） |
+| **DP 音频与 PD 回充** | ✅ 支持 DP 音频与标准 PD 供电 | 为保证硬件安全，DP / USB Host 活跃期间快充驱动默认启用保护互锁，**不会触发高压大功率快充**（详见 `#242`） |
+
+- **关于 Apple Studio Display（5K）**：截至 `v0.5.4` **尚未有实机验证记录**。由于平板无 Thunderbolt 控制器且不支持 5K / DSC，直连时 Studio Display 会降级走 USB-C DP Alt-Mode（按显示器 EDID 协商至不高于 4K/2.5K 的模式，具体取决于 EDID 与 `display.wide=1`）；苹果私有协议控制项（**亮度调节、True Tone、Center Stage**）不支持；背后 USB-C 接口在 4-lane DP 模式下仅剩 USB 2.0 带宽。欢迎有设备的用户实测并反馈日志。
+
 ### Q4：如果 `OPDUnlock` 触控锁屏遇到异常无法解锁怎么办？
 - 在锁屏界面底部始终保留 **「使用系统密码」** 按钮，可一键退回 macOS 原生密码输入。
 - 若需彻底恢复系统默认登录机制，通过 USB-C `en1` 或 Wi-Fi SSH 登录平板后执行：
@@ -107,3 +122,7 @@
 | **macOS 安全更新路径** | 项目双槽 OTA / 源码重编 | 不支持直接走 Apple 系统设置「软件更新」在线升级；Apple 发布新版本后需等待上游 `UniXNU` 与本仓完成内核/offset/IPSW 适配，再通过双槽 OTA 或本地重编升级（无固定 SLA）。 |
 | **高通 / OPPO 底层固件 CVE** | 随本机 ColorOS 版本固定 | 底层子系统固件（WPSS/ADSP/GPU/VPU 等）来自用户本机 ColorOS（如 `.310`/`.500`/`.501`）提取，且为保留解锁/引导链需关闭 Android 自动 OTA，因此底层固件安全补丁停留在所驻留的 ColorOS 版本。 |
 | **源码可审计性与可复现性** | 内核/驱动/脚本全开源 + `.pins` 校验 | 本仓驱动、7 个配套 Fork 与随行工具均开源可审计；固件与苹果基线镜像通过精确 `(sha256, size)` `.pins` 白名单校验，用户可在本地独立复现构建。 |
+
+### Q6.5：双系统部署 GBL 后，能否在引导层保留「伪回锁 / 启动状态伪装（`verifiedbootstate=green` / `flash.locked=1`）」？
+- **不在本项目路线图内**。OPPO Pad Mini 双系统依赖真解锁 Bootloader + GBL/SuperFb 引导链，本项目（含 `gbl_root_canoe` 与 `UniXNU`）**不会**在引导层加入 `verifiedbootstate` / `flash.locked` 伪装或任何针对银行 App / Play Integrity / 完整性校验的绕过功能。
+- 如果你在原厂 Android 侧对银行 App、支付风控或硬件 TEE 证明有刚性要求，请在解锁 Bootloader 或部署双系统前充分评估并权衡是否采用独立设备折腾。
