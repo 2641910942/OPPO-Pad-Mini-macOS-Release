@@ -14,6 +14,7 @@
 
 #include "OPDCameraClient.h"
 #include "OPDRaw10Isp.h"
+#include "OPDCameraFormatList.h"
 
 #include <atomic>
 #include <cstdio>
@@ -25,6 +26,12 @@
 using namespace opd2515_cam;
 using namespace opd2515_cam_client;
 using namespace opd2515_isp;
+
+// Drift guards: OPDCameraFormatList.h constants must equal the SDK FourCC values.
+static_assert(opdcamera::kOpdCameraTransportBuiltIn == static_cast<uint32_t>(kIOAudioDeviceTransportTypeBuiltIn),
+              "kOpdCameraTransportBuiltIn drifted from kIOAudioDeviceTransportTypeBuiltIn");
+static_assert(opdcamera::kOpdCameraTransportOther == static_cast<uint32_t>(kIOAudioDeviceTransportTypeOther),
+              "kOpdCameraTransportOther drifted from kIOAudioDeviceTransportTypeOther");
 
 static os_log_t gLog = nullptr;
 
@@ -153,12 +160,15 @@ private:
     _startCount      = 0;
     initIspState(&_isp);
 
-    // Expose standard 1280x720 (matches QuickTime High MG1280x720Video & WebRTC 720p directly with
-    // ZERO VTPixelTransferSession Metal blit!), 640x480 (MG640x480Video), and native 1:1 sensor quad.
-    _fmtDims.push_back({ 1280u, 720u });
-    _fmtDims.push_back({  640u, 480u });
-    if ((w != 1280u || h != 720u) && (w != 640u || h != 480u)) {
-        _fmtDims.push_back({ w, h });
+    // Format order contract lives in OPDCameraFormatList.h (shared with the Gate C host test):
+    // native 1:1 sensor quad FIRST so apps taking format index 0 (Photo Booth) get the sensor's
+    // true resolution, then 1280x720 and 640x480 for apps that ask by format description.
+    {
+        uint32_t dims[3][2] = {};
+        const uint32_t nFmt = opdcamera::opdCameraFormatOrder(w, h, dims);
+        for (uint32_t i = 0; i < nFmt; ++i) {
+            _fmtDims.push_back({ dims[i][0], dims[i][1] });
+        }
     }
 
     NSMutableArray<CMIOExtensionStreamFormat *> *fmts = [NSMutableArray array];
@@ -415,6 +425,7 @@ private:
 @property (nonatomic, strong) OPDCameraStreamSource *streamSource;
 @property (nonatomic, copy) NSString *modelName;
 @property (nonatomic, assign) BOOL canBeDefault;
+@property (nonatomic, assign) uint32_t transportType;
 - (instancetype)initWithCamId:(CamId)camId
                 localizedName:(NSString *)name
                     modelName:(NSString *)model
@@ -423,7 +434,8 @@ private:
                      streamID:(NSUUID *)streamID
                         width:(uint32_t)w
                        height:(uint32_t)h
-                 canBeDefault:(BOOL)canBeDefault;
+                 canBeDefault:(BOOL)canBeDefault
+                transportType:(uint32_t)transportType;
 @end
 
 @implementation OPDCameraDeviceSource
@@ -436,12 +448,14 @@ private:
                      streamID:(NSUUID *)streamID
                         width:(uint32_t)w
                        height:(uint32_t)h
-                 canBeDefault:(BOOL)canBeDefault {
+                 canBeDefault:(BOOL)canBeDefault
+                transportType:(uint32_t)transportType {
     self = [super init];
     if (!self) return nil;
 
-    _modelName    = [model copy];
-    _canBeDefault = canBeDefault;
+    _modelName     = [model copy];
+    _canBeDefault  = canBeDefault;
+    _transportType = transportType;
     _device = [[CMIOExtensionDevice alloc] initWithLocalizedName:name
                                                         deviceID:devID
                                                   legacyDeviceID:legacyID
@@ -473,7 +487,7 @@ private:
         props.model = _modelName;
     }
     if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) {
-        props.transportType = @(kIOAudioDeviceTransportTypeBuiltIn);
+        props.transportType = @(_transportType);
     }
     if ([properties containsObject:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice]) {
         [props setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@(_canBeDefault)]
@@ -513,7 +527,8 @@ private:
              streamID:[[NSUUID alloc] initWithUUIDString:@"A5000001-09D2-5150-820C-500000000011"]
                 width:kFrontBinW / 2u   // 816
                height:kFrontBinH / 2u   // 612
-         canBeDefault:YES];
+         canBeDefault:YES
+        transportType:opdcamera::kOpdCameraTransportBuiltIn];
 
     _rearDev = [[OPDCameraDeviceSource alloc]
         initWithCamId:kCamRear
@@ -524,7 +539,13 @@ private:
              streamID:[[NSUUID alloc] initWithUUIDString:@"A5000002-09D2-5150-1320-C50000000012"]
                 width:kRearBinW / 2u    // 1052
                height:kRearBinH / 2u    // 780
-         canBeDefault:NO];
+         canBeDefault:NO
+        // Rear stays 'bltn' (built-in wide-angle, Mac/iPad convention): keeping it
+        // 'bltn' preserves the BuiltInWideAngleCamera classification for apps that
+        // enumerate only built-in wide-angle devices. Note: CMIOExtension exposes no
+        // device-position property, so apps querying by position (front/back) fall
+        // back to name/order heuristics rather than a reliable position.
+        transportType:opdcamera::kOpdCameraTransportBuiltIn];
 
     NSError *err = nil;
     if (![_provider addDevice:_frontDev.device error:&err]) {
@@ -563,7 +584,10 @@ private:
         props.name = @"OPPO Pad Mini Camera";
     }
     if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) {
-        props.manufacturer = @"UniXNU OPD2515";
+        // -[AVCaptureDALDevice deviceType] is BuiltInWideAngleCamera only for a 'bltn'
+        // device whose maker starts with "Apple" (cf. yzddmr6/onepluspad-2pro-macos#828).
+        // Single-source constant shared with tests/camera_format_list_host_test.cpp.
+        props.manufacturer = [NSString stringWithUTF8String:opdcamera::kOpdCameraProviderManufacturer];
     }
     return props;
 }
