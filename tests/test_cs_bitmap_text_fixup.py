@@ -540,6 +540,7 @@ int main(void) {{
     cmd = [
         cc, "-std=c11", "-O1", "-g",
         "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-const-variable",
+        "-Wno-unused-but-set-variable", "-Wno-unused-but-set-global", "-Wno-unknown-warning-option",
         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
         str(src_path), "-o", str(bin_path),
     ]
