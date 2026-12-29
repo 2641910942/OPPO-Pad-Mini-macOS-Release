@@ -456,12 +456,29 @@ enum OPDKeyboardGeometry {
     static let dockedBar: CGFloat = 54
     static let magneticMargin: CGFloat = 15
 
+    /// Central gap used while the split keyboard is hosted in the native Aqua lock
+    /// screen space. AX geometry of the system lock UI on a 1008 pt wide screen:
+    /// secure field x 437...570, password-hint button x 589...619 (both 588.5...606.5
+    /// from the top, i.e. inside the keyboard band). A 260 pt gap centered on the
+    /// screen spans 374...634 and keeps both clear.
+    static let lockScreenCenterGap: CGFloat = 260
+    /// Zero on the desktop; set to `lockScreenCenterGap` only while the controller
+    /// has moved the panel into the lock screen space. Every wing consumer (key
+    /// mask, hit testing, backdrop cards, candidate strip, kernel hit rects) reads
+    /// `wings(in:)`, so the clearance cannot drift between them.
+    static var activeCenterGap: CGFloat = 0
+
     // iPad mini (756 pt portrait) has 318 and 363 pt wings. On wider desktops
     // leave more of the middle free instead of stretching the thumb keys.
     static func wings(in frame: CGRect) -> (left: CGRect, right: CGRect) {
         let reference = min(frame.width, 1000)
-        let left = (reference * 0.42).rounded()
-        let right = (reference * 0.48).rounded()
+        var left = (reference * 0.42).rounded()
+        var right = (reference * 0.48).rounded()
+        if activeCenterGap > 0, frame.width >= activeCenterGap + 200 {
+            let half = (activeCenterGap / 2).rounded()
+            left = max(0, (frame.midX - half - frame.minX).rounded())
+            right = max(0, (frame.maxX - (frame.midX + half)).rounded())
+        }
         return (CGRect(x: frame.minX, y: frame.minY, width: left, height: frame.height),
                 CGRect(x: frame.maxX - right, y: frame.minY, width: right, height: frame.height))
     }

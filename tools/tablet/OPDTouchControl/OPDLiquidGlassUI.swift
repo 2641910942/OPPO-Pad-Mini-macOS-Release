@@ -670,7 +670,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sessionActiveObserver: NSObjectProtocol?
     private var sleepObservers: [NSObjectProtocol] = []
     private var sleepHold = OPDSleepSwitchHold()
-    private var loginWindowKbdStarted = false
+    private var loginWindowKeyboardStarted = false
+    private var loginWindowKeyboardInLockSpace = false
+    /// OPDUnlock AuthDB state for the root session. Our keyboard enters the lock
+    /// space only once this is `.confirmedOff`.
+    private var loginWindowAuthDBState = OPDLoginWindowAuthDBState.unresolved
+    /// Bumped on unlock so a late daemon reply never acts on a stale lock.
+    private var lockRedirectGeneration = 0
 
     private static var isLoginWindowSession: Bool {
         geteuid() < 500
@@ -695,23 +701,32 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             // before exec; relax permissions so the subsequent Aqua-session (uid 501) instance can append.
             _ = chmod("/tmp/opd-touch-ui.log", 0o666)
             opdKbdPerfLog("[kbd-session] LoginWindow lightweight launch (euid=\(geteuid()))")
-            let ensureLWKeyboardStarted: @MainActor () -> Void = { [weak self] in
-                guard let self, !self.loginWindowKbdStarted else { return }
-                self.loginWindowKbdStarted = true
-                self.kbdController?.start()
-                self.focusMonitor?.start()
-            }
             store.onToggleKeyboard = { [weak self] in
-                ensureLWKeyboardStarted()
-                self?.kbdController?.toggle()
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.startLoginWindowKeyboard()
+                    self.enterLockSpaceIfAuthDBConfirmedOff()
+                    self.kbdController?.toggle()
+                }
             }
             store.start()
-            DispatchQueue.global(qos: .utility).async {
-                let st = OPDUnlockDaemonClient.send(["cmd": "status"])
-                let authdbOn = (st?["authdbEnabled"] as? Bool) ?? false
-                let delay: TimeInterval = authdbOn ? 3.5 : 0.0
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                    Task { @MainActor in ensureLWKeyboardStarted() }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                // Bounded retries: the daemon may still be launching at boot, so
+                // re-sample the socket every round — a one-shot sample taken
+                // before the daemon creates it would misread "installed" as off.
+                var reply: [String: Any]?
+                var socketExists = false
+                for _ in 0..<5 {
+                    socketExists = FileManager.default.fileExists(atPath: OPDUnlockDaemonClient.sockPath)
+                    reply = OPDUnlockDaemonClient.send(["cmd": "status"])
+                    if reply != nil { break }
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+                let answered = reply?["authdbEnabled"] as? Bool
+                let state = OPDLoginWindowAuthDBState.afterReply(
+                    replied: answered != nil, daemonInstalled: socketExists, authdbEnabled: answered ?? false)
+                DispatchQueue.main.async {
+                    self?.resolveLoginWindowAuthDB(state)
                 }
             }
             return
@@ -729,7 +744,9 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         focus.onScreenLockedDetected = { [weak self] in
             self?.redirectNativeLockToOPDUnlock(source: "secure_watch")
         }
-        focus.onScreenUnlockedDetected = {
+        focus.onScreenUnlockedDetected = { [weak self] in
+            self?.noteLockCycleEnded()
+            self?.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(
                 source: "secure_watch_unlock",
                 onlyDecision: .nativeAqua
@@ -891,7 +908,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // Back on the console: any lock-cycle reply still in flight is
+                // stale, so end the cycle before the session state can change.
+                self?.noteLockCycleEnded()
+                self?.kbdController?.leaveNativeLockScreenIfUnlocked()
+            }
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
         }
         sleepObservers = [
@@ -905,7 +928,19 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.sleepHold.displayIsBack() else { return }
-                    self.redirectNativeLockToOPDUnlock(source: "after_sleep")
+                    // A wake does not imply a lock: only enter the lock-space host when
+                    // the session is verifiably locked, otherwise tear a stale host down.
+                    switch OPDWakeLockPolicy.action(for: self.sessionLockSnapshot()) {
+                    case .routeAsLocked:
+                        self.redirectNativeLockToOPDUnlock(source: "after_sleep")
+                    case .leaveLockSpace:
+                        self.noteLockCycleEnded()
+                        self.kbdController?.leaveNativeLockScreen()
+                    case .none:
+                        // Unreadable lock state: a wake alone does not justify
+                        // entering the lock space or switching to the login window.
+                        break
+                    }
                 }
             },
         ]
@@ -1005,18 +1040,152 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
                let onConsole = dict[kCGSessionOnConsoleKey as String] as? Bool,
                !onConsole {
+                // Not on console: still end the lock cycle so a daemon reply in
+                // flight cannot route on a session we are not watching.
+                self.noteLockCycleEnded()
                 return
             }
             self.sleepHold.unlocked()
+            self.noteLockCycleEnded()
+            self.kbdController?.leaveNativeLockScreen()
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "dist_screenIsUnlocked")
         }
     }
 
+    /// LoginWindow sessions (root, euid < 500) have no Aqua lock state to read;
+    /// report `.unknown` so callers fall back to the pre-existing notification path.
+    private func sessionLockSnapshot() -> OPDSessionLockSnapshot {
+        guard geteuid() >= 500 else { return .unknown }
+        return OPDSessionLockSnapshot.fromCGSessionDictionary(CGSessionCopyCurrentDictionary() as? [String: Any])
+    }
+
     private func redirectNativeLockToOPDUnlock(source: String) {
-        panelController?.hide()
-        kbdController?.hide(animated: false, manual: false)
-        guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
-        OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
+        // Only an OPDUnlock login-window cycle keeps our keyboard out of the native
+        // lock space.
+        let enterNative = OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(
+            preferNativeAqua: OPDUnlockDaemonClient.preferNativeAquaLockScreen,
+            authdbEnabled: OPDUnlockDaemonClient.getCachedAuthDBEnabled())
+        if enterNative == nil {
+            // The cache is cold (first lock after launch). Ask the daemon off the
+            // main thread and route once the answer is in, so the UI never blocks
+            // on socket I/O. A reply that arrives after an unlock is dropped.
+            let generation = lockRedirectGeneration
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let daemonInstalled = FileManager.default.fileExists(atPath: OPDUnlockDaemonClient.sockPath)
+                let reply = daemonInstalled ? OPDUnlockDaemonClient.send(["cmd": "status"]) : nil
+                DispatchQueue.main.async { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.lockRedirectGeneration == generation else { return }
+                        // No reply keeps the answer nil: an unresolved AuthDB state
+                        // must never host the keyboard (fail-closed). A machine
+                        // without the daemon at all (no socket) hosts normally.
+                        let answered = reply?["authdbEnabled"] as? Bool
+                        self.applyColdLockRouting(authdbEnabled: daemonInstalled ? answered : false,
+                                                  source: source)
+                    }
+                }
+            }
+            return
+        }
+        applyLockRouting(authdbEnabled: OPDUnlockDaemonClient.getCachedAuthDBEnabled(),
+                         source: source)
+    }
+
+    /// Shared routing for one lock notification. The switch to the OPDUnlock
+    /// login window is reachable only through here, so a policy change can
+    /// never silently drop it.
+    private func applyLockRouting(authdbEnabled: Bool?, source: String) {
+        let alreadyHosted = kbdController?.isInNativeLockScreen ?? false
+        switch OPDLockKeyboardRoutingPolicy.onSessionLocked(
+            preferNativeAqua: OPDUnlockDaemonClient.preferNativeAquaLockScreen,
+            authdbEnabled: authdbEnabled,
+            alreadyHosted: alreadyHosted)
+        {
+        case .blocked:
+            // Unresolved AuthDB state: do nothing. The keyboard stays hidden
+            // until a later lock cycle re-routes with a confirmed answer.
+            opdKbdPerfLog("[kbd-lock] \(source) unresolved AuthDB answer, staying out")
+            return
+        case .alreadyHosted:
+            return
+        case .hostInNativeLockSpace:
+            panelController?.hide()
+            kbdController?.hide(animated: false, manual: false)
+            guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
+            kbdController?.enterNativeLockScreen()
+        case .switchToLoginWindow:
+            panelController?.hide()
+            kbdController?.hide(animated: false, manual: false)
+            // A stale lock-space attach (e.g. a prior cycle entered natively
+            // before the AuthDB answer landed) must be torn down before the
+            // login-window transition, or it lingers over the wrong session.
+            kbdController?.leaveNativeLockScreen()
+            guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
+            OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
+        }
+    }
+
+    /// Marks the end of a lock cycle: any daemon reply still in flight for the
+    /// old cycle is dropped by its generation check instead of routing late.
+    private func noteLockCycleEnded() {
+        lockRedirectGeneration &+= 1
+    }
+
+    /// Routes a lock whose AuthDB answer arrived from the background lookup.
+    /// A reply can sit in flight while the user unlocks, so the lock state is
+    /// re-checked before routing — an unlocked desktop must never host.
+    private func applyColdLockRouting(authdbEnabled: Bool?, source: String) {
+        guard case .valid(let onConsole, let screenIsLocked) = sessionLockSnapshot(),
+              onConsole, screenIsLocked else {
+            opdKbdPerfLog("[kbd-lock] \(source) reply arrived unlocked/unverifiable, dropped")
+            return
+        }
+        applyLockRouting(authdbEnabled: authdbEnabled, source: source)
+    }
+
+    /// Root session: records the daemon answer and starts the keyboard. With
+    /// OPDUnlock on the start waits, so it never competes with the login-window
+    /// transition; with no answer our keyboard stays out of the lock space.
+    private func resolveLoginWindowAuthDB(_ state: OPDLoginWindowAuthDBState) {
+        // Record the answer even when the keyboard already started (an early
+        // gesture toggle): the state must never stay stuck at `.unresolved`.
+        loginWindowAuthDBState = state
+        switch state {
+        case .confirmedOn, .confirmedOff:
+            break
+        case .unresolved, .queryFailed:
+            opdKbdPerfLog("[kbd-session] AuthDB state \(state), not entering the lock space")
+        }
+        guard !loginWindowKeyboardStarted else {
+            // The keyboard is up but may never have entered the lock space
+            // (the toggle raced the answer): try once more with the answer in.
+            enterLockSpaceIfAuthDBConfirmedOff()
+            return
+        }
+        let delay: TimeInterval = state == .confirmedOn ? 3.5 : 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            Task { @MainActor in self.startLoginWindowKeyboard() }
+        }
+    }
+
+    private func startLoginWindowKeyboard() {
+        guard !loginWindowKeyboardStarted else { return }
+        loginWindowKeyboardStarted = true
+        kbdController?.start()
+        focusMonitor?.start()
+        enterLockSpaceIfAuthDBConfirmedOff()
+    }
+
+    /// The boot login window is itself a lock screen: host the keyboard in the
+    /// native lock space so the 48 pt toggle capsule exists and split/floating
+    /// mode mapping applies, while the keyboard stays hidden until summoned.
+    private func enterLockSpaceIfAuthDBConfirmedOff() {
+        guard loginWindowAuthDBState.hostsKeyboard, !loginWindowKeyboardInLockSpace else { return }
+        // Latch the flag only on success: a failed attach (private space
+        // unavailable on this build) must stay retryable.
+        if kbdController?.enterNativeLockScreen() == true {
+            loginWindowKeyboardInLockSpace = true
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

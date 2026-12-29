@@ -17,6 +17,17 @@ typedef struct {
 FOUNDATION_EXPORT void OPDObserveIdleLock(void (^handler)(void));
 FOUNDATION_EXPORT BOOL OPDIdleLockIsCurrent(NSDictionary *intent);
 
+// Private SkyLight space bridge used only while the native Aqua lock screen is active.
+// The OPD keyboard remains the rendered view and HID path. This controller only gives
+// that view a lock-screen-visible window space.
+@class NSWindow;
+@interface OPDLockScreenSpaceController : NSObject
+- (nullable instancetype)initWithUUID:(NSString *)uuid;
+- (nullable NSWindow *)makeWindowWithContentRect:(NSRect)rect;
+- (BOOL)opdAttachPanel:(NSWindow *)panel;
+- (void)opdDetachPanel:(NSWindow *)panel;
+@end
+
 @interface OPDTouchBridge : NSObject
 
 @property (nonatomic, readonly) uint32_t mode; // 1=touch, 2=mouse, 4=trackpad

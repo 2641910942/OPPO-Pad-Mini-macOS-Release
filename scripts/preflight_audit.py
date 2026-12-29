@@ -1467,6 +1467,17 @@ def gate_c_host_unit_test(
     if run_macos and swift_lock_policy.is_file() and swift_lock_policy_test.is_file():
         jobs.append(lambda: _run_swift("lock_screen_policy_swift_test", [swift_lock_policy, swift_lock_policy_test]))
 
+    swift_lock_kbd = ROOT / "tools/tablet/OPDTouchControl/Keyboard/OPDLockScreenKeyboardCore.swift"
+    swift_lock_kbd_test = ROOT / "tests/lock_screen_keyboard_swift_test.swift"
+    if run_macos and swift_lock_kbd.is_file() and swift_lock_kbd_test.is_file():
+        jobs.append(
+            lambda: _run_swift(
+                "lock_screen_keyboard_swift_test",
+                [swift_lock_policy, swift_lock_kbd, swift_lock_kbd_test],
+                frameworks=["CoreGraphics", "Foundation"],
+            )
+        )
+
     swift_display_scale = ROOT / "tools/tablet/OPDTouchControl/OPDDisplayScaleCore.swift"
     swift_display_scale_test = ROOT / "tests/display_scale_swift_test.swift"
     if run_macos and swift_display_scale.is_file() and swift_display_scale_test.is_file():

@@ -87,22 +87,31 @@ final class OPDInputSourceManager: ObservableObject {
 
     // Secure fields suppress global flagsChanged events and mask CGEventSource flags.
     // Read just the Caps Lock indicator when the keyboard opens or the key is released.
-    private func capsLockState() -> Bool {
-        let flags = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
-        guard isSecureEventInputEnabled else { return flags }
+    private func hidCapsLockState() -> Bool? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
-        guard service != 0 else { return flags }
+        guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
         var connection: io_connect_t = 0
         guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS else {
-            return flags
+            return nil
         }
         defer { IOServiceClose(connection) }
         var locked = false
         guard IOHIDGetModifierLockState(connection, Int32(kIOHIDCapsLockState), &locked) == KERN_SUCCESS else {
-            return flags
+            return nil
         }
         return locked
+    }
+
+    private func capsLockState() -> Bool {
+        // LoginWindow (root, euid < 500) session: CGEventSource.flagsState deadlocks inside
+        // SkyLight's CGSEventSourceShutdown mutex; read the HID modifier lock state directly.
+        if geteuid() < 500 {
+            return hidCapsLockState() ?? false
+        }
+        let flags = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
+        guard isSecureEventInputEnabled else { return flags }
+        return hidCapsLockState() ?? flags
     }
 
     func refreshCapsLock() {
