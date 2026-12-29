@@ -9,6 +9,7 @@ import os
 import plistlib
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -182,6 +183,13 @@ class OpdSleepdInstallTests(unittest.TestCase):
             "plutil",
             "#!/usr/bin/env python3\nimport plistlib, sys\nplistlib.loads(open(sys.argv[2], 'rb').read())\n",
         )
+        # The installer runs on macOS and asks for the age of a lock with BSD's `stat -f %m`. GNU stat reads the same words as
+        # "the file system of these files", so elsewhere the sandbox brings a stat that answers as macOS does.
+        if sys.platform != "darwin":
+            self._write_tool(
+                "stat",
+                "#!/usr/bin/env python3\nimport os, sys\nassert sys.argv[1:3] == ['-f', '%m'], sys.argv\nprint(int(os.stat(sys.argv[3]).st_mtime))\n",
+            )
 
         self.src_v1 = self.tmp / "opd-sleepd-v1"
         self.src_v1.write_text("#!/bin/sh\n# sleepd-v1\n", encoding="utf-8")
@@ -207,6 +215,8 @@ class OpdSleepdInstallTests(unittest.TestCase):
             "FAKE_LAUNCHD_STATE": str(self.state_path),
             "FAKE_LAUNCHD_LOG": str(self.log_path),
         })
+        if sys.platform != "darwin":
+            env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', os.defpath)}"
         if extra_env:
             env.update(extra_env)
         return env
