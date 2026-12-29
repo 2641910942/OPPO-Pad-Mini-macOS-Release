@@ -14,8 +14,8 @@ enum Rail : uint32_t { kMx = 0, kMxc, kMmcx, kRails };
 // RPMh levels (qcom,rpmh-regulator-levels.h of the published kernel)
 constexpr uint32_t kNom = 256u, kNomL1 = 320u, kTurbo = 384u;
 
-// The display runs on what the boot firmware left and asks for nothing itself. It works at what the video driver asks for; when nobody needs a rail
-// any more, it goes no lower than that. A rail that nobody has asked for yet is left alone.
+// The display runs on what the boot firmware left and asks for nothing itself. Nobody can take these two rails lower than what it is known to work
+// at, neither with a smaller need nor by leaving. A rail that nobody has asked for yet is left alone.
 constexpr uint32_t kFloor[kRails] = {0u, kNom, kNom};
 
 struct Rails {
@@ -29,7 +29,8 @@ struct Rails {
     }
 
     // What `client` needs from now on. vote(rail, level) is called for each rail that has to change: up first mx, mxc, mmcx, then down mmcx, mxc, mx.
-    // mxc carries the memories of the logic on mmcx and is never lowered as long as mmcx may be higher. vote returns 0 when RPMh has answered; if not,
+    // mxc carries the memories of the logic on mmcx: it is never lowered as long as mmcx may be higher, and mmcx not raised before it. vote returns 0
+    // when RPMh has answered; if not,
     // either may be true, and the next call asks again. Returns the last error of a rail that `client` needs, else 0.
     template <typename Vote>
     int set(uint32_t client, uint32_t mmcx, uint32_t mxc, uint32_t mx, Vote vote) {
@@ -41,9 +42,11 @@ struct Rails {
             const bool up = i < kRails;
             const uint32_t rail = up ? i : 2u * kRails - 1u - i;
             uint32_t level = want(rail);
-            if (level == 0u) level = kFloor[rail];
-            if (up ? want(rail) <= low[rail] : level >= high[rail]) continue;
+            const bool wanted = level != 0u;
+            if (level < kFloor[rail]) level = kFloor[rail];
+            if (up ? !wanted || level <= low[rail] : level >= high[rail]) continue;
             if (!up && rail == kMxc && high[kMmcx] > level) continue;
+            if (up && rail == kMmcx && low[kMxc] < level) continue;     // mxc gave no answer: the logic stays where it is, and `rc` says so
             const int r = vote(rail, level);
             if (r == 0) {
                 low[rail] = high[rail] = level;

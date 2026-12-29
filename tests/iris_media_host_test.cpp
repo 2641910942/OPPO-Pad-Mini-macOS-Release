@@ -18,6 +18,7 @@
 #include "VtWire.h"
 extern "C" {
 extern volatile uint32_t iris_media_stats[17];
+extern volatile uint64_t iris_media_work[4];
 #include "QcomIrisHfi.h"
 #include "QcomIrisSession.h"
 }
@@ -27,10 +28,12 @@ namespace {
 constexpr uint32_t StreamonCapture = 9, StreamonOutput = 10;   // V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, _OUTPUT_MPLANE
 struct Command { uint32_t type, port, value; };
 IOLock gLock;
+uint64_t gClock;                             // mach_absolute_time
 qcom_iris_core gCore;
 qcom_iris_session *gSession;
 std::vector<Command> gCommands;              // commands, no buffers and no properties
 std::deque<qcom_iris_hfi_buffer> gPictures;  // the buffers for pictures the firmware holds: raw ones, an encoder's coded ones
+std::deque<qcom_iris_hfi_buffer> gInputs;    // the bitstream buffers it holds (decoder input)
 bool gStopRaw;                               // a STOP of the picture side to answer
 void (*gWhileClosing)();                     // runs during the wait for CLOSE's answer, with the lock dropped as the kernel's wait does
 int gPowered;                                // gets of the core not yet put
@@ -58,11 +61,11 @@ void picture(uint64_t timestamp) { IOLockLock(&gLock); giveBack(1000, timestamp,
 void last(uint32_t flag) { IOLockLock(&gLock); giveBack(0, 0, flag); IOLockUnlock(&gLock); }
 void info(uint32_t type) { IOLockLock(&gLock); deliver(type, HFI_PORT_RAW, HFI_PAYLOAD_NONE, nullptr, 0); IOLockUnlock(&gLock); }
 // The stream's new size: `right`, `bottom` cut from the coded picture.
-void settings(uint32_t width, uint32_t height, uint32_t right = 0, uint32_t bottom = 0) {
+void settings(uint32_t width, uint32_t height, uint32_t right = 0, uint32_t bottom = 0, uint32_t bits = 8) {
     alignas(8) uint8_t message[512];
     qcom_iris_hfi_writer w;
     IOLockLock(&gLock);
-    const uint32_t resolution = width << 16 | height, crop[2] = {0, right << 16 | bottom}, depth = 8u << 16 | 8u, count = 6;
+    const uint32_t resolution = width << 16 | height, crop[2] = {0, right << 16 | bottom}, depth = bits << 16 | bits, count = 6;
     qcom_iris_hfi_begin(&w, message, sizeof message, gSession->session_id, 1);
     qcom_iris_hfi_add(&w, HFI_PROP_BITSTREAM_RESOLUTION, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 1, &resolution, 4);
     qcom_iris_hfi_add(&w, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, HFI_PORT_BITSTREAM, 2, crop, 8);
@@ -78,6 +81,7 @@ void settings(uint32_t width, uint32_t height, uint32_t right = 0, uint32_t bott
 // --- The board (QcomIrisDevice.h) and the core, as far as the decoder device calls them ---------------------------------------------
 bool QcomIrisDeviceReady(void) { return true; }
 IOLock *QcomIrisDeviceLock(void) { return &gLock; }
+extern "C" uint64_t mach_absolute_time(void) { return gClock; }
 qcom_iris_core *QcomIrisDeviceCore(void) { return &gCore; }
 int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t length, QcomIrisBuffer *b) {
     static uint32_t next = 0x10000000;
@@ -101,6 +105,7 @@ int QcomIrisDeviceSend(const void *message, uint32_t) {
             qcom_iris_hfi_buffer b;
             memcpy(&b, p->payload, sizeof b);
             if (b.type == (gSession->encoder ? HFI_BUFFER_BITSTREAM : HFI_BUFFER_RAW)) gPictures.push_back(b);
+            else if (b.type == HFI_BUFFER_BITSTREAM) gInputs.push_back(b);
             continue;
         }
         gCommands.push_back({p->type, p->port, p->size > sizeof *p ? p->payload[0] : 0});
@@ -202,7 +207,7 @@ struct Decoder {
         return e;
     }
     void open(uint32_t fourcc, uint32_t width, uint32_t height) {
-        gCommands.clear(); gPictures.clear(); gGivenBack = 0;
+        gCommands.clear(); gPictures.clear(); gInputs.clear(); gGivenBack = 0;
         assert(!iris_media_open(IrisMediaDecoder, &id));
         { std::lock_guard<std::mutex> hold(gEventLock); gOpen = id; }
         uint32_t f[52] = {StreamonOutput, 0, width, height, fourcc};
@@ -348,6 +353,129 @@ void streamSize() {
     assert(takeStreamSize(1918, 1080, true, w, h) && w == 1918);                // there nothing else says the size
     w = 1920;
     assert(takeStreamSize(640, 360, false, w, h) && w == 640 && h == 360);      // started again after a change, from the old description
+}
+
+// The time the clock level is chosen from (IrisBusy.h): an input and a buffer for its picture both inside, and nothing else.
+void busyTime() {
+    auto busy = [] { IOLockLock(&gLock); const uint64_t t = iris_media_busy(gClock); IOLockUnlock(&gLock); return t; };
+    auto pass = [&](uint64_t ticks) { const uint64_t before = busy(); gClock += ticks; return busy() - before; };
+    gClock = 1000;
+    const uint64_t work[4] = {iris_media_work[0], iris_media_work[1], iris_media_work[2], iris_media_work[3]};
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    Buffer first = {};
+    first.type = StreamonOutput;
+    assert(!d.call(Querybuf, &first, sizeof first) && first.length);
+    IOMemoryDescriptor bits(first.length);
+    auto input = [&](uint32_t index) {
+        Buffer b = {};
+        b.index = index; b.type = StreamonOutput; b.words[13] = 2; b.bytesused = 5000; b.length = first.length;
+        assert(!iris_media_qbuf(IrisMediaDecoder, d.id, &b, &bits));
+    };
+    auto inputBack = [&] {
+        IOLockLock(&gLock);
+        qcom_iris_hfi_buffer b = gInputs.front();
+        gInputs.pop_front();
+        b.data_size = 0; b.flags = 0;
+        deliver(HFI_CMD_BUFFER, HFI_PORT_BITSTREAM, HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
+        IOLockUnlock(&gLock);
+        assert(next().type == StreamonOutput);
+    };
+    assert(pass(50) == 0);            // nothing given yet
+    input(0);
+    assert(pass(30) == 30);           // the headers are read before CAPTURE runs
+    settings(1920, 1080);
+    expectEvent(SourceChange);
+    d.capture(1920, 1088, 1920, 1080);
+    input(1);
+    assert(pass(40) == 40);
+    inputBack();
+    assert(pass(40) == 40);           // the other one is still inside
+    uint32_t last = 0;
+    for (int64_t t = 1; t <= 6; ++t) { assert(pass(1) == 1); picture(t); last = expectPicture(t); }
+    assert(pass(500) == 0);           // no buffer for a picture left: a paused film
+    assert(!d.queue(last));
+    assert(pass(20) == 20);
+    inputBack();
+    assert(pass(500) == 0);           // pictures wanted, nothing to decode
+    input(2);
+    assert(pass(10) == 10);
+    d.release();
+    d.close();
+    assert(pass(500) == 0);           // closed with an input inside
+    // The work done, for the choice of the level: 1920x1088 is 120 x 68 blocks; six pictures, three inputs of 5000 bytes; nothing encoded
+    assert(iris_media_work[0] - work[0] == 6u * 120u * 68u && iris_media_work[1] == work[1]);
+    assert(iris_media_work[2] - work[2] == 6u && iris_media_work[3] - work[3] == 3u * 5000u);
+
+    // An input inside when CAPTURE starts without a buffer, when the stream is of a kind that is not decoded here, and when nobody takes the events
+    for (const int way : {0, 1, 2}) {
+        Decoder e;
+        e.open(0x30395056, 1920, 1080);
+        assert(!e.call(Querybuf, &first, sizeof first));
+        auto give = [&](uint32_t index) {
+            Buffer b = {};
+            b.index = index; b.type = StreamonOutput; b.words[13] = 2; b.bytesused = 5000; b.length = first.length;
+            return iris_media_qbuf(IrisMediaDecoder, e.id, &b, &bits);
+        };
+        assert(!give(1));
+        assert(pass(15) == 15);
+        if (way == 0) {
+            settings(1920, 1080);
+            expectEvent(SourceChange);
+            uint32_t f[52] = {StreamonCapture}, count = 6;
+            assert(!e.call(GFmt, f, sizeof f) && !e.request(StreamonCapture, count));
+            assert(!e.call(Streamon, StreamonCapture));
+        } else if (way == 1) {
+            settings(1920, 1080, 0, 0, 12);
+            assert(next().kind == 0 && next().kind == 0);                // the session's error and the stream's
+        } else {
+            unsigned given = 0;
+            {
+                std::lock_guard<std::mutex> hold(gEventLock);           // the sink waits
+                while (given < 1000 && !give(0)) {
+                    ++given;
+                    IOLockLock(&gLock);
+                    qcom_iris_hfi_buffer b = gInputs.back();
+                    gInputs.pop_back();
+                    b.data_size = 0; b.flags = 0;
+                    deliver(HFI_CMD_BUFFER, HFI_PORT_BITSTREAM, HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
+                    IOLockUnlock(&gLock);
+                }
+                assert(given > 256 && given < 260 && pass(500) == 0);
+            }
+            while (next().kind != 0) --given;
+            assert(given == 1);                                          // the one that found no room; the error comes in its place
+        }
+        assert(pass(500) == 0);
+        e.close();
+    }
+
+    // An input inside when its port is stopped, one given to a stopped port, and one inside when the session fails
+    for (const bool fails : {false, true}) {
+        Decoder e;
+        e.open(0x30395056, 1920, 1080);
+        assert(!e.call(Querybuf, &first, sizeof first));
+        Buffer b = {};
+        b.type = StreamonOutput; b.words[13] = 2; b.bytesused = 5000; b.length = first.length;
+        assert(!iris_media_qbuf(IrisMediaDecoder, e.id, &b, &bits));
+        settings(1920, 1080);
+        expectEvent(SourceChange);
+        e.capture(1920, 1088, 1920, 1080);
+        assert(pass(15) == 15);
+        if (fails) {
+            IOLockLock(&gLock);
+            gSession->ops->failed(gSession->ops->context, gSession, 7);
+            IOLockUnlock(&gLock);
+            assert(next().kind == 0);
+        } else {
+            assert(!e.call(Streamoff, StreamonOutput));
+            assert(pass(500) == 0);
+            (void)iris_media_qbuf(IrisMediaDecoder, e.id, &b, &bits);
+        }
+        assert(pass(500) == 0);
+        if (!fails) e.release();
+        e.close();
+    }
 }
 
 // Calls for a session while it is being closed (the wait for the firmware's answer drops the lock), from another thread: an ioctl
@@ -499,6 +627,7 @@ int main() {
     change(0x31305641 /* AV01 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
     drainAcross();
     lastWithoutBuffer();
+    busyTime();
     callsWhileClosing();
     stopWithoutAnswer();
     closePowered();

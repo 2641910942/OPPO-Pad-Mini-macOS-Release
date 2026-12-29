@@ -116,6 +116,29 @@ static void testTogether() {
     }
 }
 
+// The video core at a low clock needs less than the display on the same rails
+static void testDisplayStays() {
+    for (const uint32_t level : {56u, 64u, 128u, 192u}) {
+        Rpmh p;
+        p.video();
+        const size_t n = p.order.size();
+        p.rail(kVideo, level, level, 0u);
+        check(p.is(256u, 256u, Rpmh::kBoot) && p.order.size() == n, "a slower video core does not take the display's supply");
+        p.cameraOn();
+        check(p.is(320u, 320u, 320u), "the camera beside it");
+        p.cameraOff();
+        check(p.is(256u, 256u, 0u), "and gone again");
+        p.rail(kVideo, 384u, 384u, 0u);
+        check(p.is(384u, 384u, 0u), "a faster one is served");
+        p.rail(kVideo, level, level, 0u);
+        p.rail(kVideo, 0u, 0u, 0u);
+        check(p.is(256u, 256u, 0u) && !p.memoryBelowLogic, "nor when it goes off");
+        Rpmh q;
+        q.rail(kVideo, level, level, 0u);
+        check(q.is(256u, 256u, Rpmh::kBoot), "not as the first one to ask either");
+    }
+}
+
 static void testLostAnswers() {
     for (const bool taken : {false, true}) {
         for (int lost = 0; lost <= static_cast<int>(kRails); ++lost) {
@@ -142,10 +165,9 @@ static void testLostAnswers() {
             p.lost = -1;
             Rpmh q = p;
             check(p.cameraOn() == 0 && p.is(320u, 320u, 320u), "made up for at the next start");
-            q.memoryBelowLogic = false;
             q.cameraOff();
             check(q.is(256u, 256u, 0u), "or off");
-            if (lost != kMxc || taken) check(!q.memoryBelowLogic, "in the right order");
+            check(!q.memoryBelowLogic, "in the right order");
         }
         Rpmh p;         // mx is no business of the video core
         p.wifi(true);
@@ -167,6 +189,7 @@ static void testLostAnswers() {
 int main() {
     testAlone();
     testTogether();
+    testDisplayStays();
     testLostAnswers();
     if (gBad) { std::printf("FAIL: rails_host_test: %d of %d checks\n", gBad, gAll); return 1; }
     std::printf("PASS: rails_host_test (%d checks: camera, video and the start of the Wi-Fi core share supply rails and the memory bus)\n", gAll);

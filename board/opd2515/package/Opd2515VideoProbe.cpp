@@ -5,11 +5,11 @@
 // Hardware-verified on Boot #106 (vfw-4.0:rel0050 / PROD_IRIS4_1P, 0 SMMU faults):
 //   - VPU MMIO:     0x02000000 (0xf0000), SPI 174 (INTID 206, level-high)
 //   - VideoCC MMIO: 0x020f0000 (0x10000), PLL0/1/2 Taycan EKO_T + 3 GDSCs (CFG_GDSCR BIT 16/15)
-//   - RPMh rails:   mxc.lvl NOM (256), mmcx.lvl NOM (256), MM1 enable (via Opd2515Rproc lock)
+//   - RPMh rails:   mxc.lvl and mmcx.lvl by the clock level, NOM (256) at least; MM1 enable (via Opd2515Rproc lock)
 //   - apps-SMMU:    1 shared 4 KiB live CB (ArmSmmu4KLive) in [8..77], ACTLR=0x103,
 //                   4 NS SIDs {0x1940, 0x1943, 0x1944, 0x1a20} in SMRs >= 10
 //   - Firmware:     vpu40_1v.mbn (PAS 9, carveout 0x9c800000 / 8 MiB) + 2x MP_VIDEO_VAR(cp=1,5)
-//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1]
+//   - Console cmds: video ro | video boot | video off | video status | video vt on | video vt status | video keep [0|1] | video anew [0|1] | video clk
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -24,9 +24,11 @@
 #include "Opd2515Rproc.h"
 #include "Opd2515Rails.h"
 #include "Opd2515VideoProto.h"
+#include "Opd2515VideoScale.h"
 #include "QcomIrisDevice.h"
 #include "VtKeep.h"
 #include "qcom_iris/kernel/VtWire.h"
+uint64_t iris_media_busy(uint64_t now);   // IrisMedia.h
 extern "C" {
 #include "ArmSmmu4KLive.h"
 #include "QcomIrisMmu.h"
@@ -46,6 +48,7 @@ int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
 extern volatile uint32_t iris_media_stats[17];
+extern volatile uint64_t iris_media_work[4];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_anew, vt_host_keep;
@@ -290,8 +293,10 @@ struct VideoPlatform {
     uint32_t bank;
     uint64_t cbOff;
     uint32_t smrIdx[4];
-    bool     rpmhVoted;
     bool     ccInited;
+    Mover    mover;         // clock level in use (kCorners)
+    uint64_t scaleAt;       // the next look at the load, while the core is powered
+    ScaleState scale;
     bool     ready;
     bool     initSignalled;
     struct qcom_iris_irq_line irqLine; // under irqLock
@@ -379,11 +384,47 @@ static void pllsOff(void) {
     pllOff(kVccPll2);
 }
 
-// PLL0 = 800 MHz (L=41, alpha=0xaaab -> mvs0c 800 MHz)
-// PLL1 = 1066 MHz (L=55, alpha=0x8555 -> mvs0/vpp0 div2 = 533 MHz)
-// PLL2 = 1066 MHz (L=55, alpha=0x8555 -> mvs0b div2 = 533 MHz)
+// Every start is at the same level: PLL0 = 800 MHz -> mvs0c, PLL1 and PLL2 = 1066 MHz -> mvs0/vpp0 and mvs0b, div2 = 533 MHz.
 static bool pllsLock(void) {
-    return pllLock(kVccPll0, 41u, 0xaaabu) && pllLock(kVccPll1, 55u, 0x8555u) && pllLock(kVccPll2, 55u, 0x8555u);
+    const Corner &c = kCorners[kStartCorner];
+    return pllLock(kVccPll0, c.ctlL, c.ctlAlpha) && pllLock(kVccPll1, c.coreL, c.coreAlpha) && pllLock(kVccPll2, c.bL, c.bAlpha);
+}
+
+// Another rate while it runs and feeds the core (clk-alpha-pll.c, alpha_pll_lucid_5lpe_set_rate: that is what this family uses).
+static bool pllRate(uint32_t base, uint32_t lVal, uint32_t alphaVal) {
+    mmioRmw32(gV.vcc.va, base + kPllL, 0xffffu, lVal);
+    mmioWr32(gV.vcc.va, base + kPllAlpha, alphaVal);
+    mmioRmw32(gV.vcc.va, base + kPllMode, kPllLatch, kPllLatch);
+    IODelay(1);
+    const bool taken = (mmioRd32(gV.vcc.va, base + kPllMode) & kPllLatched) != 0u;
+    mmioRmw32(gV.vcc.va, base + kPllMode, kPllLatch, 0u);
+    const bool locked = pollReg(gV.vcc.va, base + kPllMode, 1u << 31, 1u << 31, 20u, 2000u);
+    IODelay(100);
+    return taken && locked;
+}
+
+static volatile uint32_t gCornerPin = kCornerCount;   // the level to stay at (s6 tune video.clock), kCornerCount: by load
+static uint32_t gCornerTicks[kCornerCount];           // the looks at the load made at each level
+
+// The lock held, the core powered.
+static void setCorner(uint32_t to) {
+    gV.mover.go(to, [](uint32_t level) { return opd2515_rail_need(opd2515_rails::kVideo, level, level, 0u); }, [](uint32_t which, uint32_t l, uint32_t alpha) {
+        static constexpr uint32_t kPlls[] = {kVccPll0, kVccPll1, kVccPll2};
+        return pllRate(kPlls[which], l, alpha);
+    });
+}
+
+// s6 tune video.clock: MHz to stay at, 0 = by load. Taken at the next look at the load.
+extern "C" void opd2515_video_tune_clock(uint32_t mhz) { gCornerPin = mhz ? cornerFor(mhz) : kCornerCount; }
+
+static void scaleTick(uint64_t now) {
+    gCornerTicks[gV.mover.at] += 1u;
+    const uint64_t cycles = workCycles(iris_media_work[0], iris_media_work[1], iris_media_work[2]);
+    uint64_t busyNs = 0ULL;
+    absolutetime_to_nanoseconds(iris_media_busy(mach_absolute_time()), &busyNs);
+    const uint32_t want = scaleStep(gV.scale, static_cast<uint32_t>(now), cycles, iris_media_work[3] * 8u, busyNs / 1000u, gV.mover.at);
+    const uint32_t pin = gCornerPin;
+    setCorner(pin < kCornerCount ? pin : want);
 }
 
 static bool rcgConfig(uint32_t cmdOff, uint32_t srcCfg, uint32_t hidDiv, bool hwCtrl) {
@@ -415,17 +456,21 @@ static void gdscDisable(uint32_t gdscrOff) {
     (void)pollReg(gV.vcc.va, gdscrOff + 4u, 1u << 15, 1u << 15, 20u, 5000u);
 }
 
+// Nothing runs from them any more.
+static void votesBack(void) {
+    (void)opd2515_mm1_need(opd2515_rails::kVideo, 0);
+    (void)opd2515_rail_need(opd2515_rails::kVideo, 0u, 0u, 0u);
+}
+
 static int controllerVotes(void) {
-    if (!gV.rpmhVoted) {
-        const int r1 = opd2515_rail_need(opd2515_rails::kVideo, opd2515_rails::kNom, opd2515_rails::kNom, 0u);
-        const int r3 = opd2515_mm1_need(opd2515_rails::kVideo, 1);
-        if (r1 == 0) native_video_stats[14] |= 3;
-        if (r3 == 0) native_video_stats[14] |= 4;
-        if (r1 != 0 || r3 != 0) {
-            sm8845_usbcon_printf("[video] opPowerOnController RPMh FAIL rails=%d MM1=%d\r\n", r1, r3);
-            return -EIO;
-        }
-        gV.rpmhVoted = true;
+    const uint32_t level = kCorners[kStartCorner].level;
+    const int r1 = opd2515_rail_need(opd2515_rails::kVideo, level, level, 0u);
+    const int r3 = opd2515_mm1_need(opd2515_rails::kVideo, 1);
+    if (r1 == 0) native_video_stats[14] |= 3;
+    if (r3 == 0) native_video_stats[14] |= 4;
+    if (r1 != 0 || r3 != 0) {
+        sm8845_usbcon_printf("[video] opPowerOnController RPMh FAIL rails=%d MM1=%d\r\n", r1, r3);
+        return -EIO;
     }
     return 0;
 }
@@ -452,7 +497,6 @@ static int controllerClocks(void) {
         mmioRmw32(gV.vcc.va, kVccSleepCbcr, 1u, 1u);
         mmioRmw32(gV.vcc.va, kVccTsXoCbcr,  1u, 1u);
         mmioRmw32(gV.vcc.va, kVccXoCbcr,    1u, 1u);
-        // High performance nominal rates for 4K60/120 HEVC decode:
         if (!pllsLock()) {
             native_video_stats[11] = 1;
             return -EIO;
@@ -471,6 +515,12 @@ static int controllerClocks(void) {
         return -EIO;
     }
 
+    gV.mover.started();   // scaleTick goes on from there when the work is known
+    scaleRestart(gV.scale);
+    gV.scaleAt = nowMs() + 1u;
+    __atomic_store_n(&gV.workPending, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(&gV.workPending);
+
     const uint32_t w226 = (2u << 20) | (2u << 16) | (6u << 12);
     if (!gdscEnable(kVccMvs0cGdscr, w226)) { native_video_stats[11] = 3; return -EIO; }
     if (!cbcrEnable(gV.gcc.va, kGccVideoAxi1Cbcr, true)) return -EIO;
@@ -485,6 +535,7 @@ static void controllerUndo(void) {
     mmioRmw32(gV.gcc.va, kGccVideoAxi1Cbcr,    1u, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0cFreerunCbcr, 1u, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0cCbcr,        1u, 0u);
+    gV.scaleAt = 0;
     pllsOff();
 }
 
@@ -493,6 +544,7 @@ static int opPowerOnController(void *) {
     int rc = controllerVotes();
     if (rc == 0 && (rc = controllerClocks()) != 0) controllerUndo();
     if (rc != 0) {
+        votesBack();
         __atomic_store_n(&gV.on, 0u, __ATOMIC_SEQ_CST);
     }
     return rc;
@@ -567,7 +619,9 @@ static void opPowerOffController(void *) {
     mmioRmw32(gV.gcc.va, kGccVideoAxi0Cbcr,    1u << 2, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0cFreerunCbcr, 1u << 2, 0u);
     mmioRmw32(gV.vcc.va, kVccMvs0FreerunCbcr,  1u << 2, 0u);
+    gV.scaleAt = 0;
     pllsOff();   // nothing runs from them now
+    votesBack();
     __atomic_store_n(&gV.on, 0u, __ATOMIC_SEQ_CST);
 }
 
@@ -843,7 +897,12 @@ static void workThread(void *, wait_result_t) {
             qcom_iris_core_autosuspend(&gV.core);
             if (!wasSusp && gV.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
         }
+        if (gV.scaleAt && gV.core.powered && now >= gV.scaleAt) {
+            scaleTick(now);
+            gV.scaleAt = now + kScaleTickMs;
+        }
         if (gV.recoveryAt) nextAt = gV.recoveryAt;
+        if (gV.scaleAt && gV.core.powered && (!nextAt || gV.scaleAt < nextAt)) nextAt = gV.scaleAt;
         if (gV.suspendAt && (!nextAt || gV.suspendAt < nextAt)) nextAt = gV.suspendAt;
         IOLockUnlock(gV.lock);
 
@@ -1181,6 +1240,15 @@ static int parseVideoCmd(const char *line) {
         while (*a == ' ') ++a;
         if ((*a == '0' || *a == '1') && !a[1]) vt_host_anew = static_cast<uint32_t>(*a - '0');
         sm8845_usbcon_printf("\r\n[video] a new session at a jump: %s\r\n", vt_host_anew ? "on" : "off");
+        return 1;
+    }
+    if (strcmp(line, "video clk") == 0) {
+        const Corner &c = kCorners[gV.core.powered ? gV.mover.at : kStartCorner];
+        sm8845_usbcon_printf("\r\n[video] clock: %s, powered=%u, core %u/%u MHz, controller %u MHz, needed %u MHz, switches=%u fails=%u | quarters of a second at",
+                             gV.mover.broken ? "the starting level (a clock did not follow)" : gCornerPin < kCornerCount ? "fixed" : "by load", gV.core.powered ? 1u : 0u, c.coreMhz, c.bMhz, c.ctlMhz,
+                             gV.scale.needMhz, gV.mover.switches, gV.mover.fails);
+        for (uint32_t i = 0; i < kCornerCount; ++i) sm8845_usbcon_printf(" %u:%u", kCorners[i].coreMhz, gCornerTicks[i]);
+        sm8845_usbcon_printf("\r\n");
         return 1;
     }
     if (strncmp(line, "video keep", 10) == 0) {   // video keep [0|1]: the pool's surfaces stay ready between pictures; from the next session on

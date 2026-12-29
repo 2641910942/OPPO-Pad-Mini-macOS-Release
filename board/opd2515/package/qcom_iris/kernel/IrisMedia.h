@@ -16,6 +16,8 @@ unsigned iris_media_devices(void);
 /* True once the VPU platform is ready. */
 bool iris_media_is_up(unsigned device);
 const char *iris_media_card(unsigned device);
+/* How long the device has had something to do, up to `now`, in ticks of mach_absolute_time; the device's lock held. */
+uint64_t iris_media_busy(uint64_t now);
 /* Dequeued buffers and events: kind u32, session u32, then a v4l2_buffer with one plane (kind 1) or the event type u32 (kind 2);
  * kind 0 says the session failed. Called from the device's event thread with no lock held. */
 void iris_media_set_sink(unsigned device, void (*sink)(void *context, const uint8_t *event, uint32_t size), void *context);

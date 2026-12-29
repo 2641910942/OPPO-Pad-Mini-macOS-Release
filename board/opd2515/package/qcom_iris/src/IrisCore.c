@@ -27,7 +27,7 @@ void qcom_iris_core_setup(struct qcom_iris_core *c, const struct qcom_iris_core_
     c->next_session_id = 1;
 }
 
-/* iris_vpu_power_on: the clock rate is fixed by the platform (one level, never lowered) */
+/* iris_vpu_power_on: every start is at one level; the platform may change it while the core runs */
 static int power_on(struct qcom_iris_core *c)
 {
     int ret = c->ops->power_on_controller(c->ops->context);

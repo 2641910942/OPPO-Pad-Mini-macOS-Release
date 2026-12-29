@@ -2613,6 +2613,7 @@ extern "C" void opd2515_gpu_tune_max(uint32_t mhz);   // Opd2515GpuProbe.cpp
 extern "C" void opd2515_gpu_tune_min(uint32_t mhz);
 extern "C" void opd2515_gpu_tune_mem(uint32_t preference);
 extern "C" void opd2515_camera_set_af(uint32_t on);   // Opd2515Camera.cpp
+extern "C" void opd2515_video_tune_clock(uint32_t mhz);   // Opd2515VideoProbe.cpp
 static void tuneCpuMax0(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[0], v * 1000u, __ATOMIC_RELEASE); }
 static void tuneCpuMax1(uint32_t v) { __atomic_store_n(&gUserCpuCapKhz[1], v * 1000u, __ATOMIC_RELEASE); }
 static void tunePolicy(uint32_t) { applyThermalProfile(__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE), false); }
@@ -2663,6 +2664,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "sensors.macos", 1u, 1u,     nullptr,       opd2515_sensor_hid_set },    // 1 = programs can read temperatures, currents and voltages as on a Mac
     { "touch.wake", 1u,    2u,     &opd2515_touch_tap_wake, nullptr },   // 0 = off, 1 (default) = double tap, 2 = single tap lights the dark screen and ends a sleep
     { "touch.sleep", 1u,   1u,     &opd2515_touch_dark_sleep, nullptr }, // the touch controller sleeps while the screen is dark
+    { "video.clock", 240u, 970u,   nullptr,       opd2515_video_tune_clock },   // MHz the video core stays at (533 as before), 0 (default) = by load
 };
 static bool tuneCmd(const char *p) {
     for (const auto &t : kTunes) {
