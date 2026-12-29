@@ -130,7 +130,20 @@ struct ChargeLimitState {
     uint32_t resumeCount;
     bool     bypass;        // the user's "run from the charger": paused at any charge, not only at the limit
     uint8_t  gapPct;        // charging starts again so far below the limit; 0 = kChgLimitHystPct
+    bool     raised;        // the limit has just gone up: charge to the new one at once, the gap is for the hold at one limit
 };
+
+// Two may ask for a limit: the user's own setting (kern.opd2515.charge_limit: the app and its control centre; the console, opd-chglimit) and macOS (System
+// Settings > Battery, the key CHLS of Opd2515SmcProto.h). Each is kept by itself, in percent, 0 or 100 = none, and the lower one is in force.
+// So neither can undo the other: whoever takes his limit away, or sends it again after a restart, leaves the other one's standing.
+struct ChargeLimitWishes { uint8_t own, macos; };
+
+static inline void chargeLimitApply(ChargeLimitState &st, const ChargeLimitWishes &w) {
+    const uint8_t own = w.own == 0u ? 100u : w.own, macos = w.macos == 0u ? 100u : w.macos, lower = own < macos ? own : macos;
+    st.raised = st.enabled && lower > st.limitPct;
+    st.enabled = lower < 100u;
+    if (st.enabled) st.limitPct = lower;
+}
 
 enum ChargeLimitAction : uint8_t {
     kChgActionNone   = 0,
@@ -145,6 +158,7 @@ static inline void chargeLimitInit(ChargeLimitState &st, bool enabled = false, u
     st.paused = false;
     st.pauseCount = 0u;
     st.resumeCount = 0u;
+    st.raised = false;
 }
 
 static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
@@ -175,7 +189,8 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
         st.pauseCount++;
         return kChgActionPause;
     }
-    const uint32_t gap = st.gapPct != 0u ? st.gapPct : kChgLimitHystPct;
+    const uint32_t gap = st.raised ? 1u : st.gapPct != 0u ? st.gapPct : kChgLimitHystPct;
+    st.raised = false;
     const uint32_t resumeFloor = (st.limitPct > gap) ? (st.limitPct - gap) : 50u;
     if (!st.paused && socPct >= st.limitPct) {
         st.paused = true;
@@ -189,6 +204,9 @@ static inline ChargeLimitAction chargeLimitEval(ChargeLimitState &st,
     }
     return kChgActionNone;
 }
+
+// What macOS is told as the reason: held by the limit, not by bypass and not without a charger.
+static inline bool chargeLimitHolds(const ChargeLimitState &st, bool usbOnline) { return usbOnline && st.paused && st.enabled && !st.bypass; }
 
 // ---- A2.3: Under-OLED tcs3720 Auto-Brightness Curve & Smoothing ----
 struct AutoBrightnessState {

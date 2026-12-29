@@ -110,6 +110,62 @@ void testChargeLimit() {
     assert(chargeLimitEval(st, true, true, 60u, false) == kChgActionResume);
 }
 
+// The user's own limit and the one of System Settings: the lower one is in force, and neither undoes the other.
+void testChargeLimitWishes() {
+    const auto inForce = [](uint8_t own, uint8_t macos) {
+        ChargeLimitState st = {};
+        chargeLimitInit(st, false, 80u);
+        chargeLimitApply(st, { own, macos });
+        return st.enabled ? static_cast<int>(st.limitPct) : 0;
+    };
+    assert(inForce(0u, 0u) == 0 && inForce(0u, 100u) == 0 && inForce(100u, 0u) == 0);
+    assert(inForce(85u, 0u) == 85 && inForce(0u, 85u) == 85 && inForce(85u, 100u) == 85);
+    assert(inForce(95u, 80u) == 80 && inForce(60u, 80u) == 60);
+
+    ChargeLimitState st = {};
+    chargeLimitInit(st, false, 80u);
+    st.gapPct = 10u;
+    chargeLimitApply(st, { 70u, 80u });
+    assert(chargeLimitEval(st, true, true, 75u, false) == kChgActionPause);
+    // the user takes the own limit away: macOS's is still there and lets it charge up to 80 only
+    chargeLimitApply(st, { 0u, 80u });
+    assert(st.enabled && st.gapPct == 10u && st.paused);   // the distance and the state stay
+    assert(chargeLimitEval(st, true, true, 70u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionPause);
+    // macOS clears its limit ("charge to full now"): the user's own one is still there
+    chargeLimitApply(st, { 70u, 0u });
+    assert(st.enabled && st.limitPct == 70u && chargeLimitEval(st, true, true, 80u, false) == kChgActionNone && st.paused);
+    // both gone: it charges
+    chargeLimitApply(st, { 0u, 0u });
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionResume);
+    // A limit that goes up is charged to at once: the distance is for the hold at one limit (the tablet stood at 76 %, "not charging", with 80 set)
+    st.gapPct = 0u;
+    chargeLimitApply(st, { 70u, 80u });
+    assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionPause);
+    chargeLimitApply(st, { 0u, 80u });
+    assert(chargeLimitEval(st, true, true, 76u, false) == kChgActionResume);
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionPause && chargeLimitEval(st, true, true, 76u, false) == kChgActionNone && st.paused);
+    // the same limit once more, or a lower one: nothing changes
+    chargeLimitApply(st, { 0u, 80u });
+    assert(chargeLimitEval(st, true, true, 78u, false) == kChgActionNone && st.paused);
+    // up, but not above the charge there is
+    chargeLimitApply(st, { 0u, 85u });
+    assert(chargeLimitEval(st, true, true, 90u, false) == kChgActionNone && chargeLimitEval(st, true, true, 84u, false) == kChgActionNone && st.paused);
+    assert(chargeLimitEval(st, true, true, 80u, false) == kChgActionResume);
+    // The lowest limit macOS may set, with the largest distance: an empty battery is charged all the same
+    st.gapPct = 30u;
+    // The reason macOS is told: the limit, not bypass, and not when there is nothing to charge from.
+    ChargeLimitState why = {};
+    chargeLimitInit(why, true, 80u);
+    assert(!chargeLimitHolds(why, true) && chargeLimitEval(why, true, true, 80u, false) == kChgActionPause && chargeLimitHolds(why, true) && !chargeLimitHolds(why, false));
+    chargeLimitInit(why, false, 80u);
+    why.bypass = true;
+    assert(chargeLimitEval(why, true, true, 60u, false) == kChgActionPause && !chargeLimitHolds(why, true));
+    chargeLimitApply(st, { 0u, 50u });
+    assert(chargeLimitEval(st, true, true, 50u, false) == kChgActionPause && chargeLimitEval(st, true, true, 21u, false) == kChgActionNone);
+    assert(chargeLimitEval(st, true, true, 20u, false) == kChgActionResume);
+}
+
 void testAutoBrightness() {
     AutoBrightnessState st = {};
     autoBrightnessInit(st, 55u);
@@ -173,8 +229,9 @@ int main() {
     testRtcLogic();
     testRtcBuildDateFloor();
     testChargeLimit();
+    testChargeLimitWishes();
     testAutoBrightness();
     testHallCover();
-    std::printf("PASS: aux_host_test (5/5 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
+    std::printf("PASS: aux_host_test (6/6 suites: A7 RTC cell guard + build-date floor, A3.3 80%% charge limit, macOS charge limit, A2.3 auto-brightness, A2.4 hall cover + ASan/UBSan)\n");
     return 0;
 }
