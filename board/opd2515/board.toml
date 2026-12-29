@@ -72,6 +72,21 @@ QcomGeniSpi = "build-opd2515-drivers.py"
 #   smbfs                  Windows and NAS shares, Time Machine to a NAS; brings kext.triggers and kec.Compression with it
 #   autofs                 /net, /home and the automounter's maps
 #   webdav                 "Connect to Server" with http(s)://
+# On the USB port:
+#   usb.cdc.acm            USB serial adapters and boards that follow the standard (Arduino, ESP32-S3, many modems)
+#   usb.cdc                their device half: Apple's composite driver leaves devices of class 2 alone
+#   IOSerialFamily         has been in the collection as a library all along; as a root it keeps the driver that makes /dev/cu.* and tty.*
+#   AppleUSBTopCaseDriver  Magic Trackpad, Mouse and Keyboard on the cable; without it the profile's AppleTopCaseDriverV2 loses the
+#                          personalities that name it (05ac:0324 and others)
+#   ethernet.asix          network adapters with an ASIX AX88178 or AX88772 (not AX88179: this collection has no personality for it)
+#   realtek8153patcher     network adapters with an RTL8152 / 8153 / 8156: puts Apple's patches into the chip, usb.cdc.ecm or ncm then drives it
+# Bluetooth input:
+#   IOBluetoothHIDDriver       the transport of every classic Bluetooth keyboard, mouse and pad; the drivers of the Magic devices made
+#                              since 2015 are in the profile and sit on top of it
+#   AppleBluetoothMultitouch   first Magic Mouse and Magic Trackpad
+#   AppleActuatorDriver        the click of a Magic Trackpad 2 and later
+# Game controllers (Xbox, DualShock, DualSense, MFi), by cable or Bluetooth:
+#   IOGameControllerFamily, AppleGameControllerPersonality
 # Not here: nfs. It needs an XnuPrelink that knows seven pointers into the kernel's _vttoif_tab, without them the prelink step stops with "missing".
 #
 # The code stays where it lies in Apple's collection. These lie last in it, where our own kernel's code starts without them: XnuPrelink then
@@ -85,6 +100,18 @@ extra_args = [
   "--root", "com.apple.nke.ppp",
   "--root", "com.apple.nke.l2tp",
   "--root", "com.apple.nke.pppoe",
+  # Controllers, Magic devices, USB serial and network adapters:
+  "--root", "com.apple.driver.usb.cdc.acm",
+  "--root", "com.apple.driver.usb.cdc",
+  "--root", "com.apple.iokit.IOSerialFamily",
+  "--root", "com.apple.driver.AppleUSBTopCaseDriver",
+  "--root", "com.apple.driver.usb.ethernet.asix",
+  "--root", "com.apple.driver.usb.realtek8153patcher",
+  "--root", "com.apple.driver.IOBluetoothHIDDriver",
+  "--root", "com.apple.driver.AppleBluetoothMultitouch",
+  "--root", "com.apple.driver.AppleActuatorDriver",
+  "--root", "com.apple.iokit.IOGameControllerFamily",
+  "--root", "com.apple.driver.AppleGameControllerPersonality",
 ]
 
 [device_tree]
