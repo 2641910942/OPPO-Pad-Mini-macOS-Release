@@ -71,7 +71,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 ## Highlights
 
 1. **Pure-Touch & Stylus Pocket macOS (No External Keyboard/Mouse Needed)**: Native 5-point direct touch + unlocked macOS Trackpad Settings (all 11 multi-touch gestures, 4-finger double-tap hot-switch); Liquid Glass virtual keyboard (6KRO / Floating Mini / Portrait / Terminal shortcut bar / long-press 2D cursor trackpad) + Rime Chinese IME + **OPPO Pencil 3 active stylus & magnetic wireless charging** + large-button PIN/3×3 pattern lockscreen + 4-way IMU zero-copy auto-rotation.
-2. **8.8" 2.5K 144Hz OLED + True Panel Sleep**: Live `60/90/120/144 Hz` switching, native Control Center OLED brightness slider, persistent Display P3 + True Tone + HBM, and 5-lane DSI PHY v7.2 ULPS true panel sleep (`539 mW` screen-off) with zero-flash power-key wake.
+2. **8.8" 2.5K 144Hz OLED + True Panel Sleep**: Live `60/90/120/144 Hz` switching, native Control Center OLED brightness slider, persistent Display P3, and 5-lane DSI PHY v7.2 ULPS true panel sleep (`539 mW` screen-off) with zero-flash power-key wake.
 3. **Full Flagship Silicon & Apple Ecosystem**: Snapdragon 8 Gen 5 (8-core Oryon + ARMv8 crypto ISA), Adreno 829 Metal (locked 120 Hz with deep thermal optimizations), Iris 4 HW decode/encode incl. AV1 10-bit at `480–630 fps`, UFS 4.0 (`73,648 IOPS` / `1,079 MB/s`, 306 GiB persistent Data + ROSV Xcode CLT support), WCN7750 Wi-Fi (WPA3 H2E / HE80 / CoreLocation / WPSS self-recovery) + **native AirDrop** + native Bluetooth + **SuperVOOC 67W & 3rd-party USB-PD PPS fast charging**.
 4. **Zero-Write RAM Boot + Untethered Lossless Dual-Boot**: Try risk-free via `fastboot boot`, or deploy an independent `512 MiB` dual-slot ESP on LUN0 to switch between macOS 27.3 and stock Android anywhere by holding **Volume Up**.
 
@@ -100,7 +100,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | System Settings · Native `144 / 120 / 90 / 60 Hertz` + Retina HiDPI | Native macOS 27.3 Liquid Glass Control Center (Full Hardware Sync) |
 | :---: | :---: |
 | ![144Hz OLED Display Settings](assets/screenshots/02-display-144hz-oled-hidpi.png) | ![Native macOS Control Center](assets/screenshots/09-macos-control-center-live.png) |
-| **`OPPO Pad Mini 8.8 Retina` · `2520×1680` · True Tone · Native 144Hz selector** | Live Wi-Fi, Bluetooth, AirDrop Everyone, BOE OLED brightness slider, and dual-speaker volume |
+| **`OPPO Pad Mini 8.8 Retina` · `2520×1680` · Native 144Hz selector** (macOS shows a True Tone switch, but the white of this screen does not follow the ambient light yet) | Live Wi-Fi, Bluetooth, AirDrop Everyone, BOE OLED brightness slider, and dual-speaker volume |
 
 ---
 
@@ -172,10 +172,10 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 
 | Subsystem | Hardware | Status | Verified Capabilities |
 |---|---|:-:|---|
-| **CPU & Crypto** | Qualcomm SM8845P (8-core Oryon, up to `3.80 GHz`) | Complete | 8-core SMP, SCMI DVFS, PSCI C4 (+ CL5 sleep foundation, default OFF), ARMv8 `AES/PMULL/SHA1/SHA256`, 49-ch TSENS |
+| **CPU & Crypto** | Qualcomm SM8845P (8-core Oryon, up to `3.80 GHz`) | Complete | 8-core SMP, SCMI DVFS, PSCI C4 when idle, PSCI SS3 when asleep, ARMv8 `AES/PMULL/SHA1/SHA256`, 49-ch TSENS |
 | **Memory** | 12 GB LPDDR5X | Complete | **`10.31 GiB`** usable in macOS, recognized as `LPDDR5X` |
 | **GPU** | Qualcomm Adreno 829 (`gen80900`) | Complete | Native Metal desktop, `NativeAdrenoMetal` (500 ms `IOSurface` cache + inline encode + 231-entry shared shader cache), AGX RT-NC zero `dc civac`, 0.3 ms GMU IFPC, cool locked **120 Hz** |
-| **Display & Brightness** | BOE XN254 8.8" `1680×2520` OLED | Complete | **`60/90/120/144 Hz` live switching**, **native Control Center / System Settings OLED brightness slider (#8)**, persistent Display P3 + True Tone + HBM, 4-way zero-copy rotation, **true panel sleep `0x28/0x10` + 5-lane DSI ULPS (`539 mW`) & zero-flash wake (#9)** |
+| **Display & Brightness** | BOE XN254 8.8" `1680×2520` OLED | Complete | **`60/90/120/144 Hz` live switching**, **native Control Center / System Settings OLED brightness slider (#8)**, persistent Display P3, HBM (serial console command `dpu hbm` only for now), 4-way zero-copy rotation, **true panel sleep `0x28/0x10` + 5-lane DSI ULPS (`539 mW`) & zero-flash wake (#9)** |
 | **Video Engine** | Qualcomm Iris 4 (`vpu40_1v`) | Complete | H.264 / HEVC / VP9 / **AV1 8&10-bit P010 HW decode (`480–630 fps`)** + H.264/HEVC HW encode + **HDR10 PQ / HLG BT.2020** passthrough |
 | **Touch, Stylus & UX** | Goodix GT9966 + OPPO Pencil 3 + `OPDTouchControl` v3 | Complete | 10 MHz SPI smart sleep + 5-point touch + unlocked Trackpad Settings (11 gestures); **OPPO Pencil 3 HID + MT5806 magnetic wireless charging + Dynamic Island HUD**; Liquid Glass keyboard, Rime Chinese IME, 6 ControlWidgets, PIN/3×3 pattern lockscreen |
 | **Wi-Fi & AirDrop** | Qualcomm WCN7750 | Complete | 2.4/5 GHz 38 channels (all DFS), 802.11ax HE80/HE160 + **RX Block Ack REO (#12)**, **WPA3-SAE H2E/PMF (#7)**, **CoreLocation (#13)**, **WPSS self-recovery (#10)** + **native AirDrop (`awdl0`)** |
@@ -185,7 +185,7 @@ This repo includes a safety-first runbook for AI agents in **[AGENTS.md](AGENTS.
 | **Storage, OS & Diagnostics** | 512 GB UFS 4.0 (LUN0) | Complete | `QD=16` GIC concurrency (**`73,648 IOPS` / `1,079 MB/s`**), 306 GiB persistent Data, **ROSV shared space + `/Library/Apple` auto-migration (#4, Xcode CLT / `.pkg`)**, untethered dual-boot, `512 KiB klog` black-box & `collect_logs.py` |
 | **USB-C Display, Docks & Audio** | DWC3 xHCI + QMP DP Alt-Mode + UCSI 2.1 | Complete | **Native USB-C DisplayPort dual display (with DP audio)** + **`AppleUSBAudio` USB-C digital audio** + **self-powered PD/DP dock auto-Host without 5V boost**; bus-powered OTG stays opt-in via **OPPO Pad Control Center** (10-min idle auto-off; computer connection keeps serial & `en1` ECM) |
 | **Dual Cameras & Torch** | SC1320CS 13MP + SC820CS 8MP + PM8550 Torch | Complete | Firmware-free kernel RAW10 30 fps streaming + native macOS 27.3 `CMIOExtension` front/rear cameras (QuickTime / WebRTC) + 4-level rear torch |
-| **Experimental / Roadmap** | PSCI CL5 / Full SS3 Deep Sleep | Evolving | PSCI CL5 sleep foundation shipped (default OFF); full SS3 deep sleep in progress — see [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
+| **Automatic Deep Sleep** | PSCI SS3 + companion `opd-sleepd` | Working, still being tuned | On battery the tablet goes into deep sleep about 10 s after the screen turns off (not while music, a download or a connected USB device needs it); the power key, a double tap or a charger wakes it. On by default once the companion kit is installed by OTA or `opd-updater install-daemon`, can be switched back to always-awake in **OPPO Pad Control Center** — see [Boot Guide](docs/BOOT_GUIDE.md) and [FAQ & Roadmap](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
@@ -339,7 +339,7 @@ Please read and understand all risks below before downloading, booting, or modif
 3. **Data Loss Risk (Always Back Up First)**:
    - Partitioning LUN0 for untethered dual-boot carries inherent data-loss risk if interrupted or misconfigured. Always back up personal data plus raw LUN0 GPT & `efisp` images to an external computer first.
 4. **Research-Grade Port Limitations**:
-   - This is a community bare-metal bring-up project with no commercial SLA. Although stress-tested with `smmu_err=0`, edge-case crashes, app quirks, or elevated power draw can occur (full SS3 deep sleep is still evolving; monitor thermals under sustained heavy load and do not rely on this as your sole irreplaceable data store).
+   - This is a community bare-metal bring-up project with no commercial SLA. Although stress-tested with `smmu_err=0`, edge-case crashes, app quirks, or elevated power draw can occur (automatic deep sleep is on by default but still being tuned; monitor thermals under sustained heavy load and do not rely on this as your sole irreplaceable data store).
 5. **Licenses, Attribution & Special Thanks to UniXNU**:
    - **Deepest gratitude to [UniXNU](https://github.com/UniXNU/UniXNU)**: Our UEFI boot chain (`UniXNU.efi`, `DarwinBoot.efi`), `XnuPrelink`, graphics stack (`AdrenoMetal`, `Adreno740`, `ArmSmmu4K`, `AdrenoPM4`, `AirNir`), and core hardware kits stand directly on the shoulders of **[UniXNU](https://github.com/UniXNU/UniXNU)**, `UniXNU-sheng`, `UniXNU-iceland`, and all upstream contributors — **without UniXNU, this project would not exist**.
    - Default license: **`BSD-2-Clause-Patent`** (verbatim text with original copyright notices, patent grant, and uppercase `DISCLAIMER` in [`LICENSE`](LICENSE)). All third-party notices and full license texts (`BSD-2-Clause-Patent`, `MIT`, `BSD-2-Clause`, `GPL-2.0-only`, `APSL-2.0`, `GPL-3.0-only`) are documented in [`NOTICE`](NOTICE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [`LICENSES/`](LICENSES/).

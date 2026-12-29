@@ -71,7 +71,7 @@
 ## 核心亮点
 
 1. **纯触控 + 主动笔的掌上 macOS 生态（无需外接键鼠）**：原生 5 点直触 + 解锁原生「系统设置 → 触控板」11 项多指手势（四指双击毫秒切换）；Liquid Glass 虚拟键盘（6KRO / 悬浮迷你 / 竖屏全宽 / 终端快捷键栏 / 长按变 2D 光标板）+ Rime 中文输入法 + **OPPO Pencil 3 主动笔与磁吸无线充** + 大按钮 PIN / 3×3 手势锁屏 + 四向 IMU 零拷自动旋屏。
-2. **2.5K 144Hz OLED 视网膜屏 + 真息屏休眠**：`60/90/120/144 Hz` 动态热切、原生控制中心 OLED 亮度滑块、Display P3 广色域持久化 + True Tone + HBM，以及 DSI PHY v7.2 5-lane ULPS 真息屏（息屏低至 `539 mW`）与零闪屏电源键秒醒。
+2. **2.5K 144Hz OLED 视网膜屏 + 真息屏休眠**：`60/90/120/144 Hz` 动态热切、原生控制中心 OLED 亮度滑块、Display P3 广色域持久化，以及 DSI PHY v7.2 5-lane ULPS 真息屏（息屏低至 `539 mW`）与零闪屏电源键秒醒。
 3. **满血旗舰硬件 + 苹果生态**：骁龙 8 Gen 5（8 核 Oryon + ARMv8 硬件加密）、Adreno 829 Metal（120 Hz 深度降温稳帧）、Iris 4 全格式含 AV1 10-bit 600 fps 硬解、UFS 4.0（`73,648 IOPS` / `1,079 MB/s`，306 GiB 持久 Data 卷 + ROSV 原生支持 Xcode CLT）、WCN7750 Wi-Fi（WPA3 H2E / HE80 / 定位 / 自恢复）+ **原生 AirDrop** + 原生蓝牙 + **SuperVOOC 67W & 第三方 USB-PD PPS 双快充** + **前后双摄像头 & 后置手电筒** + **USB-C DisplayPort Alt-Mode 原生外接双屏（含 DP 音频 / Type-C 数字音频 / 有源 PD 扩展坞边充边用）**。
 4. **零写盘尝鲜 + 脱线无损双系统**：支持 `fastboot boot` 零写盘纯内存体验，也支持 LUN0 独立 `512 MiB` 双槽位 ESP——出门不带线，开机按住「音量上键」即可在 macOS 27.3 与原厂 Android 间自由切换。
 
@@ -100,7 +100,7 @@
 | 系统设置 · 原生 `144 / 120 / 90 / 60 Hertz` 四档高刷 + Retina HiDPI | macOS 27.3 原生控制中心全硬件联动 |
 | :---: | :---: |
 | ![144Hz OLED 显示器设置](assets/screenshots/02-display-144hz-oled-hidpi.png) | ![macOS原生控制中心](assets/screenshots/09-macos-control-center-live.png) |
-| **`OPPO Pad Mini 8.8 Retina` · `2520×1680` · True Tone · 原生 144Hz 菜单可选** | Wi-Fi + 蓝牙 + AirDrop「所有人」+ BOE OLED 硬件亮度滑块 + 双扬声器音量全联动 |
+| **`OPPO Pad Mini 8.8 Retina` · `2520×1680` · 原生 144Hz 菜单可选**（图中有 True Tone 开关，但屏幕的白色目前还不会随环境光变化） | Wi-Fi + 蓝牙 + AirDrop「所有人」+ BOE OLED 硬件亮度滑块 + 双扬声器音量全联动 |
 
 ---
 
@@ -172,10 +172,10 @@
 
 | 子系统 | 芯片 / 硬件规格 | 状态 | 实机实证能力 |
 |---|---|:-:|---|
-| **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | 已完备 | 8 核 SMP、SCMI 调频、PSCI C4（+ CL5 深睡底座，默认关）、ARMv8 `AES/PMULL/SHA1/SHA256`、TSENS 49 路温控 |
+| **CPU & 安全加密** | Qualcomm SM8845P（8 核 Oryon，最高 `3.80 GHz`） | 已完备 | 8 核 SMP、SCMI 调频、空闲 PSCI C4、睡眠 PSCI SS3、ARMv8 `AES/PMULL/SHA1/SHA256`、TSENS 49 路温控 |
 | **内存** | 12 GB LPDDR5X | 已完备 | macOS 可用 **`10.31 GiB`**，原生识别 `LPDDR5X` |
 | **GPU 图形加速** | Qualcomm Adreno 829 (`gen80900`) | 已完备 | 原生 Metal 桌面、`NativeAdrenoMetal`（`IOSurface` 500 ms 缓存 + 内联编码 + 231 条共享 Shader Cache）、AGX RT-NC 零 `dc civac`、0.3 ms GMU IFPC，稳锁 **120 Hz** 深度降温 |
-| **屏幕与亮度** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、**原生控制中心/系统设置 OLED 亮度滑块（#8）**、Display P3 持久化 + True Tone + HBM、四向零拷旋屏、**息屏面板真休眠 `0x28/0x10` + 5-lane DSI ULPS（`539 mW`）与零闪屏唤醒（#9）** |
+| **屏幕与亮度** | BOE XN254 8.8" `1680×2520` OLED | 已完备 | **`60/90/120/144 Hz` 动态热切**、**原生控制中心/系统设置 OLED 亮度滑块（#8）**、Display P3 持久化、HBM 高亮（目前仅串口命令 `dpu hbm`）、四向零拷旋屏、**息屏面板真休眠 `0x28/0x10` + 5-lane DSI ULPS（`539 mW`）与零闪屏唤醒（#9）** |
 | **视频硬解 / 硬编** | Qualcomm Iris 4 (`vpu40_1v`) | 已完备 | H.264 / HEVC / VP9 / **AV1 8&10-bit P010 硬解（`480–630 fps`）** + H.264/HEVC 硬编 + **HDR10 PQ / HLG BT.2020** 透传 |
 | **触控、主动笔与交互** | Goodix GT9966 + OPPO Pencil 3 + `OPDTouchControl` v3 | 已完备 | 10 MHz SPI 智能休眠 + 5 点直触 + 解锁原生触控板 11 手势；**OPPO Pencil 3 主动笔 HID + MT5806 磁吸无线充 + 灵动岛 HUD**；Liquid Glass 虚拟键盘、Rime 中文输入法、6 ControlWidget、PIN/3×3 手势锁屏 |
 | **Wi-Fi & AirDrop** | Qualcomm WCN7750 | 已完备 | 2.4/5 GHz 38 信道（全 DFS）、802.11ax HE80/HE160 + **RX Block Ack REO（#12）**、**WPA3-SAE H2E/PMF（#7）**、**CoreLocation 定位（#13）**、**WPSS 自恢复（#10）** + **原生 AirDrop (`awdl0`)** |
@@ -185,7 +185,7 @@
 | **存储、系统与诊断** | 512 GB UFS 4.0（LUN0） | 已完备 | `QD=16` GIC 并发（**`73,648 IOPS` / `1,079 MB/s`**）、306 GiB 持久 Data 卷、**ROSV 共享空间 + `/Library/Apple` 自动迁移（#4，支持 Xcode CLT / `.pkg`）**、脱线双系统、`512 KiB klog` 黑匣子与 `collect_logs.py` |
 | **USB-C 外接屏、扩展坞与音频** | DWC3 xHCI + QMP DP Alt-Mode + UCSI 2.1 | 已完备 | **USB-C DisplayPort 原生外接双屏（含 DP 音频）** + **`AppleUSBAudio` USB-C 数字耳机/声卡** + **有源 PD/DP 扩展坞无 5V 升压自动 Host 边充边用**；无源 OTG 默认关闭，可在 **OPPO Pad 控制中心**一键开启 5V 反向供电（无外设 10 分钟自动关闭，插电脑保持串口与 `en1` 网卡） |
 | **前后双摄与手电筒** | SC1320CS 13MP + SC820CS 8MP + PM8550 Torch | 已完备 | 零固件内核 RAW10 30 fps 出流 + 原生 macOS 27.3 `CMIOExtension` 前后双摄（QuickTime / WebRTC）+ 4 档调光后置手电筒 |
-| **实验性 / 路线图** | PSCI CL5 / 完整 SS3 深睡 | 演进中 | PSCI CL5 深睡底座已落盘（默认关闭）；完整 SS3 深睡持续推进中，见 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
+| **自动深睡** | PSCI SS3 + 随行套件 `opd-sleepd` | 可用，持续调优 | 用电池时，息屏约 10 秒后自动深睡（有音乐、下载或已接 USB 设备时不睡），按电源键、双击屏幕或插充电器唤醒；经 OTA 或 `opd-updater install-daemon` 装好套件后默认开启，可在 **OPPO Pad 控制中心**改回常亮，见 [启动指南](docs/BOOT_GUIDE.md) 与 [FAQ 与路线图](docs/FAQ_AND_RECOVERY.md) |
 
 ---
 
@@ -339,7 +339,7 @@ bash scripts/boot_macos.sh
 3. **数据丢失风险（务必先备份）**：
    - 任何涉及调整 LUN0 GPT 分区表的脱线双系统部署，均存在因断电、命令输错或扇区边界误判引发 Android `userdata` 或 macOS `Data` 卷数据丢失的风险；操作前**必须**把重要个人数据及原始 GPT/`efisp` 备份到外部电脑。
 4. **研究型移植系统稳定性与硬件边界提醒**：
-   - 本项目属于社区底层硬件移植，不提供商业级稳定性承诺；尽管已通过长时间压测与 `smmu_err=0` 验收，极端场景下仍可能偶发重启、应用兼容差异或耗电偏高（完整 SS3 深度休眠仍在演进中，长时间高负载请注意机身散热与电量，切勿作为唯一主力数据盘）。
+   - 本项目属于社区底层硬件移植，不提供商业级稳定性承诺；尽管已通过长时间压测与 `smmu_err=0` 验收，极端场景下仍可能偶发重启、应用兼容差异或耗电偏高（自动深睡已默认开启，但仍在调优；长时间高负载请注意机身散热与电量，切勿作为唯一主力数据盘）。
 5. **知识产权、开源许可与致谢**：
    - **特别致谢 [UniXNU](https://github.com/UniXNU/UniXNU)**：本项目的引导链（`UniXNU.efi`、`DarwinBoot.efi`）、`XnuPrelink`、图形栈（`AdrenoMetal` / `Adreno740` / `ArmSmmu4K` / `AdrenoPM4` / `AirNir`）及众多核心基础组件均深深建立在 **[UniXNU](https://github.com/UniXNU/UniXNU)** 及 `UniXNU-sheng`、`UniXNU-iceland` 等社区贡献者的卓越工作之上——**没有 UniXNU，就没有本项目**。
    - 本仓库默认采用 **`BSD-2-Clause-Patent`**（完整原文、原版权行、专利授权条款与标准 `DISCLAIMER` 见 [`LICENSE`](LICENSE)）；全部第三方开源组件版权声明与完整许可证文本（含 `BSD-2-Clause-Patent`、`MIT`、`BSD-2-Clause`、`GPL-2.0-only`、`APSL-2.0`、`GPL-3.0-only`）见 [`NOTICE`](NOTICE)、[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/)。
