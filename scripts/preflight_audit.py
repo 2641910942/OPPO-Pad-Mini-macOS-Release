@@ -130,6 +130,8 @@ BATTERY_HOST_TEST_CPP = ROOT / "tests/battery_host_test.cpp"
 SLEEP_PLAN_HOST_TEST_CPP = ROOT / "tests/sleep_plan_host_test.cpp"
 SLEEP_GUARD_HOST_TEST_CPP = ROOT / "tests/sleep_guard_host_test.cpp"
 DISP_GATE_HOST_TEST_CPP = ROOT / "tests/disp_gate_host_test.cpp"
+AOD_HOST_TEST_CPP = ROOT / "tests/aod_host_test.cpp"
+AOD_FACE_HOST_TEST_CPP = ROOT / "tests/aod_face_host_test.cpp"
 SOUND_REST_HOST_TEST_CPP = ROOT / "tests/sound_rest_host_test.cpp"
 UFS_PARK_HOST_TEST_CPP = ROOT / "tests/ufs_park_host_test.cpp"
 SLEEP_VOTES_HOST_TEST_CPP = ROOT / "tests/sleep_votes_host_test.cpp"
@@ -901,6 +903,8 @@ def gate_c_host_unit_test(
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
+        ("aod_host_test", AOD_HOST_TEST_CPP),
+        ("aod_face_host_test", AOD_FACE_HOST_TEST_CPP),
         ("sound_rest_host_test", SOUND_REST_HOST_TEST_CPP),
         ("ufs_park_host_test", UFS_PARK_HOST_TEST_CPP),
         ("sleep_votes_host_test", SLEEP_VOTES_HOST_TEST_CPP),

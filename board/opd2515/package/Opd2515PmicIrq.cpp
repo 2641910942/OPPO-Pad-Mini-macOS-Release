@@ -328,6 +328,12 @@ extern "C" int opd2515_cover_set(int on) { return wakePinSet(gCover, on != 0) ==
 
 extern "C" int opd2515_cover_should_wake(void) { return gCover.on && gCover.va && (rd(gCover.va, 4u) & 1u) != 0u ? OpdPmicCover : OpdPmicNone; }
 
+// The level alone, for the clock that goes on in a sleep; the pin is set up for nothing. Mapped while the system runs, read by the last core.
+extern "C" int opd2515_cover_closed(int mayMap) {
+    if (!gCover.va && mayMap != 0) gCover.va = map(0x0f000000ULL + 0x100000ULL + gCover.gpio * 0x1000ULL, 0x10u, true);
+    return gCover.va && (rd(gCover.va, 4u) & 1u) == 0u ? 1 : 0;
+}
+
 extern "C" int opd2515_plug_wake_set(int on) { return plugSet(on != 0); }
 
 extern "C" int opd2515_plug_should_wake(void) { return gPlug.on ? OpdPmicPlug : OpdPmicNone; }

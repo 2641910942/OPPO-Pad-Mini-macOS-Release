@@ -60,6 +60,7 @@ IOMemoryMap *gMap;
 volatile uint8_t *gVa, *gGcc;
 uint32_t *gSnap;
 uint32_t gPending;   // switched off in order: every register behind the domains is out of reach
+uint32_t gHoldPads;   // the panel still shows something: its lanes keep their level while the PHY is off
 uint32_t gHave, gSaves, gRebuilds, gFails, gLastUs, gStores;
 const char *gStep = "", *gFailed = "";
 
@@ -106,12 +107,19 @@ uint32_t was(uint32_t off) {
     return s ? *s : 0u;
 }
 
+uint32_t gAlone;   // one core, interrupts masked: nothing may wait for the kernel's clock or for another thread
+void delayUs(uint32_t us) {
+    if (!gAlone) { IODelay(us); return; }
+    uint64_t t0 = 0, t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+    do { __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t)); } while ((t - t0) * 10u < us * 192ull);   // 19.2 MHz
+}
 bool fail(const char *what) { if (!gFailed[0]) gFailed = what; return false; }
 bool poll(uint32_t off, uint32_t mask, uint32_t want, uint32_t stepUs, uint32_t limitUs, const char *what) {
     for (uint32_t t = 0;; t += stepUs) {
         if ((rd(off) & mask) == want) return true;
         if (t >= limitUs) return fail(what);
-        IODelay(stepUs);
+        delayUs(stepUs);
     }
 }
 void back(uint32_t off) { wr(off, was(off)); }
@@ -201,7 +209,7 @@ constexpr uint16_t kPllOrder[] = {0x0bc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x158, 0x19
 bool phyOn(void) {
     gStep = "PHY";
     wr(kPhy + 0x1acu, 1u);   // the reference
-    IODelay(500);
+    delayUs(500);
     if (!poll(kPhy + 0x140u, 1u, 1u, 5, 1000, "the PHY's reference did not come up")) return false;
     wr(kPhy + 0x024u, 0x60u);
     wr(kPhy + 0x03cu, 0u);
@@ -215,7 +223,7 @@ bool phyOn(void) {
     for (uint32_t lane = 0; lane < 5u; ++lane) for (uint32_t w = 0; w < 0x1cu; w += 4u) back(kPhy + 0x200u + 0x80u * lane + w);
     gStep = "PLL";
     wr(kPll + 0x028u, 0xc0u);
-    IODelay(1);
+    delayUs(1);
     for (uint16_t w : kPllOrder) back(kPll + w);
     back(kPhy + 0x010u);
     wr(kPhy + 0x03cu, 1u);
@@ -249,7 +257,7 @@ bool dsiOn(void) {
     wr(kDsi + 0x15cu, 0u);   // no test pattern
     wr(kDsiClk, 0x23fu);
     wr(kDsiReset, was(kDsiReset) | 1u);
-    IOSleep(1);
+    if (gAlone) delayUs(1000u); else IOSleep(1);
     wr(kDsiReset, was(kDsiReset) & ~1u);   // 0x1c00: without it the panel took eleven lines of a picture and no more
     back(kDsiClk);
     wr(kDsiIntr, was(kDsiIntr) & 0xaaaaaaaau);
@@ -334,6 +342,13 @@ bool allOff(void) {
     if (!rcgPark(kRcgPclk0) || !rcgPark(kRcgByte0)) return false;
     wr(kPhy + 0x01cu, 0u);
     wr(kPhy + 0x03cu, 0u);   // the link's PLL
+    if (gHoldPads) {   // dsi_phy_hw_v7_2_phy_idle_off, as the stock system does it under its always-on picture; phyOn() writes all four words back
+        wr(kPhy + 0x114u, 1u);
+        wr(kPhy + 0x030u, 0u);
+        wr(kPhy + 0x214u, 0u);
+        wr(kPhy + 0x1acu, 0u);
+        delayUs(2);
+    }
     gStep = "clocks off";
     static const uint32_t mdp[] = {0xa024u, 0x8040u, 0x8030u, 0xa014u, 0x8020u, 0xa004u, 0x8010u};
     for (uint32_t c : mdp) if (!branchOff(c)) return false;
@@ -346,7 +361,7 @@ bool allOff(void) {
     static const uint32_t dom[] = {0xb000u, 0x9000u};
     for (uint32_t g : dom) {
         if (was(kCc + g) & 1u) continue;
-        if (rd(kCc + g) & 2u) { wr(kCc + g, rd(kCc + g) & ~2u); IODelay(1); }
+        if (rd(kCc + g) & 2u) { wr(kCc + g, rd(kCc + g) & ~2u); delayUs(1); }
         wr(kCc + g, rd(kCc + g) | 1u);
         if (!poll(kCc + g + 4u, 1u << 15, 1u << 15, 1, 3000, "a display power domain did not go off")) return false;
     }
@@ -419,4 +434,17 @@ extern "C" int opd2515_dispcold_restore(void) {
     }
     IOLockUnlock(gLock);
     return rc;
+}
+
+extern "C" void opd2515_dispcold_hold_pads(uint32_t on) { gHoldPads = on; }
+
+// In the middle of a sleep: the stored display runs (1) and is off again (0), 0 = done. What is stored stays stored, and the wake rebuilds the display
+// as if this had not been. After a failure the wake has to come at once: the rail must not go from under a display that did not switch off.
+extern "C" int opd2515_dispcold_alone(int on) {
+    if (!gHave || !gPending) return -1;
+    gAlone = 1u;
+    if (!on) gFailed = "";
+    const bool ok = on ? rebuild() : allOff();
+    gAlone = 0u;
+    return ok ? 0 : -2;
 }

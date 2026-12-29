@@ -271,7 +271,7 @@ cp "$UPDATER_STAGE/org.unixnu.opd-updaterd.plist" "$APP/Contents/Library/LaunchD
 echo "==> [4.6/5] Building & bundling opd-tuned daemon + LaunchDaemon plist + install.sh..."
 clang -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" -O2 -Wall -Wextra \
   "$REPO_ROOT/tools/tablet/opd-tuned/opd-tuned.c" \
-  -framework CoreFoundation -framework IOKit \
+  -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework IOKit \
   -o "$APP/Contents/Helpers/opd-tuned"
 mkdir -p "$APP/Contents/Resources/opd-tuned"
 cp "$REPO_ROOT/tools/tablet/opd-tuned/org.unixnu.opd-tuned.plist" "$APP/Contents/Resources/opd-tuned/org.unixnu.opd-tuned.plist"

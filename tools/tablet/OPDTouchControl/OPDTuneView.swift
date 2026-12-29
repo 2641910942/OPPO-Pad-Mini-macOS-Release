@@ -95,7 +95,20 @@ final class OPDTuneStore: ObservableObject {
                 Task { @MainActor [weak self] in self?.refresh() }
             }) == NOTIFY_STATUS_OK { tokens.append(token) }
         }
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.followClock() }
+        }
         refresh()
+        followClock()
+    }
+
+    /// How the user reads the time, for the clock on the dark screen: root's opd-tuned draws it and cannot know.
+    private static var clockForm: [Key: Int] {
+        let cycle = Locale.current.hourCycle
+        return [.clock12: cycle == .oneToTwelve || cycle == .zeroToEleven ? 1 : 0, .clockChinese: Locale.preferredLanguages.first?.hasPrefix("zh") == true ? 1 : 0]
+    }
+    private func followClock() {
+        if serviceInstalled && self[.screenAod] != 0 { set(Self.clockForm) }
     }
 
     var energyNow: EnergyMode { onAdapter ? energyAdapter : energyBattery }
@@ -216,7 +229,7 @@ final class OPDTuneStore: ObservableObject {
     }
 
     func set(_ key: Key, _ value: Int) {
-        set([key: value])
+        set(key == .screenAod && value != 0 ? [key: value].merging(Self.clockForm) { $1 } : [key: value])
     }
 
     func set(_ updates: [Key: Int]) {
@@ -293,6 +306,19 @@ struct OPDTuneSettingsView: View {
     private func ghz(_ v: Int) -> String { String(format: "%.1f GHz", Double(v) / 1000) }
     private func mhz(_ v: Int) -> String { "\(v) MHz" }
     private func celsius(_ v: Int) -> String { "\(v) °C" }
+    private func clockLight(_ v: Int) -> String {
+        v == 1 ? OPDL10n.s(en: "Dim", zh: "暗") : v == 2 ? OPDL10n.s(en: "Bright", zh: "亮") : OPDL10n.s(en: "By ambient light", zh: "随环境光")
+    }
+    /// Minutes since midnight as a time of today. Both ends the same would mean all day.
+    private func hour(_ key: OPDTuneStore.Key, not other: OPDTuneStore.Key) -> Binding<Date> {
+        Binding(
+            get: { Calendar.current.date(bySettingHour: tune[key] / 60, minute: tune[key] % 60, second: 0, of: Date()) ?? Date() },
+            set: {
+                let at = Calendar.current.dateComponents([.hour, .minute], from: $0)
+                let minute = (at.hour ?? 0) * 60 + (at.minute ?? 0)
+                if minute != tune[other] { tune.set(key, minute) }
+            })
+    }
     private func note(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary)
     }
@@ -476,6 +502,39 @@ struct OPDTuneSettingsView: View {
                 note(OPDL10n.s(
                     en: "While the screen is off or the tablet is asleep, the touch chip waits for the chosen tap gesture (automatically suppressed when the magnetic cover is closed). You still have to unlock after waking.",
                     zh: "息屏和深度睡眠时，触控芯片仅等待选定的点击手势（合上磁吸保护套时自动屏蔽防误触）。唤醒后仍需解锁。"
+                ))
+            }
+            .disabled(!tune.serviceInstalled)
+
+            Section(OPDL10n.s(en: "Clock on the Dark Screen", zh: "息屏时钟")) {
+                choice(OPDL10n.s(en: "Always-on display", zh: "息屏显示"), .screenAod, zero: OPDL10n.s(en: "Off", zh: "关闭"), [1, 2, 3], clockLight)
+                note(OPDL10n.s(
+                    en: "Shows the time and date after the screen turns off; uses more power. Not shown with the cover closed, with an external display connected, or below 10% battery without a charger. \"By ambient light\" picks dim or bright when the screen turns off and needs automatic brightness.",
+                    zh: "熄屏后显示时间和日期，会多耗电。合上皮套、接着外接屏，或电量低于 10 % 又没接电源时不显示。「随环境光」在熄屏的那一刻选暗或亮，需要打开自动亮度。"
+                ))
+                Group {
+                    Picker(OPDL10n.s(en: "Clock style", zh: "时钟样式"), selection: Binding(get: { tune[.screenAodStyle] == 2 ? 2 : 0 }, set: { tune.set(.screenAodStyle, $0) })) {
+                        Text(OPDL10n.s(en: "One large line (like iPad)", zh: "一行大字（类似 iPad）")).tag(0)
+                        Text(OPDL10n.s(en: "Hours above minutes (like Android)", zh: "时、分上下两行（类似安卓）")).tag(2)
+                    }
+                    Toggle(OPDL10n.s(en: "Keep showing during sleep (experimental)", zh: "睡眠时也显示（试验）"), isOn: Binding(
+                        get: { tune[.screenAodSleep] == 1 }, set: { tune.set(.screenAodSleep, $0 ? 1 : 0) }))
+                    note(OPDL10n.s(
+                        en: "Off: the clock goes dark when the tablet falls asleep; on battery that is soon after the screen turns off. On: it stays until you wake the tablet and drains the battery noticeably faster.",
+                        zh: "关：平板睡着后时钟就熄灭；用电池时，熄屏后不久就会睡着。开：一直显示到唤醒为止，耗电明显变快。"
+                    ))
+                    Toggle(OPDL10n.s(en: "Only at certain hours", zh: "只在部分时间显示"), isOn: Binding(
+                        get: { tune[.screenAodFrom] != tune[.screenAodTo] },
+                        set: { tune.set([.screenAodFrom: $0 ? 420 : 0, .screenAodTo: $0 ? 1380 : 0]) }))
+                    if tune[.screenAodFrom] != tune[.screenAodTo] {
+                        DatePicker(OPDL10n.s(en: "Show from", zh: "开始显示"), selection: hour(.screenAodFrom, not: .screenAodTo), displayedComponents: .hourAndMinute)
+                        DatePicker(OPDL10n.s(en: "Hide from", zh: "停止显示"), selection: hour(.screenAodTo, not: .screenAodFrom), displayedComponents: .hourAndMinute)
+                    }
+                }
+                .disabled(tune[.screenAod] == 0)
+                note(OPDL10n.s(
+                    en: "\"One large line\" shows the battery level only while charging or at 20% or less; \"Hours above minutes\" always shows it. If the screen turns off outside the chosen hours, the clock appears the next time it turns off within them.",
+                    zh: "「一行大字」只在充电或电量不高于 20 % 时显示电量，「上下两行」一直显示。如果熄屏时不在所选时间内，要等到时间内再次熄屏才会出现时钟。"
                 ))
             }
             .disabled(!tune.serviceInstalled)

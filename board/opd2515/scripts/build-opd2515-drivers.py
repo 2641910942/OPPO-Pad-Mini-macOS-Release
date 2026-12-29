@@ -2431,6 +2431,7 @@ armcpu_cpp = ROOT / 'drivers/ArmCpu/ArmCpu.cpp'
 sleep_flags = ('-DOPD_ARMCPU_SLEEP_POLL=1',) if armcpu_cpp.is_file() and 'armcpu_sleep_register_poll' in armcpu_cpp.read_text() else ()
 pcie_idle_src = KITS / 'Opd2515PcieIdle.cpp'
 disp_cold_src = KITS / 'Opd2515DispCold.cpp'
+aod_src = KITS / 'Opd2515Aod.cpp'
 ufs_park_src = KITS / 'Opd2515UfsPark.cpp'
 pmic_irq_src = KITS / 'Opd2515PmicIrq.cpp'
 flash_src = KITS / 'Opd2515Flash.cpp'
@@ -2466,6 +2467,7 @@ board_tasks = [
     (compile_cpp, sleep_src, BOARD_OUT / 'Opd2515Sleep.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only') + sleep_flags, True),
     (compile_cpp, pcie_idle_src, BOARD_OUT / 'Opd2515PcieIdle.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, disp_cold_src, BOARD_OUT / 'Opd2515DispCold.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    (compile_cpp, aod_src, BOARD_OUT / 'Opd2515Aod.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, ufs_park_src, BOARD_OUT / 'Opd2515UfsPark.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, pmic_irq_src, BOARD_OUT / 'Opd2515PmicIrq.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, flash_src, BOARD_OUT / 'Opd2515Flash.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
@@ -3296,6 +3298,7 @@ objects = [
     BOARD_OUT / 'Opd2515Sleep.o',
     BOARD_OUT / 'Opd2515PcieIdle.o',
     BOARD_OUT / 'Opd2515DispCold.o',
+    BOARD_OUT / 'Opd2515Aod.o',
     BOARD_OUT / 'Opd2515UfsPark.o',
     BOARD_OUT / 'Opd2515PmicIrq.o',
     BOARD_OUT / 'Opd2515Flash.o',

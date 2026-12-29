@@ -25,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #include "Opd2515Sleep.h"
 #include "Opd2515SleepGuard.h"
+#include "Opd2515AodProto.h"
 #include "Opd2515SleepPlan.h"
 #include "Opd2515PmicIrq.h"
 #include "Opd2515PowerProto.h"
@@ -82,6 +83,13 @@ void opd2515_dpu_set_panel_sleep(int sleep);
 int opd2515_dpu_power_save(void);
 int opd2515_dpu_power_back(void);
 uint32_t opd2515_dpu_rest_state(void);        // bit 0 the panel sleeps, bit 1 the display is stored and off
+void opd2515_aod_before_sleep(void);          // Opd2515Aod.cpp
+void opd2515_aod_after_sleep(void);
+uint64_t opd2515_aod_next(void);              // the counter's value at the clock's next minute, ~0 = no clock in this sleep
+void opd2515_aod_minute(void);
+void opd2515_aod_stands(void);
+uint32_t opd2515_dpu_aod_shown(void);
+int opd2515_aod_sleep_over(void);
 int opd2515_dispcold_line(char *out, size_t cap);
 int opd2515_gpu_sleep_vote(void);
 int opd2515_gpu_park(int on, uint32_t ms);
@@ -382,9 +390,27 @@ void tellNextWake(void) {
     __asm__ volatile("isb\n\tmrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r"(ctl), "=r"(cval));
     opd2515_rpmh_next_wake((ctl & 3u) == 1u ? cval : ~0ULL);
 }
+// The clock on the dark screen (Opd2515Aod.cpp). Between two waits the display comes up for one picture; the other cores and macOS stay off. Then the
+// timer is set to the next minute if that comes first: ArmCpu takes such an interrupt for an early one, sets the timer to its own time again and
+// comes back here.
+void clockMinute(void) {
+    using opd2515_aod::Night;
+    if (opd2515_aod_sleep_over() != 0) return;
+    const Night n = opd2515_aod::nightOf(opd2515_dpu_aod_shown() != 0u, gCut == opd2515_sleep::kSomebodyWaits, opd2515_aod_next() != opd2515_aod::kNever,
+                                         gDispRc[0] != -4 && gCut != opd2515_sleep::kDisplayRestless);
+    if (n == Night::kEnd) opd2515_aod_stands();
+    if (n != Night::kDraw) return;
+    opd2515_aod_minute();
+    const uint64_t next = opd2515_aod_next();
+    uint64_t ctl = 0, cval = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r"(ctl), "=r"(cval));
+    if ((ctl & 3u) == 1u && next < cval) __asm__ volatile("msr cntv_cval_el0, %0\n\tisb" :: "r"(next) : "memory");
+}
 // Instead of one WFI; 0 = not done, the caller waits with WFI.
 int deepWait(void) {
     const uint32_t depth = gDepthNow;
+    clockMinute();
+    if (opd2515_aod_sleep_over() != 0) return 0;   // until poll() ends the sleep, 10 s at most
     if (depth == 0u || depth > kDepthMax || (depth >= 2u && !gSuspendMode.ours()) || gDeepRefused >= 64u) return 0;
     if (depth == 3u) tellNextWake();
     const int32_t rc = psci(kPsciSuspend, kStates[depth]);
@@ -417,6 +443,7 @@ int poll(void) {
     drainSample();
     int says = opd2515_buttons_sleep_poll();
     if (says == 0 && gCut == opd2515_sleep::kSomebodyWaits) says = gScreenWanted != 0u ? OpdPmicPowerKey : OpdPmicTap;
+    if (says == 0 && opd2515_aod_sleep_over() != 0) says = kSaysAgain;
     if (says == 0 && opd2515_sleep::again(gCut, gCutRow, gPollNo * gPollMs)) says = kSaysAgain;
     if (says != 0) gPollSays = says;
     return says;
@@ -512,6 +539,7 @@ void goDown(void) {
     gDepthNow = gDepth;
     gEntriesBefore = armcpu_sleep_stats.entries;
     gVideoRc = gVideoRest == 0u ? 1 : gVideoRest == 2u ? -1 : opd2515_video_sleep(1);
+    opd2515_aod_before_sleep();
     gDispRc[0] = gDispOff && gDepthNow == 3u ? opd2515_dpu_power_save() : 1;
     if (opd2515_buttons_is_screen_off() == 0) __atomic_store_n(&gScreenWanted, 1u, __ATOMIC_SEQ_CST);   // a key press lit it just before this
     // Charging while everything still works: nobody follows a fast charging session in the sleep. With a charger the sleep is short, so that
@@ -592,6 +620,7 @@ void comeUp(const char *how) {
     opd2515_battery_refresh_now();   // no charging by what was read before the sleep
     (void)opd2515_fastchg_sleep(0);
     gDispRc[1] = gDispRc[0] == 0 || gDispRc[0] == -4 ? opd2515_dpu_power_back() : 1;
+    opd2515_aod_after_sleep();
     gUsbRc[1] = opd2515_usb_console_sleep(0);
     (void)opd2515_gpu_park(0, 0u);   // the first frame brings it back
     guardOff();

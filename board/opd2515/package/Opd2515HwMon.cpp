@@ -27,6 +27,7 @@ extern "C" {
 
 #include "Opd2515HwMon.h"
 #include "Opd2515IdleDisplay.h"
+#include "Opd2515AodFace.h"
 #include "Opd2515Flash.h"
 #include "Opd2515PowerProto.h"
 #include "Opd2515Rproc.h"
@@ -204,6 +205,7 @@ static struct sysctl_oid       gOidTorchStatus = {};
 static struct sysctl_oid       gOidDpEnable = {};
 static struct sysctl_oid       gOidDpStatus = {};
 static struct sysctl_oid       gOidIdleEnable = {}, gOidIdleRequest = {}, gOidIdleStatus = {};
+static struct sysctl_oid       gOidAodFace = {};
 static IOLock                 *gIdleStatusLock = nullptr;
 
 static uint64_t hwmonNowMs() {
@@ -1120,6 +1122,19 @@ static int sysctlCmd(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return done > 0 ? 0 : done < 0 ? EINVAL : ENOENT;
 }
 
+extern "C" int opd2515_aod_sheet(void *data, uint32_t size);   // Opd2515Aod.cpp
+// The pieces of the always-on clock, drawn by root's opd-tuned (Opd2515AodFace.h). Copied first, then checked: nobody can change it in between.
+static int sysctlAodFace(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr == USER_ADDR_NULL || req->newlen < sizeof(opd2515_aod::Sheet) || req->newlen > opd2515_aod::kSheetMost) return EINVAL;
+    const uint32_t size = static_cast<uint32_t>(req->newlen);
+    void *data = IOMallocData(size);
+    if (!data) return ENOMEM;
+    int err = SYSCTL_IN(req, data, size);
+    if (err == 0) err = opd2515_aod_sheet(data, size);
+    if (err != 0) IOFreeData(data, size);
+    return err;
+}
+
 static void formatSwitchStatus(char *buf, size_t cap) {
     if (!buf || cap == 0u) return;
     if (sm8845_ufs_efisp_format_status(buf, cap) <= 0) {
@@ -1267,6 +1282,7 @@ static void registerSysctls() {
     const int kWoStructRoot = static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
     regChild(&gOidIdleEnable, "idle_display_enable", kRwIntRoot, sysctlIdleEnable, "I", "Idle display policy (0=off 1=observe 2=enforce)");
     regChild(&gOidIdleRequest, "idle_display_request", kWoStructRoot, sysctlIdleRequest, "S,OpdIdleRequestV1", "Enqueue confirmed idle sleep only");
+    regChild(&gOidAodFace, "aod_face", kWoStructRoot, sysctlAodFace, "S,OpdSheet", "Digits, date lines and time zone of the always-on clock");
     regChild(&gOidIdleStatus, "idle_display_status", kRoString, sysctlIdleStatus, "A", "Idle guards and cached panel transition results");
     regChild(&gOidTelemetry,   "telemetry",    kRoOpaque, sysctlTelemetry,   "S,Opd2515CoreTelemetryV1",   "OPD2515 core telemetry snapshot");
     regChild(&gOidSubsystems,  "subsystems",   kRoOpaque, sysctlSubsystems,  "S,Opd2515SubsysSnapshotV1",  "OPD2515 subsystem registry snapshot");

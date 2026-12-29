@@ -279,7 +279,7 @@ bash tools/tablet/OPDInputMethod/build_and_install.sh
 clang -arch arm64e -O2 tools/tablet/opd-hw-check.c -o out/opd-hw-check
 
 # 7. opd-tuned（可选：把系统设置里的能源模式交给驱动，并保存控制中心里的性能设置；不安装时驱动保持默认行为）
-clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework IOKit -o out/opd-tuned
+clang -arch arm64e -O2 -Wall tools/tablet/opd-tuned/opd-tuned.c -framework CoreFoundation -framework CoreGraphics -framework CoreText -framework IOKit -o out/opd-tuned
 # 在平板上：sudo sh tools/tablet/opd-tuned/install.sh install out/opd-tuned    （撤销：install.sh remove）
 
 # 8. opd-sleepd（已内置于 OPDTouchControl.app，并在安装/OTA 升级后台服务时默认启用以替换 caffeinate）

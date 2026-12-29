@@ -266,6 +266,12 @@ struct TuneCoreSwiftTest {
         check(stEn == "Ceiling 60 Hz · Panel 60 Hz · Still 10 Hz(○) · Idle pace native · Drops 0", "formatProMotionStatus en")
         check(OPDTunePolicy.formatProMotionStatus("malformed", zh: false).isEmpty, "formatProMotionStatus malformed returns empty")
 
+        // 12. The clock on the dark screen: off unless it is asked for, ranges as in opd-tuned.c
+        check(OPDTuneKey.screenAod.stock == 0 && OPDTuneKey.screenAodStyle.stock == 0, "the clock is off by default")
+        let clock = OPDTunePolicy.parseSettings("screen.aod 3\nscreen.aodstyle 2\nscreen.aodfrom 420\nscreen.aodto 1439\nscreen.aodsleep 1\nclock.h12 1\nclock.zh 1\n")
+        check(clock == [.screenAod: 3, .screenAodStyle: 2, .screenAodFrom: 420, .screenAodTo: 1439, .screenAodSleep: 1, .clock12: 1, .clockChinese: 1], "every line of the clock is read")
+        check(OPDTunePolicy.parseSettings("screen.aod 4\nscreen.aodstyle 3\nscreen.aodfrom 1440\nscreen.aodto -1\nclock.h12 2\n").isEmpty, "out of range")
+
         print("tune_core_swift_test: passed=\(passed) failed=\(failed)")
         if failed != 0 { exit(1) }
     }
