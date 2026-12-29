@@ -265,6 +265,9 @@ constexpr uint32_t kBarTclBank0            = 0x0c408cu;
 constexpr uint32_t kBarTclBank1            = 0x0c4090u;
 // Bank 0: encap_type=ETHERNET(2<<1=0x4) | addrx_en(1<<10) | addry_en(1<<11) = 0x00000c04
 constexpr uint32_t kTclBank0StaEthVal      = 0x00000c04u;
+// Bank 2 (hotspot): encap_type=ETHERNET | addrx_en. An access point looks the peer up by the receiver alone.
+constexpr uint32_t kBarTclBank2            = 0x0c4094u;
+constexpr uint32_t kTclBank2ApEthVal       = 0x00000404u;
 // Bank 1: encap_type=RAW(0<<1=0x0) | addrx_en(1<<10) | addry_en(1<<11) = 0x00000c00
 constexpr uint32_t kTclBank1AwdlRawVal     = 0x00000c00u;
 constexpr uint32_t kRbmTxSw0               = 5u; // WBM2SW_RELEASE[0]
@@ -475,10 +478,18 @@ inline void encodeTclDataCmd(uint32_t desc[8],
     desc[7] = 0u; // info5
 }
 
+// TCL_DATA_CMD.tcl_cmd_number (desc[3], bits 31:16): what the firmware goes by when the hardware hands it a frame, because the
+// receiver has no address entry, is a group, or TO_FW is set. dp_tx_vdev_attach @ 0x41d408 of the stock module gives every
+// interface `1 | vdev << 2 | (radio + 1) << 10`: version 1 of the word, in force as long as our HTT version request names no other.
+inline uint16_t tclVdevWord(uint8_t vdevId) { return static_cast<uint16_t>(1u | (static_cast<uint32_t>(vdevId) << 2) | (1u << 10)); }
+
+// Completes encodeTclDataCmd() for an access point
+inline void tclForApVdev(uint32_t desc[8], uint8_t vdevId) { desc[3] = static_cast<uint32_t>(tclVdevWord(vdevId)) << 16; }
+
 struct TxCompInfo {
     uint32_t swCookie;
-    uint8_t  bufSource;
-    uint8_t  releaseReason;
+    uint8_t  bufSource;      // who gave the buffer back: 0 = queue manager (hardware), 3 = firmware
+    uint8_t  releaseReason;  // hardware: HAL_TX_TQM_RR_*; firmware: HTT_TX_FW2WBM_TX_STATUS_* (version 3 has it in the same bits)
     bool     hwCcDone;
 };
 
@@ -500,11 +511,16 @@ inline void encodeRxdmaBufDesc(uint32_t desc[2], uint64_t bufIova, uint32_t swCo
               ((swCookie & 0xfffffu) << 12);
 }
 
+// Peer meta data word: reo_destination_ring.h and wbm_release_ring_rx.h of the wcn7750 (offsets 0x0c and 0x10);
+// the peer id is in the low 13 bits in every version of the word with a multi-link flag (htt.h, HTT_RX_PEER_META_DATA_V1*)
+constexpr uint32_t kPeerIdMask = 0x1fffu;
+
 struct ReoDestInfo {
     uint32_t swCookie;
     uint16_t msduLen;
     uint8_t  pushReason;
     uint8_t  reoErrCode;
+    uint16_t peerId;     // as in the HTT peer map
     bool     isLinkDesc;
     bool     firstMsdu;
     bool     lastMsdu;
@@ -517,6 +533,7 @@ inline ReoDestInfo decodeReoDestDesc(const uint32_t desc[8]) {
     info.firstMsdu  = (desc[4] & 1u) != 0u;
     info.lastMsdu   = ((desc[4] >> 2) & 1u) != 0u; // bit 1 = msdu_continuation, bit 2 = last_msdu_in_mpdu
     info.msduLen    = static_cast<uint16_t>((desc[4] >> 3) & 0x3fffu);
+    info.peerId     = static_cast<uint16_t>(desc[3] & kPeerIdMask);
     info.isLinkDesc = (desc[7] & 1u) != 0u;
     info.pushReason = static_cast<uint8_t>((desc[7] >> 1) & 0x3u);
     info.reoErrCode = static_cast<uint8_t>((desc[7] >> 3) & 0x1fu);
@@ -539,6 +556,7 @@ struct WbmRxErrInfo {
     uint8_t  reoErrCode;      // 0=QUEUE_DESC_ADDR_0, 1=QUEUE_DESC_INVALID/NON_BA
     uint8_t  rxdmaPushReason;
     uint8_t  rxdmaErrCode;
+    uint16_t peerId;
     bool     isLinkDesc;
 };
 
@@ -550,6 +568,7 @@ inline WbmRxErrInfo decodeWbmRxErrDesc(const uint32_t desc[8]) {
     info.rxdmaErrCode    = static_cast<uint8_t>((desc[2] >> 19) & 0x1fu);
     info.reoPushReason   = static_cast<uint8_t>((desc[2] >> 24) & 0x3u);
     info.reoErrCode      = static_cast<uint8_t>((desc[2] >> 26) & 0x1fu);
+    info.peerId          = static_cast<uint16_t>(desc[4] & kPeerIdMask);
     // buffer_or_desc_type is bits[8:6] (0=RAW_BUFFER/MSDU, 1=MSDU_LINK_DESC); bits[5:3] is bm_action!
     info.isLinkDesc      = ((desc[2] >> 6) & 0x7u) == 1u;
     return info;
@@ -621,6 +640,41 @@ inline RxPktTlvInfo decodeRxPktTlvs(const uint8_t *rxBuf) {
     return t;
 }
 
+// Who sent a frame and to whom, as it was on the air. Also there when the hardware knows nobody of that address, when a frame is left
+// undecrypted and with every kind of payload. rx_mpdu_info.h and rx_msdu_end.h of the wcn7750 (offsets 0x20, 0x38-0x44; 0x28, 0x78, 0x7c),
+// behind the word masks 0x7b8 and 0x115ca.
+struct RxSender {
+    bool     good;       // the first packet of a frame that came in whole: only there the fields below are written
+    uint16_t control;    // frame control
+    uint8_t  to[6], from[6];
+};
+
+inline RxSender decodeRxSender(const uint8_t *rxBuf) {
+    auto rd32 = [](const uint8_t *p) -> uint32_t {
+        uint32_t v;
+        memcpy(&v, p, 4u);
+        return v;
+    };
+    RxSender s = {};
+    const bool first  = (rd32(rxBuf + 0x10u) & (1u << 28)) != 0u;
+    const bool done   = (rd32(rxBuf + 0x3cu) & (1u << 31)) != 0u;
+    const bool broken = (rd32(rxBuf + 0x38u) & 0x88000000u) != 0u;     // check sum, length; not: no key for it
+    const bool valid  = (rd32(rxBuf + 0x50u) & 0x0du) == 0x0du;        // frame control, address 1, address 2
+    s.good = first && done && !broken && valid;
+    memcpy(&s.control, rxBuf + 0x60u, 2u);
+    memcpy(s.to, rxBuf + 0x64u, 6u);
+    memcpy(s.from, rxBuf + 0x6au, 6u);
+    return s;
+}
+
+// The errors after which the stock driver looks whether the sender is known at all (dp_rx_wbm_err_process and dp_rx_err_process of
+// dp_rx_err.c -> dp_rx_process_invalid_peer): no receive queue for it; decryption failed, not encrypted, not understood.
+inline bool rxErrorNoSender(const WbmRxErrInfo &e) {
+    if (e.errSrc == 2u) return e.reoPushReason == 0u && e.reoErrCode == 0u;
+    return e.errSrc == 1u && e.rxdmaPushReason == 0u && (e.rxdmaErrCode == 3u || e.rxdmaErrCode == 5u || e.rxdmaErrCode == 8u);
+}
+inline bool rxErrorNoSender(const ReoDestInfo &r) { return r.pushReason == 0u && r.reoErrCode == 0u; }
+
 // WBM Idle Link scatter entry (8B, hal_set_link_desc_addr_be @ 0x421b8c)
 inline void encodeWbmLinkDescEntry(uint32_t desc[2], uint64_t linkDescIova, uint32_t cookie) {
     desc[0] = static_cast<uint32_t>(linkDescIova);
@@ -678,9 +732,13 @@ inline void encodeSw2WbmLinkReturn(uint32_t desc[8], uint32_t addrLo, uint32_t a
 // ---- HTT T2H PEER_MAP_V2/V3 & RX_ADDBA/V2 decoders (dp_htt_t2h_msg_handler @ 0x3b4054..0x3b43f4) ----
 struct HttPeerMapInfo {
     bool     valid;
+    bool     hasAst;
     uint8_t  vdevId;
     uint16_t peerId;
     uint8_t  mac[6];
+    uint16_t ast;        // index of its address entry
+    uint8_t  cacheSet;
+    uint8_t  queues;     // bit n: frame queue n of a TID exists for this entry (2 = the high priority one)
 };
 
 inline HttPeerMapInfo decodeHttT2hPeerMap(const uint8_t *htt, uint32_t len) {
@@ -694,8 +752,88 @@ inline HttPeerMapInfo decodeHttT2hPeerMap(const uint8_t *htt, uint32_t len) {
     info.vdevId = static_cast<uint8_t>((w0 >> 8) & 0xffu);
     info.peerId = static_cast<uint16_t>((w0 >> 16) & 0xffffu);
     memcpy(info.mac, htt + 4u, 6u);
+    if (len >= 20u) {
+        info.hasAst = true;
+        if (msg == kHttT2hPeerMapV3) {
+            info.ast      = static_cast<uint16_t>(htt[12] | (htt[13] << 8));
+            info.cacheSet = static_cast<uint8_t>(htt[14] & 0xfu);
+            info.queues   = htt[15];
+        } else {
+            info.ast      = static_cast<uint16_t>(htt[10] | (htt[11] << 8));
+            info.cacheSet = static_cast<uint8_t>(htt[12] & 0xfu);   // low bits of the hash
+            info.queues   = static_cast<uint8_t>(htt[18] & 0xfu);
+        }
+    }
     return info;
 }
+
+struct HttPeer {
+    bool     inUse;
+    uint8_t  vdevId;
+    uint16_t peerId;
+    uint8_t  mac[6];
+    bool     hasAst;
+    uint16_t ast;
+    uint8_t  cacheSet, queues;
+};
+
+// The peers by the numbers that the firmware gave them (its maps and unmaps). Received frames carry only the number, and those of a peer
+// that was deleted are still in the rings after the unmap: so the numbers taken back last are remembered together with their interface,
+// until the firmware gives them to somebody else.
+struct HttPeers {
+    static constexpr uint32_t kMax = 16u, kGone = 32u;
+    static constexpr uint8_t  kNoVdev = 0xffu;
+    struct Gone { uint32_t when; uint16_t peerId; uint8_t vdevId; };   // `when`: counts up, 0 = empty
+    HttPeer  e[kMax];
+    Gone     gone[kGone];
+    uint32_t unmaps;
+
+    const HttPeer *begin() const { return e; }
+    const HttPeer *end() const { return e + kMax; }
+
+    const HttPeer *find(uint32_t peerId) const {
+        for (const HttPeer &p : e) if (p.inUse && p.peerId == peerId) return &p;
+        return nullptr;
+    }
+    uint8_t goneFrom(uint32_t peerId) const {   // the interface it was on, kNoVdev: not one of those taken back
+        for (const Gone &g : gone) if (g.when != 0u && g.peerId == peerId) return g.vdevId;
+        return kNoVdev;
+    }
+
+    void map(const HttPeerMapInfo &m) {
+        HttPeer *use = nullptr, *empty = nullptr;
+        for (HttPeer &p : e) {
+            if (!p.inUse) { if (!empty) empty = &p; continue; }
+            const bool same = p.peerId == m.peerId;
+            if (!same && (p.vdevId != m.vdevId || memcmp(p.mac, m.mac, 6u) != 0)) continue;
+            if (!same) remember(p);   // it has another number now
+            if (use) p.inUse = false;
+            else use = &p;
+        }
+        if (!use) use = empty ? empty : &e[m.peerId % kMax];
+        forget(m.peerId);
+        HttPeer n = { true, m.vdevId, m.peerId, {}, m.hasAst, m.ast, m.cacheSet, m.queues };
+        memcpy(n.mac, m.mac, 6u);
+        *use = n;
+    }
+    void unmap(uint32_t peerId) {
+        for (HttPeer &p : e) {
+            if (!p.inUse || p.peerId != peerId) continue;
+            p.inUse = false;
+            remember(p);
+        }
+    }
+
+private:
+    void forget(uint32_t peerId) {
+        for (Gone &g : gone) if (g.peerId == peerId) g.when = 0u;
+    }
+    void remember(const HttPeer &p) {
+        Gone *oldest = gone;
+        for (Gone &g : gone) if (g.when < oldest->when) oldest = &g;
+        *oldest = { ++unmaps, p.peerId, p.vdevId };
+    }
+};
 
 struct HttRxAddbaInfo {
     bool     valid;

@@ -175,6 +175,7 @@ static struct sysctl_oid       gOidSleepGuard = {};
 static struct sysctl_oid       gOidDdrAuto = {};
 static struct sysctl_oid       gOidWifiDiag = {};
 static struct sysctl_oid       gOidWifiFault = {};
+static struct sysctl_oid       gOidHotspot = {};
 static struct sysctl_oid       gOidUsbOtg = {};
 static struct sysctl_oid       gOidUsbIdleTimeout = {};
 static struct sysctl_oid       gOidUsbVbusMa = {};
@@ -1052,6 +1053,24 @@ static int sysctlDiskZero(struct sysctl_oid *, void *, int, struct sysctl_req *r
     return 0;
 }
 
+// The hotspot (Opd2515HotspotProto.h): everybody reads its state, root switches it. Name and passphrase are never printed.
+static int sysctlHotspot(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    OpdHotspotState now;
+    opd2515_wifi_ap_state(&now);
+    now.radio = opd2515_wifi_net_radio_on() ? 1u : 0u;
+    opd2515_wifi_ap_net_name(now.ifname);
+    int err = SYSCTL_OUT(req, &now, sizeof(now));
+    if (err != 0 || req->newptr == USER_ADDR_NULL) return err;
+    OpdHotspotSet set = {};
+    if (req->newlen != sizeof(set)) return EINVAL;
+    err = SYSCTL_IN(req, &set, sizeof(set));
+    if (err == 0 && !opdHotspotSetOk(&set)) err = EINVAL;
+    if (err == 0 && set.on != 0u) err = opd2515_wifi_ap_start(set.name, set.nameLen, set.pass, set.passLen, set.mhz);
+    else if (err == 0) opd2515_wifi_ap_stop();
+    memset_s(&set, sizeof(set), 0, sizeof(set));
+    return err;
+}
+
 static int sysctlEspRwLease(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     uint32_t rem = 0u;
     int rw = 0;
@@ -1249,6 +1268,8 @@ static void registerSysctls() {
     regChild(&gOidDdrAuto,     "ddr_auto",     kRwIntRoot, sysctlDdrAuto,     "I", "CPU-only decoupled DDR auto-scaling (0=off, 1=on)");
     regChild(&gOidWifiDiag,    "wifi_diag",    kRoString, sysctlWifiDiag,    "A", "WCN7750 Wi-Fi boot health & join history summary");
     regChild(&gOidWifiFault,   "wifi_fault",   kRoString, sysctlWifiFault,   "A", "WCN7750 first fault and recovery timeline");
+    regChild(&gOidHotspot, "hotspot", static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlHotspot, "S,OpdHotspotState",
+             "Hotspot: its state; root writes OpdHotspotSet");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

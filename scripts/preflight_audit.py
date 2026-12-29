@@ -48,6 +48,8 @@ SENSORS_REG_PINS = ROOT / "board/opd2515/configs/sensors-registry.pins"
 HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
 WIFI_TXPOWER_HOST_TEST_CPP = ROOT / "tests/wifi_txpower_host_test.cpp"
 WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
+WIFI_AP_HOST_TEST_CPP = ROOT / "tests/wifi_ap_host_test.cpp"
+HOTSPOT_HOST_TEST_CPP = ROOT / "tests/hotspot_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
@@ -248,7 +250,7 @@ def gate_a_binary_audit():
     )
 
     for req_obj in (
-        "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o",
+        "Opd2515Wifi.o", "Opd2515WifiNet.o", "Opd2515Ethernet.late.o", "Opd2515UsbNet.late.o", "Opd2515WifiApNet.late.o",
         "Opd2515Bluetooth.o", "Opd2515ThermalPower.o", "NativeKeyStoreEvents.late.o", "KeyStoreProbe.o",
     ):
         if req_obj not in max_by_name:
@@ -881,6 +883,8 @@ def gate_c_host_unit_test(
         ("wifi_host_test", HOST_TEST_CPP),
         ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
         ("wifi_keys_host_test", WIFI_KEYS_HOST_TEST_CPP),
+        ("wifi_ap_host_test", WIFI_AP_HOST_TEST_CPP),
+        ("hotspot_host_test", HOTSPOT_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),

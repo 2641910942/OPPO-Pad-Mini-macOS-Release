@@ -1276,6 +1276,7 @@ extern "C" void opd2515_wifi_net_dump_stats(void) {
         bsdIp[0], bsdIp[1], bsdIp[2], bsdIp[3], hasBsdIp ? 1u : 0u);
 }
 
+extern "C" bool opd2515_wifi_net_radio_on(void) { return __atomic_load_n(&gNet.power, __ATOMIC_ACQUIRE); }
 extern "C" bool opd2515_wifi_net_is_attached(void) {
     return __atomic_load_n(&gNet.attached, __ATOMIC_ACQUIRE);
 }

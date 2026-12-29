@@ -204,6 +204,7 @@
 | [`releases/companion/OPDPenBridge-kit.tar.zst`](releases/companion/OPDPenBridge-kit.tar.zst) | 1.3 MiB | OPPO Pencil 3 随行套件：Liquid Glass 图标、液态玻璃灵动岛 HUD、BLE 电量/磁吸态与双击侧键桥接 |
 | [`releases/companion/opd-hw-check.tar.zst`](releases/companion/opd-hw-check.tar.zst) | 7.3 KiB | 零依赖硬件体检终端 CLI（`opd-hw-check --doctor` / `--json`） |
 | [`tools/tablet/OPDInputMethod/`](tools/tablet/OPDInputMethod/) | 源码 | 可选 Rime 中文输入法构建脚本（用户可在本地配合 Homebrew `librime` 与 `rime-ice` 自行编译） |
+| [`tools/tablet/opd-hotspot/`](tools/tablet/opd-hotspot/) | 源码 | 个人热点服务：WPA2 热点 + macOS 自带的地址分配与网络共享，在控制中心里开关；没有设备连接 10 分钟后自动关闭。控制中心不附带这个服务：需自行编译，并用 `tools/tablet/opd-hotspot/install.sh` 单独安装 |
 | [`scripts/setup_build.sh`](scripts/setup_build.sh) · [`prepare_runtime_inputs.py`](scripts/prepare_runtime_inputs.py) · [`build_and_audit.sh`](scripts/build_and_audit.sh) | — | 一键拉取 `UniXNU` Fork、准备/校验 `runtime/`（存量用户 3 秒导入 / 新用户从零生成）并在本地构建审计 `out/opd2515-stage6b.img` |
 | [`scripts/ota_local_build.py`](scripts/ota_local_build.py) · [`build_ota_manifest.py`](scripts/build_ota_manifest.py) | — | 合规双槽 OTA v2.0 构建器（免电脑平板本机增量编译 + 维护者签发 `oss-only`/`source-build` Ed25519 清单） |
 | [`scripts/check_prereqs.sh`](scripts/check_prereqs.sh) · [`boot_macos.sh`](scripts/boot_macos.sh) | — | 100% 只读前置体检脚本；一键校验并纯内存 `fastboot boot` 本地构建的启动镜像（首次建盘支持 `--init-data`） |

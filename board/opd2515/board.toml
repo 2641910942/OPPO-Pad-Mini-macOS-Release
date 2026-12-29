@@ -100,6 +100,8 @@ extra_args = [
   "--root", "com.apple.nke.ppp",
   "--root", "com.apple.nke.l2tp",
   "--root", "com.apple.nke.pppoe",
+  # Internet Sharing and the vmnet framework, for the hotspot, make their network cards with this one; without it: "ethernet controller create failed"
+  "--root", "com.apple.iokit.IOUserEthernet",
   # Controllers, Magic devices, USB serial and network adapters:
   "--root", "com.apple.driver.usb.cdc.acm",
   "--root", "com.apple.driver.usb.cdc",

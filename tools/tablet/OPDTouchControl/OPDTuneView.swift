@@ -457,6 +457,7 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            OPDHotspotSection()
             Section(OPDL10n.s(en: "Monitoring Apps", zh: "监测软件")) {
                 Toggle(OPDL10n.s(en: "Let apps read temperature, current and voltage", zh: "让软件读到温度、电流和电压"), isOn: Binding(get: { tune[.sensorsSystem] == 1 }, set: { tune.set(.sensorsSystem, $0 ? 1 : 0) }))
                 note(OPDL10n.s(
@@ -485,7 +486,8 @@ struct OPDTuneSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { tune.refresh(); tune.refreshLive() }
+        .onAppear { tune.refresh(); tune.refreshLive(); OPDHotspotStore.shared.refresh() }
+        .onDisappear { OPDHotspotStore.shared.forget() }
         .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in tune.refreshLive() }
     }
 }
@@ -495,6 +497,7 @@ struct OPDTuneSettingsView: View {
 @available(macOS 26.0, *)
 struct OPDTuneQuickCard: View {
     @ObservedObject private var tune = OPDTuneStore.shared
+    @ObservedObject private var hotspot = OPDHotspotStore.shared
     let tint: Color
 
     var body: some View {
@@ -503,11 +506,15 @@ struct OPDTuneQuickCard: View {
                 current: tune.energyNow.rawValue, usable: tune.serviceInstalled && tune.modesAvailable) {
                 if let mode = OPDTuneStore.EnergyMode(rawValue: $0) { tune.setEnergy(mode, adapter: tune.onAdapter) }
             }
+            if hotspot.installed {
+                row(OPDL10n.s(en: "Hotspot", zh: "热点"), symbol: "personalhotspot", note: hotspot.hint, choices: [(OPDL10n.s(en: "Off", zh: "关"), 0), (OPDL10n.s(en: "On", zh: "开"), 1)],
+                    current: hotspot.status.on ? 1 : 0, usable: !hotspot.busy) { hotspot.turn($0 == 1) }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .glassEffect(.clear.tint(tint), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .onAppear { tune.refresh() }
+        .onAppear { tune.refresh(); hotspot.refresh() }
     }
 
     private func row(_ title: String, symbol: String, note: String?, choices: [(String, Int)], current: Int, usable: Bool,

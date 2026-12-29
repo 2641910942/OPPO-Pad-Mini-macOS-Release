@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "Opd2515HotspotProto.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,6 +95,13 @@ struct Opd2515WifiNetCallbacks {
     void (*onFlushRx)(void);
 };
 
+// Hotspot (access point beside the station), called by the Wi-Fi worker thread
+struct Opd2515WifiApEvents {
+    void (*onLink)(bool up, uint64_t bps);
+    void (*onFrame)(const uint8_t *eth, uint32_t len);
+    void (*onFlush)(void);
+};
+
 // Implemented in Opd2515Stage6.cpp:
 bool opd2515_wifi_get_hw(struct Opd2515WifiHwInfo *out);
 bool opd2515_wifi_ensure_mission(void);
@@ -111,9 +119,15 @@ void  opd2515_ethernet_wifi_speed(uint64_t bps);
 void *opd2515_ethernet_ifnet(void);
 void  opd2515_ethernet_publish_ready(void);
 
+// Implemented in Opd2515WifiApNet.cpp:
+int  opd2515_wifi_ap_net_publish(const uint8_t mac[6]);   // 1: the interface is there; 0: not possible yet; negative: failed
+void opd2515_wifi_ap_net_dump(void);
+void opd2515_wifi_ap_net_name(char out[16]);             // empty before the first start
+
 // Implemented in Opd2515WifiNet.cpp:
 void opd2515_wifi_net_attach(void);
 bool opd2515_wifi_net_is_attached(void);
+bool opd2515_wifi_net_radio_on(void);                    // the switch in macOS
 void opd2515_wifi_net_dump_stats(void);
 void opd2515_wifi_net_on_client_opened(void);
 void opd2515_wifi_net_note_manual_join(void);
@@ -153,6 +167,11 @@ bool opd2515_wifi_teardown_pending(void);
 int opd2515_wifi_soc_sleep(int asleep);   // let the Wi-Fi processor power down (1), get it back (0)
 void opd2515_wifi_net_sleep(int sleeping);
 int  opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len);
+int  opd2515_wifi_ap_start(const uint8_t *ssid, uint32_t ssidLen, const char *pass, uint32_t passLen, uint32_t mhz);   // 0 or an errno value
+void opd2515_wifi_ap_stop(void);
+void opd2515_wifi_ap_state(OpdHotspotState *out);
+int  opd2515_wifi_ap_tx_eth(const uint8_t *frame, uint32_t len);
+void opd2515_wifi_ap_set_events(const struct Opd2515WifiApEvents *events);   // once, for good
 void opd2515_wifi_run_cmd(const char *subcmd);
 void opd2515_wifi_reset_state(void);
 bool opd2515_wifi_claim_recovery(void);

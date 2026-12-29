@@ -2323,6 +2323,7 @@ if not (ionet_include / 'network').exists():
 
 eth_src = KITS / 'Opd2515Ethernet.cpp'
 usbnet_src = KITS / 'Opd2515UsbNet.cpp'
+apnet_src = KITS / 'Opd2515WifiApNet.cpp'
 eth_flags = (
     '-I', str(ETH_OUT / 'include'),
     '-I', str(KITS),
@@ -2333,18 +2334,21 @@ eth_flags = (
 run_parallel([
     (compile_cpp, eth_src, ETH_OUT / 'Opd2515Ethernet.o', eth_flags, True),
     (compile_cpp, usbnet_src, ETH_OUT / 'Opd2515UsbNet.o', eth_flags + ('-mgeneral-regs-only',), True),
+    (compile_cpp, apnet_src, ETH_OUT / 'Opd2515WifiApNet.o', eth_flags + ('-mgeneral-regs-only',), True),
 ])
 eth_raw = (ETH_OUT / 'Opd2515Ethernet.o').read_bytes()
 eth_found = object_symbols(eth_raw)
 usbnet_raw = (ETH_OUT / 'Opd2515UsbNet.o').read_bytes()
 usbnet_found = object_symbols(usbnet_raw)
+apnet_raw = (ETH_OUT / 'Opd2515WifiApNet.o').read_bytes()
+apnet_found = object_symbols(apnet_raw)
 eth_pure = int(eth_abi['pure_target'], 16)
 eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
 eth_family = tuple(f'{len(c)}{c}' for c in (
     'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
     'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
 eth_used = ({n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)} |
-            {n for n, _, k in usbnet_found if k == 1 and any(c in n for c in eth_family)})
+            {n for n, _, k in usbnet_found + apnet_found if k == 1 and any(c in n for c in eth_family)})
 
 def eth_family_vtable(raw_obj, found_syms, cls, base, vt_slots):
     vt = f'__ZTV{len(cls)}{cls}'
@@ -2377,6 +2381,7 @@ eth_if_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
 eth_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515Ethernet', 'IOEthernetController', eth_slots)
 eth_if_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515WifiInterface', 'IOEthernetInterface', eth_if_slots)
 usbnet_vt = eth_family_vtable(usbnet_raw, usbnet_found, 'Opd2515UsbNet', 'IOEthernetController', eth_slots)
+apnet_vt = eth_family_vtable(apnet_raw, apnet_found, 'Opd2515WifiApNet', 'IOEthernetController', eth_slots)
 require(not (eth_used - set(eth_bindings)), f'Ethernet imports bound: {sorted(eth_used - set(eth_bindings))}')
 eth_text, eth_addresses = '.text\n.p2align 2\n', ''
 for name in sorted(eth_used):
@@ -2392,13 +2397,16 @@ for stem in ('eth-bindings', 'eth-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / f'{stem}.S', '-o', ETH_OUT / f'{stem}.o'])
 eth_late = ETH_OUT / 'Opd2515Ethernet.late.o'
 usbnet_late = ETH_OUT / 'Opd2515UsbNet.late.o'
+apnet_late = ETH_OUT / 'Opd2515WifiApNet.late.o'
 run_parallel([
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515Ethernet.cpp', ETH_OUT / 'Opd2515Ethernet.o', eth_late]),
     (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
            '--globalize-symbol=__GLOBAL__sub_I_Opd2515UsbNet.cpp', ETH_OUT / 'Opd2515UsbNet.o', usbnet_late]),
+    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+           '--globalize-symbol=__GLOBAL__sub_I_Opd2515WifiApNet.cpp', ETH_OUT / 'Opd2515WifiApNet.o', apnet_late]),
 ])
-print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
+print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} + {apnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
 
 # 4c. Stage 4.1..4.4 Adreno 829 (gen80900) GPU/GMU Bring-up & AGXAccelerator + SHA-Pinned Firmware Object
 gpu_probe_src = KITS / 'Opd2515GpuProbe.cpp'
@@ -3268,6 +3276,7 @@ objects = [
     AES_OUT / 'SoftwareAesProbe.o',
     eth_late,
     usbnet_late,
+    apnet_late,
     ETH_OUT / 'eth-bindings.o',
     ETH_OUT / 'eth-addresses.o',
     BOARD_OUT / 'Opd2515GpuProbe.o',
@@ -3396,6 +3405,7 @@ sources = [
     aes_probe,
     eth_src,
     usbnet_src,
+    apnet_src,
     gpu_probe_src,
     agx_accel_src,
     crash_dump_src,
@@ -3426,6 +3436,8 @@ sources = [
     KITS / 'Opd2515WifiDiagProto.h',
     KITS / 'Opd2515WifiScan.h',
     KITS / 'Opd2515Wpa2.h',
+    KITS / 'Opd2515WifiAp.h',
+    KITS / 'Opd2515HotspotProto.h',
     KITS / 'Opd2515AwdlProto.h',
     KITS / 'Opd2515WifiAwdlBridge.h',
     KITS / 'Opd2515WifiAwdlCore.h',

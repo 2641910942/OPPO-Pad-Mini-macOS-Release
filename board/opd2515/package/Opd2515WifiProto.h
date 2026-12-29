@@ -1239,6 +1239,44 @@ inline RegChanListCcSummary parseRegChanListCcEvent(const uint8_t *tlvs, uint32_
     return s;
 }
 
+// The rules of that event for 2.4 and 5 GHz: where this country lets a device send, how wide, and with which conditions. Each entry has its own
+// header (wmi_regulatory_rule_struct of wmi_unified.h; 0x3a003 has four bytes more): +0x04 first MHz, +0x06 last MHz, +0x08 widest channel,
+// +0x0c conditions. 2.4 GHz comes first, then 5 GHz, then 6 GHz, which is left out. The conditions are the REGULATORY_CHAN_* bits of the stock
+// driver, which reads them the same way: 0x1 disabled, 0x2 only answer, 0x8 radar, 0x200 indoors. (WMI_REGULATORY_FLAGS of wmi_unified.h has
+// other numbers; the tablet's firmware sends 0x8 for the radar channels.)
+struct RegRules {
+    static constexpr uint32_t kMost = 16u;
+    struct Rule { uint16_t firstMhz, lastMhz, widestMhz, conditions; };
+    Rule    rule[kMost];
+    uint8_t count;       // 0: not known
+
+    // May a device send here before it has heard an access point? Only where no condition is named. `mhz`: the middle of the channel.
+    bool mayBegin(uint32_t mhz, uint32_t widthMhz) const {
+        for (uint32_t i = 0u; i < count; ++i) {
+            const Rule &r = rule[i];
+            if (r.conditions == 0u && r.widestMhz >= widthMhz && r.firstMhz + widthMhz / 2u <= mhz && mhz + widthMhz / 2u <= r.lastMhz) return true;
+        }
+        return false;
+    }
+};
+
+inline RegRules parseRegRules(const uint8_t *tlvs, uint32_t tlvLen, const RegChanListCcSummary &s) {
+    RegRules r = {};
+    if (!s.valid || s.statusCode != 0u) return r;
+    uint32_t at = 4u + (((rdLe32(tlvs) & 0xffffu) + 3u) & ~3u);
+    if (at > tlvLen || tlvLen - at < 4u || (rdLe32(tlvs + at) >> 16) != kTlvArrayStruc) return r;
+    const uint32_t len = rdLe32(tlvs + at) & 0xffffu;
+    at += 4u;
+    const uint32_t end = len < tlvLen - at ? at + len : tlvLen;
+    for (uint64_t left = static_cast<uint64_t>(s.num2gRules) + s.num5gRules; left != 0u && r.count < RegRules::kMost; --left) {
+        const uint32_t size = end - at >= 16u ? rdLe32(tlvs + at) & 0xffffu : 0u;
+        if (size < 12u || size > end - at - 4u) { r.count = 0u; break; }   // cut off: then none of it counts
+        r.rule[r.count++] = { rdLe16(tlvs + at + 4u), rdLe16(tlvs + at + 6u), rdLe16(tlvs + at + 8u), rdLe16(tlvs + at + 12u) };
+        at += 4u + size;
+    }
+    return r;
+}
+
 // WMI_DIAG_DATA_CONTAINER_EVENTID (0x1d011, fw_diag_data_event_handler @ 0x45ddc4)
 // Payload: TLV 0x0011xxxx (ARRAY_BYTE), containing packed entries:
 //   hdr[0]: type = w0 & 0xff, payloadLen = w0 >> 16

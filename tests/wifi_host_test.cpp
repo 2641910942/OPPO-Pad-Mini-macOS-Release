@@ -332,6 +332,43 @@ static void testCeHtcWmiWire() {
     assert(rc.alpha2[0] == 'C' && rc.alpha2[1] == 'N');
     assert(rc.dfsRegion == 1u && rc.domainCode == 0x3au && rc.num2gRules == 2u && rc.num5gRules == 5u);
 
+    // Its rules: what the tablet's firmware sent (console log of 2026-12-27: US, 144 bytes), and the same in the event with longer entries
+    {
+        const uint32_t sentRules[5][4] = { { 2402u, 2472u, 40u, 0u }, { 5170u, 5250u, 80u, 0u }, { 5250u, 5330u, 80u, 8u }, { 5490u, 5710u, 160u, 8u }, { 5735u, 5835u, 80u, 0u } };
+        for (uint32_t size : { 16u, 20u }) {
+            const uint32_t fixed = size == 16u ? 0x38u : 0x114u, first = 4u + fixed + 4u, whole = first + 6u * size;   // the sixth is for 6 GHz
+            uint8_t ev[512] = {};
+            opd2515_wmi::wrLe32(ev, makeTlvHdr(0x025eu, uint16_t(fixed)));
+            opd2515_wmi::wrLe32(ev + 0x34u, 1u);
+            opd2515_wmi::wrLe32(ev + 0x38u, 4u);
+            opd2515_wmi::wrLe32(ev + 4u + fixed, makeTlvHdr(kTlvArrayStruc, uint16_t(6u * size)));
+            for (uint32_t i = 0; i < 6u; ++i) {
+                uint8_t *e = ev + first + i * size;
+                opd2515_wmi::wrLe32(e, makeTlvHdr(0x025fu, uint16_t(size - 4u)));
+                opd2515_wmi::wrLe32(e + 4u, i < 5u ? sentRules[i][0] | sentRules[i][1] << 16 : 5925u | 7125u << 16);
+                opd2515_wmi::wrLe32(e + 8u, (i < 5u ? sentRules[i][2] : 320u) | 30u << 16 | 6u << 24);
+                opd2515_wmi::wrLe32(e + 12u, i < 5u ? sentRules[i][3] : 0u);
+            }
+            const auto rules = [&](uint32_t len) { return parseRegRules(ev, len, parseRegChanListCcEvent(ev, len, size == 20u)); };
+            const RegRules r = rules(whole);
+            assert(r.count == 5u);
+            for (uint32_t i = 0; i < 5u; ++i) {
+                assert(r.rule[i].firstMhz == sentRules[i][0] && r.rule[i].lastMhz == sentRules[i][1] && r.rule[i].widestMhz == sentRules[i][2] && r.rule[i].conditions == sentRules[i][3]);
+            }
+            assert(r.mayBegin(5745u, 20u) && r.mayBegin(5775u, 80u) && r.mayBegin(5210u, 80u) && !r.mayBegin(5290u, 80u) && !r.mayBegin(5260u, 20u) && !r.mayBegin(6115u, 20u));
+            assert(r.mayBegin(2412u, 20u) && !r.mayBegin(2467u, 20u) && !r.mayBegin(5210u, 160u) && !r.mayBegin(0u, 20u) && !RegRules{}.mayBegin(5745u, 20u));
+            for (uint32_t len = 0; len < whole; ++len) {   // cut off: all the rules it is about, or none
+                std::vector<uint8_t> part(ev, ev + len);
+                assert(parseRegRules(part.data(), len, parseRegChanListCcEvent(part.data(), len, size == 20u)).count == (len >= first + 5u * size ? 5u : 0u));
+            }
+            opd2515_wmi::wrLe32(ev + 0x38u, 0xffffffffu);
+            assert(rules(whole).count == 0u);
+            opd2515_wmi::wrLe32(ev + 0x38u, 4u);
+            opd2515_wmi::wrLe32(ev + 4u, 1u);              // the firmware could not do it
+            assert(rules(whole).count == 0u);
+        }
+    }
+
     memset(buf, 0, 64u);
     opd2515_wmi::wrLe32(buf + 0x00u, makeTlvHdr(kTlvArrayByte, 20u));
     opd2515_wmi::wrLe32(buf + 0x04u, (8u << 16) | 0x01u); // type=1, plen=8
@@ -908,6 +945,19 @@ static void testDpAndHttCodecs() {
     encodeTclDataCmd(tclData, 0xb0600000ULL, 0x3ffu, 1514u, 0u, 0u, false);
     assert(tclData[2] == 0u && tclData[4] == 1514u && tclData[5] == 0x00000001u); // hlos_tid_overwrite=1, tid=0 (BE)
 
+    // The hotspot: only the word for the firmware is its own (tcl_data_cmd.h of the wcn7750: command number 0x0c[31:16]).
+    assert(tclVdevWord(0u) == 0x401u && tclVdevWord(1u) == 0x405u && tclVdevWord(2u) == 0x409u);
+    for (bool key : { true, false }) {
+        uint32_t stock[8], ap[8];
+        encodeTclDataCmd(stock, 0xb0600000ULL, 7u, key ? 113u : 1514u, 2u, 2u, key);
+        assert(stock[2] == (key ? 0x308u : 0x008u) && stock[3] == 0u && stock[4] == (key ? 113u : 1514u) && stock[5] == (key ? 0x02000067u : 0x02000001u));
+        std::memcpy(ap, stock, sizeof(ap));
+        tclForApVdev(ap, 2u);
+        assert(ap[3] == 0x04090000u);
+        ap[3] = 0u;
+        assert(std::memcmp(ap, stock, sizeof(ap)) == 0);
+    }
+
     // Verified WBM active-ring enable & REO PN-in-dest BAR offsets (wpss_seg06.elf @ 0xc0138a5c, hal_reo_enable_pn_in_dest_7750)
     assert(kBarWbmGlobalCtrl == 0x0b4000u && kBarWbmInRelEn == 0x0b4014u);
     assert(kBarWbmLinkEn == 0x0b4020u && kBarWbmOutRelEn == 0x0b4030u);
@@ -923,7 +973,10 @@ static void testDpAndHttCodecs() {
     // True MSDU_LINK_DESC has buffer_or_desc_type=1 at bits[8:6] (0x40), e.g. w2=0x00000044
     uint32_t wbmErr[8] = { 0xb03a0000u, (1u << 8) | (35u << 12), 0x00000044u };
     WbmRxErrInfo we = decodeWbmRxErrDesc(wbmErr);
-    assert(we.swCookie == 35u && we.errSrc == 4u && we.isLinkDesc);
+    assert(we.swCookie == 35u && we.errSrc == 4u && we.isLinkDesc && we.peerId == 0u);
+    // Peer meta data at byte 16 (wbm_release_ring_rx.h of the wcn7750); peer id in bits 12:0, multi-link flag in bit 13
+    wbmErr[4] = 0xffffe005u;
+    assert(decodeWbmRxErrDesc(wbmErr).peerId == 5u);
 
     uint32_t wbm[8] = {};
     wbm[0] = tcl[0];
@@ -946,6 +999,12 @@ static void testDpAndHttCodecs() {
     reo[7] = (2u << 1);                    // push_reason=fast_path, buf_type=0
     ReoDestInfo ri = decodeReoDestDesc(reo);
     assert(!ri.isLinkDesc && ri.swCookie == 0x45u && ri.firstMsdu && ri.lastMsdu && ri.msduLen == 60u && ri.pushReason == 2u);
+    // Peer meta data at byte 12 (reo_destination_ring.h of the wcn7750)
+    assert(ri.peerId == 0u);
+    reo[3] = 0xffffe009u;
+    assert(decodeReoDestDesc(reo).peerId == 9u);
+    // hal_be_tx.h, bank configuration: encapsulation type in bits 2:1 (2 = Ethernet), look-up by the receiver in bit 10
+    assert(kBarTclBank2 == 0x0c408cu + 8u && kTclBank2ApEthVal == ((2u << 1) | (1u << 10)));
 
     uint32_t qdesc[128] = {};
     encodeReoQdescBe(qdesc, 0u, 1u, 0u);
@@ -972,6 +1031,71 @@ static void testDpAndHttCodecs() {
     assert(tlv.msduDone && tlv.decryptedOk && !tlv.hasErr);
     assert(tlv.msduLen == 60u && tlv.l3Pad == 2u && tlv.decapFmt == 2u && tlv.ethOffset == 122u);
     assert(rxBuf[tlv.ethOffset + 12u] == 0x08u && rxBuf[tlv.ethOffset + 13u] == 0x06u);
+
+    // 6b. Sender and receiver of a frame nobody could be assigned to. An open data frame (802.11-2020 9.3.2.1) to the access point
+    //     02:11:22:33:44:55 from 06:aa:bb:cc:dd:ee, put where rx_mpdu_info.h of the chip has the fields: the word mask 0x7b8 keeps the eight
+    //     byte words 2, 3, 4, 6, 7, 8, 9, and 0x115ca keeps 0, 2, 5, 6, 7, 9, 11, 15 of rx_msdu_end.h.
+    {
+        const auto mpduAt = [](uint32_t offset) {
+            const uint32_t kept[7] = { 2u, 3u, 4u, 6u, 7u, 8u, 9u };
+            for (uint32_t i = 0u; i < 7u; ++i) {
+                if (kept[i] == offset / 8u) return 0x40u + i * 8u + offset % 8u;
+            }
+            assert(false);
+            return 0u;
+        };
+        const auto msduAt = [](uint32_t offset) {
+            const uint32_t kept[8] = { 0u, 2u, 5u, 6u, 7u, 9u, 11u, 15u };
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                if (kept[i] == offset / 8u) return i * 8u + offset % 8u;
+            }
+            assert(false);
+            return 0u;
+        };
+        uint8_t b[512];
+        const auto set = [&b](uint32_t at, uint32_t bit, uint32_t v) {
+            uint32_t w;
+            std::memcpy(&w, b + at, 4u);
+            w |= v << bit;
+            std::memcpy(b + at, &w, 4u);
+        };
+        const uint8_t air[16] = { 0x08, 0x01, 0x2c, 0x00, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+        const auto fill = [&]() {
+            std::memset(b, 0, sizeof(b));
+            set(msduAt(0x28u), 28u, 1u);                                    // FIRST_MSDU
+            set(msduAt(0x7cu), 31u, 1u);                                    // MSDU_DONE
+            set(mpduAt(0x20u), 0u, 1u); set(mpduAt(0x20u), 2u, 1u); set(mpduAt(0x20u), 3u, 1u);
+            std::memcpy(b + mpduAt(0x38u), air, 8u);                        // frame control, duration, start of address 1
+            std::memcpy(b + mpduAt(0x40u), air + 8u, 8u);
+        };
+        fill();
+        RxSender s = decodeRxSender(b);
+        assert(s.good && s.control == 0x0108u && std::memcmp(s.to, air + 4, 6) == 0 && std::memcmp(s.from, air + 10, 6) == 0);
+        set(msduAt(0x78u), 29u, 1u);                                        // DECRYPT_ERR: no key for a stranger
+        set(msduAt(0x78u), 28u, 1u);
+        assert(decodeRxSender(b).good);
+        fill(); set(msduAt(0x78u), 31u, 1u); assert(!decodeRxSender(b).good);   // FCS_ERR
+        fill(); set(msduAt(0x78u), 27u, 1u); assert(!decodeRxSender(b).good);   // MPDU_LENGTH_ERR
+        fill(); b[msduAt(0x28u) + 3u] = 0u;  assert(!decodeRxSender(b).good);   // a later packet of the frame: what follows is an old one's
+        fill(); b[msduAt(0x7cu) + 3u] = 0u;  assert(!decodeRxSender(b).good);
+        for (uint32_t bit : { 0u, 2u, 3u }) {
+            fill();
+            b[mpduAt(0x20u)] = static_cast<uint8_t>(b[mpduAt(0x20u)] & ~(1u << bit));
+            assert(!decodeRxSender(b).good);
+        }
+        // hal_rx.h: source 1 RXDMA, 2 REO; pushed with an error 0; REO error 0 no queue; RXDMA error 3 decryption, 5 not encrypted, 8 parsing
+        for (uint32_t src = 0u; src < 5u; ++src) {
+            for (uint32_t push = 0u; push < 3u; ++push) {
+                for (uint32_t code = 0u; code < 32u; ++code) {
+                    const uint32_t reo[8] = { 0u, 0u, src | push << 24 | code << 26 }, dma[8] = { 0u, 0u, src | push << 17 | code << 19 };
+                    assert(rxErrorNoSender(decodeWbmRxErrDesc(reo)) == (src == 2u && push == 0u && code == 0u));
+                    if (src == 1u) assert(rxErrorNoSender(decodeWbmRxErrDesc(dma)) == (push == 0u && (code == 3u || code == 5u || code == 8u)));
+                    const uint32_t dest[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, push << 1 | code << 3 };
+                    assert(rxErrorNoSender(decodeReoDestDesc(dest)) == (push == 0u && code == 0u));
+                }
+            }
+        }
+    }
 
     // 7. WBM Idle Link scatter entry, scatter registers, and SW2WBM_RELEASE return
     uint32_t ldEnt[2] = {};
@@ -1316,7 +1440,16 @@ static void testHttAddbaAndReoCmd() {
     const uint8_t pm[12] = { 30u, 1u, 0x2a, 0x00, 0x26, 0xd8, 0x41, 0x39, 0x58, 0xbe, 0, 0 };
     HttPeerMapInfo pmi = decodeHttT2hPeerMap(pm, sizeof(pm));
     assert(pmi.valid && pmi.vdevId == 1u && pmi.peerId == 0x002au);
-    assert(pmi.mac[0] == 0x26u && pmi.mac[5] == 0xbeu);
+    assert(pmi.mac[0] == 0x26u && pmi.mac[5] == 0xbeu && !pmi.hasAst);
+    // Address entry, htt.h: version 2 has it at 0x08[31:16], the hash at 0x0c[15:0], queues of the first entry at 0x10[19:16];
+    // version 3 at 0x0c[15:0], cache set at 0x0c[19:16], queues at 0x0c[31:24]
+    uint8_t pmLong[32] = { 30u, 2u, 0x07, 0x00, 0x26, 0xd8, 0x41, 0x39, 0x58, 0xbe, 0x34, 0x12, 0xab, 0xcd, 0xfa, 0x04, 0xff, 0xff, 0xf5, 0xff };
+    pmi = decodeHttT2hPeerMap(pmLong, sizeof(pmLong));
+    assert(pmi.valid && pmi.hasAst && pmi.vdevId == 2u && pmi.peerId == 7u && pmi.ast == 0x1234u && pmi.cacheSet == 0xbu && pmi.queues == 5u);
+    pmLong[0] = 43u;
+    pmi = decodeHttT2hPeerMap(pmLong, sizeof(pmLong));
+    assert(pmi.valid && pmi.hasAst && pmi.ast == 0xcdabu && pmi.cacheSet == 0xau && pmi.queues == 4u);
+    assert(!decodeHttT2hPeerMap(pmLong, 19u).hasAst && decodeHttT2hPeerMap(pmLong, 20u).hasAst);
 
     // 2. HTT_T2H_MSG_TYPE_RX_ADDBA (5): win_size=(w0>>8)&0xff + 1, tid=(w0>>16)&0xf, peer_id=(w0>>20)&0xfff
     uint32_t addba1 = 5u | (63u << 8) | (0u << 16) | (0x2au << 20);

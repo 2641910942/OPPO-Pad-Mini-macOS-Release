@@ -3053,7 +3053,10 @@ void s6Worker(void *, wait_result_t) {
     case kS6WifiMode:    runWifiModeOnly(); break;
     case kS6WifiStep:    runWifiStepCmd(); break;
     case kS6RegDbg:      runRegDebugCmd(); break;
-    case kS6WifiDatapath: opd2515_wifi_run_cmd(gWifiDpArg); break;
+    case kS6WifiDatapath:
+        opd2515_wifi_run_cmd(gWifiDpArg);
+        memset_s(gWifiDpArg, sizeof(gWifiDpArg), 0, sizeof(gWifiDpArg));   // it may have held a passphrase
+        break;
     default: break;
     }
     __atomic_store_n(&gS6Busy, 0u, __ATOMIC_RELEASE);
@@ -3197,6 +3200,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi sar") == 0 || strncmp(arg, "wifi sar ", 9) == 0 ||
                strcmp(arg, "wifi tsf") == 0 || strncmp(arg, "wifi tsf ", 9) == 0 ||
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
+               strcmp(arg, "wifi ap") == 0 || strncmp(arg, "wifi ap ", 8) == 0 ||
                strncmp(arg, "wifi stats ", 11) == 0 || strncmp(arg, "wifi coex ", 10) == 0 ||
                strcmp(arg, "wifi clear") == 0 ||
                strcmp(arg, "wifi ba") == 0 || strncmp(arg, "wifi ba ", 8) == 0 ||
@@ -3205,6 +3209,10 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi sae") == 0 || strncmp(arg, "wifi sae ", 9) == 0 ||
                strncmp(arg, "wifi join ", 10) == 0 ||
                strcmp(arg, "wifi leave") == 0 || strcmp(arg, "wifi status") == 0) {
+        if (__atomic_load_n(&gS6Busy, __ATOMIC_ACQUIRE) != 0u) {   // its argument is still in use, and nobody would wipe this one
+            sm8845_usbcon_printf("\r\n[s6] worker busy\r\n");
+            return 1;
+        }
         size_t len = strlen(arg + 5);
         if (len >= sizeof(gWifiDpArg)) len = sizeof(gWifiDpArg) - 1u;
         memcpy(gWifiDpArg, arg + 5, len);
@@ -3282,7 +3290,7 @@ int cmdS6(const char *line) {
     }
     else { sm8845_usbcon_printf("\r\n[s6] unknown subcommand; try 's6 help'\r\n"); return 1; }
 
-    (void)launchS6Cmd(cmd);
+    if (!launchS6Cmd(cmd) && cmd == kS6WifiDatapath) memset_s(gWifiDpArg, sizeof(gWifiDpArg), 0, sizeof(gWifiDpArg));
     return 1;
 }
 
