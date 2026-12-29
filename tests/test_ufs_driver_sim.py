@@ -52,6 +52,8 @@ def assemble(out: Path) -> None:
         text = "#define HAVE_SLEEP 1\n" + text
     if "\nsm8845_ufs_efisp_switch_to_android(void)" in text:
         text = "#define HAVE_EFISP_SWITCH 1\n" + text
+    if "\nsm8845_ufs_ah8_set(" in text:
+        text = "#define HAVE_AH8 1\n" + text
     (out / "sm8845_ufs.host.c").write_text(text, encoding="utf-8")
 
 
@@ -228,6 +230,22 @@ class UfsDriverSimTests(unittest.TestCase):
             for scenario in ("pages", "errors_pages", "resets_pages"):
                 self.run_sim(scenario, *controller)
         self.run_sim("silent_pages", "opd_ufs_recover=0")
+
+    def test_auto_hibern8_basic_and_reset_preserves_ahit(self) -> None:
+        for extra in ((), ("plain-controller",)):
+            self.run_sim("ah8_basic", *extra)
+
+    def test_auto_hibern8_rejects_unsupported_and_zero_hclkdiv(self) -> None:
+        self.run_sim("ah8_reject", "no-autoh8")
+        self.run_sim("ah8_reject", "no-hclkdiv")
+
+    def test_auto_hibern8_serialized_under_load_and_resets(self) -> None:
+        for extra in ((), ("ufs-qd=4",), ("plain-controller",)):
+            self.run_sim("ah8_load", *extra)
+            self.run_sim("ah8_resets", *extra)
+
+    def test_auto_hibern8_drain_timeout_recovers_cleanly(self) -> None:
+        self.run_sim("ah8_timeout")
 
 
 class EspBlockDeviceTests(unittest.TestCase):

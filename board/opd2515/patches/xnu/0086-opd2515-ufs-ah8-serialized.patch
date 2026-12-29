@@ -1,0 +1,233 @@
+# SM8845P / OPD2515: Serialized UFSHCI 4.0 Auto-Hibern8 (REG_AHIT) Helper
+#
+# JEDEC JESD223E Section 5.2.6 requires REG_AHIT (0x18) writes to occur only when
+# no UTP transfers or UIC commands are active. Export sm8845_ufs_ah8_status() and
+# sm8845_ufs_ah8_set() serialized against ufs_mtx (admin/UIC), g_resetting (host
+# reset), and g_q_lock (multi-slot queue quiesce via g_ah8_hold + drain until
+# alloc_mask == 0, err_mask == 0, in_flight_mask == 0, UTRLDBR == 0, and
+# HCS.UCRDY == 1). Default OFF at boot (REG_AHIT stays 0 unless toggled).
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index 028730d..81c5c0a 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -56,6 +56,8 @@ int sm8845_ufs_esp_sync(void);
+ int sm8845_ufs_efisp_switch_to_android(void);
+ void sm8845_ufs_efisp_get_caps(int *probed, int *efisp_ok, int *lun0_ef00, int *bds_0x3d, int *bds_0x3e, int *cur_kind);
+ int sm8845_ufs_efisp_format_status(char *buf, size_t cap);
++int sm8845_ufs_ah8_status(uint32_t out[9]);
++int sm8845_ufs_ah8_set(uint32_t req_ms, uint32_t out[9]);
+ 
+ #define UFSHC_PHYS          0x01d84000UL
+ #define UFSHC_SIZE          0x3000UL
+@@ -81,6 +83,8 @@ int sm8845_ufs_efisp_format_status(char *buf, size_t cap);
+ #define REG_UCMDARG1        0x94u
+ #define REG_UCMDARG2        0x98u
+ #define REG_UCMDARG3        0x9cu
++#define REG_SYS1CLK         0xc0u
++#define REG_HCLKDIV         0xfcu
+ #define REG_MEM_CFG         0x300u
+ 
+ #define IS_UTRCS            (1u << 0)
+@@ -211,6 +215,7 @@ int opd_ufs_coherent;               /* kern.opd_ufs_coherent: 1 = through the pr
+ static int opd_ufs_coherent_writes; /* kern.opd_ufs_coherent_writes: 1 = the data of writes too, 0 = not seen yet, -1 = no */
+ static uint32_t g_coh_writes_seen;  /* how many writes have shown it */
+ static bool g_hold_new;             /* the queue is to run empty: whoever holds no slot waits; under g_q_lock */
++static uint32_t g_ah8_hold;         /* AH8 REG_AHIT quiesce hold; under g_q_lock, independent of g_hold_new */
+ static bool g_coh_probe;            /* the proof is running: no cache maintenance */
+ static bool g_coh_probe_cmd;        /* memory holds another command than the caches */
+ int opd_ufs_direct = 1;
+@@ -621,7 +626,7 @@ ufs_acquire_slot(uint32_t *out_slot, bool force_slot0, bool holds)
+ 		}
+ 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 		lck_spin_lock(&g_q_lock);
+-		if (g_hold_new && !holds) {
++		if ((g_hold_new || g_ah8_hold != 0u) && !holds) {
+ 			/* not now */
+ 		} else if (force_slot0) {
+ 			if (((g_q.alloc_mask | g_q.err_mask) & 1u) == 0u) {
+@@ -651,7 +656,7 @@ ufs_try_slot(uint32_t *out_slot)
+ {
+ 	boolean_t intr = ml_set_interrupts_enabled(FALSE);
+ 	lck_spin_lock(&g_q_lock);
+-	const bool ok = !g_dead && !g_hold_new && opd_ufs_q_alloc_slot(&g_q, out_slot);
++	const bool ok = !g_dead && !g_hold_new && g_ah8_hold == 0u && opd_ufs_q_alloc_slot(&g_q, out_slot);
+ 	lck_spin_unlock(&g_q_lock);
+ 	(void)ml_set_interrupts_enabled(intr);
+ 	return ok;
+@@ -701,9 +706,14 @@ ufs_release_slot(uint32_t slot, bool timed_out)
+ 		}
+ 	}
+ 	opd_ufs_q_free_slot(&g_q, slot);
++	const bool wake_all = (g_ah8_hold != 0u && (g_q.alloc_mask | g_q.err_mask) == 0u);
+ 	lck_spin_unlock(&g_q_lock);
+ 	(void)ml_set_interrupts_enabled(intr);
+-	thread_wakeup_one(&g_q);
++	if (wake_all) {
++		thread_wakeup(&g_q);
++	} else {
++		thread_wakeup_one(&g_q);
++	}
+ }
+ 
+ /*
+@@ -3121,6 +3131,160 @@ sm8845_ufs_set_io_boost_hook(void (*fn)(void))
+ 	__atomic_store_n(&g_ufs_io_boost_hook, fn, __ATOMIC_RELEASE);
+ }
+ 
++int
++sm8845_ufs_ah8_status(uint32_t out[9])
++{
++	if (!g_hc || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead) {
++		return -1;
++	}
++	if (out) {
++		out[0] = rd32(g_hc + REG_CAP);
++		out[1] = rd32(g_hc + REG_VER);
++		out[2] = rd32(g_hc + REG_AHIT);
++		out[3] = rd32(g_hc + REG_IS);
++		out[4] = rd32(g_hc + REG_IE);
++		out[5] = rd32(g_hc + REG_HCS);
++		out[6] = rd32(g_hc + REG_UTRLDBR);
++		out[7] = rd32(g_hc + REG_SYS1CLK);
++		out[8] = rd32(g_hc + REG_HCLKDIV);
++	}
++	return 0;
++}
++
++/*
++ * JEDEC JESD223E Section 5.2.6: serialize REG_AHIT (0x18) update against
++ * admin/UIC paths (ufs_mtx), host resets (g_resetting under g_q_lock), and
++ * multi-slot UTP transfers (g_ah8_hold + g_q_lock). Waits up to 500 ms for
++ * all allocated/error/in-flight slots and UTRLDBR to drain and HCS.UCRDY to
++ * assert before validating HCLKDIV and writing REG_AHIT under g_q_lock.
++ * Default OFF at boot (REG_AHIT stays 0 unless explicitly toggled).
++ *
++ * out[9] on return: [cap, ahit_before, ahit_after, is, hcs, dbr, sys1clk, hclkdiv, ver].
++ * Returns 0 on success, -1 if not ready/dead, -2 if invalid/unsupported, -3 if drain timed out.
++ */
++int
++sm8845_ufs_ah8_set(uint32_t req_ms, uint32_t out[9])
++{
++	if (!g_hc || __atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead) {
++		return -1;
++	}
++	lck_mtx_lock(&ufs_mtx);
++	uint32_t cap     = rd32(g_hc + REG_CAP);
++	uint32_t ver     = rd32(g_hc + REG_VER);
++	uint32_t sys1clk = rd32(g_hc + REG_SYS1CLK);
++	uint32_t hclkdiv = rd32(g_hc + REG_HCLKDIV);
++	uint32_t ahit0   = rd32(g_hc + REG_AHIT);
++	if (cap == 0xffffffffu || (cap & (1u << 23)) == 0u || req_ms > 1023u) {
++		if (out) {
++			out[0] = cap; out[1] = ahit0; out[2] = ahit0;
++			out[3] = rd32(g_hc + REG_IS); out[4] = rd32(g_hc + REG_HCS);
++			out[5] = rd32(g_hc + REG_UTRLDBR); out[6] = sys1clk;
++			out[7] = hclkdiv; out[8] = ver;
++		}
++		lck_mtx_unlock(&ufs_mtx);
++		return -2;
++	}
++	const uint32_t wr_val = (req_ms == 0u) ? 0u : ((3u << 10) | (req_ms & 0x3ffu));
++
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	lck_spin_lock(&g_q_lock);
++	if (g_dead) {
++		lck_spin_unlock(&g_q_lock);
++		(void)ml_set_interrupts_enabled(intr);
++		lck_mtx_unlock(&ufs_mtx);
++		return -1;
++	}
++	g_ah8_hold++;
++	lck_spin_unlock(&g_q_lock);
++	(void)ml_set_interrupts_enabled(intr);
++
++	const uint64_t t0 = now_us();
++	int rc = -3;
++	uint32_t ahit_before = ahit0, ahit_after = ahit0;
++	uint32_t is1 = 0u, hcs1 = 0u, dbr1 = 0u;
++	for (;;) {
++		uint32_t done = 0u;
++		intr = ml_set_interrupts_enabled(FALSE);
++		lck_spin_lock(&g_q_lock);
++		if (g_dead) {
++			g_ah8_hold--;
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			rc = -1;
++			break;
++		}
++		if (!g_resetting) {
++			dbr1 = rd32(g_hc + REG_UTRLDBR);
++			done = opd_ufs_q_reap_hw_dbr(&g_q, dbr1, false);
++			hcs1 = rd32(g_hc + REG_HCS);
++			if ((g_q.alloc_mask | g_q.err_mask) == 0u &&
++			    g_q.in_flight_mask == 0u &&
++			    dbr1 == 0u && (hcs1 & HCS_UCRDY) != 0u) {
++				/* Re-read vendor clock divider after !g_resetting so reset restore cannot race. */
++				cap     = rd32(g_hc + REG_CAP);
++				ver     = rd32(g_hc + REG_VER);
++				sys1clk = rd32(g_hc + REG_SYS1CLK);
++				hclkdiv = rd32(g_hc + REG_HCLKDIV);
++				ahit_before = rd32(g_hc + REG_AHIT);
++				if (cap == 0xffffffffu || (cap & (1u << 23)) == 0u ||
++				    hclkdiv == 0xffffffffu || (req_ms > 0u && (hclkdiv & 0xffffu) == 0u)) {
++					ahit_after = ahit_before;
++					is1 = rd32(g_hc + REG_IS);
++					rc = -2;
++				} else {
++					wr32(g_hc + REG_AHIT, wr_val);
++					dsb_sy();
++					ahit_after = rd32(g_hc + REG_AHIT);
++					is1 = rd32(g_hc + REG_IS);
++					hcs1 = rd32(g_hc + REG_HCS);
++					rc = 0;
++				}
++				g_ah8_hold--;
++				lck_spin_unlock(&g_q_lock);
++				(void)ml_set_interrupts_enabled(intr);
++				while (done != 0u) {
++					uint32_t s = (uint32_t)__builtin_ctz(done);
++					done &= ~(1u << s);
++					thread_wakeup(&g_slots[s].wait_ev);
++				}
++				break;
++			}
++		}
++		const bool timed_out = (now_us() - t0 >= 500000ULL);
++		if (timed_out) {
++			dbr1 = rd32(g_hc + REG_UTRLDBR);
++			hcs1 = rd32(g_hc + REG_HCS);
++			is1 = rd32(g_hc + REG_IS);
++			g_ah8_hold--;
++			lck_spin_unlock(&g_q_lock);
++			(void)ml_set_interrupts_enabled(intr);
++			while (done != 0u) {
++				uint32_t s = (uint32_t)__builtin_ctz(done);
++				done &= ~(1u << s);
++				thread_wakeup(&g_slots[s].wait_ev);
++			}
++			break;
++		}
++		assert_wait_timeout(&g_q, THREAD_UNINT, 2, NSEC_PER_MSEC);
++		lck_spin_unlock(&g_q_lock);
++		(void)ml_set_interrupts_enabled(intr);
++		while (done != 0u) {
++			uint32_t s = (uint32_t)__builtin_ctz(done);
++			done &= ~(1u << s);
++			thread_wakeup(&g_slots[s].wait_ev);
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	thread_wakeup(&g_q);
++	lck_mtx_unlock(&ufs_mtx);
++	if (out) {
++		out[0] = cap; out[1] = ahit_before; out[2] = ahit_after;
++		out[3] = is1; out[4] = hcs1; out[5] = dbr1;
++		out[6] = sys1clk; out[7] = hclkdiv; out[8] = ver;
++	}
++	return rc;
++}
++
+ void
+ sm8845_ufs_dump_diag(void)
+ {

@@ -142,7 +142,7 @@ static int ctl(const char *name, bool set, int value) {      // the value it had
 #define UNCACHED_VA ((vm_offset_t)1 << 61)    // memory past the caches
 #define SMMU_VA ((vm_offset_t)1 << 59)        // the translation unit, 1 MB
 static uint8_t *a_cpu, *a_mem, *a_last; static size_t a_used; static pthread_mutex_t a_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool c_one_slot, c_no_gear, c_coherent = true, c_half, c_half_data;     // does the controller look into the caches? c_half: only when it writes to memory; c_half_data: not for the data of a write
+static bool c_one_slot, c_no_gear, c_no_autoh8, c_no_hclkdiv, c_coherent = true, c_half, c_half_data;     // does the controller look into the caches? c_half: only when it writes to memory; c_half_data: not for the data of a write
 static vm_offset_t take(size_t n) {
     pthread_mutex_lock(&a_lock); CHECK(a_used + n <= ARENA, "arena"); const size_t at = a_used; a_used += (n + 4095u) & ~(size_t)4095u; pthread_mutex_unlock(&a_lock);
     return (vm_offset_t)(a_cpu + at);
@@ -202,7 +202,7 @@ static unsigned f_together, f_gather;                   // keep an answer back u
 static uint64_t f_busy_until, f_busy_after, f_bad_lba = ~0ull;         // BUSY or TASK SET FULL until then, and so long after a reset; a block that cannot be read or written
 static int f_busy, f_ocs, f_mute, f_mute_after, f_op, f_nolink, f_nostop, f_noclear; static unsigned f_rate; static bool f_each; static uint32_t c_each;    // f_each: only reads and writes stay without an answer, and each group of 16 blocks once
 static uint32_t c_seed = 99u;
-static unsigned c_resets, c_syncs, c_most, c_count[256], c_fua, c_lates;
+static unsigned c_resets, c_syncs, c_most, c_count[256], c_fua, c_lates, c_ahit_writes;
 #define R(o) c_reg[(o) / 4u]
 static uint32_t rnd(uint32_t *s) { *s = *s * 1103515245u + 12345u; return *s >> 8; }
 static uint8_t *block_at(uint64_t lba) { return lba < 8u ? c_head[lba] : lba - WIN_FIRST < DISK_BLOCKS ? c_disk[lba - WIN_FIRST] : NULL; }
@@ -267,6 +267,19 @@ static void sim_wr32(vm_offset_t a, uint32_t v) {
     pthread_mutex_lock(&c_lock);
     switch (a - IO_VA) {
     case REG_IS: R(REG_IS) &= ~v; break;
+#ifdef REG_AHIT
+    case REG_AHIT:
+        if (v != 0u || !g_resetting) {
+            CHECK(R(REG_UTRLDBR) == 0u && c_pending == 0u,
+                  "REG_AHIT written (%#x) with active UTP transfer (DBR=%#x pending=%#x)",
+                  v, R(REG_UTRLDBR), c_pending);
+            CHECK((R(REG_HCS) & HCS_UCRDY) != 0u,
+                  "REG_AHIT written (%#x) while HCS.UCRDY=0 (HCS=%#x)", v, R(REG_HCS));
+            ++c_ahit_writes;
+        }
+        R(REG_AHIT) = v;
+        break;
+#endif
     case REG_HCE:
         if ((v & 1u) == 0u && f_nostop) break;          // it goes on with what it has
         if ((v & 1u) == 0u && (R(REG_HCE) & 1u)) c_stop();
@@ -395,7 +408,7 @@ static void *c_run(void *arg) {
 static void put64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (8 * i)); }
 static void sim_start(void) {
     a_cpu = aligned_alloc(4096, ARENA); a_mem = calloc(1, ARENA); a_last = calloc(1, ARENA); c_disk = calloc(DISK_BLOCKS, 4096); memset(a_cpu, 0, ARENA); (void)take(4096); t_start();
-    c_attention(); R(REG_CAP) = (c_one_slot ? 0u : 31u) | (1u << 23); R(REG_HCE) = 1u; R(REG_HCS) = HCS_UCRDY | HCS_DP | (1u << 8); R(0xc4) = 0x15u; R(0xe0) = 0x77u; R(0x284c) = 3u; c_ready = true;
+    c_attention(); R(REG_CAP) = (c_one_slot ? 0u : 31u) | (c_no_autoh8 ? 0u : (1u << 23)); R(REG_HCE) = 1u; R(REG_HCS) = HCS_UCRDY | HCS_DP | (1u << 8); R(0xc0) = 0x13u; R(0xc4) = 0x15u; R(0xe0) = 0x77u; R(0xfc) = c_no_hclkdiv ? 0u : 0x19u; R(0x284c) = 3u; c_ready = true;
     static const uint16_t set[] = { 0xd002, 0x9007, 0x155e, 0xa00b, 0x9004, 0x15a8, 0x15a7, 0x1568, 0x1583, 0x1560, 0x1580, 0x1569, 0x1584, 0x156a, 0x15b0, 0x15b1, 0x15b2, 0x15b3, 0x15b4, 0x15b5, 0xd041, 0xd042, 0xd043 };
     for (unsigned i = 0; i < sizeof set / sizeof set[0]; ++i) c_attr[set[i]] = 3u + i;
     c_attr[0x1568] = c_no_gear ? 0u : 4u; c_attr[0x1583] = 4u; c_attr[0x15d4] = 1u; c_attr[0x1571] = 0x11u; memcpy(c_boot_attr, c_attr, sizeof c_attr);
@@ -743,7 +756,112 @@ static void s_efisp_write_error(void) {
     CHECK(strcmp((const char *)(c_efisp_tail + 2048), OPD_EFISP_ANDROID_RECORD) == 0, "slot0 mismatch after retry");
 }
 #endif
+#ifdef HAVE_AH8
+static void s_ah8_basic(void) {
+    uint32_t st[9] = { 0 }, out[9] = { 0 };
+    (void)coherent_now();
+    CHECK(sm8845_ufs_ah8_status(st) == 0, "status failed");
+    CHECK(st[2] == 0u && R(REG_AHIT) == 0u, "AHIT must default OFF at boot (got %#x)", st[2]);
+    CHECK(c_ahit_writes == 0u, "unexpected AHIT write at boot");
+
+    CHECK(sm8845_ufs_ah8_set(10u, out) == 0, "enable 10ms failed");
+    CHECK(out[1] == 0u && out[2] == ((3u << 10) | 10u) && R(REG_AHIT) == ((3u << 10) | 10u), "10ms AHIT mismatch: %#x", out[2]);
+
+    CHECK(sm8845_ufs_ah8_set(150u, out) == 0, "update 150ms failed");
+    CHECK(out[1] == ((3u << 10) | 10u) && out[2] == ((3u << 10) | 150u), "150ms AHIT mismatch: %#x", out[2]);
+
+    CHECK(sm8845_ufs_ah8_set(1024u, out) == -2, "req_ms=1024 must be rejected");
+    CHECK(R(REG_AHIT) == ((3u << 10) | 150u), "rejected set mutated AHIT");
+
+    write_and_look(11u);
+    CHECK(ask_reset() >= 0 && c_resets >= 1u, "reset with AH8 active failed");
+    CHECK(sm8845_ufs_ah8_status(st) == 0 && st[2] == ((3u << 10) | 150u), "reset lost AHIT: %#x", st[2]);
+    write_and_look(12u);
+
+    CHECK(sm8845_ufs_ah8_set(0u, out) == 0, "disable failed");
+    CHECK(out[1] == ((3u << 10) | 150u) && out[2] == 0u && R(REG_AHIT) == 0u, "disable AHIT mismatch: %#x", out[2]);
+}
+static void s_ah8_reject(void) {
+    uint32_t out[9] = { 0 };
+    (void)coherent_now();
+    CHECK(sm8845_ufs_ah8_set(10u, out) == -2, "unsupported controller/zero HCLKDIV must reject enable");
+    CHECK(R(REG_AHIT) == 0u && c_ahit_writes == 0u, "rejected enable wrote AHIT");
+    if (c_no_autoh8) {
+        CHECK(sm8845_ufs_ah8_set(0u, out) == -2 && c_ahit_writes == 0u, "no-autoh8 must reject disable too");
+    } else {
+        CHECK(sm8845_ufs_ah8_set(0u, out) == 0 && R(REG_AHIT) == 0u, "zero-hclkdiv must still allow disable (0)");
+    }
+}
+static void *ah8_toggler(void *arg) {
+    (void)arg;
+    static const uint32_t vals[4] = { 10u, 50u, 150u, 0u };
+    for (unsigned i = 0; !g_stop; ++i) {
+        uint32_t out[9] = { 0 };
+        const int rc = sm8845_ufs_ah8_set(vals[i & 3u], out);
+        if (rc != 0 && rc != -3) __atomic_fetch_add(&g_errors, 1, __ATOMIC_RELAXED);
+        real_sleep(200000);
+    }
+    return NULL;
+}
+static void s_ah8_load(void) {
+    pthread_t r[8]; uint8_t *p = buffer(9);
+    (void)coherent_now();
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 256u, p, 0) == 0, "seed write");
+    g_stop = false; g_errors = 0; c_ahit_writes = 0u;
+    for (int i = 0; i < 8; ++i) pthread_create(&r[i], NULL, reader, NULL);
+    real_sleep(3000000);
+    for (unsigned i = 0; i < 20u; ++i) {
+        uint32_t out[9] = { 0 };
+        const uint32_t ms = (i % 2u) ? 0u : (10u + (i * 5u));
+        int rc = -3;
+        for (int tries = 0; tries < 5 && rc == -3; ++tries) rc = sm8845_ufs_ah8_set(ms, out);
+        CHECK(rc == 0, "ah8 toggle %u under load failed (rc=%d)", i, rc);
+        const uint32_t want = ms ? ((3u << 10) | ms) : 0u;
+        CHECK(out[2] == want && R(REG_AHIT) == want, "ah8 toggle %u readback %#x != %#x", i, out[2], want);
+        const unsigned was = c_count[0x88];
+        for (int k = 0; k < 1000 && c_count[0x88] == was; ++k) real_sleep(100000);
+        CHECK(c_count[0x88] != was, "readers stalled after ah8 toggle %u", i);
+    }
+    g_stop = true;
+    for (int i = 0; i < 8; ++i) pthread_join(r[i], NULL);
+    CHECK(!g_errors && c_ahit_writes >= 20u, "errors=%d writes=%u", g_errors, c_ahit_writes);
+    CHECK(sm8845_ufs_ah8_set(0u, NULL) == 0 && R(REG_AHIT) == 0u, "final disable failed");
+}
+static void s_ah8_resets(void) {
+    pthread_t tog;
+    (void)coherent_now();
+    g_stop = false; g_errors = 0; c_ahit_writes = 0u;
+    pthread_create(&tog, NULL, ah8_toggler, NULL);
+    load(true);
+    pthread_join(tog, NULL);
+    CHECK(!g_errors && c_resets >= 3u && c_ahit_writes > 0u, "errors=%d resets=%u ahit_writes=%u", g_errors, c_resets, c_ahit_writes);
+    CHECK(sm8845_ufs_ah8_set(0u, NULL) == 0 && R(REG_AHIT) == 0u, "final disable failed");
+}
+static void s_ah8_timeout(void) {
+    pthread_t t; uint8_t *q = buffer(0); uint32_t out[9] = { 0 };
+    (void)coherent_now();
+    g_mine = buffer(6); g_rc = 99; c_ahit_writes = 0u;
+    pthread_mutex_lock(&c_lock); f_hold = true; pthread_mutex_unlock(&c_lock);
+    pthread_create(&t, NULL, one_write, NULL);
+    while (!pending() && g_rc == 99) real_sleep(20000);
+    CHECK(sm8845_ufs_ah8_set(10u, out) == -3, "held transfer must cause AH8 drain timeout (-3)");
+    CHECK(R(REG_AHIT) == 0u && c_ahit_writes == 0u, "timed-out AH8 set wrote REG_AHIT");
+    pthread_mutex_lock(&c_lock); f_hold = false; pthread_cond_signal(&c_cond); pthread_mutex_unlock(&c_lock);
+    pthread_join(t, NULL);
+    CHECK(g_rc == 0, "held write failed after AH8 timeout: %d", g_rc);
+    CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 64u, q) == 0 && !memcmp(g_mine, q, 64u * 4096u), "data mismatch after timeout recovery");
+    CHECK(sm8845_ufs_ah8_set(10u, out) == 0 && R(REG_AHIT) == ((3u << 10) | 10u), "AH8 set after timeout recovery failed");
+    CHECK(sm8845_ufs_ah8_set(0u, out) == 0 && R(REG_AHIT) == 0u, "AH8 disable failed");
+}
+#endif
 static const struct { const char *name; void (*fn)(void); int want; } g_all[] = {
+#ifdef HAVE_AH8
+    { "ah8_basic", s_ah8_basic, 0 },
+    { "ah8_reject", s_ah8_reject, 0 },
+    { "ah8_load", s_ah8_load, 0 },
+    { "ah8_resets", s_ah8_resets, 0 },
+    { "ah8_timeout", s_ah8_timeout, 0 },
+#endif
 #ifdef HAVE_EFISP_SWITCH
     { "efisp_switch_stock", s_efisp_switch_stock, 0 },
     { "efisp_lun0_ef00", s_efisp_lun0_ef00, 0 },
@@ -768,7 +886,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof g_all / sizeof g_all[0] && argc > 1; ++i) if (!strcmp(argv[1], g_all[i].name)) { fn = g_all[i].fn; want = g_all[i].want; }
     if (!fn) return 2;
     g_loud = getenv("UFS_SIM_LOG") != NULL;
-    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7); else if (!strncmp(argv[i], "efisp-", 6)) c_efisp_mode = atoi(argv[i] + 6);
+    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strcmp(argv[i], "no-autoh8")) c_no_autoh8 = true; else if (!strcmp(argv[i], "no-hclkdiv")) c_no_hclkdiv = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7); else if (!strncmp(argv[i], "efisp-", 6)) c_efisp_mode = atoi(argv[i] + 6);
 #ifdef HAVE_SLEEP
         else if (!strncmp(argv[i], "forgets-", 8)) g_lost = atoi(argv[i] + 8);
 #endif

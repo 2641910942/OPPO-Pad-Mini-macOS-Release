@@ -70,3 +70,4 @@
 0083-opd2515-ufs-write-ddr-guard.patch
 0084-opd2515-strip-dev-assertions.patch
 0085-opd2515-efisp-tail-switch.patch
+0086-opd2515-ufs-ah8-serialized.patch
