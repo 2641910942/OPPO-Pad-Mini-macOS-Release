@@ -17,7 +17,7 @@
 #include "QcomIrisDevice.h"
 #include "VtWire.h"
 extern "C" {
-extern volatile uint32_t iris_media_stats[16];
+extern volatile uint32_t iris_media_stats[17];
 #include "QcomIrisHfi.h"
 #include "QcomIrisSession.h"
 }
@@ -30,7 +30,7 @@ IOLock gLock;
 qcom_iris_core gCore;
 qcom_iris_session *gSession;
 std::vector<Command> gCommands;              // commands, no buffers and no properties
-std::deque<qcom_iris_hfi_buffer> gPictures;  // the picture buffers the firmware holds
+std::deque<qcom_iris_hfi_buffer> gPictures;  // the buffers for pictures the firmware holds: raw ones, an encoder's coded ones
 bool gStopRaw;                               // a STOP of the picture side to answer
 void (*gWhileClosing)();                     // runs during the wait for CLOSE's answer, with the lock dropped as the kernel's wait does
 int gPowered;                                // gets of the core not yet put
@@ -47,12 +47,12 @@ void deliver(uint32_t type, uint32_t port, uint32_t payloadInfo, const void *pay
     assert(w.ok);
     qcom_iris_session_handle(gSession, message);
 }
-void giveBack(uint32_t bytes, uint64_t timestamp, uint32_t flags) {
+void giveBack(uint32_t bytes, uint64_t timestamp, uint32_t flags, uint32_t offset = 0) {
     assert(!gPictures.empty());
     qcom_iris_hfi_buffer b = gPictures.front();
     gPictures.pop_front();
-    b.data_size = bytes; b.timestamp = timestamp; b.flags = flags;
-    deliver(HFI_CMD_BUFFER, HFI_PORT_RAW, HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
+    b.data_offset = offset; b.data_size = bytes; b.timestamp = timestamp; b.flags = flags;
+    deliver(HFI_CMD_BUFFER, gSession->encoder ? HFI_PORT_BITSTREAM : HFI_PORT_RAW, HFI_PAYLOAD_STRUCTURE, &b, sizeof b);
 }
 void picture(uint64_t timestamp) { IOLockLock(&gLock); giveBack(1000, timestamp, 0); IOLockUnlock(&gLock); }
 void last(uint32_t flag) { IOLockLock(&gLock); giveBack(0, 0, flag); IOLockUnlock(&gLock); }
@@ -100,7 +100,7 @@ int QcomIrisDeviceSend(const void *message, uint32_t) {
         if (p->type == HFI_CMD_BUFFER) {
             qcom_iris_hfi_buffer b;
             memcpy(&b, p->payload, sizeof b);
-            if (b.type == HFI_BUFFER_RAW) gPictures.push_back(b);
+            if (b.type == (gSession->encoder ? HFI_BUFFER_BITSTREAM : HFI_BUFFER_RAW)) gPictures.push_back(b);
             continue;
         }
         gCommands.push_back({p->type, p->port, p->size > sizeof *p ? p->payload[0] : 0});
@@ -412,6 +412,69 @@ void closePowered() {
     assert(!gUnpoweredRelease && !gPowered);
 }
 
+// A picture the firmware says has `bytes`, from `offset` on. What the client is told of it is V4L2's rule, whatever the firmware says (Linux,
+// videobuf2-core.h, vb2_set_plane_payload): never more than the buffer's length. A decoded picture is handed over with just that much: with none
+// VtHost.cpp would neither show nor drop it. A coded one, of which the client reads as much as it is told, is an error besides (our own choice). The
+// device goes on with the next picture; what VtHost.cpp makes of the error is not looked at here.
+Event says(uint32_t bytes, uint32_t offset, uint32_t flags = 0) {
+    IOLockLock(&gLock);
+    giveBack(bytes, 1, flags, offset);
+    IOLockUnlock(&gLock);
+    return next();
+}
+template <class Queue> void neverMoreThanTheBuffer(uint32_t length, bool coded, Queue queueAgain) {
+    const struct { uint32_t bytes, offset; bool fits; } said[] = {
+        {1, 0, true}, {length, 0, true}, {length - 4096, 4096, true}, {1, length - 1, true},
+        {length + 1, 0, false}, {length - 4095, 4096, false}, {1, length, false}, {1, length + 1, false},
+        {0xffffffff, 0, false}, {0xffffffff, 1, false}, {1, 0xffffffff, false}};
+    for (const auto &c : said) {
+        const uint32_t beyond = iris_media_stats[16], errors = iris_media_stats[12];
+        const Event e = says(c.bytes, c.offset);
+        assert(e.kind == 1 && e.type == StreamonCapture && e.timestamp == 1 && !(e.flags & Last));
+        assert(e.bytes == (c.fits ? c.bytes : length));
+        assert(bool(e.flags & Error) == (coded && !c.fits));
+        assert(iris_media_stats[16] == beyond + !c.fits && iris_media_stats[12] == errors + (coded && !c.fits));
+        queueAgain(e.index);
+    }
+    // Nothing in it, only the mark of the last one: no error, wherever that nothing begins.
+    const Event e = says(0, length + 1, HFI_BUF_FW_FLAG_LAST);
+    assert(!e.bytes && (e.flags & Last) && !(e.flags & Error));
+}
+void longerThanTheBuffer() {
+    Decoder d;
+    d.open(0x30395056, 1920, 1080);
+    settings(1920, 1080);
+    expectEvent(SourceChange);
+    d.capture(1920, 1088, 1920, 1080);
+    neverMoreThanTheBuffer(d.length, false, [&d](uint32_t index) { assert(!d.queue(index)); });
+    d.close();
+
+    // The encoder as VtHost.cpp's openEncoder sets it up.
+    uint32_t id = 0;
+    gPictures.clear();
+    assert(!iris_media_open(IrisMediaEncoder, &id));
+    { std::lock_guard<std::mutex> hold(gEventLock); gOpen = id; }
+    const auto call = [&id](uint32_t code, void *payload, uint32_t size) { return iris_media_ioctl(IrisMediaEncoder, id, code, payload, size, size); };
+    uint32_t coded[52] = {StreamonCapture, 0, 1920, 1080, 0x43564548 /* HEVC */}, raw[52] = {StreamonOutput, 0, 1920, 1080, 0x3231564e /* NV12 */};
+    assert(!call(SFmt, coded, sizeof coded) && !call(SFmt, raw, sizeof raw));
+    for (const uint32_t type : {StreamonOutput, StreamonCapture}) {
+        uint32_t r[5] = {4, type, 2 /* USERPTR */, 0, 0}, t = type;
+        assert(!call(Reqbufs, r, sizeof r) && r[0] == 4 && !call(Streamon, &t, 4));
+    }
+    Buffer b = {};
+    b.type = StreamonCapture;
+    assert(!call(Querybuf, &b, sizeof b) && b.length >= 65536);
+    b.words[13] = 2;
+    IOMemoryDescriptor memory(b.length);
+    const auto queue = [&](uint32_t index) { b.index = index; assert(!iris_media_qbuf(IrisMediaEncoder, id, &b, &memory)); };
+    for (uint32_t i = 0; i < 4; ++i) queue(i);
+    assert(gPictures.size() == 4 && gPictures[0].buffer_size == b.length);
+    neverMoreThanTheBuffer(b.length, true, queue);
+    { std::lock_guard<std::mutex> hold(gEventLock); assert(gEvents.empty()); gOpen = 0; }
+    assert(!iris_media_close(IrisMediaEncoder, id));
+    gPictures.clear();
+}
+
 // A full ring drops notes and fails the session; the client still hears of the failure once there is room.
 void ringFull() {
     Decoder d;
@@ -430,6 +493,7 @@ int main() {
     streamSize();
     gCore.num_vpp_pipe = 1;
     iris_media_set_sink(IrisMediaDecoder, sink, nullptr);
+    iris_media_set_sink(IrisMediaEncoder, sink, nullptr);
     change(0x30395056 /* VP90 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
     change(0x30395056, 854, 480, 896, 480, 1920, 1080, 1920, 1920, 1088);
     change(0x31305641 /* AV01 */, 1920, 1080, 1920, 1088, 854, 480, 856, 896, 480);
@@ -438,6 +502,7 @@ int main() {
     callsWhileClosing();
     stopWithoutAnswer();
     closePowered();
+    longerThanTheBuffer();
     ringFull();
     puts("iris_media_host_test: PASS");
 }

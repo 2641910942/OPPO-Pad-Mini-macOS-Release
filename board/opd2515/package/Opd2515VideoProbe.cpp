@@ -45,7 +45,7 @@ extern volatile uint32_t vt_paravirt_again;
 int vt_paravirt_attach(void);
 int vt_paravirt_publish_now(void);
 extern volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_sent, vt_paravirt_dropped;
-extern volatile uint32_t iris_media_stats[16];
+extern volatile uint32_t iris_media_stats[17];
 extern volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out;
 extern volatile uint32_t vt_host_frames_dropped, vt_host_frames_skipped;
 extern volatile uint32_t vt_host_anew, vt_host_keep;
@@ -1113,6 +1113,7 @@ static void doVideoStatus() {
         iris_media_stats[4], iris_media_stats[5],
         vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_frames_skipped,
         vt_host_errors, vt_host_error_stage, vt_host_error_value, vt_host_unknown, vt_host_last_unknown, vt_host_replies);
+    if (iris_media_stats[16]) sm8845_usbcon_printf("[video] media: %u pictures said to be longer than their buffer\r\n", iris_media_stats[16]);
     sm8845_usbcon_printf("[video] before the tablet's sleeps: off %u times, still at work %u, %u ms at most\r\n", gRests, gRestsRefused, gRestMostMs);
     sm8845_usbcon_printf("[video] vt frames: to a Main 10 encoder in 10 bits=%u widened=%u | to decode, refused as too large=%u\r\n",
                          vt_host_ten_bit_frames, vt_host_widened_frames, vt_host_frames_too_large);

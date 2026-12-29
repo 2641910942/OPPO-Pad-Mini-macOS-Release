@@ -21,9 +21,9 @@ extern "C" {
  * firmware failed, [5] its last error, [6] notes dropped at a full ring, [7] the last stream's bit depth word, [8] its coded
  * width << 16 | height, [9] bitstream buffers queued, [10] picture buffers queued, [11] pictures returned with data, [12] buffers
  * returned with the error flag, [13] the last ioctl that failed (code << 16 | errno), [14] last flags that came without a buffer,
- * [15] closes that waited for a close of the same session in progress. */
-extern "C" { extern volatile uint32_t iris_media_stats[16]; }
-volatile uint32_t iris_media_stats[16];
+ * [15] closes that waited for a close of the same session in progress, [16] pictures said to be longer than their buffer. */
+extern "C" { extern volatile uint32_t iris_media_stats[17]; }
+volatile uint32_t iris_media_stats[17];
 
 namespace {
 enum : uint32_t {
@@ -207,18 +207,25 @@ void outputDone(void *, struct qcom_iris_session *is, const struct qcom_iris_fra
     Slot &slot = m->out[f->index];
     slot.queued = false;
     if (m->outputStopping) return;
-    uint32_t flags = 0;
+    uint32_t flags = 0, bytes = f->data_size;
+    if (bytes && (f->data_offset > slot.length || bytes > slot.length - f->data_offset)) {
+        /* More than the buffer holds: the client reads as many bytes as it is told, so never past its buffer. A coded picture that is said to
+         * be so long is not to be used. A decoded one is shown as before: the client takes its size from the format, not from here. */
+        iris_media_stats[16] = iris_media_stats[16] + 1;
+        bytes = slot.length;
+        if (m->encoder) flags |= BufFlagError;
+    }
     if (f->error) flags |= BufFlagError;
     if (f->keyframe) flags |= BufFlagKeyframe;
     if (f->last) flags |= BufFlagLast;
-    if (f->data_size) iris_media_stats[11] = iris_media_stats[11] + 1;
-    if (f->error) iris_media_stats[12] = iris_media_stats[12] + 1;
+    if (bytes) iris_media_stats[11] = iris_media_stats[11] + 1;
+    if (flags & BufFlagError) iris_media_stats[12] = iris_media_stats[12] + 1;
     /* The last picture before a change of the stream's settings ends no drain: one asked for meanwhile goes on behind the change. */
     if (f->drained && m->draining) {
         m->draining = false;
         m->eos = true;
     }
-    noteBuffer(m, TypeCaptureMplane, f->index, slot, f->data_size, flags, f->timestamp);
+    noteBuffer(m, TypeCaptureMplane, f->index, slot, bytes, flags, f->timestamp);
     if (f->last && m->eos) { m->eos = false; noteEvent(m, EvtEvent, EventEos); }
 }
 /* The last flag without a buffer: EOS says it, for a drain and for a change (OPPO's msm_vidc_process_psc_last_flag does so too). */
