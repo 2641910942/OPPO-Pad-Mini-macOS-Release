@@ -1192,6 +1192,11 @@ static void testDiskFloor() {
     assert(over.step(4u, 12u, 0u) == 1700000u);
 }
 
+static void testVideoFloor() {
+    assert(videoFloorKhz(false, 2016u) == 0u && videoFloorKhz(true, 2016u) == 2016000u);
+    assert(videoFloorKhz(true, kVideoFloorOff) == 0u && videoFloorKhz(true, 100u) == 600000u && videoFloorKhz(true, 0u) == 2016000u);
+}
+
 static void testPowerModes() {
     // Until somebody chooses nothing is different: the default profile, and busy threads stay where patch 0033 puts them.
     assert(kPowerAtStart == kPowerNone && powerModeBusyToPrime(kPowerNone) && !powerModeBusyToPrime(kPowerSaver) && powerModeBusyToPrime(kPowerStock));
@@ -2815,6 +2820,7 @@ int main() {
     testTsensV2();
     testScmiPerf();
     testDiskFloor();
+    testVideoFloor();
     testPowerModes();
     testConsoleWords();
     testTunes();

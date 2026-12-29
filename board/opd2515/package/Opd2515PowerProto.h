@@ -944,7 +944,17 @@ struct DiskFloor {
         return ((mhz != 0u ? mhz : kDiskFloorMhz) + (run < 4u ? 0u : run < 12u ? 500u : 1000u)) * 1000u;
     }
 };
-// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor said. Longer than two looks of the governor (12 ms).
+// Video decoded or coded as fast as it goes (WorkPace in qcom_iris/kernel/VtWire.h says when): for every picture several programs and the driver wait
+// for each other, so that every core looks idle and gets a low clock.
+constexpr uint32_t kVideoFloorMhz = 2016u, kVideoFloorOff = 1u;
+// mhz: `s6 tune cpu.video`, 0 = the default, kVideoFloorOff = none. The lowest clock in kHz, 0 = any.
+inline uint32_t videoFloorKhz(bool fast, uint32_t mhz) {
+    const uint32_t least = mhz == 0u ? kVideoFloorMhz : mhz;
+    if (!fast || least <= kVideoFloorOff) return 0u;
+    return (least < 600u ? 600u : least) * 1000u;
+}
+
+// For how many ms from now no core goes into the deep idle state; khz: what DiskFloor or videoFloorKhz said. Longer than two looks of the governor (12 ms).
 inline uint32_t diskAwakeMs(uint32_t khz, bool dark, uint8_t pressure, bool lowest) { return khz != 0u && !dark && pressure < 2u && !lowest ? 30u : 0u; }
 
 // The stock kernel's cpufreq_bouncing with this tablet's parameters: a clock at or above the limit for 50 ms brings the ceiling down one step

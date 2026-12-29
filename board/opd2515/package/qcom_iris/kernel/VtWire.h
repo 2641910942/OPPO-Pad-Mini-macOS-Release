@@ -666,6 +666,30 @@ private:
     unsigned count = 0;
 };
 
+// Whether a session decodes or codes as fast as it goes, as an export, a jump or a program that reads a whole clip does: then its
+// pictures come faster than anybody could watch them, more than 143 a second (the panel shows 120). A coder that was not told that
+// its pictures are live counts each as four, so that an export of 4K, 36 a second or more, is seen too; a live one counts as a
+// film does. Fifteen pictures at once are needed, so that a player which fills its queue does not count. Each session has its own:
+// several films together are still films.
+struct WorkPace {
+    static constexpr uint32_t PictureUs = 7000, StartUs = 100000, MostUs = 150000;
+    uint64_t lastUs = 0;
+    uint32_t aheadUs = 0;     // how far the pictures are ahead of 143 a second
+    bool fast = false;
+    static constexpr uint32_t weight(bool coder, bool live) { return coder && !live ? 4 : 1; }
+    // A picture was handed over. For how many us from now the session counts as fast, 0: it does not.
+    uint32_t picture(uint64_t nowUs, uint32_t weight) {
+        const uint64_t gap = nowUs - lastUs;
+        lastUs = nowUs;
+        aheadUs = gap < aheadUs ? aheadUs - uint32_t(gap) : 0;
+        if (!aheadUs) fast = false;
+        aheadUs += PictureUs * weight;
+        if (aheadUs > MostUs) aheadUs = MostUs;
+        if (aheadUs >= StartUs) fast = true;
+        return fast ? aheadUs : 0;
+    }
+};
+
 // The rate the firmware's rate control is told (16.16): `expected` the app's ExpectedFrameRate, 0 without one, `measured` the
 // meter's. The measured one is the clip's own. A live encoder is never told less than the app expects (30 without a word): a screen
 // that stood still would leave one picture a second's bits, and the next ones as much, just when it moves again.

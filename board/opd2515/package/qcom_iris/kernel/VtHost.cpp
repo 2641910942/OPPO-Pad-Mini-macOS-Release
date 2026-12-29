@@ -75,6 +75,7 @@ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
 volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
 volatile uint32_t vt_host_anew = 1;   // video anew: a jump after a drain gets a new device session (beginsAnew)
+volatile uint64_t vt_host_fast_until;   // mach_absolute_time up to which a session works as fast as it goes (WorkPace), for the CPU's lowest clock
 volatile uint32_t vt_host_keep = 1;   // video keep: the pool's surfaces stay ready for the device (VtKeep.h); 0: made ready for each picture
 KeepCounts *vt_host_kept;             // allocated with the first program that decodes
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
@@ -562,6 +563,7 @@ struct Session {
     uint32_t replaySize = 0;
     bool replayable = false;
     uint64_t lastInputAt = 0;   // mach_absolute_time of the last dfrm queued
+    WorkPace pace;              // the worker's
     thread_t worker = nullptr;
     uint32_t pendingFrames = 0;
     // The frames given and not yet handed over, by ID: at dfin's deadline each gets a Demt with an error, or VideoToolbox would
@@ -1340,6 +1342,17 @@ void handOverDropped(Session *s, int64_t frame, bool wait = true, int32_t error 
 bool syncFrame(Session *s, int64_t frame);
 bool sendDemt(Session *s, Writer &e, const uint8_t *message, uint64_t request, int64_t frame, bool sync, bool wait = true);
 
+// A picture was handed over, decoded or coded. A race between two sessions at worst ends the clock's floor a moment early.
+void pictureOut(Session *s) {
+    vt_host_frames_out = vt_host_frames_out + 1;
+    uint64_t now = mach_absolute_time(), ns = 0, hold = 0;
+    absolutetime_to_nanoseconds(now, &ns);
+    const uint32_t us = s->pace.picture(ns / 1000, WorkPace::weight(s->encoder, s->encRealTime));
+    if (!us) return;
+    nanoseconds_to_absolutetime(uint64_t(us) * 1000, &hold);
+    if (now + hold > __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED)) __atomic_store_n(&vt_host_fast_until, now + hold, __ATOMIC_RELAXED);
+}
+
 // Returns whether the slot's pool surface went with the frame (direct): the slot then needs another.
 // `blank`: the device returned no picture as there is none to show, and the player gets a pixel buffer with what is in it.
 __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused, bool blank = false) {
@@ -1368,7 +1381,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         e.s32(cc(",err"), 0);
         e.u32(cc(",inf"), sync ? 0 : 1);
         e.uuid(cc(",uui"), buffer.uuid);
-        if (sendDemt(s, e, message, request, frame, sync)) vt_host_frames_out = vt_host_frames_out + 1;
+        if (sendDemt(s, e, message, request, frame, sync)) pictureOut(s);
         ++s->statOut;
         s->lastOutAt = mach_absolute_time();
         return true;
@@ -1416,7 +1429,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
     // An asynchronous frame's not waited for: the guest's answer to a Demt carries nothing this side uses (an answer no one
     // awaits is let go, see vt_host_message), and waiting for it was a round trip to the player's process for every
     // frame -- 40 ms a frame for the lock screen's (a background process), when it gave thousands of frames a second.
-    if (sendDemt(s, e, message, emit, frame, sync)) vt_host_frames_out = vt_host_frames_out + 1;
+    if (sendDemt(s, e, message, emit, frame, sync)) pictureOut(s);
     ++s->statOut;
     s->lastOutAt = mach_absolute_time();
     return false;
@@ -2280,7 +2293,7 @@ __attribute__((noinline)) void emitEncoded(Session *s, const Session::Frame &f, 
             }
             s->awaitedRequest = 0;
             IOLockUnlock(s->lock);
-            if (replied && !error) vt_host_frames_out = vt_host_frames_out + 1;
+            if (replied && !error) pictureOut(s);
             if (!replied) failed(83, int32_t(request));
             break;
         }

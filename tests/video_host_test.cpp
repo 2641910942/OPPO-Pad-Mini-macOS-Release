@@ -1238,6 +1238,43 @@ static void testEncoderFrameRate() {
     assert(!frameRateMoved(60u << 16, 3928228u));   // 59.94
 }
 
+using vtwire::WorkPace;
+// Pictures at `rate` a second, `bunch` at a time, for `seconds`: how much of the time after the first one counts as fast, in percent.
+static unsigned paced(WorkPace &p, uint64_t &now, unsigned rate, unsigned bunch, unsigned seconds, uint32_t weight) {
+    uint64_t until = 0, fast = 0;
+    const uint64_t begin = now, step = 1000000ull * bunch / rate;
+    while (now < begin + seconds * 1000000ull) {
+        for (unsigned i = 0; i < bunch; ++i) if (const uint32_t us = p.picture(now, weight)) until = now + us;
+        fast += until <= now ? 0 : until - now < step ? until - now : step;
+        now += step;
+    }
+    return unsigned(fast * 100 / (now - begin));
+}
+
+static void testWorkPace() {
+    const uint32_t film = WorkPace::weight(false, false), live = WorkPace::weight(true, true), exported = WorkPace::weight(true, false);
+    assert(WorkPace::weight(false, true) == film);
+    // Whatever is watched or recorded while it happens never counts: 120 a second is the panel's most. Also in bunches, as a player fills its queue.
+    for (unsigned rate : {24u, 60u, 120u}) {
+        for (unsigned bunch : {1u, 2u, 4u, 8u, 14u}) {
+            WorkPace p; uint64_t now = 5000000;
+            assert(paced(p, now, rate, bunch, 20, film) == 0 && paced(p, now, rate, bunch, 20, live) == 0);
+        }
+    }
+    WorkPace near; uint64_t now = 0;
+    assert(paced(near, now, 135, 1, 20, film) == 0 && paced(near, now, 150, 1, 20, film) > 80);
+    // Measured on the tablet: 1080p decoded 374 to 983 a second, 4K coded 85. An export never told that it is live, so it counts from 36 on.
+    for (unsigned rate : {374u, 446u, 983u}) { WorkPace p; assert(paced(p, now, rate, 1, 10, film) > 98); }
+    for (unsigned rate : {40u, 48u, 85u}) { WorkPace p; assert(paced(p, now, rate, 1, 10, exported) > 80); }
+    WorkPace slow; assert(paced(slow, now, 30, 1, 20, exported) == 0);
+    // It begins within 50 ms, and ends 150 ms after the last picture at the latest: the next one begins from nothing.
+    WorkPace p; unsigned n = 0;
+    while (!p.picture(now += 2222, film)) ++n;
+    assert(n * 2222 < 50000);
+    for (unsigned i = 0; i < 1000; ++i) assert(p.picture(now += 2222, film) <= 150000);
+    assert(p.picture(now += 160000, film) == 0 && p.picture(now += 16667, film) == 0);
+}
+
 // An app's session for Main 10, in the order macOS 27 sends it: the encoder is started before any property of the app's can come.
 static void testEncoderDepth() {
     using namespace vtwire;
@@ -1567,6 +1604,7 @@ int main() {
     testVtWireBplistAndEncoderProps();
     testAvcInterlaced();
     testEncoderFrameRate();
+    testWorkPace();
     testHvcC();
     testEncoderDepth();
     testFrameInPieces();

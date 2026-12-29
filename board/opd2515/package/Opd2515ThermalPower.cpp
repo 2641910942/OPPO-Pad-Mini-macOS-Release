@@ -103,6 +103,7 @@ extern volatile uint32_t opd2515_ui_swap_boost;
 extern volatile uint64_t opd2515_ui_touch_abs;
 extern volatile uint64_t opd2515_ui_hid_abs;
 extern volatile uint32_t native_legacy_swap_accepted_count;
+extern volatile uint64_t vt_host_fast_until;  // qcom_iris/kernel/VtHost.cpp: until then video is decoded or coded as fast as it goes
 }
 
 namespace {
@@ -602,7 +603,7 @@ static volatile uint8_t gOwnProfile = kThermalProfileBalanced;   // the profile 
 static CpuBounce gBounce[kScmiMaxDomains];
 // The owner's own values, `s6 tune <name> <value>`; 0 = what the mode says. The largest clocks are gUserCpuCapKhz.
 static volatile uint32_t gTuneCpuMin, gTuneHoldMhz, gTuneHoldMs, gTuneDieC, gTuneGpuC, gTuneMemHigh, gTuneRamp, gTuneBgMhz, gTuneBusyMid, gTuneCaseC;
-static volatile uint32_t gTuneDisk;
+static volatile uint32_t gTuneDisk, gTuneVideo;
 static DiskFloor gDiskFloor;           // mutated solely by govTickOnce
 static volatile uint32_t gTuneDark = 1u, gTuneAhead = 1u;   // these two are on by themselves, 0 = off
 static uint32_t gHoldLoadMs[kScmiMaxDomains];
@@ -1276,6 +1277,8 @@ static void govTickOnce() {
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
+        const uint32_t videoKhz = videoFloorKhz(nowAbs < __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED), gPowerMode == kPowerSaver ? kVideoFloorOff : gTuneVideo);
+        const uint32_t workKhz = diskKhz > videoKhz ? diskKhz : videoKhz;
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
 
         // M2-A Fast-loop elastic burst (1-2s window at die < policy limit && shell < 41C) + G0 continuous-render floor
@@ -1301,7 +1304,7 @@ static void govTickOnce() {
                          computePrimeUiHint(off || pacedOff, renderFloorKhz != 0u, burstActive, inputActive),
                          __ATOMIC_RELAXED);
 
-        if (const uint32_t awakeMs = diskAwakeMs(diskKhz, off, p, lowest); awakeMs != 0u) {   // not shorter than what a touch asked for above
+        if (const uint32_t awakeMs = diskAwakeMs(workKhz, off, p, lowest); awakeMs != 0u) {   // not shorter than what a touch asked for above
             uint64_t hold = 0ULL;
             nanoseconds_to_absolutetime(static_cast<uint64_t>(awakeMs) * NSEC_PER_MSEC, &hold);
             opd2515_psci_idle_set_ui_until(nowAbs + hold);
@@ -1341,8 +1344,8 @@ static void govTickOnce() {
                 if (rf > gGov.dom[0].lastLimIdx) rf = gGov.dom[0].lastLimIdx;
                 if (next < rf) gGov.dom[0].curIdx = next = rf;
             }
-            if (diskKhz != 0u && p < 2u && !lowest) {
-                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, diskKhz);
+            if (workKhz != 0u && p < 2u && !lowest) {
+                uint32_t f = scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, workKhz);
                 if (f > gGov.dom[d].lastLimIdx) f = gGov.dom[d].lastLimIdx;
                 if (next < f) gGov.dom[d].curIdx = next = f;
             }
@@ -2637,6 +2640,7 @@ static const struct { const char *name; uint32_t lo, hi; volatile uint32_t *to; 
     { "cpu.max1",   600u,  3801u,  nullptr,       tuneCpuMax1 },   // MHz, the two prime cores
     { "cpu.min",    600u,  2400u,  &gTuneCpuMin,  nullptr },       // MHz while the screen is on
     { "cpu.disk",   1u,    2400u,  &gTuneDisk,    nullptr },       // MHz while the storage works (1700, up to 1000 more when it lasts), 1 = no floor, deep idle too
+    { "cpu.video",  1u,    2400u,  &gTuneVideo,   nullptr },       // MHz while video is decoded or coded as fast as it goes (2016), 1 = no floor
     { "cpu.hold",   1500u, 3300u,  &gTuneHoldMhz, nullptr },       // MHz a lasting load keeps in the stock mode
     { "cpu.holdms", 100u,  600000u, &gTuneHoldMs, nullptr },       // ms at full speed before that
     { "cpu.temp",   60u,   kWallMaxC - 4u, &gTuneDieC, tunePolicy }, // C; above 93 only with a higher cpu.wall
