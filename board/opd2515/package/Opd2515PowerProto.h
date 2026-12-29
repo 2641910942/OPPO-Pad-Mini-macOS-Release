@@ -1411,6 +1411,15 @@ inline bool gpuDcvsSyncProfileGen(GpuDcvsState &st, uint32_t &lastGen, uint32_t 
 // than the point where that cap lets go again, and only with a reading.
 inline bool gpuMayPause(int32_t gpuDeciC, int32_t gpuCoolDeciC) { return gpuDeciC > kTsensInvalidDeciC && gpuDeciC < gpuCoolDeciC; }
 
+// The vote for the least bandwidth of a GPU without work. Two rounds of the same thread decide about it, one after the other: the clock's
+// (gpuDcvsTick) and the supply's (gpuIfpcTick). Whoever gave it, the first one only takes it back for work, a touch or another clock;
+// otherwise the second one gives it again at once, two votes in every round for as long as the GPU has nothing to do.
+constexpr uint64_t kGpuRestMs = 80ULL;
+inline bool gpuLeastBwStays(bool wanted, bool given, bool sameClock, uint64_t idleMs, bool fenceMoved, bool uiActive) {
+    return (wanted || given) && sameClock && idleMs >= kGpuRestMs && !fenceMoved && !uiActive;
+}
+inline bool gpuLeastBwGoesIn(bool given, uint64_t idleNs) { return !given && idleNs >= kGpuRestMs * 1000000ULL; }
+
 inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint64_t busyNs, uint64_t spanNs, bool fenceMoved,
                             bool uiActive, int32_t gpuTempDeciC, bool checkThermal100ms,

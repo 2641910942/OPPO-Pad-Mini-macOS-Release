@@ -1664,6 +1664,7 @@ bool hfiSend(const char *what, uint32_t id, uint32_t *msg, uint32_t words, uint3
 bool              gIfpcArmed       = false;
 volatile uint32_t gGpuMinbwWant    = 0u;
 volatile uint32_t gGpuMinbwActive  = 0u;
+volatile uint32_t gGpuVotes        = 0u;   // votes for clock and bandwidth sent to the GMU: stands still while the GPU has nothing to do
 volatile uint32_t gGpuIfpcWant     = 0u;
 volatile uint32_t gGpuIfpcOn       = 0u;
 volatile uint32_t gGpuIfpcFast     = 1u; // 1=stock-KGSL per-frame autonomous IFPC (OOB_GPU_CLEAR always released), 0=legacy 120ms hold
@@ -1795,6 +1796,7 @@ bool gpuVoteOppBw(uint32_t opp, uint32_t bwIdx, uint32_t measuredAbMbps, bool qu
     gHfiQuiet = quiet;
     const bool ok = hfiSend("GX_BW_PERF_VOTE", 30, vote, 4);
     gHfiQuiet = false;
+    gGpuVotes = gGpuVotes + 1u;   // under gHfiLock
     if (ok) {
         __atomic_store_n(&gCurGpuOpp, opp, __ATOMIC_RELEASE);
         __atomic_store_n(&gCurGpuMhz, gGpuMhz[opp], __ATOMIC_RELEASE);
@@ -1977,11 +1979,8 @@ void gpuDcvsTick() {
         nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp, gMinMhz);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
-    const bool wantMinBw = (nextOpp == prevOpp) &&
-        (__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u) &&
-        gDcvs.idleMs >= 80ULL && !fenceMoved && !uiActive;
-    const bool leaveMinBw = prevMinBw && (nextOpp != prevOpp || fenceMoved || uiActive || !wantMinBw);
-    const bool effMinBw = wantMinBw ? true : (prevMinBw && !leaveMinBw);
+    const bool effMinBw = opd2515_power::gpuLeastBwStays(__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u, prevMinBw,
+                                                        nextOpp == prevOpp, gDcvs.idleMs, fenceMoved, uiActive);
 
     const uint32_t nextBaseBw = gpuDefaultBwIdxForOpp(nextOpp);
     const bool abqOn = (__atomic_load_n(&gGpuAbqOn, __ATOMIC_ACQUIRE) != 0u);
@@ -2981,8 +2980,7 @@ void gpuIfpcTick() {
             gIfpcIdleSinceNs = 0ULL;
         } else {
             if (gIfpcIdleSinceNs == 0ULL) gIfpcIdleSinceNs = nowNs;
-            if (__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) == 0u &&
-                (nowNs - gIfpcIdleSinceNs) >= 80ULL * NSEC_PER_MSEC) {
+            if (opd2515_power::gpuLeastBwGoesIn(__atomic_load_n(&gGpuMinbwActive, __ATOMIC_ACQUIRE) != 0u, nowNs - gIfpcIdleSinceNs)) {
                 if (!submitLockAwake()) return;
                 const uint32_t iss2 = __atomic_load_n(&gLastFence, __ATOMIC_ACQUIRE);
                 const uint32_t ret2 = gFenceView ? gFenceView[kFenceOff / 4u] : 0u;
@@ -5230,7 +5228,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
     }
     if (strcmp(arg, "dcvs status") == 0 || strcmp(arg, "dcvs") == 0) {
         sm8845_usbcon_printf(
-            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u)\r\n",
+            "\r\n[gpu] dcvs=%u opp=%u(%uMHz) busy_pct=%u%% changes=%u idle_ms=%llu tcap=%u minbw=%u bwdcvs=%u(bw_idx=%u gbif=%uMB/s wait=%u%% ab=%uMB/s gxcap=%u ent=%u abt=%u) votes=%u\r\n",
             __atomic_load_n(&gGpuDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuOpp, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuMhz, __ATOMIC_ACQUIRE),
@@ -5240,7 +5238,7 @@ static int opd2515GpuUsbconCmd(const char *line) {
             __atomic_load_n(&gGpuBwDcvsOn, __ATOMIC_ACQUIRE),
             __atomic_load_n(&gCurGpuBwIdx, __ATOMIC_ACQUIRE),
             gBwDcvs.lastBwMbps, gBwDcvs.lastWaitPct, gBwDcvs.lastAbMbps,
-            gBwDcvs.gxCapOpp, gBwDcvs.capEntries, gBwDcvs.bwGuardAborts);
+            gBwDcvs.gxCapOpp, gBwDcvs.capEntries, gBwDcvs.bwGuardAborts, gGpuVotes);
         return 1;
     }
     if (strncmp(arg, "bwdcvs", 6) == 0 && (arg[6] == '\0' || arg[6] == ' ')) {
