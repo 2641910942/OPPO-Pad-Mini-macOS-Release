@@ -903,14 +903,110 @@ inline bool darkBusyAllowed(const TsensSummary &s, uint32_t domain, bool dark, b
 // How far the processor may go, the user's choice (kern.opd2515.power_mode). None: nobody has chosen, only the governor's own limits.
 enum PowerMode : uint32_t { kPowerStock = 0u, kPowerSaver = 1u, kPowerFree = 2u, kPowerNone = 3u };
 constexpr uint32_t kPowerAtStart = kPowerNone;
-constexpr uint32_t kStockHoldKhz[kScmiMaxDomains]     = { 2361600u, 2227200u };   // where the stock system holds a lasting load
-constexpr uint32_t kStockBurstCapKhz[kScmiMaxDomains] = { 2611200u, 2841600u };   // gentle app-launch burst ceiling in stock mode (3.32/3.80 GHz reserved for Free)
+constexpr uint32_t kStockHoldKhz[kScmiMaxDomains]     = { 2361600u, 2227200u };   // legacy ColorOS sustained floor (Perf/Free ceil floor & default tune baseline)
+constexpr uint32_t kStockBurstCapKhz[kScmiMaxDomains] = { 2611200u, 2841600u };   // fallback Stock burst cap when caller does not supply an active-core envelope
+constexpr uint32_t kBalancedCeilFloorKhz[kScmiMaxDomains] = { 1900800u, 1996800u }; // Balanced smooth thermal floor (prevents 8-core 95 C roast while staying responsive)
 constexpr uint32_t kSaverCapKhz[kScmiMaxDomains]      = { 1900800u, 1862400u };   // 57 % of the top clock for about a quarter of its current (OPPO's power table)
 constexpr uint32_t kSaverGpuMhz[4] = { 826u, 826u, 646u, 403u };              // by thermal pressure, as ThermalPolicyParams::gpuShellCapMhz
-// Soft predictive ceiling floor per profile/domain: Balanced/Perf/Free hold Stock Android's steady floor
-// (2361.6 / 2227.2 MHz); Legacy keeps 1996.8 MHz. Hard capIdx (> dieHot, >= 105/112/114 C) & shell caps still step down to 384 MHz.
+
+// Active-core-aware power envelope for kPowerStock (calibrated from SM8845P silicon curves):
+//   Tier 0 (<= 2.2 busy cores): Perf <= 2.84 GHz, Prime <= 3.44 GHz (topSust, strictly below 3.80 GHz +4.8 W cliff;
+//                               +57% single-core speed vs old 2.23 GHz at ~3.4 W / 55-64 C, no blind 400 ms bounce)
+//   Tier 1 (2.2..4.5 cores):    hold 2.48 / 3.00 GHz, burst 2.61 / 3.25 GHz (~7-9 W single Electron/heavy app sweet spot)
+//   Tier 2 (> 4.5 cores):       hold 2.19 / 2.48 GHz, burst 2.48 / 2.84 GHz (E3: +6% faster & cooler on 8-core than 2.36/2.23)
+struct StockLoadEnvelope {
+    static constexpr uint32_t kMedEnterPm   = 2200u;
+    static constexpr uint32_t kMedExitPm    = 1800u;
+    static constexpr uint32_t kHeavyEnterPm = 4500u;
+    static constexpr uint32_t kHeavyExitPm  = 3800u;
+    static constexpr uint8_t  kEscalateTicks = 2u;   // ~24 ms fast catch on 8-core storm
+    static constexpr uint16_t kRelaxMs       = 150u; // 150 ms hysteresis before stepping back up in clock
+
+    static constexpr uint32_t kHoldKhz[3][kScmiMaxDomains] = {
+        { 2841600u, 3436800u }, // Tier 0: 1-2 active cores (Prime @ topSust 3.44 GHz)
+        { 2476800u, 2995200u }, // Tier 1: 2-4.5 active cores
+        { 2188800u, 2476800u }, // Tier 2: 4.5-8 active cores
+    };
+    static constexpr uint32_t kBurstKhz[3][kScmiMaxDomains] = {
+        { 2841600u, 3436800u }, // Tier 0: sustained == burst (never enters 3.53-3.80 GHz cliff)
+        { 2611200u, 3244800u }, // Tier 1: short launch burst up to 3.25 GHz Prime
+        { 2476800u, 2841600u }, // Tier 2: bounded all-core burst gliding to 2.19 / 2.48 GHz
+    };
+
+    uint8_t  tier     = 0u; // 0=light, 1=medium, 2=heavy
+    uint8_t  upStreak = 0u;
+    uint8_t  upTier   = 0u; // minimum escalated target seen across consecutive upStreak ticks
+    uint16_t relaxMs  = 0u;
+
+    void reset() {
+        tier     = 0u;
+        upStreak = 0u;
+        upTier   = 0u;
+        relaxMs  = 0u;
+    }
+
+    uint8_t step(uint32_t sumBusyPm, uint32_t dtMs, bool resetNow) {
+        if (resetNow) {
+            reset();
+            return 0u;
+        }
+        if (tier > 2u) tier = 2u;
+        const uint8_t wantUp = (sumBusyPm > kHeavyEnterPm) ? 2u
+                             : (sumBusyPm > kMedEnterPm)   ? 1u
+                                                           : 0u;
+        if (wantUp > tier) {
+            relaxMs = 0u;
+            upTier = (upStreak == 0u || wantUp < upTier) ? wantUp : upTier;
+            if (++upStreak >= kEscalateTicks) {
+                tier     = upTier;
+                upStreak = 0u;
+                upTier   = 0u;
+            }
+            return tier;
+        }
+        upStreak = 0u;
+        upTier   = 0u;
+        const bool canRelax = (tier == 2u && sumBusyPm <= kHeavyExitPm) ||
+                              (tier == 1u && sumBusyPm <= kMedExitPm);
+        if (canRelax) {
+            if (dtMs >= kRelaxMs || static_cast<uint32_t>(relaxMs) + dtMs >= kRelaxMs) {
+                tier--;
+                relaxMs = 0u;
+            } else {
+                relaxMs = static_cast<uint16_t>(static_cast<uint32_t>(relaxMs) + dtMs);
+            }
+        } else {
+            relaxMs = 0u;
+        }
+        return tier;
+    }
+
+    uint32_t holdKhz(uint32_t domain) const {
+        const uint8_t t = (tier <= 2u) ? tier : 2u;
+        return (domain < kScmiMaxDomains) ? kHoldKhz[t][domain] : kStockHoldKhz[0];
+    }
+
+    uint32_t burstKhz(uint32_t domain) const {
+        const uint8_t t = (tier <= 2u) ? tier : 2u;
+        return (domain < kScmiMaxDomains) ? kBurstKhz[t][domain] : kStockBurstCapKhz[0];
+    }
+};
+
+// True multi/all-core hot predicate for mcHotCapKhz: requires both clusters >= 75% busy, die >= 65 C,
+// and >= 4.0 active cores (sumBusyPm >= 4000) unless the user set an explicit `freq mcap` override
+// (prevents 2-core workloads of 1 Perf + 1 Prime from being prematurely capped to 2.5 GHz at 65 C).
+inline bool isAllCoreHot(uint32_t busiestPerfPm, uint32_t busiestPrimePm,
+                         uint32_t sumBusyPm, int32_t dieDeciC, bool userOverride) {
+    return busiestPerfPm >= 750u && busiestPrimePm >= 750u && dieDeciC >= 650 &&
+           (userOverride || sumBusyPm >= 4000u);
+}
+
+// Soft predictive ceiling floor per profile/domain: Balanced allows smooth step-down to 1.90/2.00 GHz so
+// sustained 8-core + GPU loads settle below 90 C instead of stalling at 2.36/2.23 GHz until 94 C hard trip;
+// Perf/Free keep kStockHoldKhz (2.36/2.23 GHz); Legacy keeps 1996.8 MHz.
 inline uint32_t thermalCeilFloorKhz(uint8_t profile, uint32_t domain) {
     if (profile == kThermalProfileLegacy || domain >= kScmiMaxDomains) return kThermalCeilFloorKhz;
+    if (profile == kThermalProfileBalanced) return kBalancedCeilFloorKhz[domain];
     return kStockHoldKhz[domain];
 }
 // own: the profile chosen by hand (kern.opd2515.thermal_profile). It is in force without a mode, also after one.
@@ -966,24 +1062,27 @@ struct CpuBounce {
 };
 inline uint32_t cpuBounceStep(CpuBounce &st, uint32_t maxIdx, uint32_t limitIdx, uint32_t curIdx, uint32_t dtMs, bool lifted) {
     if (lifted || limitIdx >= maxIdx) { st = {}; return maxIdx; }
+    const uint32_t maxDown = maxIdx - limitIdx;
+    if (st.down > maxDown) st.down = maxDown;
     st.accMs = curIdx >= limitIdx ? (st.accMs + dtMs < 1000u ? st.accMs + dtMs : 1000u) : st.accMs * 80u / 100u;
     st.sinceMs = st.sinceMs + dtMs < 1000u ? st.sinceMs + dtMs : 1000u;
     if (st.sinceMs >= 50u) {
-        if (st.accMs >= 50u) { if (st.down < maxIdx - limitIdx) { st.down++; st.sinceMs = 0u; } }
+        if (st.accMs >= 50u) { if (st.down < maxDown) { st.down++; st.sinceMs = 0u; } }
         else if (st.down != 0u) { st.down--; st.sinceMs = 0u; }
     }
     return maxIdx - st.down;
 }
 
-// The highest level that the mode allows a cluster now. holdKhz: where the stock mode holds a lasting load.
-// In kPowerStock, lifted bursts stay within the efficiency sweet-spot (kStockBurstCapKhz, or explicit holdKhz
-// if tuned higher) so app launches avoid the 3.32/3.80 GHz 16 W voltage cliff; kPowerFree/kPowerNone unlock all levels.
+// The highest level that the mode allows a cluster now. holdKhz: where the stock mode holds a lasting load;
+// burstCapKhz (0 = default kStockBurstCapKhz): ceiling during lifted bursts in kPowerStock so app launches
+// stay within the efficiency sweet-spot while kPowerFree/kPowerNone unlock all levels (3.32/3.80 GHz).
 inline uint32_t powerModeTopIdx(uint32_t mode, const ScmiPerfLevel *levels, uint32_t count, uint32_t domain, uint32_t holdKhz,
-                                CpuBounce &st, uint32_t curIdx, uint32_t dtMs, bool lifted) {
+                                CpuBounce &st, uint32_t curIdx, uint32_t dtMs, bool lifted, uint32_t burstCapKhz = 0u) {
     if (count == 0u) return 0u;
     if (mode == kPowerSaver) return scmiLevelAtMostKhz(levels, count, kSaverCapKhz[domain]);
     if (mode == kPowerStock) {
-        const uint32_t burstTopIdx = scmiLevelAtMostKhz(levels, count, kStockBurstCapKhz[domain]);
+        const uint32_t bKhz        = (burstCapKhz != 0u) ? burstCapKhz : kStockBurstCapKhz[domain];
+        const uint32_t burstTopIdx = scmiLevelAtMostKhz(levels, count, bKhz);
         const uint32_t holdIdx     = scmiLevelAtMostKhz(levels, count, holdKhz);
         const uint32_t topIdx      = (burstTopIdx > holdIdx) ? burstTopIdx : holdIdx;
         return cpuBounceStep(st, topIdx, holdIdx, curIdx, dtMs, lifted);
@@ -1075,7 +1174,7 @@ struct InteractiveBurstConfig {
 };
 
 inline int32_t interactiveBurstMaxDieDeciC(const ThermalPolicyParams &pol, uint32_t tuneDieC, uint32_t powerMode = kPowerNone) {
-    int32_t lim = (powerMode == kPowerStock && tuneDieC == 0u) ? 800 : 950;
+    int32_t lim = (powerMode == kPowerStock && tuneDieC == 0u) ? 840 : 950;
     if (tuneDieC != 0u && pol.boostMaxTempDeciC > kTsensInvalidDeciC && pol.boostMaxTempDeciC < lim) {
         lim = pol.boostMaxTempDeciC;
     } else if (pol.dieHotDeciC > kTsensInvalidDeciC && pol.dieHotDeciC + 30 < lim) {

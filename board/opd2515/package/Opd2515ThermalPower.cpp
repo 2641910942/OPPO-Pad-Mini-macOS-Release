@@ -561,6 +561,7 @@ struct Stage7GovState {
     CpuGovDomainState      dom[kScmiMaxDomains];
     InteractiveBurstState  burstSt;   // M2-A fast-loop elastic burst tracker (gov thread only)
     ActiveRenderFloorState renderSt;  // M2-A continuous-render G0 floor tracker (gov thread only)
+    StockLoadEnvelope      loadEnv;   // Active-core-aware power envelope for kPowerStock (gov thread only)
     BgCapState             bgCapSt;     // mutated solely by govTickBgCap on gov thread
     uint64_t               lastIdle[8];
     uint64_t               lastAbs;
@@ -1033,6 +1034,7 @@ static void govInitDomains() {
     gGov.shutdown.init();
     gGov.burstSt.init();
     gGov.renderSt.init();
+    gGov.loadEnv.reset();
     gGov.appliedProfileGen = initPgen;
     gGov.shellGear      = -1;
     gGov.charge.init();
@@ -1319,7 +1321,8 @@ static void govTickOnce() {
         const bool burstEn = (__atomic_load_n(&gGov.burstOn, __ATOMIC_ACQUIRE) != 0u);
 
         const uint32_t powerModeNow = __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
-        const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
+        const bool mcUserOverride = (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) != 0u);
+        const bool allCoreHot = isAllCoreHot(busiest[0], busiest[1], sumBusyPm, ts.overallMaxDeciC, mcUserOverride);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
         const uint32_t videoKhz = videoFloorKhz(nowAbs < __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED), powerModeNow == kPowerSaver ? kVideoFloorOff : gTuneVideo);
@@ -1356,15 +1359,18 @@ static void govTickOnce() {
             opd2515_psci_idle_set_ui_until(nowAbs + hold);
         }
         const bool ownHold = powerModeNow == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
-        const bool mcUserOverride = (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) != 0u);
+        (void)gGov.loadEnv.step(sumBusyPm, tickMs, forceSync || off || pacedOff || powerModeNow != kPowerStock || ownHold);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             const uint32_t topIdx = gScmi.dom[d].topSustainedIdx;
-            const uint32_t holdKhz = gTuneHoldMhz != 0u ? gTuneHoldMhz * 1000u : kStockHoldKhz[d];
+            const uint32_t holdKhz = ownHold
+                ? (gTuneHoldMhz != 0u ? gTuneHoldMhz * 1000u : kStockHoldKhz[d])
+                : (powerModeNow == kPowerStock ? gGov.loadEnv.holdKhz(d) : kStockHoldKhz[d]);
+            const uint32_t burstCapKhz = (!ownHold && powerModeNow == kPowerStock) ? gGov.loadEnv.burstKhz(d) : 0u;
             const bool later = powerModeNow == kPowerStock && cpuHoldLater(gHoldLoadMs[d], gTuneHoldMs,
                 gGov.dom[d].curIdx >= scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, holdKhz), tickMs);
             const bool bounceLifted = later || (!off && burstLiftsCpuBounce(inputActive, burstActive, ownHold));
             const uint32_t modeIdx = powerModeTopIdx(powerModeNow, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, holdKhz,
-                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, bounceLifted);
+                                                     gBounce[d], gGov.dom[d].curIdx, tickMs, bounceLifted, burstCapKhz);
             const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
             const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
             const CpuDomainBurstCaps dcaps = computeCpuDomainBurstCaps(
@@ -1406,6 +1412,8 @@ static void govTickOnce() {
                 }
             }
         }
+    } else {
+        gGov.loadEnv.reset();
     }
 
     // 3b. Wave 1/4 + M2-B CPU-only / multi-tier DDR/LLCC bandwidth auto-scaling.
