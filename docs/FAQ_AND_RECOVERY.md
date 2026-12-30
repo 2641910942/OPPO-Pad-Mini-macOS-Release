@@ -4,7 +4,7 @@
 
 ## 一、绝对不可触碰的安全红线
 
-1. **绝不盲刷底层引导分区**：严禁对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash` / `erase` / `format`。日常测试一律使用 `fastboot boot`（纯内存临时启动）。
+1. **绝不盲刷底层引导分区**：日常体验、开发与调试期间严禁对 `boot_a`、`abl_*`、`xbl_*`、`efisp`（`sde88`）、`persist` 执行 `fastboot flash` / `erase` / `format`，一律使用 `fastboot boot`（纯内存临时启动）。仅在首次部署 GBL（阶段 3.2）异常导致无法进入 Android、需用阶段 3.1 已核验原始备份退回原厂时，才按 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 3.3 节**在 GBL SuperFb Fastboot 下按序回滚（先保 `efisp`、先恢复 `abl_<SLOT>`）。
 2. **双系统 `unixnu_esp` 严禁设为 `EF00`**：在 LUN0（`sda`）上新建的 `p17 unixnu_esp` 必须为 **`0700` Microsoft Basic Data**，绝不可使用 `EF00`，否则会劫持 LUN4 原厂 `efisp`。
 3. **保留原厂救砖通道**：永远保持 `/mnt/vendor/persist/efisp/ABL_normal.efi` 与按键进 GBL Fastboot 完整可用。
 
@@ -46,7 +46,7 @@
 
 ### Q1：执行 `fastboot boot` 时一直卡在 `< waiting for any device >`、报误进 ABL Fastboot 或发送后没有开机？
 - 本项目**仅支持 GBL SuperFb Fastboot**，**不支持** Android 原厂/旧签名 ABL Fastboot（严禁使用 `adb reboot bootloader` 或「电源键 + 音量下键」）。
-- **重要避坑（`product=canoe` 假阳性，见 #118）**：刷入 `abl-original-signed.img` 后，即使误用 `adb reboot bootloader` 进了 Android ABL Fastboot，`fastboot getvar product` **同样会返回 `canoe`**！真正的 GBL SuperFb Fastboot（`BDS.efi`）**绝不会发布 `current-slot`、`unlocked`、`is-userspace`**。请务必通过 `python3 scripts/fastboot_guard.py probe`、`bash scripts/check_prereqs.sh` 或 `bash scripts/boot_macos.sh` 自动鉴别，不要手工盲敲 `fastboot boot`。
+- **重要避坑（`product=canoe` 假阳性，见 #118）**：刷入 `abl-original-signed.img` 后，即使误用 `adb reboot bootloader` 进了 Android ABL Fastboot，`fastboot getvar product` **同样会返回 `canoe`**！真正的 GBL SuperFb Fastboot（`BDS.efi`）**绝不会发布 `current-slot`、`unlocked`、`is-userspace`**，且没有 `oem device-info` 命令（部分版本也不支持 `fetch`）——看不到这些变量是 GBL SuperFb 的正常现象，而刷 `abl_<SLOT>` 时报 `critical` 分区保护拒写通常说明误进了 Android ABL Fastboot。请务必通过 `python3 scripts/fastboot_guard.py probe`、`bash scripts/check_prereqs.sh` 或 `bash scripts/boot_macos.sh` 自动鉴别，不要手工盲敲 `fastboot boot`；若在阶段 3.2 后黑屏需要回滚原厂，详见 **[docs/UNLOCK_AND_ROOT_GUIDE.md](UNLOCK_AND_ROOT_GUIDE.md) 3.3 节**。
 - 正确进入 GBL Fastboot 步骤：① 先关机；② **先按住「音量上键（Vol+）」不放，再按「电源键」开机**，看到 **`Entering Boot Menu`** 立刻松手等待 3 秒；③ 在 **`Boot Menu`** 中用音量键选 **`Enter Fastboot`** 按电源键确认；④ 待屏幕显示 **`FASTBOOT MODE`** 后再连接电脑。
 - **若 `fastboot boot` 返回 OKAY 后设备仍停留在 Fastboot**：立即停止，**严禁重复执行 `--init-data` 或反复强启**（易触发 A/B 自动切槽）。
 

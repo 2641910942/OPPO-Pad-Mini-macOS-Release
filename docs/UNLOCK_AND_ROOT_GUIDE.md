@@ -43,23 +43,28 @@
 
 ## 二、关键材料与 SHA-256 校验基准清单
 
-所有文件按上游项目准备好后，写入设备前**务必逐一核对字节数与 SHA-256**：
+所有文件按上游项目准备好后，写入设备前**务必逐一核对字节数与 SHA-256**（任一项不匹配必须立即停止，严禁继续写入）：
 
-| 文件 | 字节数 | SHA-256 | 用途说明 |
-|---|---:|---|---|
-| `preload_310.so`（与 500/501 版一致） | `89,840` | `8d7c1957b1485f351238cbb1b55afc5953e5d2285f523a85357966a78ae09fb6` | 310/500/501 临时提权模块（CVE-2026-43499） |
-| `abl-original-signed.img` | `1,048,576` | `0210487cbc59bdcdb03bb2ee61d9d80fffad8f2ccf35bc7d28d7d9569ad59802` | 旧签名完整 ABL（写入活动槽 `abl_<SLOT>`） |
-| `BDS.efi` | `290,816` | `d485e2de52ef7827fd6c5f6b1c56357da422f9a43f86e10b46a945bd17a4e49c` | GBL / SuperFb 菜单（写入裸分区 `efisp` 前部） |
-| `ABL_normal-310.efi` | `770,048` | `ee8e89b0955e0d7958882c7e0ffdfe9bf39a8d49dd42d7613beece835d359d0c` | **310 专用** Normal Boot EFI（改名为 `ABL_normal.efi`） |
-| `ABL_normal-500.efi` | `774,144` | `6fa5baed02ca05743491afe32e30470f1ec1afb0cca94fe1cd6dbd560242e503` | **500 / 501 专用** Normal Boot EFI（310 勿用） |
-| `BOOTENTRIES`（两行最小版，LF） | `56` | `055b05099826d062e6bec3cfe0e8f1511d910ea407e35666516d51db7a27db70` | GBL 启动菜单配置 |
-| `tools/BLTools.efi` | `28,672` | `daddd2bebcab33eb8ad53868b3cde0f75e2023fa3af175125ee8eb63a53178fa` | Bootloader 解锁工具 |
-| `tools/RebootTools.efi` | `32,768` | `983f549a62b52c705f1b0e01eaaeb72c05d96184fd4c200ac3547d003244431a` | 重启菜单工具 |
-| `tools/ArbTools.efi` | `28,672` | `04465d99fc80626ce4b3cc218077129dcef770cf441cc141ed523da41b5334b1` | 随菜单放入即可，**不要调用** |
-| `tools/ENTRIES` | `93` | `0fea2a1630cef51000e9a5523f3bb859e7f062b63e51a0033077b89bb37872f3` | Android Tools 子菜单配置 |
-| `KernelSU-v3.3.0.apk` | `10,777,987` | `c197060ecb89702e7d54a4c95e29cf5e8d97369bbbb436979ab7fd6bcde7b077` | KSU 管理器（须与 LKM 模块同版本） |
-| `ksuinit-aarch64` | `607,360` | `b49fff3252cdcd14bf80472becbd96c4f17028a632b364e8d455d335b94f1345` | KSU init（v3.3.0） |
-| `lkm-aarch64-android16-6.12_kernelsu.ko` | `386,624` | `877286f81d500c4ec546c96e9718c186b7379573c97ba5d5a35dd9a91465d076` | KSU LKM 内核模块（v3.3.0） |
+| 文件 | 字节数 | SHA-256 | 来源上游 | 用途说明 |
+|---|---:|---|---|---|
+| `preload_310.so`（与 500/501 版一致） | `89,840` | `8d7c1957b1485f351238cbb1b55afc5953e5d2285f523a85357966a78ae09fb6` | `koaaN/x9u-preload-builder` | 310/500/501 临时提权模块（CVE-2026-43499） |
+| `abl-original-signed.img` | `1,048,576` | `0210487cbc59bdcdb03bb2ee61d9d80fffad8f2ccf35bc7d28d7d9569ad59802` | `ByteJuno/OPPO-Pad-Mini-Root-Research` | 旧签名完整 ABL（写入活动槽 `abl_<SLOT>`） |
+| `BDS.efi` | `290,816` | `d485e2de52ef7827fd6c5f6b1c56357da422f9a43f86e10b46a945bd17a4e49c` | `gbl_root_canoe` / `ByteJuno` | GBL / SuperFb 菜单（写入裸分区 `efisp` 前部） |
+| `ABL_normal-310.efi` | `770,048` | `ee8e89b0955e0d7958882c7e0ffdfe9bf39a8d49dd42d7613beece835d359d0c` | `ByteJuno/OPPO-Pad-Mini-Root-Research` | **310 专用** Normal Boot EFI（改名为 `ABL_normal.efi`） |
+| `ABL_normal-500.efi` | `774,144` | `6fa5baed02ca05743491afe32e30470f1ec1afb0cca94fe1cd6dbd560242e503` | `ByteJuno/OPPO-Pad-Mini-Root-Research` | **500 / 501 专用** Normal Boot EFI（310 勿用） |
+| `BOOTENTRIES`（两行最小版，LF） | `56` | `055b05099826d062e6bec3cfe0e8f1511d910ea407e35666516d51db7a27db70` | 按下方标准内容自建（LF） | GBL 启动菜单配置 |
+| `tools/BLTools.efi` | `28,672` | `daddd2bebcab33eb8ad53868b3cde0f75e2023fa3af175125ee8eb63a53178fa` | `gbl_root_canoe` / `ByteJuno` | Bootloader 解锁工具 |
+| `tools/RebootTools.efi` | `32,768` | `983f549a62b52c705f1b0e01eaaeb72c05d96184fd4c200ac3547d003244431a` | `gbl_root_canoe` / `ByteJuno` | 重启菜单工具 |
+| `tools/ArbTools.efi` | `28,672` | `04465d99fc80626ce4b3cc218077129dcef770cf441cc141ed523da41b5334b1` | `gbl_root_canoe` / `ByteJuno` | 随菜单放入即可，**不要调用** |
+| `tools/ENTRIES` | `93` | `0fea2a1630cef51000e9a5523f3bb859e7f062b63e51a0033077b89bb37872f3` | `gbl_root_canoe` / `ByteJuno` | Android Tools 子菜单配置 |
+| `KernelSU-v3.3.0.apk` | `10,777,987` | `c197060ecb89702e7d54a4c95e29cf5e8d97369bbbb436979ab7fd6bcde7b077` | `tiann/KernelSU`（v3.3.0） | KSU 管理器（须与 LKM 模块同版本） |
+| `ksuinit-aarch64` | `607,360` | `b49fff3252cdcd14bf80472becbd96c4f17028a632b364e8d455d335b94f1345` | `tiann/KernelSU`（v3.3.0） | KSU init（v3.3.0） |
+| `lkm-aarch64-android16-6.12_kernelsu.ko` | `386,624` | `877286f81d500c4ec546c96e9718c186b7379573c97ba5d5a35dd9a91465d076` | `tiann/KernelSU`（v3.3.0） | KSU LKM 内核模块（v3.3.0） |
+
+> [!CAUTION]
+> **高频翻车黑名单（人工与 AI 编程助手均严禁触碰）**：
+> 1. **严禁使用 `gbl_root_canoe` Windows/Linux toolkit 产物顶替 `ABL_normal-310.efi` / `ABL_normal-500.efi`**：`toolkit_windows` / `toolkit_linux` 的 `build.bat` / `build.sh` 生成的是用于“已解锁假回锁”场景的 `efisp/boot.efi` 以及未打补丁的 `ABL_original.efi`，**绝不能**改名当作 `ABL_normal.efi` 放入 `/mnt/vendor/persist/efisp/`，否则会导致 `Normal Boot` 启动黑屏或掉入 `05C6:900E`！
+> 2. **严禁跳过 SHA-256 校验或用「候选文件」凑数**：如果本地未凑齐全部与上表逐字节匹配的 8 个 GBL 材料，必须立即停手，**严禁**执行阶段 3.2 的任何 `cp` / `dd` 写入命令。
 
 > `BOOTENTRIES`（56 字节，LF 换行）标准内容：
 > ```text
@@ -160,7 +165,9 @@ adb shell "/data/local/tmp/su -c 'rm -rf /data/local/tmp/bk'"
 | `/dev/block/by-name/abl_<SLOT>`（活动槽） | `abl-original-signed.img`（完整 `1,048,576 B`） | **写入前再次确认实际 `<SLOT>`（`a` 或 `b`）** |
 
 ```bash
-# 1. 推送全部 GBL 材料并核对 SHA-256
+# 1. 推送全部 8 个 GBL 材料并执行【硬校验门禁】（任一文件不匹配立即报错中止，严禁继续写入！）
+#    注：16.0.10.500 / 16.0.10.501(CN01) 请将下方 ABL_normal-310.efi 改为 ABL_normal-500.efi，
+#        并将校验清单中 ABL_normal.efi 的期望 SHA-256 改为 6fa5baed02ca05743491afe32e30470f1ec1afb0cca94fe1cd6dbd560242e503
 adb shell "mkdir -p /data/local/tmp/gbl/tools"
 adb push abl-original-signed.img /data/local/tmp/gbl/abl-original.img
 adb push BDS.efi                 /data/local/tmp/gbl/BDS.efi
@@ -171,10 +178,27 @@ adb push tools/BLTools.efi       /data/local/tmp/gbl/tools/BLTools.efi
 adb push tools/ENTRIES           /data/local/tmp/gbl/tools/ENTRIES
 adb push tools/RebootTools.efi   /data/local/tmp/gbl/tools/RebootTools.efi
 
-adb shell "cd /data/local/tmp/gbl && sha256sum abl-original.img BDS.efi ABL_normal.efi BOOTENTRIES tools/*"
+adb shell "set -eu; cd /data/local/tmp/gbl && sha256sum -c - <<'EOF'
+0210487cbc59bdcdb03bb2ee61d9d80fffad8f2ccf35bc7d28d7d9569ad59802  abl-original.img
+d485e2de52ef7827fd6c5f6b1c56357da422f9a43f86e10b46a945bd17a4e49c  BDS.efi
+ee8e89b0955e0d7958882c7e0ffdfe9bf39a8d49dd42d7613beece835d359d0c  ABL_normal.efi
+055b05099826d062e6bec3cfe0e8f1511d910ea407e35666516d51db7a27db70  BOOTENTRIES
+04465d99fc80626ce4b3cc218077129dcef770cf441cc141ed523da41b5334b1  tools/ArbTools.efi
+daddd2bebcab33eb8ad53868b3cde0f75e2023fa3af175125ee8eb63a53178fa  tools/BLTools.efi
+0fea2a1630cef51000e9a5523f3bb859e7f062b63e51a0033077b89bb37872f3  tools/ENTRIES
+983f549a62b52c705f1b0e01eaaeb72c05d96184fd4c200ac3547d003244431a  tools/RebootTools.efi
+EOF"
+# 必须 8 行全部显示 OK 且退出码为 0 才允许继续！任意一项 FAILED 立即停手！
 
-# 2. 部署 /mnt/vendor/persist/efisp/ 目录并校验
-adb shell "/data/local/tmp/su -c 'mkdir -p /mnt/vendor/persist/efisp/tools && cp /data/local/tmp/gbl/ABL_normal.efi /mnt/vendor/persist/efisp/ABL_normal.efi && cp /data/local/tmp/gbl/BOOTENTRIES /mnt/vendor/persist/efisp/BOOTENTRIES && cp /data/local/tmp/gbl/tools/* /mnt/vendor/persist/efisp/tools/ && sync && cd /mnt/vendor/persist/efisp && sha256sum ABL_normal.efi BOOTENTRIES tools/*'"
+# 2. 部署 /mnt/vendor/persist/efisp/ 目录并回读校验
+adb shell "/data/local/tmp/su -c 'set -eu; mkdir -p /mnt/vendor/persist/efisp/tools && cp /data/local/tmp/gbl/ABL_normal.efi /mnt/vendor/persist/efisp/ABL_normal.efi && cp /data/local/tmp/gbl/BOOTENTRIES /mnt/vendor/persist/efisp/BOOTENTRIES && cp /data/local/tmp/gbl/tools/* /mnt/vendor/persist/efisp/tools/ && sync && cd /mnt/vendor/persist/efisp && sha256sum -c - <<\"EOF\"
+ee8e89b0955e0d7958882c7e0ffdfe9bf39a8d49dd42d7613beece835d359d0c  ABL_normal.efi
+055b05099826d062e6bec3cfe0e8f1511d910ea407e35666516d51db7a27db70  BOOTENTRIES
+04465d99fc80626ce4b3cc218077129dcef770cf441cc141ed523da41b5334b1  tools/ArbTools.efi
+daddd2bebcab33eb8ad53868b3cde0f75e2023fa3af175125ee8eb63a53178fa  tools/BLTools.efi
+0fea2a1630cef51000e9a5523f3bb859e7f062b63e51a0033077b89bb37872f3  tools/ENTRIES
+983f549a62b52c705f1b0e01eaaeb72c05d96184fd4c200ac3547d003244431a  tools/RebootTools.efi
+EOF'"
 
 # 3. 写入 BDS.efi 至 efisp 裸分区前 71 个 4096 B 块并回读校验
 adb shell "/data/local/tmp/su -c 'dd if=/data/local/tmp/gbl/BDS.efi of=/dev/block/by-name/efisp bs=4096 count=71 conv=notrunc && sync && dd if=/dev/block/by-name/efisp bs=4096 count=71 2>/dev/null | sha256sum'"
@@ -188,6 +212,35 @@ adb shell "/data/local/tmp/su -c 'dd if=/data/local/tmp/gbl/abl-original.img of=
 # 5. 清理设备端暂存文件
 adb shell "/data/local/tmp/su -c 'rm -rf /data/local/tmp/gbl'"
 ```
+
+### 3.3 应急回滚：若阶段 3.2 重启后黑屏 / 进不了 Android，如何在 GBL Fastboot 1 分钟自救
+
+如果不慎写入了错误的 `ABL_normal.efi` 导致 `Normal Boot` 黑屏或进 `05C6:900E`、Android ADB 不可用，**只要还能进入 GBL Fastboot，设备就没有变砖，不需要送售后**：
+
+- **先辨别两套都会返回 `product=canoe` 的 Fastboot（切勿混淆）**：
+  - **GBL SuperFb Fastboot（`BDS.efi`，按住「音量上键 + 电源键」→ `Entering Boot Menu` → `Enter Fastboot`）**：`fastboot getvar product` 返回 `canoe`，但 **`current-slot`、`unlocked`、`slot-count` 不存在**，`fastboot oem device-info` 返回 `unknown command`（部分版本也不支持 `fetch`）——**这是完全正常状态，不是故障**，且它的 `fastboot flash` **没有 `critical` 分区保护拦截**。
+  - **Android ABL Fastboot（音量下键 / `Reboot to Bootloader`）**：同样返回 `product=canoe`，但会返回 `current-slot` / `unlocked`；因为阶段 3.2 尚未解锁 BL，在此模式下刷 `abl_<SLOT>` 会因 **`critical` 分区保护被拒写**！
+- **为什么不会误写槽位**：阶段 3.2 只改了当前槽 `abl_<SLOT>`；设备现在仍能加载 `BDS.efi` 进入 GBL Fastboot，本身就证明当前活动槽仍停留在 `<SLOT>`，且下方命令显式指定具体分区名 `abl_<SLOT>`。
+- **保命顺序铁律**：在确认 `abl_<SLOT>` 刷回 `OKAY` 之前，**绝对不要先还原或擦除 `efisp` 分区**（必须保住 `BDS.efi` 救命入口）！
+
+**路线 A（最推荐，用阶段 3.1 备份直接退回 100% 原厂系统）**：
+```bash
+# 1. 确认处于真正的 GBL SuperFb Fastboot（product=canoe 且 current-slot 不存在）
+fastboot getvar product
+fastboot getvar current-slot
+
+# 2. 刷回阶段 3.1 已核验 SHA-256 的原厂 persist.img 与 abl_<SLOT>.img（替换 <SLOT> 为阶段 3.2 写入的 a 或 b）
+fastboot flash persist backup/live-310/persist.img
+fastboot flash abl_<SLOT> backup/live-310/abl_<SLOT>.img
+
+# 3. （可选，仅在上一步 abl_<SLOT> 明确返回 OKAY 后执行）一并还原原厂 efisp.img
+fastboot flash efisp backup/live-310/efisp.img
+
+# 4. 重启回原厂 ColorOS 16.0.8.310(CN01)
+fastboot reboot
+```
+
+**路线 B（0 写盘临时拉起原厂 Android）**：准备好 SHA-256 严格等于 `ee8e89b0955e0d7958882c7e0ffdfe9bf39a8d49dd42d7613beece835d359d0c`（`770,048 B`）的 `ABL_normal-310.efi`，在 **GBL SuperFb Fastboot** 下执行 `fastboot boot ABL_normal-310.efi`，纯内存直接引导回原厂 Android，再按阶段 2 临时提权恢复。
 
 ---
 

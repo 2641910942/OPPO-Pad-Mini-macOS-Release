@@ -112,7 +112,7 @@
 
 > 务必明确告知用户：本仓库不分发预编译 `boot.img` / `kernel.macho` / 专有固件，全新装机需按 [docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md) 与 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 在 Apple Silicon Mac 上本地构建 `out/opd2515-stage6b.img` 并准备好 GBL、`p16 unixnu` 与 `16.395 GiB SHNGROOT v2` 根盘。
 
-1. 先运行 `bash scripts/check_prereqs.sh` 只读判定设备缺少哪些环节；若仍未解锁 BL / 未装 GBL / 处于 ColorOS 17，引导用户阅读 [docs/UNLOCK_AND_ROOT_GUIDE.md](docs/UNLOCK_AND_ROOT_GUIDE.md)（严禁盲目替用户刷底层分区）。
+1. 先运行 `bash scripts/check_prereqs.sh` 只读判定设备缺少哪些环节；若仍未解锁 BL / 未装 GBL / 处于 ColorOS 17，引导用户阅读 [docs/UNLOCK_AND_ROOT_GUIDE.md](docs/UNLOCK_AND_ROOT_GUIDE.md)（严禁盲目替用户刷底层分区；协助执行阶段 3.2 部署 GBL 时**必须**先通过 `sha256sum -c` 逐字节命中清单中全部 8 个文件哈希，**严禁**在缺失文件时用 `gbl_root_canoe` Windows/Linux toolkit 产出的 `boot.efi`/`ABL_original.efi` 或任何未经核验的“候选文件”顶替 `ABL_normal.efi`，亦严禁在阶段 3.2 回滚时于 `abl_<SLOT>` 确认写回 `OKAY` 前先擦除或覆盖 `efisp`）。
 2. 严格按 [docs/FIRST_TIME_INSTALL.md](docs/FIRST_TIME_INSTALL.md) 与 [docs/BUILD_FROM_SOURCE.md](docs/BUILD_FROM_SOURCE.md) 逐项完成：
    - 构建并校验 `16.395 GiB` 根盘：`python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img`（6 项 `kernel.macho.vroot` SHA-256 全部通过）；
    - 任何涉及改写 GPT 或写入 `p16 unixnu` 的操作前，先完成 `backup-gpt-orig/` 主备 GPT 备份并展示精确 LBA，**征得用户明确书面同意后**再执行；
