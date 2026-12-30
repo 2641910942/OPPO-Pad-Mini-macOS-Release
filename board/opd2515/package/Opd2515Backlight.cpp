@@ -15,6 +15,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void opd2515_bl_init_classes() __asm__("__GLOBAL__sub_I_Opd2515Backlight.cpp");
 extern "C" int opd2515_dpu_get_backlight_pct();
 extern "C" void opd2515_dpu_set_backlight_pct(int);
+extern "C" bool opd2515_dpu_in_fps_switch_guard(void);
 extern "C" int opd2515_buttons_is_screen_off();
 extern "C" volatile uint32_t native_legacy_retirement_calls;
 extern "C" void sm8845_usbcon_register_cmd(int (*)(const char *));
@@ -61,13 +62,14 @@ bool publish(IOService *service, int pct) {
 IOService *gBacklight;
 uint32_t gRequests;
 uint32_t gMetadata;
+uint32_t gFpsGuardIgnored;
 bool gScheduled;
 int report(const char *cmd) {
     if (strcmp(cmd, "bl status") != 0) return 0;
-    sm8845_usbcon_printf("[bl] ready=%u retire=%u requests=%u metadata=%u target=%d\r\n",
+    sm8845_usbcon_printf("[bl] ready=%u retire=%u requests=%u metadata=%u fps_guard_ignored=%u target=%d\r\n",
         __atomic_load_n(&gBacklight, __ATOMIC_ACQUIRE) ? 1u : 0u, native_legacy_retirement_calls,
         __atomic_load_n(&gRequests, __ATOMIC_RELAXED), __atomic_load_n(&gMetadata, __ATOMIC_RELAXED),
-        opd2515_dpu_get_backlight_pct());
+        __atomic_load_n(&gFpsGuardIgnored, __ATOMIC_RELAXED), opd2515_dpu_get_backlight_pct());
     return 1;
 }
 }
@@ -119,6 +121,16 @@ public:
         // A zero sent during display sleep must not replace the wake target.
         if (opd2515_buttons_is_screen_off()) return kIOReturnSuccess;
         const uint32_t pct = nits ? pctFromFixedNits(static_cast<int32_t>(raw)) : pctFromSlider(raw);
+        const int curPct = opd2515_dpu_get_backlight_pct();
+        if (shouldIgnoreFpsReconfig(opd2515_dpu_in_fps_switch_guard(), pct, curPct)) {
+            const uint32_t ignored = __atomic_add_fetch(&gFpsGuardIgnored, 1u, __ATOMIC_RELAXED);
+            if (ignored <= 8u || ignored % 32u == 0u) {
+                sm8845_usbcon_printf("[bl] fps-switch guard: ignored reconfig #%u pct=%u (keeping %d%%, nits=%u raw=0x%x)\r\n",
+                                     ignored, pct, curPct, nits ? 1u : 0u, raw);
+            }
+            (void)publish(this, curPct);
+            return kIOReturnSuccess;
+        }
         const uint32_t count = __atomic_add_fetch(&gRequests, 1u, __ATOMIC_RELAXED);
         if (count <= 4 || count % 64 == 0)
             sm8845_usbcon_printf("[bl] native request=%u nits=%u pct=%u\r\n",count,nits?1u:0u,pct);

@@ -150,6 +150,38 @@ static void testHdrKeepsWhite() {
     assert(whiteDuringHdr(2.0, 30) > 2.0);   // what macOS assumes without the value
 }
 
+static void testFpsSwitchBacklightGuard() {
+    using namespace opd2515_bl;
+    // Guard window duration must be 800 ms.
+    static_assert(kFpsSwitchGuardNs == 800000000ULL, "expected 800 ms fps-switch backlight guard");
+
+    // Time-window boundaries: unarmed (0), before deadline, exact deadline, past deadline.
+    assert(!inFpsSwitchGuard(0ULL, 0ULL));
+    assert(!inFpsSwitchGuard(1000ULL, 0ULL));
+    assert(inFpsSwitchGuard(999ULL, 1000ULL));
+    assert(!inFpsSwitchGuard(1000ULL, 1000ULL));
+    assert(!inFpsSwitchGuard(1001ULL, 1000ULL));
+    assert(inFpsSwitchGuard(UINT64_MAX - 1ULL, UINT64_MAX));
+    assert(!inFpsSwitchGuard(UINT64_MAX, UINT64_MAX));
+
+    // Real macOS corebrightnessd transient SDR reset (~200 nits -> 33%) right after setDigitalOutMode().
+    const uint32_t resetPct = pctFromFixedNits(200 << 16);
+    assert(resetPct == 33u);
+    assert(shouldIgnoreFpsReconfig(true, resetPct, 72));
+    assert(shouldIgnoreFpsReconfig(true, resetPct, 55));
+    // Same-percentage re-assertion inside guard does not need suppression.
+    assert(!shouldIgnoreFpsReconfig(true, resetPct, 33));
+    assert(!shouldIgnoreFpsReconfig(true, 72u, 72));
+    // Once the guard window expires, normal brightness requests must pass through.
+    assert(!shouldIgnoreFpsReconfig(false, resetPct, 72));
+    assert(!shouldIgnoreFpsReconfig(false, 100u, 55));
+    // Out-of-range currentPct is clamped consistently with clampPct().
+    assert(!shouldIgnoreFpsReconfig(true, kMinPct, 0));
+    assert(shouldIgnoreFpsReconfig(true, 50u, 0));
+    assert(!shouldIgnoreFpsReconfig(true, 100u, 150));
+    assert(shouldIgnoreFpsReconfig(true, 50u, 150));
+}
+
 static void test_dpu_vblank_irq_state_machine() {
     // Independent hardware truth assertions from alor-sde-common.dtsi & DPU 13.0 INTF_1 map:
     static_assert(kMdssGicSpi == 83u && kMdssGicIntId == 115u, "MDSS GIC SPI 83 -> INTID 115");
@@ -671,6 +703,7 @@ static void test_subrect_letterbox_swaps() {
 int main() {
     testNativeBrightness();
     testHdrKeepsWhite();
+    testFpsSwitchBacklightGuard();
     test_fps_modes_and_batches();
     test_ulps_helpers();
     testScreenOffPacing();

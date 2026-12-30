@@ -64,6 +64,7 @@ bool     opd2515_dpu_flip(uint32_t iova, uint32_t stride);
 bool     opd2515_dpu_flushed(void);
 void     opd2515_dpu_direct_undo(void);
 bool     opd2515_dpu_set_fps(uint32_t hz);
+bool     opd2515_dpu_in_fps_switch_guard(void);
 uint32_t opd2515_dpu_get_fps(void);
 void     opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off);
 int      opd2515_dpu_vblank_register(void (*cb)(void *), void *ctx);
@@ -428,6 +429,7 @@ static volatile uint32_t gAlsRampGen = 0u;
 static volatile uint32_t gAlsRampBusy = 0u;
 static volatile uint64_t gManualUntil = 0;
 static volatile int32_t  gBlCurPct  = 55;
+static volatile uint64_t gFpsSwitchBlGuardUntil = 0ULL;
 static volatile uint32_t gFpsTarget = 120u;
 static volatile uint32_t gFpsCur    = 120u; // what the panel runs at
 static volatile uint32_t gFpsUser   = 120u; // what macOS or `dpu fps` selected
@@ -2407,8 +2409,16 @@ int opd2515_dpu_aod_dark(void) {
     return gAodShown == 0u ? 0 : 1;
 }
 
+bool opd2515_dpu_in_fps_switch_guard(void) {
+    const uint64_t until = __atomic_load_n(&gFpsSwitchBlGuardUntil, __ATOMIC_ACQUIRE);
+    return opd2515_bl::inFpsSwitchGuard(mach_absolute_time(), until);
+}
+
 bool opd2515_dpu_set_fps(uint32_t hz) {
     if (!opd2515_disp::findModeByHz(hz)) return false;
+    uint64_t guard = 0ULL;
+    nanoseconds_to_absolutetime(opd2515_bl::kFpsSwitchGuardNs, &guard);
+    __atomic_store_n(&gFpsSwitchBlGuardUntil, mach_absolute_time() + guard, __ATOMIC_RELEASE);
     if (gProMotionLock) {
         IOLockLock(gProMotionLock);
         gPmCtrl.idleLow = 0u;
@@ -2418,7 +2428,11 @@ bool opd2515_dpu_set_fps(uint32_t hz) {
         __atomic_store_n(&gFpsUser, hz, __ATOMIC_RELEASE);
         return true;
     }
-    return runDsiFpsSwitch(hz, false);
+    const bool ok = runDsiFpsSwitch(hz, false);
+    if (ok) {
+        __atomic_store_n(&gFpsSwitchBlGuardUntil, mach_absolute_time() + guard, __ATOMIC_RELEASE);
+    }
+    return ok;
 }
 
 // macOS paces its frames with this: the selected rate, also while a still picture runs at the low one.
