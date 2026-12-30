@@ -56,7 +56,7 @@ $(BUILD)/OPDAudioX.driver/Contents/MacOS/OPDAudioX: audiox_hal_plugin.c audiox_s
 		-o $@
 	codesign -f -s - $(BUILD)/OPDAudioX.driver
 
-$(BUILD)/opd-audioxd: opd_audioxd.c audiox_shm.h $(DSP_DEPS)
+$(BUILD)/opd-audioxd: opd_audioxd.c audiox_shm.h audiox_tuning.h $(DSP_DEPS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) opd_audioxd.c $(DSP_LINK) \
 		-framework CoreFoundation -framework CoreAudio -framework AudioToolbox -lm -lpthread \

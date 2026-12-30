@@ -14,6 +14,7 @@
 
 #include "audiox_engine.h"
 #include "audiox_shm.h"
+#include "audiox_tuning.h"
 
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
@@ -56,6 +57,13 @@ typedef struct {
 
     AudioxScene want_scene;
     int         want_bypass;
+    AudioxTuning tuning; // immutable after startup
+    _Atomic int render_mode;
+    int previous_render_mode; // render-thread owned while AU is running
+    PersonalEq user_eq;
+    AudioxVolumeMap volume_map;
+    uint32_t render_io_gen; // render-thread owned while AU is running
+    OSStatus last_stop_error;
 
     // Consumer ring state (AudioUnit RT thread)
     uint64_t rd_pos;
@@ -186,6 +194,25 @@ static AudioDeviceID find_hw_speaker_device(char *out_name, size_t out_sz) {
     return found;
 }
 
+// Query the native device once per table entry during startup, outside RT.
+static int native_db_converter(void *opaque, float db, float *scalar) {
+    const AudioDeviceID dev=*(const AudioDeviceID *)opaque;
+    Float32 v=db;
+    UInt32 bytes=sizeof(v);
+    AudioObjectPropertyAddress q={kAudioDevicePropertyVolumeDecibelsToScalar,
+                                  kAudioDevicePropertyScopeOutput,kAudioObjectPropertyElementMain};
+    if (dev==kAudioObjectUnknown || !AudioObjectHasProperty(dev,&q) ||
+        AudioObjectGetPropertyData(dev,&q,0,NULL,&bytes,&v)!=noErr) return -1;
+    *scalar=v;
+    return 0;
+}
+
+static void reset_warm_stream(DaemonCtx *ctx,uint64_t pos,uint32_t gen) {
+    audiox_reset_warm_stream(&ctx->user_eq,&ctx->rd_pos,&ctx->in_accum_frames,
+                             &ctx->out_rd,&ctx->out_wr,pos);
+    ctx->render_io_gen=gen;
+}
+
 static void mirror_hw_volume(AudioDeviceID hw_dev, float scalar, uint32_t muted) {
     if (hw_dev == kAudioObjectUnknown) return;
     if (scalar < 0.0f) scalar = 0.0f;
@@ -225,10 +252,15 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
     const uint32_t need = inNumberFrames;
 
     // Drain SHM ring into 480-frame DSP blocks until out_fifo has enough frames
+    uint32_t gen=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
     uint64_t wr = atomic_load_explicit(&ctx->shm->write_frames, memory_order_acquire);
+    if (ctx->tuning==AUDIOX_TUNING_WARM && gen!=ctx->render_io_gen)
+        reset_warm_stream(ctx,wr,gen);
     if (wr < ctx->rd_pos || (wr - ctx->rd_pos) > MAX_DRIFT_FRAMES) {
         ctx->rd_pos = (wr > TARGET_PREFILL_FRAMES) ? (wr - TARGET_PREFILL_FRAMES) : 0;
         ctx->in_accum_frames = 0;
+        if (ctx->tuning==AUDIOX_TUNING_WARM)
+            reset_warm_stream(ctx,ctx->rd_pos,gen);
     }
 
     while ((ctx->out_wr - ctx->out_rd) < need) {
@@ -252,7 +284,15 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
         if (ctx->in_accum_frames == AUDIOX_BLOCK_FRAMES) {
             uint64_t t0 = now_us();
             int rc = -1;
-            if (pthread_mutex_trylock(&ctx->eng_lock) == 0) {
+            const int mode=atomic_load_explicit(&ctx->render_mode,memory_order_relaxed);
+            if (mode!=ctx->previous_render_mode) {
+                if (ctx->tuning == AUDIOX_TUNING_WARM) peq_reset(&ctx->user_eq);
+                ctx->previous_render_mode=mode;
+            }
+            if (audiox_process_tuning(&ctx->user_eq,(AudioxRenderMode)mode,
+                                       ctx->in_accum,ctx->out_block,AUDIOX_BLOCK_FRAMES)) {
+                rc=0;
+            } else if (pthread_mutex_trylock(&ctx->eng_lock) == 0) {
                 rc = audiox_engine_process_f32_480(ctx->eng, ctx->in_accum, ctx->out_block);
                 pthread_mutex_unlock(&ctx->eng_lock);
             } else {
@@ -277,6 +317,13 @@ static OSStatus render_callback(void *inRefCon, AudioUnitRenderActionFlags *ioAc
             }
             ctx->out_wr += AUDIOX_BLOCK_FRAMES;
         }
+    }
+    // If a new epoch began during this callback, discard queued old output
+    // instead of allowing it into the new stream. Next callback starts clean.
+    if (ctx->tuning==AUDIOX_TUNING_WARM) {
+        uint32_t latest=atomic_load_explicit(&ctx->shm->io_gen,memory_order_acquire);
+        if(latest!=ctx->render_io_gen)
+            reset_warm_stream(ctx,atomic_load_explicit(&ctx->shm->write_frames,memory_order_acquire),latest);
     }
     atomic_store_explicit(&ctx->shm->read_frames, ctx->rd_pos, memory_order_release);
 
@@ -414,6 +461,10 @@ static void write_status_file(DaemonCtx *ctx, int vol_idx) {
             (unsigned long long)berr,
             (unsigned long long)ur,
             avg_us);
+    fprintf(fp,"volume_mapping=%s\n",ctx->volume_map.warm?"warm":"stock");
+    fprintf(fp,"tuning_profile=%s\ncustom_eq=%s\n",
+            ctx->tuning == AUDIOX_TUNING_WARM ? "warm" : "stock",
+            atomic_load_explicit(&ctx->render_mode,memory_order_relaxed)==AUDIOX_RENDER_WARM ? "on" : "off");
     fclose(fp);
     rename(OPD_AUDIOX_STATUS_PATH ".tmp", OPD_AUDIOX_STATUS_PATH);
     chmod(OPD_AUDIOX_STATUS_PATH, 0644);
@@ -422,6 +473,7 @@ static void write_status_file(DaemonCtx *ctx, int vol_idx) {
 int main(int argc, char **argv) {
     const char *fw_dir = "/Users/macos/Library/Firmware/audiox";
     AudioxScene init_scene = AUDIOX_SCENE_MUSIC;
+    AudioxTuning tuning=AUDIOX_TUNING_STOCK;
     int verbose = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -429,6 +481,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--scene") == 0 && i + 1 < argc) {
             int s = audiox_parse_scene(argv[++i]);
             if (s >= 0) init_scene = (AudioxScene)s;
+        } else if (strcmp(argv[i], "--tuning-profile") == 0) {
+            if (i+1>=argc) { fprintf(stderr,"--tuning-profile requires stock or warm\n"); return 2; }
+            const char *name=argv[++i];
+            if (strcmp(name,"warm")==0) tuning=AUDIOX_TUNING_WARM;
+            else if (strcmp(name,"stock")==0) tuning=AUDIOX_TUNING_STOCK;
+            else { fprintf(stderr,"Unknown tuning profile: %s\n",name); return 2; }
         } else if (strcmp(argv[i], "--verbose") == 0) verbose = 1;
     }
 
@@ -440,6 +498,14 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&ctx.eng_lock, NULL);
     ctx.want_scene = init_scene;
     ctx.want_bypass = 0;
+    ctx.tuning=tuning;
+    // Opt-in only. A failed optional EQ must not prevent stock audio startup.
+    if (ctx.tuning == AUDIOX_TUNING_WARM && peq_init(&ctx.user_eq)!=0) {
+        fprintf(stderr,"[opd-audioxd] warm tuning initialization failed; using stock tuning\n");
+        ctx.tuning=AUDIOX_TUNING_STOCK;
+    }
+    atomic_init(&ctx.render_mode,audiox_render_mode(ctx.tuning,ctx.want_bypass));
+    ctx.previous_render_mode=-1;
 
     ctx.shm = open_shm();
     if (!ctx.shm) {
@@ -448,20 +514,22 @@ int main(int argc, char **argv) {
     }
 
     ctx.cur_vol_scalar = bits_to_float(atomic_load(&ctx.shm->vol_scalar_bits));
-    if (ctx.cur_vol_scalar < 0.0f || ctx.cur_vol_scalar > 1.0f) ctx.cur_vol_scalar = 0.75f;
+    if (!isfinite(ctx.cur_vol_scalar) || ctx.cur_vol_scalar < 0.0f || ctx.cur_vol_scalar > 1.0f) ctx.cur_vol_scalar = 0.75f;
     ctx.cur_muted = atomic_load(&ctx.shm->muted) ? 1u : 0u;
-    int vol_idx = (int)lroundf(ctx.cur_vol_scalar * 16.0f);
+    ctx.hw_dev = find_hw_speaker_device(ctx.hw_name, sizeof(ctx.hw_name));
+    if (ctx.hw_dev == kAudioObjectUnknown) {
+        fprintf(stderr, "[opd-audioxd] FATAL: hardware 'OPPO Pad Mini Speakers' not found\n");
+        return 1;
+    }
+    audiox_volume_map_init(&ctx.volume_map,ctx.tuning,native_db_converter,&ctx.hw_dev);
+    if(ctx.tuning==AUDIOX_TUNING_WARM && !ctx.volume_map.warm)
+        fprintf(stderr,"[opd-audioxd] native dB conversion unavailable or nonmonotonic; using stock volume mapping\n");
+    float hw_scalar=audiox_volume_map_scalar(&ctx.volume_map,ctx.cur_vol_scalar);
+    int vol_idx=(int)lroundf(hw_scalar*16.0f);
 
     ctx.eng = audiox_engine_create(fw_dir, init_scene, vol_idx, verbose);
     if (!ctx.eng) {
         fprintf(stderr, "[opd-audioxd] FATAL: failed to initialize OplusAudioX engine from '%s'\n", fw_dir);
-        return 1;
-    }
-
-    ctx.hw_dev = find_hw_speaker_device(ctx.hw_name, sizeof(ctx.hw_name));
-    if (ctx.hw_dev == kAudioObjectUnknown) {
-        fprintf(stderr, "[opd-audioxd] FATAL: hardware 'OPPO Pad Mini Speakers' not found\n");
-        audiox_engine_destroy(ctx.eng);
         return 1;
     }
 
@@ -480,7 +548,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    mirror_hw_volume(ctx.hw_dev, ctx.cur_vol_scalar, ctx.cur_muted);
+    poll_control_file(&ctx);
+    atomic_store_explicit(&ctx.render_mode,audiox_render_mode(ctx.tuning,ctx.want_bypass),memory_order_relaxed);
+    mirror_hw_volume(ctx.hw_dev, hw_scalar, ctx.cur_muted);
     ctx.last_vol_seq = atomic_load(&ctx.shm->vol_seq);
 
     fprintf(stderr, "[opd-audioxd] READY: OplusAudioX v0x%08x -> hw='%s' (devID=%u) scene=%s vol_idx=%d (lvl%d)\n",
@@ -497,7 +567,7 @@ int main(int argc, char **argv) {
 
         // 1. Poll live control file (scene & bypass)
         poll_control_file(&ctx);
-        audiox_engine_set_enabled(ctx.eng, ctx.want_bypass ? 0 : 1);
+        atomic_store_explicit(&ctx.render_mode,audiox_render_mode(ctx.tuning,ctx.want_bypass),memory_order_relaxed);
 
         // 2. Poll volume / mute updates from OPDAudioX.driver
         uint32_t vseq = atomic_load_explicit(&ctx.shm->vol_seq, memory_order_acquire);
@@ -505,8 +575,9 @@ int main(int argc, char **argv) {
             ctx.last_vol_seq = vseq;
             ctx.cur_vol_scalar = bits_to_float(atomic_load_explicit(&ctx.shm->vol_scalar_bits, memory_order_relaxed));
             ctx.cur_muted = atomic_load_explicit(&ctx.shm->muted, memory_order_relaxed) ? 1u : 0u;
-            mirror_hw_volume(ctx.hw_dev, ctx.cur_vol_scalar, ctx.cur_muted);
-            vol_idx = (int)lroundf(ctx.cur_vol_scalar * 16.0f);
+            hw_scalar=audiox_volume_map_scalar(&ctx.volume_map,ctx.cur_vol_scalar);
+            mirror_hw_volume(ctx.hw_dev,hw_scalar,ctx.cur_muted);
+            vol_idx=(int)lroundf(hw_scalar*16.0f);
         }
 
         // 3. Reconfigure OplusAudioX when scene or volume level changes
@@ -528,19 +599,28 @@ int main(int argc, char **argv) {
         uint32_t gen = atomic_load_explicit(&ctx.shm->io_gen, memory_order_acquire);
         if (running && !ctx.au_started) {
             uint64_t wr = atomic_load_explicit(&ctx.shm->write_frames, memory_order_acquire);
-            ctx.rd_pos = (wr > TARGET_PREFILL_FRAMES) ? (wr - TARGET_PREFILL_FRAMES) : 0;
-            ctx.in_accum_frames = 0;
-            ctx.out_rd = ctx.out_wr = 0;
+            audiox_prepare_stream_start(ctx.tuning, &ctx.user_eq, &ctx.rd_pos,
+                &ctx.in_accum_frames, &ctx.out_rd, &ctx.out_wr, wr, TARGET_PREFILL_FRAMES);
+            if (ctx.tuning == AUDIOX_TUNING_WARM) ctx.render_io_gen = gen;
+            ctx.previous_render_mode=-1;
             ctx.last_io_gen = gen;
-            mirror_hw_volume(ctx.hw_dev, ctx.cur_vol_scalar, ctx.cur_muted);
+            mirror_hw_volume(ctx.hw_dev, hw_scalar, ctx.cur_muted);
             if (AudioOutputUnitStart(ctx.au) == noErr) {
                 ctx.au_started = 1;
                 if (verbose) fprintf(stderr, "[opd-audioxd] AudioUnit STARTED (gen=%u)\n", gen);
             }
         } else if (!running && ctx.au_started) {
-            AudioOutputUnitStop(ctx.au);
-            ctx.au_started = 0;
-            if (verbose) fprintf(stderr, "[opd-audioxd] AudioUnit STOPPED (idle)\n");
+            OSStatus st=AudioOutputUnitStop(ctx.au);
+            if(st==noErr) {
+                ctx.au_started=0;
+                ctx.last_stop_error=noErr;
+                if(verbose) fprintf(stderr,"[opd-audioxd] AudioUnit STOPPED (idle)\n");
+            } else if(st!=ctx.last_stop_error) {
+                // Keep running state until quiesced. In particular, never
+                // reset callback-owned EQ/FIFO state after a failed stop.
+                ctx.last_stop_error=st;
+                fprintf(stderr,"[opd-audioxd] AudioUnit stop failed st=%d; will retry\n",(int)st);
+            }
         } else if (running && ctx.au_started && gen != ctx.last_io_gen) {
             ctx.last_io_gen = gen;
         }

@@ -108,6 +108,7 @@ AGX_SURFACE_HOST_TEST_CPP = ROOT / "tests/agx_surface_host_test.cpp"
 TFA9866_HOST_TEST_CPP = ROOT / "tests/tfa9866_host_test.cpp"
 TFA9866_CNT_HOST_TEST_CPP = ROOT / "tests/tfa9866_cnt_host_test.cpp"
 AUDIOX_HOST_TEST_C = ROOT / "tests/audiox_host_test.c"
+AUDIOX_TUNING_HOST_TEST_C = ROOT / "tests/audiox_tuning_host_test.c"
 COREFP_DIR = ROOT / "board/opd2515/tools/corefp-helper"
 COREFP_SHIM_HOST_TEST_C = ROOT / "tests/corefp_shim_host_test.c"
 AUDIOX_DIR = ROOT / "tools/tablet/OPDAudioX"
@@ -1193,6 +1194,30 @@ def gate_c_host_unit_test(
                 _write_gate_c_cache(label, key, out)
             return label, "PASS", out, False
 
+    def _run_audiox_tuning():
+        label = "audiox_tuning_host_test"
+        cc = _host_cc(cxx=False)
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fsanitize=address,undefined"]
+        deps = _collect_local_includes([AUDIOX_TUNING_HOST_TEST_C], [AUDIOX_DIR])
+        key = _compute_cache_key(label, deps, [cc, *flags])
+        if use_cache:
+            cached = _read_gate_c_cache(label, key)
+            if cached is not None:
+                return label, "PASS", cached, True
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / label
+            c = subprocess.run([cc, *flags, "-I", str(AUDIOX_DIR), str(AUDIOX_TUNING_HOST_TEST_C), "-lm", "-o", str(exe)],
+                               capture_output=True, text=True)
+            if c.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test compile failed:\n{c.stderr}", False
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                return label, "FAIL", f"Gate C ({label}): host test failed (rc={r.returncode}):\n{r.stdout}\n{r.stderr}", False
+            out = r.stdout.strip()
+            if use_cache:
+                _write_gate_c_cache(label, key, out)
+            return label, "PASS", out, False
+
     def _run_audiox():
         label = "audiox_host_test"
         if sys.platform != "darwin":
@@ -1442,6 +1467,8 @@ def gate_c_host_unit_test(
         if TFA9866_CNT_HOST_TEST_CPP.is_file():
             jobs.append(_run_tfa_cnt)
 
+    if run_portable and AUDIOX_TUNING_HOST_TEST_C.is_file():
+        jobs.append(_run_audiox_tuning)
     if run_macos and AUDIOX_HOST_TEST_C.is_file():
         jobs.append(_run_audiox)
     if run_macos and MUSIC_BRIDGE_FAIRPLAY_HOST_TEST_MM.is_file():

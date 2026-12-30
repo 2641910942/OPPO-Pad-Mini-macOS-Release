@@ -64,3 +64,29 @@ opd-audiox-ctl bypass off                          # instant A/B bypass OFF (Opl
 opd-audiox-ctl select-audiox                       # set macOS default output -> OplusAudioX
 opd-audiox-ctl select-raw                          # set macOS default output -> raw Speaker
 ```
+
+## Optional warm tuning profile
+
+The default remains the original OplusAudioX path. On OPD2515 units where the
+perceived speaker balance is too bright, the daemon accepts
+`--tuning-profile warm` (or `stock`, the default). This is a subjective
+alternative, not a calibrated correction for every unit. It enables:
+
+- A ten-band graphic EQ replacing the stock DSP when the effects switch is on;
+  the target relative gains at 31/62/125/250/500/1000/2000/4000/8000/16000 Hz
+  are +0.5/+2/0/-0.5/+1/-3/-5.5/-8.5/-9/-8 dB, with -3 dB preamp headroom.
+  The stock scenes are not mixed in. Bypass still means transparent audio.
+- A gentler hardware dB mapping in which lower audible steps grow faster and
+  upper steps are finer; exact silence and full-scale scalar are unchanged.
+  The daemon validates the complete native scalar mapping at startup and falls
+  back to the stock curve for the entire range if any entry is unsupported or
+  nonmonotonic.
+
+To opt in, append `--tuning-profile` and `warm` as two separate
+`ProgramArguments` entries in the installed daemon's launch plist and restart
+the daemon using the normal administrator workflow. Select the OplusAudioX
+virtual speaker, turn effects on, and disable other app-level EQs to avoid
+stacking. Start at a low volume when changing profiles. To revert, remove the
+two arguments (or choose `stock`) and restart. Physical/other output devices
+remain outside the virtual audio route. The status output reports
+`tuning_profile`, `volume_mapping`, and `custom_eq`. Reinstallation may restore the stock plist.
