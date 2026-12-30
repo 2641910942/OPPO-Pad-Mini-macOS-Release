@@ -274,6 +274,9 @@ void testEdid() {
     b[0] = 0x70; b[1] = 0x20; b[2] = 46;
     b[5] = 0x22; b[7] = 20; std::memcpy(b + 8, t7, 20);
     b[28] = 0x03; b[30] = 20; std::memcpy(b + 31, t1, 20);
+    uint8_t dsum = 0u;
+    for (uint32_t j = 1u; j < 5u + b[2]; ++j) dsum = uint8_t(dsum + b[j]);
+    b[5u + b[2]] = uint8_t(0u - dsum);
     seal(b);
     s = d.parse(kRateHbr3, 4u, &x);
     const DpTimingMode *m = find(s, 3840, 2160, 60);

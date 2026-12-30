@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define OPD2515_DP_LINK_MODES 32u
+#define OPD2515_DP_EDID_MAX   512u
 
 struct Opd2515DpMode {
     uint32_t pclkKhz;
@@ -21,7 +22,7 @@ struct Opd2515DpLink {
     uint32_t nModes, chosen;
     struct Opd2515DpMode modes[OPD2515_DP_LINK_MODES];
     uint32_t edidLen;
-    uint8_t  edid[256];
+    uint8_t  edid[OPD2515_DP_EDID_MAX];
     uint32_t mixers;    // of the chosen mode: 1, or 2 joined (Opd2515DpWide.h)
 };
 

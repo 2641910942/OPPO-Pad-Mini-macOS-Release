@@ -342,6 +342,36 @@ struct RegVal8 {
     uint8_t  val;
 };
 
+// Builds the exact `usb3_dp_com` (+0x0000) MMIO write sequence (`dp_catalog_ctrl_usb_reset` in
+// `msm/dp/dp_catalog.c` for 4-lane DP-only; `phy-qcom-qmp-combo.c` coexistence for 2-lane combo).
+// CRITICAL: asserting `USB3_DP_COM_SW_RESET` (+0x04 = 0x01) resets `USB3_DP_COM_POWER_DOWN_CTRL`
+// (+0x08) and `USB3_DP_COM_PHY_MODE_CTRL` (+0x00) inside the COM block, so `POWER_DOWN_CTRL = 0x01`
+// and `PHY_MODE_CTRL = 0x02` MUST be written AFTER `SW_RESET = 0x00` (before clearing `RESET_OVRD`),
+// otherwise the QMP SuperSpeed Type-C crossbar stays powered down on 4-lane DP monitors.
+static inline uint32_t buildQmpComInitSeq(const QmpComPlan &cplan, uint32_t curOvrd,
+                                          RegVal8 outSeq[10]) {
+    if (!outSeq) return 0u;
+    uint32_t n = 0u;
+    if (cplan.needComReset) {
+        outSeq[n++] = { static_cast<uint16_t>(kComResetOvrdCtrl), 0x0au };
+        outSeq[n++] = { static_cast<uint16_t>(kComPhyModeCtrl),   static_cast<uint8_t>(cplan.modeCtrl & 0xffu) };
+        outSeq[n++] = { static_cast<uint16_t>(kComSwReset),       0x01u };
+        outSeq[n++] = { static_cast<uint16_t>(kComTypecCtrl),     static_cast<uint8_t>(cplan.typecCtrl & 0xffu) };
+        outSeq[n++] = { static_cast<uint16_t>(kComSwiCtrl),       0x00u };
+        outSeq[n++] = { static_cast<uint16_t>(kComSwReset),       0x00u };
+        outSeq[n++] = { static_cast<uint16_t>(kComPwrDownCtrl),   0x01u };
+        outSeq[n++] = { static_cast<uint16_t>(kComPhyModeCtrl),   static_cast<uint8_t>(cplan.modeCtrl & 0xffu) };
+        outSeq[n++] = { static_cast<uint16_t>(kComResetOvrdCtrl), 0x00u };
+    } else {
+        outSeq[n++] = { static_cast<uint16_t>(kComPwrDownCtrl),   0x01u };
+        outSeq[n++] = { static_cast<uint16_t>(kComTypecCtrl),     static_cast<uint8_t>(cplan.typecCtrl & 0xffu) };
+        outSeq[n++] = { static_cast<uint16_t>(kComPhyModeCtrl),   static_cast<uint8_t>(cplan.modeCtrl & 0xffu) };
+        outSeq[n++] = { static_cast<uint16_t>(kComResetOvrdCtrl),
+                        static_cast<uint8_t>((curOvrd & ~cplan.resetOvrdMaskClear) & 0xffu) };
+    }
+    return n;
+}
+
 // QMP 3nm/v6 DP SERDES COM common table (`qmp_v6_n4_dp_serdes_tbl`, verified on SM8845P / SM8850)
 constexpr RegVal8 kSerdesComCommon[22] = {
     { 0x17cu, 0x15u }, { 0x110u, 0x3bu }, { 0x0e4u, 0x02u }, { 0x0e0u, 0x0cu },
@@ -498,7 +528,22 @@ static inline DpcdCaps parseDpcdCaps(const uint8_t raw[16]) {
     return c;
 }
 
+// Merge Extended Receiver Capability Field (`0x02200..0x0220F`) into base DPCD (`0x00000..0x0000F`)
+// per VESA DP v1.4a §2.9.3.2 & Linux `drm_dp_read_dpcd_caps()`:
+//   - Only adopt `ext` when `ext.valid` and `ext.rev >= base.rev`.
+//   - Byte 14 at `0x0220E` is `EXTENDED_DPRX_SLEEP_WAKE_TIMEOUT_REQUEST` (or reserved 0 in DP 1.3),
+//     NOT `TRAINING_AUX_RD_INTERVAL` (`0x0000E`), so base `raw[14]` and `extCapsPresent` MUST be preserved.
+static inline DpcdCaps mergeDpcdExtCaps(const DpcdCaps &base, const DpcdCaps &ext) {
+    if (!ext.valid || (base.valid && ext.rev < base.rev)) return base;
+    DpcdCaps out = ext;
+    out.raw[14] = base.raw[14];
+    out.extCapsPresent = base.extCapsPresent;
+    return out;
+}
+
 constexpr uint32_t kMaxParsedModes = 32u;
+constexpr uint32_t kMaxEdidBlocks  = 4u;
+constexpr uint32_t kMaxEdidBytes   = kMaxEdidBlocks * 128u;
 
 struct DpTimingMode {
     uint32_t pclkKhz;
@@ -532,7 +577,7 @@ struct BuiltinTiming {
     uint32_t pclkKhz;
 };
 
-constexpr BuiltinTiming kBuiltinTimings[34] = {
+constexpr BuiltinTiming kBuiltinTimings[] = {
     {  640,  480,  800,  525,  16,  96, 10,  2, 3,  1,  25175u },
     {  640,  480,  840,  500,  16,  64,  1,  3, 3,  0,  31500u }, // 75 Hz DMT
     {  720,  400,  900,  449,  18, 108, 12,  2, 1,  0,  28322u },
@@ -560,10 +605,15 @@ constexpr BuiltinTiming kBuiltinTimings[34] = {
     { 1920, 1080, 2200, 1125,  88,  44,  4,  5, 0, 63, 297000u }, // 120 Hz VIC 63
     { 1920, 1080, 2080, 1144,  48,  32,  3,  5, 2,  0, 342500u }, // 144 Hz CVT-RB
     { 1920, 1200, 2080, 1235,  48,  32,  3,  6, 2,  0, 154000u },
+    { 2560, 1080, 3000, 1100, 248,  44,  4,  5, 0, 90, 198000u }, // 2560x1080@60 VIC 90
+    { 2560, 1080, 2970, 1250, 218,  44,  4,  5, 0, 91, 371250u }, // 2560x1080@100 VIC 91
+    { 2560, 1080, 3300, 1250, 548,  44,  4,  5, 0, 92, 495000u }, // 2560x1080@120 VIC 92
     { 2560, 1440, 2720, 1481,  48,  32,  3,  5, 2,  0, 241500u },
     { 2560, 1440, 2720, 1491,  48,  32,  3,  5, 2,  0, 304250u }, // 75 Hz CVT-RB
     { 2560, 1440, 2720, 1525,  48,  32,  3,  5, 2,  0, 497750u }, // 120 Hz CVT-RB
     { 2560, 1440, 2640, 1539,   8,  32, 25,  8, 2,  0, 585000u }, // 144 Hz CVT-RBv2
+    { 3840, 2160, 5500, 2250,1276,  88,  8, 10, 0, 93, 297000u }, // 4K24 VIC 93
+    { 3840, 2160, 5280, 2250,1056,  88,  8, 10, 0, 94, 297000u }, // 4K25 VIC 94
     { 3840, 2160, 4400, 2250, 176,  88,  8, 10, 0, 95, 297000u },
     { 3840, 2160, 5280, 2250,1056,  88,  8, 10, 0, 96, 594000u }, // 4K50 VIC 96
     { 3840, 2160, 4400, 2250, 176,  88,  8, 10, 0, 97, 594000u }, // 4K60 VIC 97
@@ -590,7 +640,8 @@ static inline void appendBuiltinTiming(EdidSummary *s, const BuiltinTiming &b) {
 }
 
 static inline void findAndAppendBuiltin(EdidSummary *s, uint32_t w, uint32_t h, uint32_t hz, uint32_t vic) {
-    const uint32_t tv = (vic == 3u) ? 2u : (vic == 18u) ? 17u : vic;
+    const uint32_t tv = (vic == 3u) ? 2u : (vic == 18u) ? 17u :
+                        (vic >= 103u && vic <= 107u) ? (vic - 10u) : vic;
     for (size_t i = 0; i < sizeof(kBuiltinTimings) / sizeof(kBuiltinTimings[0]); ++i) {
         const BuiltinTiming &b = kBuiltinTimings[i];
         const uint32_t r = static_cast<uint32_t>((static_cast<uint64_t>(b.pclkKhz) * 1000ULL +
@@ -681,7 +732,9 @@ static inline bool readEdidBlockSegmented(const EdidBlockIo &io, uint8_t offBase
                                           uint8_t *dst, bool checkHeader,
                                           EdidBlockStats *stats = nullptr,
                                           uint32_t maxAttempts = kEdidBlockAttempts,
-                                          uint32_t retryDelayMs = kEdidBlockRetryMs) {
+                                          uint32_t retryDelayMs = kEdidBlockRetryMs,
+                                          bool *outAborted = nullptr) {
+    if (outAborted) *outAborted = false;
     if (!io.writeOffset || !io.read16 || !dst) return false;
     for (uint32_t attempt = 0u; attempt < maxAttempts; ++attempt) {
         if (stats) stats->segAttempts++;
@@ -694,7 +747,10 @@ static inline bool readEdidBlockSegmented(const EdidBlockIo &io, uint8_t offBase
         if (ok && edidBlockContentOk(dst, checkHeader)) return true;
         if (io.delayMs && retryDelayMs != 0u && attempt + 1u < maxAttempts) {
             if (stats) stats->segRetries++;
-            if (!io.delayMs(io.ctx, retryDelayMs)) return false; // aborted (e.g. HPD lost)
+            if (!io.delayMs(io.ctx, retryDelayMs)) {
+                if (outAborted) *outAborted = true;
+                return false; // aborted (e.g. HPD lost)
+            }
         }
     }
     return false;
@@ -702,10 +758,183 @@ static inline bool readEdidBlockSegmented(const EdidBlockIo &io, uint8_t offBase
 
 static inline bool readEdidBlockRobust(const EdidBlockIo &io, uint8_t offBase,
                                        uint8_t *dst, bool checkHeader,
-                                       EdidBlockStats *stats = nullptr) {
+                                       EdidBlockStats *stats = nullptr,
+                                       bool *outAborted = nullptr) {
+    if (outAborted) *outAborted = false;
     if (stats) stats->motAttempts++;
     if (readEdidBlockLegacyMot(io, offBase, dst, checkHeader)) return true;
-    return readEdidBlockSegmented(io, offBase, dst, checkHeader, stats);
+    return readEdidBlockSegmented(io, offBase, dst, checkHeader, stats,
+                                  kEdidBlockAttempts, kEdidBlockRetryMs, outAborted);
+}
+
+static inline bool edidBlocksEqual(const uint8_t a[128], const uint8_t b[128]) {
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        if (a[i] != b[i]) return false;
+    }
+    return true;
+}
+
+// VESA E-DDC §4.1 Segment Pointer (`0x30`) reader for EDID blocks 2..3 (`seg = 1`):
+//   - I2C STOP resets the sink's Segment Pointer back to `0x00`, so `writeSegment(seg)` MUST
+//     keep `MOT=1` (`noStop = true`) across `0x30(seg) -> 0x50(offset) -> 0x50(read)`.
+//   - Also rejects duplicate wraparound (`blkDst == segment-0 block`) when a non-E-DDC adapter
+//     ignores I2C `0x30` and returns Block 0 or Block 1 again.
+static inline bool readEdidSegmentBlockRobust(
+    const EdidBlockIo &io,
+    bool (*writeSegment)(void *ctx, uint8_t seg, bool noStop, uint32_t tries),
+    uint8_t seg, uint8_t offBase, const uint8_t *seg0PairBlk,
+    uint8_t *dst, bool *outAborted = nullptr, EdidBlockStats *stats = nullptr) {
+    if (outAborted) *outAborted = false;
+    if (!writeSegment || !io.writeOffset || !io.read16 || !dst || seg == 0u) return false;
+
+    if (stats) stats->motAttempts++;
+    if (writeSegment(io.ctx, seg, true, 4u) && io.writeOffset(io.ctx, offBase, true, 8u)) {
+        bool ok = true;
+        for (uint32_t s = 0u; ok && s < 8u; ++s) {
+            if (!io.read16(io.ctx, dst + s * 16u, s < 7u, 8u)) ok = false;
+        }
+        if (ok && edidBlockContentOk(dst, false) &&
+            (!seg0PairBlk || !edidBlocksEqual(dst, seg0PairBlk))) {
+            return true;
+        }
+    }
+
+    constexpr uint32_t kExtSegAttempts = 2u;
+    for (uint32_t attempt = 0u; attempt < kExtSegAttempts; ++attempt) {
+        if (stats) stats->segAttempts++;
+        bool ok = true;
+        for (uint32_t s = 0u; s < 8u && ok; ++s) {
+            const uint8_t off = static_cast<uint8_t>(offBase + s * 16u);
+            if (!writeSegment(io.ctx, seg, true, 4u)) ok = false;
+            else if (!io.writeOffset(io.ctx, off, true, 8u)) ok = false;
+            else if (!io.read16(io.ctx, dst + s * 16u, false, 8u)) ok = false;
+        }
+        if (ok && edidBlockContentOk(dst, false) &&
+            (!seg0PairBlk || !edidBlocksEqual(dst, seg0PairBlk))) {
+            return true;
+        }
+        if (io.delayMs && attempt + 1u < kExtSegAttempts) {
+            if (stats) stats->segRetries++;
+            if (!io.delayMs(io.ctx, kEdidBlockRetryMs)) {
+                if (outAborted) *outAborted = true;
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+// Reads Base Block 0 + up to 3 contiguous extension blocks (up to 512 B).
+// Partial extension failure on blocks 1..3 preserves already-validated leading blocks unless
+// `delayMs` reported an HPD/sleep abort (`aborted == true`), in which case `0` is returned.
+static inline uint32_t readEdidAllBlocksRobust(
+    const EdidBlockIo &io,
+    bool (*writeSegment)(void *ctx, uint8_t seg, bool noStop, uint32_t tries),
+    uint8_t dst[kMaxEdidBytes], EdidBlockStats *stats = nullptr,
+    uint32_t *outSegmentFails = nullptr) {
+    if (!dst) return 0u;
+    if (!readEdidBlockRobust(io, 0x00u, dst, true, stats)) return 0u;
+    uint32_t totalLen = 128u;
+    uint32_t wantExt  = dst[126];
+    if (wantExt > kMaxEdidBlocks - 1u) wantExt = kMaxEdidBlocks - 1u;
+    if (wantExt >= 1u) {
+        bool aborted1 = false;
+        if (!readEdidBlockRobust(io, 0x80u, dst + 128u, false, stats, &aborted1)) {
+            return aborted1 ? 0u : totalLen;
+        }
+        totalLen = 256u;
+    }
+    for (uint32_t blk = 2u; blk <= wantExt && writeSegment != nullptr; ++blk) {
+        const uint8_t seg     = static_cast<uint8_t>(blk >> 1);
+        const uint8_t offBase = (blk & 1u) ? 0x80u : 0x00u;
+        const uint8_t *seg0Pair = dst + ((blk & 1u) * 128u);
+        bool aborted = false;
+        if (!readEdidSegmentBlockRobust(io, writeSegment, seg, offBase, seg0Pair,
+                                        dst + blk * 128u, &aborted, stats)) {
+            if (!aborted && outSegmentFails) (*outSegmentFails)++;
+            return aborted ? 0u : totalLen;
+        }
+        totalLen += 128u;
+    }
+    return totalLen;
+}
+
+// Sanitizes a 128..512 byte EDID buffer for publication to macOS IOKit (`NativeDisplayEDID`):
+// ensures `dst[126]` (`extCount`) and `dst[127]` (Block 0 checksum) strictly match the exact
+// number of contiguous valid extension blocks present in `dst`, so `CoreDisplay` never rejects
+// a partial multi-extension EDID (e.g. `edid[126]==2` when only 256 B were readable).
+static inline uint32_t sanitizePublishedEdid(const uint8_t *src, uint32_t srcLen,
+                                             uint8_t dst[kMaxEdidBytes]) {
+    if (!src || !dst || srcLen < 128u || !edidBlockContentOk(src, true)) return 0u;
+    for (uint32_t i = 0u; i < 128u; ++i) dst[i] = src[i];
+    uint32_t availExt = (srcLen / 128u) - 1u;
+    if (availExt > kMaxEdidBlocks - 1u) availExt = kMaxEdidBlocks - 1u;
+    const uint32_t declExt  = src[126];
+    const uint32_t checkExt = (declExt < availExt) ? declExt : availExt;
+    uint32_t validExt = 0u;
+    for (uint32_t e = 1u; e <= checkExt; ++e) {
+        const uint8_t *eb = src + e * 128u;
+        if (!edidBlockContentOk(eb, false)) break;
+        for (uint32_t i = 0u; i < 128u; ++i) dst[e * 128u + i] = eb[i];
+        validExt++;
+    }
+    if (dst[126] != static_cast<uint8_t>(validExt)) {
+        dst[126] = static_cast<uint8_t>(validExt);
+        uint8_t sum = 0u;
+        for (uint32_t i = 0u; i < 127u; ++i) sum = static_cast<uint8_t>(sum + dst[i]);
+        dst[127] = static_cast<uint8_t>(0u - sum);
+    }
+    return (1u + validExt) * 128u;
+}
+
+struct EdidProductIdentity {
+    bool     valid;
+    char     mfg[4];       // 3-letter PNP ID ("GSM", "DEL", ...) + NUL
+    uint32_t vendorId;     // Big-endian 16-bit EISA/PNP ID (edid[8]<<8 | edid[9]), e.g. 0x1e6d for "GSM"
+    uint32_t productId;    // Little-endian 16-bit Product Code (edid[10] | edid[11]<<8), e.g. 0x5b7b
+    uint32_t serialNumber; // Little-endian 32-bit Serial Number (edid[12..15])
+    uint32_t week;         // Manufacture week (1..54; 0 when unspecified or 0xff model-year flag)
+    uint32_t year;         // Manufacture/model year (edid[17] + 1990 when edid[17] > 0, else 0)
+    char     name[14];     // Monitor name descriptor (0xfc), ASCII trimmed + NUL
+};
+
+static inline EdidProductIdentity decodeEdidProductIdentity(const uint8_t *edid, uint32_t edidLen) {
+    EdidProductIdentity id = {};
+    if (!edid || edidLen < 128u || !edidBlockContentOk(edid, true)) return id;
+    id.valid = true;
+    const uint16_t rawVendor = static_cast<uint16_t>((static_cast<uint16_t>(edid[8]) << 8) | edid[9]);
+    const uint8_t c0 = (rawVendor >> 10) & 0x1fu;
+    const uint8_t c1 = (rawVendor >> 5)  & 0x1fu;
+    const uint8_t c2 = rawVendor & 0x1fu;
+    if ((rawVendor & 0x8000u) == 0u &&
+        c0 >= 1u && c0 <= 26u && c1 >= 1u && c1 <= 26u && c2 >= 1u && c2 <= 26u) {
+        id.mfg[0]   = static_cast<char>('@' + c0);
+        id.mfg[1]   = static_cast<char>('@' + c1);
+        id.mfg[2]   = static_cast<char>('@' + c2);
+        id.mfg[3]   = '\0';
+        id.vendorId = rawVendor;
+    }
+    id.productId    = static_cast<uint32_t>(edid[10]) | (static_cast<uint32_t>(edid[11]) << 8);
+    id.serialNumber = static_cast<uint32_t>(edid[12]) |
+                      (static_cast<uint32_t>(edid[13]) << 8) |
+                      (static_cast<uint32_t>(edid[14]) << 16) |
+                      (static_cast<uint32_t>(edid[15]) << 24);
+    id.week = (edid[16] >= 1u && edid[16] <= 54u) ? static_cast<uint32_t>(edid[16]) : 0u;
+    id.year = (edid[17] > 0u) ? (static_cast<uint32_t>(edid[17]) + 1990u) : 0u;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint8_t *x = edid + 54u + 18u * k;
+        if (x[0] != 0u || x[1] != 0u || x[2] != 0u || x[3] != 0xfcu) continue;
+        uint32_t n = 0u;
+        for (; n < 13u; ++n) {
+            const uint8_t ch = x[5u + n];
+            if (ch == '\n' || ch == '\r' || ch == 0u) break;
+            id.name[n] = (ch >= 0x20u && ch < 0x7fu) ? static_cast<char>(ch) : ' ';
+        }
+        while (n > 0u && id.name[n - 1u] == ' ') --n;
+        id.name[n] = '\0';
+        if (n > 0u) break;
+    }
+    return id;
 }
 
 static inline bool parseEdidDtd(const uint8_t d[18], bool preferred, DpTimingMode *out) {
@@ -748,15 +977,169 @@ static inline bool parseEdidDtd(const uint8_t d[18], bool preferred, DpTimingMod
 static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
     if (!s || m.interlaced || s->modeCount >= kMaxParsedModes) return;
     for (uint32_t i = 0; i < s->modeCount; ++i) {
-        const DpTimingMode &e = s->modes[i];
+        DpTimingMode &e = s->modes[i];
         const uint32_t dr = (e.vrefreshMhz > m.vrefreshMhz)
             ? (e.vrefreshMhz - m.vrefreshMhz)
             : (m.vrefreshMhz - e.vrefreshMhz);
         if (e.hdisplay == m.hdisplay && e.vdisplay == m.vdisplay && dr < 500u) {
+            if (m.preferred) e.preferred = 1u;
             return;
         }
     }
     s->modes[s->modeCount++] = m;
+}
+
+static inline void parseCtaShortDescriptors(EdidSummary *out, const uint8_t *db, uint32_t dbLen,
+                                            bool addModes = true) {
+    if (!out || !db) return;
+    for (uint32_t i = 0u; i < dbLen; ) {
+        const uint8_t hdr  = db[i];
+        const uint32_t tag = hdr >> 5;
+        const uint32_t cnt = hdr & 0x1fu;
+        if (i + 1u + cnt > dbLen) break;
+        if (tag == 1u && cnt >= 3u) {
+            out->basicAudio = true;
+        } else if (tag == 2u && addModes) {
+            for (uint32_t k = 1u; k <= cnt; ++k) {
+                const uint8_t v = db[i + k];
+                const uint32_t vic = (v >= 129u && v <= 192u) ? (v & 0x7fu) : v;
+                if (vic) findAndAppendBuiltin(out, 0u, 0u, 0u, vic);
+            }
+        }
+        i += cnt + 1u;
+    }
+}
+
+static inline void parseCtaExtensionBlock(EdidSummary *out, const uint8_t ext[128],
+                                          bool addModes = true) {
+    if (!out || !ext || ext[0] != 0x02u) return;
+    out->extValid = true;
+    if ((ext[3] & 0x40u) != 0u) out->basicAudio = true;
+    const uint8_t dtdOff = ext[2];
+    if (dtdOff > 4u && dtdOff <= 127u) {
+        parseCtaShortDescriptors(out, ext + 4u, static_cast<uint32_t>(dtdOff - 4u), addModes);
+    }
+    if (addModes && dtdOff >= 4u && dtdOff <= 110u) {
+        for (uint32_t off = dtdOff; off + 18u <= 127u; off += 18u) {
+            const uint8_t *d = ext + off;
+            if (d[0] == 0u && d[1] == 0u) break;
+            DpTimingMode m = {};
+            if (parseEdidDtd(d, false, &m)) {
+                appendEdidModeUnique(out, m);
+            }
+        }
+    }
+}
+
+// VESA DisplayID v1.x Type I (`0x03`, 10 kHz pixel-clock units) and DisplayID v2.x Type VII
+// (`0x22`, 1 kHz pixel-clock units) 20-byte Detailed Timing Descriptor parser (`drm_edid.c`
+// `drm_mode_displayid_detailed`).
+static inline bool parseDisplayIdDetailedTiming(const uint8_t d[20], bool type7, DpTimingMode *out) {
+    if (!d || !out) return false;
+    const uint32_t rawClk = static_cast<uint32_t>(d[0]) |
+                            (static_cast<uint32_t>(d[1]) << 8) |
+                            (static_cast<uint32_t>(d[2]) << 16);
+    const uint64_t pclkKhz = (static_cast<uint64_t>(rawClk) + 1ULL) * (type7 ? 1ULL : 10ULL);
+    if (pclkKhz == 0ULL || pclkKhz > 0xffffffffULL) return false;
+
+    const uint8_t  flags = d[3];
+    const uint32_t ha  = (static_cast<uint32_t>(d[4])  | (static_cast<uint32_t>(d[5])  << 8)) + 1u;
+    const uint32_t hbl = (static_cast<uint32_t>(d[6])  | (static_cast<uint32_t>(d[7])  << 8)) + 1u;
+    const uint32_t hfp = ((static_cast<uint32_t>(d[8]) | (static_cast<uint32_t>(d[9])  << 8)) & 0x7fffu) + 1u;
+    const uint32_t hsw = (static_cast<uint32_t>(d[10]) | (static_cast<uint32_t>(d[11]) << 8)) + 1u;
+    const uint32_t va  = (static_cast<uint32_t>(d[12]) | (static_cast<uint32_t>(d[13]) << 8)) + 1u;
+    const uint32_t vbl = (static_cast<uint32_t>(d[14]) | (static_cast<uint32_t>(d[15]) << 8)) + 1u;
+    const uint32_t vfp = ((static_cast<uint32_t>(d[16]) | (static_cast<uint32_t>(d[17]) << 8)) & 0x7fffu) + 1u;
+    const uint32_t vsw = (static_cast<uint32_t>(d[18]) | (static_cast<uint32_t>(d[19]) << 8)) + 1u;
+
+    if (ha < 320u || ha > 0x3fffu || va < 240u || va > 0x3fffu ||
+        hbl > 0x3fffu || vbl > 0x3fffu || hbl <= hfp + hsw || vbl <= vfp + vsw) {
+        return false;
+    }
+    const uint64_t htot   = static_cast<uint64_t>(ha) + hbl;
+    const uint64_t vtot   = static_cast<uint64_t>(va) + vbl;
+    const uint64_t denom  = htot * vtot;
+    const uint64_t pclkHz = pclkKhz * 1000ULL;
+    if (denom == 0ULL) return false;
+
+    out->pclkKhz     = static_cast<uint32_t>(pclkKhz);
+    out->vrefreshMhz = static_cast<uint32_t>((pclkHz * 1000ULL + denom / 2ULL) / denom);
+    out->hdisplay    = static_cast<uint16_t>(ha);
+    out->hfp         = static_cast<uint16_t>(hfp);
+    out->hsync       = static_cast<uint16_t>(hsw);
+    out->hbp         = static_cast<uint16_t>(hbl - hfp - hsw);
+    out->vdisplay    = static_cast<uint16_t>(va);
+    out->vfp         = static_cast<uint16_t>(vfp);
+    out->vsync       = static_cast<uint16_t>(vsw);
+    out->vbp         = static_cast<uint16_t>(vbl - vfp - vsw);
+    out->hsyncNeg    = (d[9]  & 0x80u) ? 0u : 1u; // bit 15: 1=positive, 0=negative
+    out->vsyncNeg    = (d[17] & 0x80u) ? 0u : 1u;
+    out->preferred   = (flags & 0x80u) ? 1u : 0u;
+    out->interlaced  = (flags & 0x10u) ? 1u : 0u;
+    return true;
+}
+
+static inline void parseDisplayIdExtensionBlock(EdidSummary *out, const uint8_t ext[128],
+                                                bool addModes = true) {
+    if (!out || !ext || ext[0] != 0x70u) return;
+    const uint8_t  dispVer  = ext[1];
+    const uint8_t  verMajor = dispVer >> 4;
+    const uint32_t dispLen  = ext[2];
+    // EDID DisplayID extension layout: ext[0]=0x70, ext[1..4]=4B DisplayID header,
+    // ext[5 .. 5+dispLen-1]=data blocks, ext[5+dispLen]=DisplayID checksum, ext[127]=EDID checksum.
+    if ((verMajor != 1u && verMajor != 2u) || dispLen == 0u || dispLen > 121u) return;
+    uint8_t csum = 0u;
+    for (uint32_t i = 1u; i <= 5u + dispLen; ++i) {
+        csum = static_cast<uint8_t>(csum + ext[i]);
+    }
+    if (csum != 0u) return;
+
+    out->extValid = true;
+    const uint32_t end = 5u + dispLen;
+    for (uint32_t off = 5u; off + 3u <= end; ) {
+        const uint8_t  dbTag = ext[off];
+        const uint8_t  dbRev = ext[off + 1u];
+        const uint32_t dbLen = ext[off + 2u];
+        if (dbTag == 0u && dbRev == 0u && dbLen == 0u) break;
+        if (off + 3u + dbLen > end) break;
+        const uint8_t *payload = ext + off + 3u;
+        if (addModes && (dbTag == 0x03u || dbTag == 0x22u)) {
+            const bool type7 = (dbTag == 0x22u);
+            const uint32_t stride = (type7 && ((dbRev & 0x07u) >= 2u))
+                ? (20u + ((dbRev & 0x70u) >> 4))
+                : 20u;
+            for (uint32_t k = 0u; k + stride <= dbLen; k += stride) {
+                DpTimingMode m = {};
+                if (parseDisplayIdDetailedTiming(payload + k, type7, &m)) {
+                    appendEdidModeUnique(out, m);
+                }
+            }
+        } else if ((verMajor == 1u || verMajor == 2u) && dbTag == 0x81u && dbLen > 0u) {
+            parseCtaShortDescriptors(out, payload, dbLen, addModes);
+        }
+        off += 3u + dbLen;
+    }
+}
+
+// Completes extension blocks 1..3 (DisplayID 0x70 Type I/VII + CTA-861 0x02 SVDs/DTDs/basicAudio).
+// When `addModes == false` (i.e. `Opd2515DpWide::completeModes` will add timing modes with link-aware
+// clock swapping), only `extValid` and `basicAudio` are updated so wide-mode counters stay exact.
+static inline void parseEdidExtensions(const uint8_t *buf, uint32_t len,
+                                       EdidSummary *out, bool addModes = true) {
+    if (!buf || !out || !out->valid || len < 256u) return;
+    const uint32_t availBlocks = len / 128u;
+    const uint32_t declBlocks  = 1u + static_cast<uint32_t>(out->extCount);
+    uint32_t maxBlocks = (declBlocks < availBlocks) ? declBlocks : availBlocks;
+    if (maxBlocks > kMaxEdidBlocks) maxBlocks = kMaxEdidBlocks;
+    for (uint32_t blk = 1u; blk < maxBlocks; ++blk) {
+        const uint8_t *ext = buf + blk * 128u;
+        if (!edidBlockContentOk(ext, false)) continue;
+        if (ext[0] == 0x02u) {
+            parseCtaExtensionBlock(out, ext, addModes);
+        } else if (ext[0] == 0x70u) {
+            parseDisplayIdExtensionBlock(out, ext, addModes);
+        }
+    }
 }
 
 static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *out) {
@@ -861,6 +1244,13 @@ static inline EdidSummary parseEdid(const uint8_t *buf, uint32_t len) {
     return s;
 }
 
+static inline EdidSummary parseEdidWithExtensions(const uint8_t *buf, uint32_t len) {
+    EdidSummary s = {};
+    parseEdidInto(buf, len, &s);
+    parseEdidExtensions(buf, len, &s, true);
+    return s;
+}
+
 // ---------------------------------------------------------------------------
 // 7. MSA MVID/NVID Formula (msm_drm.ko `dp_catalog_panel_config_msa_v500`)
 // ---------------------------------------------------------------------------
@@ -929,7 +1319,8 @@ static inline Pixel0Mnd solvePixel0Mnd(uint32_t targetKhz, uint32_t parentKhz) {
         r.m = targetKhz / a;
         r.n = parentKhz / a;
     } else {
-        uint64_t bestErr = ~0ULL;
+        bool haveBest = false;
+        uint64_t bestErr = 0ULL;
         uint64_t bestQ = 1ULL;
         r.m = 1u;
         r.n = 2u;
@@ -939,7 +1330,10 @@ static inline Pixel0Mnd solvePixel0Mnd(uint32_t targetKhz, uint32_t parentKhz) {
             const uint64_t lhs = p * parentKhz;
             const uint64_t rhs = q * targetKhz;
             const uint64_t err = (lhs > rhs) ? (lhs - rhs) : (rhs - lhs);
-            if (err * bestQ < bestErr * q) {
+            if (!haveBest ||
+                (static_cast<__uint128_t>(err) * static_cast<__uint128_t>(bestQ) <
+                 static_cast<__uint128_t>(bestErr) * static_cast<__uint128_t>(q))) {
+                haveBest = true;
                 bestErr = err;
                 bestQ = q;
                 r.m = static_cast<uint32_t>(p);
@@ -1116,25 +1510,69 @@ static inline uint8_t dpEncodeTrainLaneByte(uint8_t swing, uint8_t pre) {
                                 ((pre >= 3u) ? 0x20u : 0u));
 }
 
+// VESA DP 1.2 / 1.4 link-training AUX read intervals (`drm_dp_helper.c`):
+//   - Clock Recovery: 100 us ONLY when DPCD_REV >= 0x14; for DP 1.1..1.3 (`rev < 0x14`),
+//     400 us when TRAINING_AUX_RD_INTERVAL (0x0000E bits[6:0]) == 0, else min(rd, 4) * 4000 us.
+//     (e.g. LG UltraFine 4K 24MD4KL Intel Titan Ridge DP 1.2 sink fails CR if polled at 100 us.)
+//   - Channel EQ: 400 us when rd == 0, else min(rd, 4) * 4000 us.
+constexpr uint32_t kDpCrMaxSameSwing   = 5u;  // VESA DP Link CTS 4.3.1.4 & msm `dp_ctrl.c` maximum_retries=5
+constexpr uint8_t  kDpTrainMaxAttempts = 12u; // Covers full {4L, 2L, 1L} x 4 rates fallback lattice
+
+static inline uint32_t dpClockRecoveryDelayUs(uint8_t dpcdRev, uint8_t rawByte14) {
+    if (dpcdRev >= 0x14u) return 100u;
+    const uint32_t rd = static_cast<uint32_t>(rawByte14 & 0x7fu);
+    if (rd == 0u) return 400u;
+    return ((rd > 4u) ? 4u : rd) * 4000u;
+}
+
+static inline uint32_t dpChannelEqDelayUs(uint8_t rawByte14) {
+    const uint32_t rd = static_cast<uint32_t>(rawByte14 & 0x7fu);
+    if (rd == 0u) return 400u;
+    return ((rd > 4u) ? 4u : rd) * 4000u;
+}
+
+// Updates VESA CR state after reading link status `s` at `curSwing` when `dpCrOk` was false.
+// Returns false if CR must abort (max swing 3 already tried, or 5 reads at the same swing with no swing increase).
+static inline bool dpCrAdvanceOrAbort(const uint8_t s[6], uint8_t lanes,
+                                      uint8_t *ioSwing, uint8_t *ioPre,
+                                      uint8_t *prevSwing, uint32_t *sameSwingReads) {
+    if (!s || !ioSwing || !ioPre || !prevSwing || !sameSwingReads ||
+        lanes == 0u || lanes > 4u) {
+        return false;
+    }
+    const uint8_t curSwing = *ioSwing;
+    if (curSwing >= 3u) return false;
+    if (curSwing != *prevSwing) {
+        *prevSwing = curSwing;
+        *sameSwingReads = 1u;
+    } else {
+        (*sameSwingReads)++;
+    }
+    uint8_t nextSwing = 0u, nextPre = 0u;
+    dpAdjustLevels(s, lanes, &nextSwing, &nextPre);
+    if (*sameSwingReads >= kDpCrMaxSameSwing && nextSwing <= curSwing) {
+        return false;
+    }
+    *ioSwing = nextSwing;
+    *ioPre   = nextPre;
+    return true;
+}
+
 // Returns true if another fallback attempt is possible, updating *rateIdx and *lanes.
 static inline bool dpTrainFallback(bool eqStage, const uint8_t s[6],
                                    int *rateIdx, int maxRateIdx, uint8_t *lanes) {
-    if (!rateIdx || !lanes) return false;
-    if (!eqStage) {
+    if (!s || !rateIdx || !lanes) return false;
+    if (!eqStage || !dpCrOk(s, *lanes)) {
         if (*rateIdx > 0) {
             (*rateIdx)--;
             return true;
         }
-        if (*lanes > 1u && dpCrOk(s, static_cast<uint8_t>(*lanes / 2u))) {
+        // At RBR: drop lane count if the lower half already achieved CR, OR step 4L -> 2L once
+        // so a 4-lane Pin C sink over a 2-lane cable / adapter can retry in 2-lane PHY mode
+        // (covers both TPS1 CR failure and CR_DONE loss during TPS2/3/4 Channel EQ).
+        if (*lanes > 1u && (dpCrOk(s, static_cast<uint8_t>(*lanes / 2u)) || *lanes == 4u)) {
             *lanes = static_cast<uint8_t>(*lanes / 2u);
             *rateIdx = maxRateIdx;
-            return true;
-        }
-        return false;
-    }
-    if (!dpCrOk(s, *lanes)) {
-        if (*rateIdx > 0) {
-            (*rateIdx)--;
             return true;
         }
         return false;
@@ -1147,6 +1585,63 @@ static inline bool dpTrainFallback(bool eqStage, const uint8_t s[6],
     return false;
 }
 
+constexpr uint32_t kDpMinRefreshMhz = 23000u;  // matches NativeLegacyDisplay::dpoFits
+constexpr uint32_t kDpMaxRefreshMhz = 241000u; // matches NativeLegacyDisplay::dpoFits
+
+// Effective 2-lane USB3+DP combo requirement: either Type-C negotiated 2-lane Pin D (`panMode != 1u`),
+// or USB3 SuperSpeed Host actively owns 2 QMP lanes (`usb3HostActive`), in which case `planQmpComForDp`
+// keeps `usb3_dp_com` in `0x03` (2L USB3 + 2L DP combo).
+static inline bool dpEffectiveWantCombo(uint8_t panMode, bool usb3HostActive) {
+    return (panMode != 1u) || usb3HostActive;
+}
+
+static inline uint8_t dpEffectiveMaxLanes(uint8_t panMode, bool s1Combo, uint8_t dpcdMaxLanes) {
+    uint8_t ln = dpcdMaxLanes;
+    if ((panMode != 1u || s1Combo) && ln > 2u) ln = 2u;
+    return ln ? ln : 2u;
+}
+
+static inline uint8_t dpEffectivePublishLaneCap(uint8_t panMode, uint8_t dpcdMaxLanes,
+                                                uint8_t trainedLanes, bool s1Combo = false) {
+    const bool twoLaneOnly = (panMode != 1u) || s1Combo;
+    uint8_t cap = (!twoLaneOnly) ? dpcdMaxLanes
+                                 : ((dpcdMaxLanes > 2u) ? 2u : dpcdMaxLanes);
+    if (trainedLanes != 0u && cap > trainedLanes) cap = trainedLanes;
+    return cap;
+}
+
+// Updates the per-attach maximum trainable rate ceiling after a successful link training run:
+//   - If `trainedRateIdx == startRateIdx && trainedLanes == startLanes` (normal 1st-try train at
+//     the minimum rate required for the initial mode), higher DPCD rates have NOT failed and remain
+//     available for on-demand mode switches (e.g. 1080p@60 @ HBR -> user selects 4K@60 @ HBR2).
+//   - If training only succeeded after falling back (`trainedRateIdx < startRateIdx` or
+//     `trainedLanes < startLanes`), higher rates failed on this physical cable/sink and MUST be
+//     clamped out of published modes so WindowServer cannot loop re-requesting an untrainable mode.
+static inline int dpUpdateMaxTrainableRateIdx(int prevMaxRateIdx, int dpcdMaxRateIdx,
+                                              int startRateIdx, uint8_t startLanes,
+                                              int trainedRateIdx, uint8_t trainedLanes) {
+    int cap = (dpcdMaxRateIdx >= 0 && dpcdMaxRateIdx <= 3) ? dpcdMaxRateIdx : 1;
+    if (prevMaxRateIdx >= 0 && prevMaxRateIdx < cap) cap = prevMaxRateIdx;
+    if (trainedRateIdx >= 0 && trainedRateIdx <= 3 &&
+        (trainedRateIdx < startRateIdx || trainedLanes < startLanes) &&
+        trainedRateIdx < cap) {
+        cap = trainedRateIdx;
+    }
+    return cap;
+}
+
+static inline uint8_t dpEffectivePublishBwCode(uint8_t dpcdMaxBwCode,
+                                               int maxTrainableRateIdx,
+                                               uint8_t trainedBwCode) {
+    const int maxRi = findDpPllRateIndex(dpcdMaxBwCode);
+    int capRi = (maxRi >= 0 && maxRi <= 3) ? maxRi : findDpPllRateIndex(trainedBwCode);
+    if (maxTrainableRateIdx >= 0 && maxTrainableRateIdx <= 3 &&
+        (capRi < 0 || maxTrainableRateIdx < capRi)) {
+        capRi = maxTrainableRateIdx;
+    }
+    return (capRi >= 0 && capRi <= 3) ? kDpPllRates[capRi].bwCode : trainedBwCode;
+}
+
 static inline bool dpModeFitsAll(const DpTimingMode &m, const EdidSummary &edid,
                                  uint8_t bwCode, uint8_t lanes,
                                  uint32_t maxWidthPx, uint32_t maxTmdsKhz) {
@@ -1154,13 +1649,309 @@ static inline bool dpModeFitsAll(const DpTimingMode &m, const EdidSummary &edid,
     // Per VESA EDID 1.4, Monitor Range Limits (0xFD) constrain inferred GTF/CVT timings,
     // NOT explicit DTD / CTA-861 SVD / Established modes (e.g. DELL D2421H advertises
     // rangeVmin=56 Hz alongside explicit 1080p50 / 720p50 CTA-861 SVDs). Filter strictly
-    // against real hardware bounds: link bandwidth, DPU single-LM width, TMDS cap, 32 MiB FB.
+    // against real hardware & NativeLegacyDisplay::dpoFits bounds (MDP mixer/widebus planning
+    // is handled in Opd2515DpWide.h).
     if (m.interlaced || m.hdisplay < 640u || m.vdisplay < 480u || m.pclkKhz == 0u) return false;
+    if (m.vrefreshMhz < kDpMinRefreshMhz || m.vrefreshMhz > kDpMaxRefreshMhz) return false;
     if (maxWidthPx && m.hdisplay > maxWidthPx) return false;
     if (static_cast<uint64_t>(m.hdisplay) * static_cast<uint64_t>(m.vdisplay) * 4ULL > (32ULL << 20)) return false;
     if (!dpModeFitsLink(m.pclkKhz, bwCode, lanes, 24u)) return false;
     if (maxTmdsKhz && m.pclkKhz > maxTmdsKhz) return false;
     return true;
+}
+
+// Returns true when an initialized or partially-initialized S1 session (`usb3_dp_com` / WAS4783 SBU)
+// no longer matches the latest Alt-Mode Type-C orientation (`wantReverse`) or Pin C/D lane mode
+// (`wantCombo = (pan.mode != 1u)`), requiring a clean S1+S2 teardown & rebuild regardless of
+// whether S2 is currently active (`s2Active == 0` after `pan-abort` or `enableMode == 1`) or how
+// many lanes were previously trained (`2L -> 4L` upgrade or `4L -> 2L` downgrade on a 2-lane sink).
+static inline bool dpNeedsS1Rebuild(bool s1HasComOrActive, bool sbuReverse, bool s1Combo,
+                                    bool wantReverse, bool wantCombo) {
+    return s1HasComOrActive && (sbuReverse != wantReverse || s1Combo != wantCombo);
+}
+
+static inline bool dpNeedsS1RebuildForPan(bool s1HasComOrActive, bool sbuReverse, bool s1Combo,
+                                          uint8_t panOrient, uint8_t panMode, bool usb3HostActive) {
+    return dpNeedsS1Rebuild(s1HasComOrActive, sbuReverse, s1Combo,
+                            panOrient == 2u, dpEffectiveWantCombo(panMode, usb3HostActive));
+}
+
+static inline bool dpShouldAbortTrain(bool panLive, bool panReverse, bool panCombo,
+                                      bool s1Up, bool sbuReverse, bool s1Combo,
+                                      bool trainReverse, bool screenOff, int32_t enableMode) {
+    return !panLive ||
+           !s1Up ||
+           (trainReverse != sbuReverse) ||
+           dpNeedsS1Rebuild(true, sbuReverse, s1Combo, panReverse, panCombo) ||
+           screenOff ||
+           (enableMode < 2);
+}
+
+// Returns true when an in-place mode switch failed after unpublishing the active link and must
+// schedule a single bounded `kDpCmdReconcile` pass (as long as the sleep/wake epoch `rests` did
+// not advance, in which case `screenOn` owns recovery). Applies uniformly to both `dp-wide=0` and
+// `dp-wide=1..4` so the external display never wedges dark with `wantMode == 0 && s2Active == 0`.
+static inline bool dpShouldReconcileAfterModeSwitchFail(uint32_t startRests, uint32_t curRests) {
+    return startRests == curRests;
+}
+
+// Returns true when an S1 probe failed while leaving S1 hardware state active (`dpcd-fail` / `edid-fail`),
+// and a concurrent `enableMode <= 0`, `screenOff != 0`, or unplug (`!panLive`) occurred while the probe
+// was running (e.g. before `s1Active` became 1, when `opd2515_dp_set_screen_off(1)` skipped queueing
+// `kDpCmdReconcile`). Queueing one bounded `kDpCmdReconcile` ensures top-of-reconcile immediately tears
+// down S1 (on `!panLive || curMode <= 0`) or records `"sleep"` (on `screenOff`) without looping.
+static inline bool dpNeedsPostS1FailReconcile(int32_t curMode, bool screenOff,
+                                              bool panLive, bool s1HasState) {
+    return s1HasState && (curMode <= 0 || screenOff || !panLive);
+}
+
+// Lock-free single-flight work-queue drain protocol for XNU `thread_call_allocate`
+// (which does not set `THREAD_CALL_OPTIONS_ONCE`):
+//   - `queueDpWorkBits` sets `pendingCmd |= bits` (`SEQ_CST`) before `thread_call_enter`.
+//   - `tryEnterDpWork` claims `workRunning` (`0 -> 1`, `SEQ_CST`); a second pool thread
+//     woken while the active worker drops `gDp.lock` across `IOSleep` returns immediately
+//     without touching `gDp` or blocking a kernel `thread_call` thread.
+//   - `nextDpWorkMaskOrExit` drains `pendingCmd` and double-checks `pendingCmd` after
+//     releasing `workRunning = 0` (`SEQ_CST`) so zero queued command bits can ever be stranded.
+static inline bool queueDpWorkBits(volatile uint32_t *pendingCmd, uint32_t bits) {
+    if (!pendingCmd || bits == 0u) return false;
+    __atomic_fetch_or(pendingCmd, bits, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+static inline bool tryEnterDpWork(volatile uint32_t *workRunning) {
+    if (!workRunning) return false;
+    return __atomic_exchange_n(workRunning, 1u, __ATOMIC_SEQ_CST) == 0u;
+}
+
+static inline uint32_t nextDpWorkMaskOrExit(volatile uint32_t *pendingCmd,
+                                            volatile uint32_t *workRunning) {
+    if (!pendingCmd || !workRunning) return 0u;
+    for (;;) {
+        const uint32_t mask = __atomic_exchange_n(pendingCmd, 0u, __ATOMIC_SEQ_CST);
+        if (mask != 0u) return mask;
+        __atomic_store_n(workRunning, 0u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(pendingCmd, __ATOMIC_SEQ_CST) == 0u) return 0u;
+        if (__atomic_exchange_n(workRunning, 1u, __ATOMIC_SEQ_CST) != 0u) return 0u;
+    }
+}
+
+// Packs `(linkSeq, edidIdx)` into a single 64-bit atomic mode-switch request (`0ULL` = none)
+// so a request validated against link session `S` (`gDp.lk.seq`) is automatically rejected if
+// a teardown, `4L <-> 2L` PAN rebuild, `dp retrain`, or KVM/monitor swap advances `gDp.linkSeq`.
+static inline uint64_t encodeDpPendingModeReq(uint32_t linkSeq, uint8_t edidIdx) {
+    if (linkSeq == 0u || edidIdx == 0xffu) return 0ULL;
+    return (static_cast<uint64_t>(linkSeq) << 32) | static_cast<uint64_t>(edidIdx);
+}
+
+static inline bool decodeDpPendingModeReq(uint64_t packed, uint32_t curLinkSeq,
+                                          bool linkUp, uint32_t modeCount,
+                                          int *outEdidIdx) {
+    if (outEdidIdx) *outEdidIdx = -1;
+    if (!outEdidIdx || packed == 0ULL || !linkUp || curLinkSeq == 0u) return false;
+    const uint32_t reqSeq = static_cast<uint32_t>(packed >> 32);
+    const uint32_t idx    = static_cast<uint32_t>(packed & 0xffffffffULL);
+    if (reqSeq != curLinkSeq || idx >= modeCount) return false;
+    *outEdidIdx = static_cast<int>(idx);
+    return true;
+}
+
+// Validates one seqcount read attempt for `opd2515_dp_set_mode(index)` after the caller has
+// loaded `g0`, `{up, linkSeq, nModes, candEdidIdx}`, executed an acquire barrier, and loaded `g1`.
+// Always resets `*outEdidIdx = 0xffu` and `*outPackedReq = 0ULL` on every attempt so a torn read
+// (`g0 != g1`) followed by a shrunk `nModes` list or new `linkSeq` can never leak a stale request.
+static inline bool finalizeDpModeEdidIdxAttempt(uint32_t g0, uint32_t up, uint32_t nModes,
+                                                uint8_t candEdidIdx, uint32_t maxModes,
+                                                uint32_t index, uint32_t g1,
+                                                bool *outRetry, uint8_t *outEdidIdx,
+                                                uint32_t linkSeq = 1u,
+                                                uint64_t *outPackedReq = nullptr) {
+    if (outRetry) *outRetry = false;
+    if (outEdidIdx) *outEdidIdx = 0xffu;
+    if (outPackedReq) *outPackedReq = 0ULL;
+    if (!outRetry || !outEdidIdx) return false;
+    if ((g0 & 1u) != 0u || g0 != g1) {
+        *outRetry = true;
+        return false;
+    }
+    if (up == 0u || linkSeq == 0u || index >= nModes || index >= maxModes || candEdidIdx == 0xffu) {
+        return false;
+    }
+    *outEdidIdx = candEdidIdx;
+    if (outPackedReq) *outPackedReq = encodeDpPendingModeReq(linkSeq, candEdidIdx);
+    return true;
+}
+
+// Pure zero-kernel-dependency state tracker for `NativeLegacyDisplay` external `IODisplay`
+// child attachment and warm monitor-swap EDID/VendorID/ProductID synchronization:
+//   - Publishes `"IOMFBUUID"` once on first external plug, even if the first plug's EDID is empty/corrupt.
+//   - Defers spawning `attachDisplayObject` until the first valid (`>= 128 B`) sanitized EDID arrives,
+//     preventing an initial bad-EDID plug from permanently latching `childAttached` without an `IODisplay`.
+//   - Refreshes (or clears) `"IODisplayEDID"`, `"DisplayVendorID"`, and `"DisplayProductID"` on the
+//     attached child `IODisplay` across every subsequent monitor hot-swap (`Monitor A -> Monitor B`),
+//     and reconciles any mid-flight swap when `attachDisplayObject` finishes (`finishDpOutDisplayAttach`).
+struct DpOutIoDisplayProps {
+    bool     hasValidEdid;
+    uint32_t edidLen;
+    uint32_t vendorId;  // 16-bit big-endian EISA vendor ID (bytes[8]<<8 | bytes[9]), fallback 0x55d8 ("UNX")
+    uint32_t productId; // 16-bit little-endian product ID (bytes[10] | bytes[11]<<8), fallback 0xd6
+};
+
+static inline DpOutIoDisplayProps computeDpOutIoDisplayProps(const uint8_t *rawEdid,
+                                                             uint32_t rawLen,
+                                                             uint8_t outClean[512]) {
+    DpOutIoDisplayProps p = { false, 0u, 0x55d8u, 0xd6u };
+    if (!outClean) return p;
+    const uint32_t cleanLen = sanitizePublishedEdid(rawEdid, rawLen, outClean);
+    if (cleanLen < 128u) return p;
+    const EdidProductIdentity id = decodeEdidProductIdentity(outClean, cleanLen);
+    if (!id.valid) return p;
+    p.hasValidEdid = true;
+    p.edidLen      = cleanLen;
+    if (id.vendorId != 0u) {
+        p.vendorId  = id.vendorId;
+        p.productId = id.productId;
+    }
+    return p;
+}
+
+enum DpOutDisplayAction : uint8_t {
+    kDpOutDispNoAttach     = 0u, // Wait (no valid EDID yet, or attach worker already in flight)
+    kDpOutDispSpawnAttach  = 1u, // Spawn attachDisplayObject worker for first valid EDID
+    kDpOutDispRefreshChild = 2u, // Child IODisplay already attached -> refresh/clear its EDID & IDs
+};
+
+struct DpOutDisplaySyncState {
+    bool     uuidPublished;
+    bool     attachInFlight;
+    bool     childAttached;
+    bool     latestHasValidEdid;
+    uint32_t latestVendorId;
+    uint32_t latestProductId;
+};
+
+static inline DpOutDisplayAction planDpOutDisplaySync(DpOutDisplaySyncState *s,
+                                                      bool hasValidEdid,
+                                                      uint32_t vendorId,
+                                                      uint32_t productId,
+                                                      bool *outPublishUuid) {
+    if (outPublishUuid) *outPublishUuid = false;
+    if (!s) return kDpOutDispNoAttach;
+    s->latestHasValidEdid = hasValidEdid;
+    s->latestVendorId     = hasValidEdid ? vendorId : 0x55d8u;
+    s->latestProductId    = hasValidEdid ? productId : 0xd6u;
+    if (!s->uuidPublished) {
+        s->uuidPublished = true;
+        if (outPublishUuid) *outPublishUuid = true;
+    }
+    if (s->childAttached) {
+        return kDpOutDispRefreshChild;
+    }
+    if (hasValidEdid && !s->attachInFlight) {
+        s->attachInFlight = true;
+        return kDpOutDispSpawnAttach;
+    }
+    return kDpOutDispNoAttach;
+}
+
+static inline bool finishDpOutDisplayAttach(DpOutDisplaySyncState *s, bool attached,
+                                            bool *outHasValidEdid,
+                                            uint32_t *outVendorId,
+                                            uint32_t *outProductId) {
+    if (outHasValidEdid) *outHasValidEdid = false;
+    if (outVendorId) *outVendorId = 0x55d8u;
+    if (outProductId) *outProductId = 0xd6u;
+    if (!s) return false;
+    s->attachInFlight = false;
+    if (!attached) return false;
+    s->childAttached = true;
+    if (outHasValidEdid) *outHasValidEdid = s->latestHasValidEdid;
+    if (outVendorId) *outVendorId = s->latestVendorId;
+    if (outProductId) *outProductId = s->latestProductId;
+    return true;
+}
+
+// Selects fitting EDID modes for link contract publication (`gDp.lk`):
+//   - Refuses to publish an active link (`return false`) if `!wantUp`, `!panLive` (concurrent
+//     unplug / HPD drop arrived under `panLock`), `!panMatchesS1` (concurrent `pan.orient` or
+//     `pan.mode` change invalidated S1's `sbuReverse`/`s1Combo`), `!s2Active`, `chosenEdidIdx`
+//     out of bounds, `trainedLanes > capLn`, or `chosenEdidIdx` fails to fit EITHER the actively
+//     trained link `(trainedBwCode, trainedLanes)` OR the publish cap `(capBw, capLn)` — preventing
+//     `gDp.lk` from ever publishing `up=1` with `hpd=0`, `nModes=0`, or a `chosen` mode / lane count
+//     that mismatches the active hardware DP MSA / `pixel0_clk` / `wideBus` / `usb3_dp_com` registers.
+template <class FitTrainedFn, class FitCapFn>
+static inline bool selectDpPublishedModesChecked(bool wantUp, bool panLive, bool panMatchesS1,
+                                                 bool s2Active, uint32_t edidModeCount,
+                                                 int chosenEdidIdx,
+                                                 uint8_t trainedLanes, uint8_t capLn,
+                                                 uint32_t maxOutModes,
+                                                 uint8_t *outMap, uint32_t *outCount,
+                                                 uint32_t *outChosen,
+                                                 FitTrainedFn &&fitTrained,
+                                                 FitCapFn &&fitCap) {
+    if (outCount) *outCount = 0u;
+    if (outChosen) *outChosen = 0u;
+    if (!wantUp || !panLive || !panMatchesS1 || !s2Active ||
+        !outMap || !outCount || !outChosen || maxOutModes == 0u ||
+        trainedLanes == 0u || trainedLanes > capLn) {
+        return false;
+    }
+    if (chosenEdidIdx < 0 || static_cast<uint32_t>(chosenEdidIdx) >= edidModeCount) {
+        return false;
+    }
+    if (!fitTrained(static_cast<uint32_t>(chosenEdidIdx))) {
+        return false;
+    }
+    uint32_t n = 0u;
+    uint32_t chosenOut = 0u;
+    bool foundChosen = false;
+    bool chosenFitsCap = false;
+    for (uint32_t i = 0u; i < edidModeCount; ++i) {
+        const bool ok = fitCap(i);
+        if (static_cast<int>(i) == chosenEdidIdx) chosenFitsCap = ok;
+        if (!ok || n >= maxOutModes) continue;
+        outMap[n] = static_cast<uint8_t>(i);
+        if (static_cast<int>(i) == chosenEdidIdx) {
+            chosenOut = n;
+            foundChosen = true;
+        }
+        n++;
+    }
+    if (!foundChosen && n == maxOutModes && chosenFitsCap) {
+        outMap[maxOutModes - 1u] = static_cast<uint8_t>(chosenEdidIdx);
+        chosenOut = maxOutModes - 1u;
+        foundChosen = true;
+    }
+    if (!foundChosen || n == 0u) {
+        *outCount = 0u;
+        *outChosen = 0u;
+        return false;
+    }
+    *outCount = n;
+    *outChosen = chosenOut;
+    return true;
+}
+
+static inline bool selectDpPublishedModes(bool wantUp, bool panLive, bool panMatchesS1,
+                                          bool s2Active, const EdidSummary &edid,
+                                          int chosenEdidIdx,
+                                          uint8_t trainedBwCode, uint8_t trainedLanes,
+                                          uint8_t capBw, uint8_t capLn,
+                                          uint32_t maxWidthPx, uint32_t maxTmdsKhz,
+                                          uint32_t maxOutModes,
+                                          uint8_t *outMap, uint32_t *outCount,
+                                          uint32_t *outChosen) {
+    return selectDpPublishedModesChecked(
+        wantUp, panLive, panMatchesS1, s2Active, edid.modeCount, chosenEdidIdx,
+        trainedLanes, capLn, maxOutModes, outMap, outCount, outChosen,
+        [&](uint32_t idx) {
+            return dpModeFitsAll(edid.modes[idx], edid, trainedBwCode, trainedLanes,
+                                 maxWidthPx, maxTmdsKhz);
+        },
+        [&](uint32_t idx) {
+            return dpModeFitsAll(edid.modes[idx], edid, capBw, capLn,
+                                 maxWidthPx, maxTmdsKhz);
+        });
 }
 
 static inline uint64_t dpModeScore(const DpTimingMode &m, bool placeholderEdid) {

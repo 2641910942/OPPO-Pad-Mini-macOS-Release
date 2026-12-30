@@ -388,6 +388,7 @@ nld_patches = [
         'extern "C" void native_legacy_retirement_observed(IOService *);\n'
         '#include "Opd2515DisplayProto.h"\n'
         '#include "Opd2515Dp.h"\n'
+        '#include "Opd2515DpProto.h"\n'
         'extern "C" {\n'
         'extern volatile uint32_t opd2515_fb_cpu_fence_wait;\n'
         'extern volatile uint32_t opd2515_fb_noblank;\n'
@@ -419,12 +420,16 @@ nld_patches = [
         '    bool transferred=false;',
         '''    bool transferred=false;
     // A1.4 S3: USB-C DisplayPort external display instance (no initializers: zero-allocated by IOKit)
-    bool dpout,dpoutPlugged,dpoContainer,dpoDirectReady;
+    bool dpout,dpoutPlugged,dpoDirectReady;
+    IOLock *dpoEdidLock;
+    IOService *dpoDisplay;
+    opd2515_dp::DpOutDisplaySyncState dpoDispSync;
     const Opd2515DpLink *dpoL;
-    uint32_t dpoModes,dpoCurrent,dpoProduct;
+    uint32_t dpoModes,dpoCurrent,dpoVendor,dpoProduct,dpoSerial,dpoWeek,dpoYear;
     uint32_t stagedSrc[4],stagedDst[4];
     uint32_t dpoRejLog,dpoDirectFlips,dpoCopyFrames;
     uint8_t dpoIndex[OPD2515_DP_LINK_MODES];
+    uint8_t dpoEdid[OPD2515_DP_EDID_MAX];
     char dpoName[14],dpoMfr[4];
     bool scans() const {return primary || dpout;}
     int scanVideo(PE_Video *video) const {
@@ -683,6 +688,10 @@ nld_patches = [
         if(sleepFrameTimer && loop->addEventSource(sleepFrameTimer)!=kIOReturnSuccess)
             OSSafeReleaseNULL(sleepFrameTimer);
         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);''',
+    ),
+    (
+        '    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}',
+        '    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(dpoDisplay);if(dpoEdidLock){IOLockFree(dpoEdidLock);dpoEdidLock=nullptr;}OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}',
     ),
     (
         '    void stopVsync() {',
@@ -1108,7 +1117,11 @@ nld_patches = [
         '            if(!timingsOk)break;\n'
         '            if(dpout) {\n'
         '                if(!putString(product,"ManufacturerID",dpoMfr[0]?dpoMfr:"UNX") ||\n'
-        '                   !putNumber(product,"ProductID",dpoMfr[0]?dpoProduct:0xd6u) || !putNumber(product,"SerialNumber",0) ||\n'
+        '                   !putNumber(product,"LegacyManufacturerID",dpoVendor?dpoVendor:0x55d8u) ||\n'
+        '                   !putNumber(product,"ProductID",dpoVendor?dpoProduct:0xd6u) ||\n'
+        '                   !putNumber(product,"SerialNumber",dpoSerial) ||\n'
+        '                   (dpoWeek && !putNumber(product,"WeekOfManufacture",dpoWeek)) ||\n'
+        '                   (dpoYear && !putNumber(product,"YearOfManufacture",dpoYear)) ||\n'
         '                   !putString(product,"ProductName",dpoName[0]?dpoName:"OPD2515 DP-out"))break;\n'
         '                if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
         '                   !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;\n'
@@ -1835,6 +1848,74 @@ nld_patches = [
         '            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(!dpout && depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}',
     ),
     (
+        '    static void attachDisplayObject(void *context,wait_result_t) {\n'
+        '        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);\n'
+        '        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");\n'
+        '        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;\n'
+        '        IOService *display=OSDynamicCast(IOService,object);\n'
+        '        OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));\n'
+        '        bool attached=false;\n'
+        '        if(display && edid && display->init()) {\n'
+        '            const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());\n'
+        '            display->setProperty("IODisplayEDID",edid);\n'
+        '            display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);\n'
+        '            display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);\n'
+        '            display->setName("NativeDisplay");\n'
+        '            attached=display->attach(self);\n'
+        '        }\n'
+        '        IOLog("NativeLegacyDisplay: display object %s (kext %d)\\n",attached?"attached":"not attached",(int)loaded);\n'
+        '        OSSafeReleaseNULL(object);\n'
+        '        self->release();\n'
+        '        thread_terminate(current_thread());\n'
+        '    }',
+        '    static void applyIoDisplayProps(IOService *disp,OSData *edid,uint32_t vendorId,uint32_t productId) {\n'
+        '        if(!disp)return;\n'
+        '        if(edid && edid->getLength()>=128u) {\n'
+        '            disp->setProperty("IODisplayEDID",edid);\n'
+        '            disp->setProperty("DisplayVendorID",(unsigned long long)vendorId,32);\n'
+        '            disp->setProperty("DisplayProductID",(unsigned long long)productId,32);\n'
+        '        } else {\n'
+        '            disp->removeProperty("IODisplayEDID");\n'
+        '            disp->setProperty("DisplayVendorID",0x55d8ULL,32);\n'
+        '            disp->setProperty("DisplayProductID",0xd6ULL,32);\n'
+        '        }\n'
+        '    }\n'
+        '    static void attachDisplayObject(void *context,wait_result_t) {\n'
+        '        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);\n'
+        '        const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");\n'
+        '        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;\n'
+        '        IOService *display=OSDynamicCast(IOService,object);\n'
+        '        OSObject *edidObj=self->copyProperty("NativeDisplayEDID");\n'
+        '        OSData *edid=OSDynamicCast(OSData,edidObj);\n'
+        '        bool attached=false;\n'
+        '        if(display && edid && edid->getLength()>=128u && display->init()) {\n'
+        '            const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());\n'
+        '            const opd2515_dp::EdidProductIdentity pid=opd2515_dp::decodeEdidProductIdentity(bytes,edid->getLength());\n'
+        '            applyIoDisplayProps(display,edid,pid.vendorId?pid.vendorId:0x55d8u,pid.vendorId?pid.productId:0xd6u);\n'
+        '            display->setName("NativeDisplay");\n'
+        '            attached=display->attach(self);\n'
+        '        }\n'
+        '        if(self->dpout && self->dpoEdidLock) {\n'
+        '            IOLockLock(self->dpoEdidLock);\n'
+        '            bool hasLatest=false;uint32_t vId=0u,pId=0u;\n'
+        '            if(opd2515_dp::finishDpOutDisplayAttach(&self->dpoDispSync,attached,&hasLatest,&vId,&pId)) {\n'
+        '                OSSafeReleaseNULL(self->dpoDisplay);\n'
+        '                display->retain();self->dpoDisplay=display;\n'
+        '                OSObject *latObj=hasLatest?self->copyProperty("NativeDisplayEDID"):nullptr;\n'
+        '                OSData *latData=OSDynamicCast(OSData,latObj);\n'
+        '                applyIoDisplayProps(display,hasLatest?latData:nullptr,vId,pId);\n'
+        '                OSSafeReleaseNULL(latObj);\n'
+        '            }\n'
+        '            IOLockUnlock(self->dpoEdidLock);\n'
+        '        }\n'
+        '        IOLog("NativeLegacyDisplay: display object %s (kext %d)\\n",attached?"attached":"not attached",(int)loaded);\n'
+        '        OSSafeReleaseNULL(edidObj);\n'
+        '        OSSafeReleaseNULL(object);\n'
+        '        self->release();\n'
+        '        thread_terminate(current_thread());\n'
+        '    }',
+    ),
+    (
         '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
         '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
         '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -1846,7 +1927,6 @@ nld_patches = [
         '        return !m.interlaced && m.hdisplay>=640 && m.hdisplay<=opd2515_dpout_max_width() && m.vdisplay>=480 &&\n'
         '               uint64_t(m.hdisplay)*m.vdisplay*4<=(32ull<<20) && m.vrefreshMhz>=23000 && m.vrefreshMhz<=241000 && m.pclkKhz;\n'
         '    }\n'
-        '    static bool dpoEdidOk(const uint8_t *b){unsigned s=0;for(unsigned i=0;i<128;++i)s+=b[i];return (s&0xff)==0;}\n'
         '    __attribute__((noinline)) bool startDpOut() {\n'
         '        const uint32_t width=1280,height=720;\n'
         '        const uint64_t bytes=uint64_t(width)*4*height;\n'
@@ -1858,6 +1938,7 @@ nld_patches = [
         '        installBootDimensions(width,height);\n'
         '        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);\n'
         '        if(w!=width || h!=height){OSSafeReleaseNULL(map);return false;}\n'
+        '        if(!dpoEdidLock){dpoEdidLock=IOLockAlloc();if(!dpoEdidLock){OSSafeReleaseNULL(map);return false;}}\n'
         '        OSSafeReleaseNULL(bootMapping);bootMapping=map;primary=false;dpout=true;dpoutPlugged=false;\n'
         '        if(!installDefaultSurface(width,height))return false;\n'
         '        (void)publishDisplayAttributes(width,height);\n'
@@ -1868,21 +1949,34 @@ nld_patches = [
         '        (void)opd2515_dpout_register(this,&dpoPrepCb,&dpoPlugCb);\n'
         '        return true;\n'
         '    }\n'
-        '    __attribute__((noinline)) void publishDpOutContainer(const Opd2515DpLink *l) {\n'
+        '    __attribute__((noinline)) void publishDpOutUuid() {\n'
         '        uint8_t u[16];containerID(u,"dpout-display-container");\n'
         '        char text[37];\n'
         '        snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",\n'
         '                 u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);\n'
         '        setProperty("IOMFBUUID",text);\n'
-        '        if(l && l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
-        '            const uint32_t len=(l->edidLen>=256 && l->edid[126] && dpoEdidOk(l->edid+128))?256u:128u;\n'
-        '            OSData *data=OSData::withBytes(l->edid,len);\n'
-        '            if(data){setProperty("NativeDisplayEDID",data);data->release();}\n'
+        '    }\n'
+        '    __attribute__((noinline)) void syncDpOutDisplay(const Opd2515DpLink *l) {\n'
+        '        if(!dpoEdidLock)return;\n'
+        '        const opd2515_dp::DpOutIoDisplayProps ep=l?opd2515_dp::computeDpOutIoDisplayProps(l->edid,l->edidLen,dpoEdid):opd2515_dp::DpOutIoDisplayProps{false,0u,0x55d8u,0xd6u};\n'
+        '        OSData *data=ep.hasValidEdid?OSData::withBytes(dpoEdid,ep.edidLen):nullptr;\n'
+        '        const bool valid=(data!=nullptr);\n'
+        '        bool pubUuid=false;\n'
+        '        IOLockLock(dpoEdidLock);\n'
+        '        if(valid)setProperty("NativeDisplayEDID",data);else removeProperty("NativeDisplayEDID");\n'
+        '        const auto act=opd2515_dp::planDpOutDisplaySync(&dpoDispSync,valid,ep.vendorId,ep.productId,&pubUuid);\n'
+        '        if(act==opd2515_dp::kDpOutDispRefreshChild && dpoDisplay) {\n'
+        '            applyIoDisplayProps(dpoDisplay,data,ep.vendorId,ep.productId);\n'
         '        }\n'
-        '        retain();\n'
-        '        thread_t thread=nullptr;\n'
-        '        if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
-        '        else release();\n'
+        '        IOLockUnlock(dpoEdidLock);\n'
+        '        if(pubUuid)publishDpOutUuid();\n'
+        '        if(act==opd2515_dp::kDpOutDispSpawnAttach) {\n'
+        '            retain();\n'
+        '            thread_t thread=nullptr;\n'
+        '            if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);\n'
+        '            else {IOLockLock(dpoEdidLock);(void)opd2515_dp::finishDpOutDisplayAttach(&dpoDispSync,false,nullptr,nullptr,nullptr);IOLockUnlock(dpoEdidLock);release();}\n'
+        '        }\n'
+        '        OSSafeReleaseNULL(data);\n'
         '    }\n'
         '    static int dpoPrepCb(void *ctx,const Opd2515DpLink *l,uint64_t *pages,uint32_t max,uint32_t *count) {\n'
         '        return static_cast<NativeLegacyDisplay *>(ctx)->dpoPrep(l,pages,max,count);\n'
@@ -1942,20 +2036,11 @@ nld_patches = [
         '            if(loop)loop->runAction(action,this,&swap);else action(this,&swap,nullptr,nullptr,nullptr);\n'
         '            OSSafeReleaseNULL(swap.map);\n'
         '        }\n'
-        '        if(l->edidLen>=128 && dpoEdidOk(l->edid)) {\n'
-        '            const uint16_t id=uint16_t(l->edid[8]<<8|l->edid[9]);\n'
-        '            dpoMfr[0]=char(\'@\'+((id>>10)&31));dpoMfr[1]=char(\'@\'+((id>>5)&31));dpoMfr[2]=char(\'@\'+(id&31));dpoMfr[3]=0;\n'
-        '            dpoProduct=uint32_t(l->edid[10]|l->edid[11]<<8);\n'
-        '            dpoName[0]=0;\n'
-        '            for(unsigned k=0;k<4;++k) {\n'
-        '                const uint8_t *x=l->edid+54+18*k;\n'
-        '                if(x[0] || x[1] || x[3]!=0xfc)continue;\n'
-        '                unsigned n=0;\n'
-        '                for(;n<13 && x[5+n]!=\'\\n\' && x[5+n]>=0x20 && x[5+n]<0x7f;++n)dpoName[n]=char(x[5+n]);\n'
-        '                while(n && dpoName[n-1]==\' \')--n;\n'
-        '                dpoName[n]=0;\n'
-        '            }\n'
-        '        }\n'
+        '        const opd2515_dp::EdidProductIdentity pid=opd2515_dp::decodeEdidProductIdentity(l->edid,l->edidLen);\n'
+        '        memcpy(dpoMfr,pid.mfg,sizeof(dpoMfr));\n'
+        '        dpoVendor=pid.vendorId;dpoProduct=pid.productId;dpoSerial=pid.serialNumber;\n'
+        '        dpoWeek=pid.week;dpoYear=pid.year;\n'
+        '        memcpy(dpoName,pid.name,sizeof(dpoName));\n'
         '        const unsigned mhz=(m.vrefreshMhz+500u)/1000u;\n'
         '        if(mhz>=24u && mhz<=240u) {\n'
         '            IOWorkLoop *rloop=getWorkLoop();\n'
@@ -1974,7 +2059,7 @@ nld_patches = [
         '        }\n'
         '        dpoL=l;\n'
         '        (void)publishDisplayAttributes(width,height);\n'
-        '        if(!dpoContainer){publishDpOutContainer(l);dpoContainer=true;}\n'
+        '        syncDpOutDisplay(l);\n'
         '        dpoL=nullptr;\n'
         '        for(IOByteCount offset=0;offset<bytes;) {\n'
         '            IOByteCount length=0;\n'
@@ -3421,7 +3506,9 @@ sources = [
     KITS / 'Opd2515IdleDisplayProto.h',
     KITS / 'Opd2515DispIdle.h',
     KITS / 'Opd2515Dp.h',
+    KITS / 'Opd2515DpProto.h',
     KITS / 'Opd2515DpWide.h',
+    dp_src,
     KITS / 'Opd2515Sensors.h',
     KITS / 'Opd2515Colour.h',
     *qcom_srcs,

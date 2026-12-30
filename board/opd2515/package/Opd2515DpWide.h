@@ -186,37 +186,52 @@ static inline void addMode(EdidSummary *s, const DpTimingMode &m, uint8_t bwCode
         DpTimingMode &e = s->modes[i];
         const uint32_t dr = (e.vrefreshMhz > m.vrefreshMhz) ? e.vrefreshMhz - m.vrefreshMhz : m.vrefreshMhz - e.vrefreshMhz;
         if (e.hdisplay != m.hdisplay || e.vdisplay != m.vdisplay || dr >= 500u) continue;
+        const uint8_t pref = (e.preferred || m.preferred) ? 1u : 0u;
         if (!opd2515_dp::dpModeFitsLink(e.pclkKhz, bwCode, lanes, 24u) && opd2515_dp::dpModeFitsLink(m.pclkKhz, bwCode, lanes, 24u)) {
-            const uint8_t pref = e.preferred;
             e = m;
             e.preferred = pref;
             x->swapped++;
+        } else {
+            e.preferred = pref;
         }
         return;
     }
     if (s->modeCount >= opd2515_dp::kMaxParsedModes) { x->full++; return; }
-    s->modes[s->modeCount] = m;
-    s->modes[s->modeCount++].preferred = 0u;
+    s->modes[s->modeCount++] = m;
     x->added++;
 }
 
+static inline void addBuiltinMode(EdidSummary *s, const BuiltinTiming &b, uint8_t bwCode, uint8_t lanes, Extras *x) {
+    DpTimingMode m = {};
+    const uint32_t frame = static_cast<uint32_t>(b.htot) * b.vtot;
+    m.pclkKhz     = b.pclkKhz;
+    m.vrefreshMhz = static_cast<uint32_t>((static_cast<uint64_t>(b.pclkKhz) * 1000000ULL + frame / 2u) / frame);
+    m.hdisplay    = b.w;
+    m.hfp         = b.hfp;
+    m.hsync       = b.hsw;
+    m.hbp         = static_cast<uint16_t>(b.htot - b.w - b.hfp - b.hsw);
+    m.vdisplay    = b.h;
+    m.vfp         = b.vfp;
+    m.vsync       = b.vsw;
+    m.vbp         = static_cast<uint16_t>(b.vtot - b.h - b.vfp - b.vsw);
+    m.hsyncNeg    = (b.flags & 1u) ? 1u : 0u;
+    m.vsyncNeg    = (b.flags & 2u) ? 1u : 0u;
+    addMode(s, m, bwCode, lanes, x);
+}
+
 static inline void addVic(EdidSummary *s, uint32_t vic, uint8_t bwCode, uint8_t lanes, Extras *x) {
-    if (vic >= 103u && vic <= 107u) vic -= 10u;     // the same timings for a 64:27 picture
+    if (vic == 0u) return;
+    if (vic == 3u) vic = 2u;
+    else if (vic == 18u) vic = 17u;
+    else if (vic >= 103u && vic <= 107u) vic -= 10u; // the same timings for a 64:27 picture
     for (const BuiltinTiming &b : kMoreVics) {
         if (b.vic != vic) continue;
-        DpTimingMode m = {};
-        const uint32_t frame = static_cast<uint32_t>(b.htot) * b.vtot;
-        m.pclkKhz     = b.pclkKhz;
-        m.vrefreshMhz = static_cast<uint32_t>((static_cast<uint64_t>(b.pclkKhz) * 1000000ULL + frame / 2u) / frame);
-        m.hdisplay    = b.w;
-        m.hfp         = b.hfp;
-        m.hsync       = b.hsw;
-        m.hbp         = static_cast<uint16_t>(b.htot - b.w - b.hfp - b.hsw);
-        m.vdisplay    = b.h;
-        m.vfp         = b.vfp;
-        m.vsync       = b.vsw;
-        m.vbp         = static_cast<uint16_t>(b.vtot - b.h - b.vfp - b.vsw);
-        addMode(s, m, bwCode, lanes, x);
+        addBuiltinMode(s, b, bwCode, lanes, x);
+        return;
+    }
+    for (const BuiltinTiming &b : opd2515_dp::kBuiltinTimings) {
+        if (b.vic != vic) continue;
+        addBuiltinMode(s, b, bwCode, lanes, x);
         return;
     }
 }
@@ -232,7 +247,8 @@ static inline bool parseDisplayIdTiming(const uint8_t *d, bool type7, DpTimingMo
     const uint32_t vbl  = (d[14] | (static_cast<uint32_t>(d[15]) << 8)) + 1u;
     const uint32_t vfp  = (d[16] | (static_cast<uint32_t>(d[17] & 0x7fu) << 8)) + 1u;
     const uint32_t vsw  = (d[18] | (static_cast<uint32_t>(d[19]) << 8)) + 1u;
-    if (ha > 0x3fffu || va > 0x3fffu || hbl > 0x3fffu || vbl > 0x3fffu || hbl <= hfp + hsw || vbl <= vfp + vsw) return false;
+    if (ha < 320u || ha > 0x3fffu || va < 240u || va > 0x3fffu || hbl > 0x3fffu || vbl > 0x3fffu ||
+        hbl <= hfp + hsw || vbl <= vfp + vsw) return false;
     const uint64_t frame = static_cast<uint64_t>(ha + hbl) * (va + vbl);
     *out = {};
     out->pclkKhz     = type7 ? clk : clk * 10u;
@@ -247,20 +263,37 @@ static inline bool parseDisplayIdTiming(const uint8_t *d, bool type7, DpTimingMo
     out->vbp         = static_cast<uint16_t>(vbl - vfp - vsw);
     out->hsyncNeg    = (d[9] & 0x80u) ? 0u : 1u;
     out->vsyncNeg    = (d[17] & 0x80u) ? 0u : 1u;
+    out->preferred   = (d[3] & 0x80u) ? 1u : 0u;
     out->interlaced  = (d[3] & 0x10u) ? 1u : 0u;
     return true;
 }
 
+static inline void addCtaData(const uint8_t *d, uint32_t n, EdidSummary *s, uint8_t bwCode, uint8_t lanes, Extras *x);
+
 static inline void addDisplayId(const uint8_t *blk, EdidSummary *s, uint8_t bwCode, uint8_t lanes, Extras *x) {
-    const uint32_t end = (blk[2] <= 121u) ? 5u + blk[2] : 126u;     // the section and its own checksum end before the block's
+    const uint8_t verMajor = blk[1] >> 4;
+    const uint32_t dispLen = blk[2];
+    if ((verMajor != 1u && verMajor != 2u) || dispLen == 0u || dispLen > 121u) { x->badBlocks++; return; }
+    uint8_t csum = 0u;
+    for (uint32_t j = 1u; j <= 5u + dispLen; ++j) csum = static_cast<uint8_t>(csum + blk[j]);
+    if (csum != 0u) { x->badBlocks++; return; }
+    s->extValid = true;
+    const uint32_t end = 5u + dispLen;
     for (uint32_t i = 5u; i + 3u <= end; ) {
-        const uint32_t tag = blk[i], len = blk[i + 2u], next = i + 3u + len;
-        if ((tag == 0u && len == 0u) || next > end) return;
+        const uint32_t tag = blk[i], rev = blk[i + 1u], len = blk[i + 2u], next = i + 3u + len;
+        if ((tag == 0u && rev == 0u && len == 0u) || next > end) return;
         if (tag == 0x03u || tag == 0x22u) {
-            const uint32_t step = 20u + ((tag == 0x22u) ? ((blk[i + 1u] >> 4) & 7u) : 0u);
+            const uint32_t step = 20u + ((tag == 0x22u && (rev & 7u) >= 2u) ? ((rev >> 4) & 7u) : 0u);
             for (uint32_t k = i + 3u; k + step <= next; k += step) {
                 DpTimingMode m = {};
                 if (parseDisplayIdTiming(blk + k, tag == 0x22u, &m)) addMode(s, m, bwCode, lanes, x);
+            }
+        } else if (tag == 0x81u) {
+            for (uint32_t k = i + 3u; k < next; ) {
+                const uint32_t n = blk[k] & 0x1fu;
+                if (k + 1u + n > next) break;
+                addCtaData(blk + k, n, s, bwCode, lanes, x);
+                k += n + 1u;
             }
         }
         i = next;
@@ -270,7 +303,9 @@ static inline void addDisplayId(const uint8_t *blk, EdidSummary *s, uint8_t bwCo
 // `d` points at the block's header byte, `n` is its length without that byte.
 static inline void addCtaData(const uint8_t *d, uint32_t n, EdidSummary *s, uint8_t bwCode, uint8_t lanes, Extras *x) {
     const uint32_t tag = d[0] >> 5;
-    if (tag == 2u) {
+    if (tag == 1u && n >= 3u) {
+        s->basicAudio = true;
+    } else if (tag == 2u) {
         for (uint32_t k = 1u; k <= n; ++k) addVic(s, (d[k] >= 129u && d[k] <= 192u) ? (d[k] & 0x7fu) : d[k], bwCode, lanes, x);
     } else if (tag == 3u && n >= 5u && d[1] == 0x03u && d[2] == 0x0cu && d[3] == 0x00u) {      // HDMI
         const uint32_t khz = (n >= 7u && d[7] != 0u) ? d[7] * 5000u : 165000u;
@@ -300,17 +335,21 @@ static inline void addDtds(const uint8_t *from, const uint8_t *end, EdidSummary 
 
 // One extension block: CTA-861 or DisplayID. bwCode and lanes: the most the link can do.
 static inline void completeBlock(const uint8_t *b, uint8_t bwCode, uint8_t lanes, EdidSummary *s, Extras *x) {
-    if (!opd2515_dp::edidBlockChecksumOk(b)) { x->badBlocks++; return; }
+    if (!opd2515_dp::edidBlockContentOk(b, false)) { x->badBlocks++; return; }
     if (b[0] == 0x70u) {
         addDisplayId(b, s, bwCode, lanes, x);
-    } else if (b[0] == 0x02u && b[2] >= 4u && b[2] <= 127u) {
-        for (uint32_t i = 4u; i < b[2]; ) {
-            const uint32_t n = b[i] & 0x1fu;
-            if (i + n >= b[2]) break;
-            addCtaData(b + i, n, s, bwCode, lanes, x);
-            i += n + 1u;
+    } else if (b[0] == 0x02u) {
+        s->extValid = true;
+        if ((b[3] & 0x40u) != 0u) s->basicAudio = true;
+        if (b[2] >= 4u && b[2] <= 127u) {
+            for (uint32_t i = 4u; i < b[2]; ) {
+                const uint32_t n = b[i] & 0x1fu;
+                if (i + n >= b[2]) break;
+                addCtaData(b + i, n, s, bwCode, lanes, x);
+                i += n + 1u;
+            }
+            addDtds(b + b[2], b + 127, s, bwCode, lanes, x);
         }
-        addDtds(b + b[2], b + 127, s, bwCode, lanes, x);
     }
 }
 
@@ -318,7 +357,11 @@ static inline void completeBlock(const uint8_t *b, uint8_t bwCode, uint8_t lanes
 static inline void completeModes(const uint8_t *edid, uint32_t len, uint8_t bwCode, uint8_t lanes, EdidSummary *s, Extras *x) {
     if (!edid || !s || !x || !s->valid || len < 128u) return;
     addDtds(edid + 54, edid + 126, s, bwCode, lanes, x);
-    for (uint32_t at = 128u; at + 128u <= len; at += 128u) completeBlock(edid + at, bwCode, lanes, s, x);
+    const uint32_t availBlocks = len / 128u;
+    const uint32_t declBlocks  = 1u + static_cast<uint32_t>(s->extCount);
+    uint32_t maxBlocks = (declBlocks < availBlocks) ? declBlocks : availBlocks;
+    if (maxBlocks > opd2515_dp::kMaxEdidBlocks) maxBlocks = opd2515_dp::kMaxEdidBlocks;
+    for (uint32_t blk = 1u; blk < maxBlocks; ++blk) completeBlock(edid + blk * 128u, bwCode, lanes, s, x);
 }
 
 // ---------------------------------------------------------------------------

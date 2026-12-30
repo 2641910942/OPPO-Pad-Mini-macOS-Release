@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Gate C real-source host unit test for OPD2515 DisplayPort Alt-Mode (Opd2515DpProto.h).
 #include "Opd2515DpProto.h"
+#include "Opd2515DpWide.h"
 #include "qcom/ShengAudioReach.h"
 #include "qcom/ShengAudioReach.c"
 #define le32 gpr_host_le32
@@ -77,6 +78,47 @@ static void testQmpComCoexistence() {
     assert(c4.needComReset);
     assert(c4.modeCtrl == 0x02u);
     assert(c4.typecCtrl == 0x03u);
+
+    // Hardware COM register simulator: asserting SW_RESET (+0x04 = 1) resets PHY_MODE_CTRL (+0x00)
+    // and POWER_DOWN_CTRL (+0x08) back to 0x00 inside QMP usb3_dp_com (`msm/dp/dp_catalog.c:1441-1446`).
+    // Verify 4-lane DP-only init leaves POWER_DOWN_CTRL=0x01, PHY_MODE_CTRL=0x02, TYPEC_CTRL=0x02/0x03,
+    // SW_RESET=0x00, RESET_OVRD_CTRL=0x00 after the full sequence completes.
+    auto simQmpCom = [](const QmpComPlan &plan, uint32_t initOvrd, uint8_t regsOut[0x20]) {
+        std::memset(regsOut, 0, 0x20u);
+        regsOut[kComPhyModeCtrl]   = 0x01u;
+        regsOut[kComPwrDownCtrl]   = 0x01u;
+        regsOut[kComResetOvrdCtrl] = static_cast<uint8_t>(initOvrd & 0xffu);
+        RegVal8 seq[10] = {};
+        const uint32_t n = buildQmpComInitSeq(plan, initOvrd, seq);
+        assert(n > 0u && n <= 10u);
+        bool resetHeld = false;
+        for (uint32_t i = 0u; i < n; ++i) {
+            assert(seq[i].off < 0x20u);
+            regsOut[seq[i].off] = seq[i].val;
+            if (seq[i].off == kComSwReset) {
+                resetHeld = (seq[i].val & 0x01u) != 0u;
+            }
+            if (resetHeld) {
+                regsOut[kComPwrDownCtrl] = 0x00u;
+                regsOut[kComPhyModeCtrl] = 0x00u;
+            }
+        }
+    };
+    uint8_t regs4LN[0x20] = {};
+    const QmpComPlan c4Norm = planQmpComForDp(0x01u, false, false, false);
+    simQmpCom(c4Norm, 0x00u, regs4LN);
+    assert(regs4LN[kComSwReset]       == 0x00u);
+    assert(regs4LN[kComPwrDownCtrl]   == 0x01u);
+    assert(regs4LN[kComPhyModeCtrl]   == 0x02u);
+    assert(regs4LN[kComTypecCtrl]     == 0x02u);
+    assert(regs4LN[kComResetOvrdCtrl] == 0x00u);
+
+    uint8_t regs2LC[0x20] = {};
+    simQmpCom(c1, 0x0fu, regs2LC);
+    assert(regs2LC[kComPwrDownCtrl]   == 0x01u);
+    assert(regs2LC[kComPhyModeCtrl]   == 0x03u);
+    assert(regs2LC[kComTypecCtrl]     == 0x02u);
+    assert(regs2LC[kComResetOvrdCtrl] == 0x0cu);
 }
 
 static void testPllAndSwingTables() {
@@ -136,6 +178,33 @@ static void testAuxAndDpcd() {
     assert(caps.valid);
     assert(caps.rev == 0x14u && caps.maxBwCode == kRateHbr3 && caps.maxLanes == 2u);
     assert(caps.enhancedFrame && caps.tps3Supported && caps.tps4Supported && caps.downspread && caps.extCapsPresent);
+
+    // VESA DP 1.3/1.4a §2.9.3.2 Extended Receiver Capability Field (`0x02200..0x0220F`) merge:
+    //   - `0x0000E` (`TRAINING_AUX_RD_INTERVAL`) MUST NOT be overwritten by `0x0220E`!
+    {
+        uint8_t base13[16] = {
+            0x12u, 0x14u, 0xc4u, 0x01u, 0x01u, 0x00u, 0x01u, 0x00u,
+            0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x82u, 0x00u
+        };
+        uint8_t ext14[16] = {
+            0x14u, 0x1eu, 0xc4u, 0x81u, 0x01u, 0x00u, 0x01u, 0x00u,
+            0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u
+        };
+        const DpcdCaps merged = mergeDpcdExtCaps(parseDpcdCaps(base13), parseDpcdCaps(ext14));
+        assert(merged.valid && merged.rev == 0x14u && merged.maxBwCode == kRateHbr3 && merged.tps4Supported);
+        assert(merged.extCapsPresent && merged.raw[14] == 0x82u);
+        assert(dpChannelEqDelayUs(merged.raw[14]) == 8000u);
+
+        base13[14] = 0x80u;
+        ext14[14]  = 0x03u;
+        const DpcdCaps merged0 = mergeDpcdExtCaps(parseDpcdCaps(base13), parseDpcdCaps(ext14));
+        assert(merged0.extCapsPresent && merged0.raw[14] == 0x80u);
+        assert(dpChannelEqDelayUs(merged0.raw[14]) == 400u);
+
+        ext14[0] = 0x11u;
+        const DpcdCaps ignored = mergeDpcdExtCaps(parseDpcdCaps(base13), parseDpcdCaps(ext14));
+        assert(ignored.rev == 0x12u && ignored.maxBwCode == kRateHbr2);
+    }
 }
 
 static const uint8_t kDellEdid[256] = {
@@ -240,6 +309,13 @@ static void testPixel0MndAndTu() {
     const Pixel0Mnd mVga = solvePixel0Mnd(25175u, 810000u);
     assert(mVga.useMnd && mVga.m == 1007u && mVga.n == 32400u);
 
+    // Non-exact rational approximation (`else` branch in solvePixel0Mnd, denominator > 0xffff):
+    // 4K 59.94 Hz wideBus pixel0_clk (`296,705 kHz` from `1,350,000 kHz`, reduced `59341 / 270000` > 65535):
+    const Pixel0Mnd m4k5994 = solvePixel0Mnd(296705u, 1350000u);
+    assert(m4k5994.useMnd && m4k5994.m > 0u && m4k5994.n > 0u && m4k5994.n <= 0xffffu);
+    const uint64_t approxHz = (1350000000ULL * m4k5994.m + m4k5994.n / 2ULL) / m4k5994.n;
+    assert(approxHz >= 296704000ULL && approxHz <= 296706000ULL);
+
     // Stock Android OPD2515 verified HBR3 2L TU vector (`ipc_drm_dp.txt`: TU: 11 43 0 0 0 0 31)
     DpTimingMode fhd = {};
     fhd.pclkKhz = 148500u; fhd.hdisplay = 1920u; fhd.hfp = 88u; fhd.hsync = 44u; fhd.hbp = 148u;
@@ -284,6 +360,71 @@ static void testLinkTrainingAndFallback() {
     const uint8_t cr1Only[6] = { 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
     assert(dpTrainFallback(false, cr1Only, &ri, 3, &ln) && ri == 3 && ln == 1u);
     assert(dpTrainFallback(true, cr1Only, &ri, 3, &ln) == false); // 1 lane EQ fail -> stop
+
+    // VESA DP 1.2 vs DP 1.4 TRAINING_AUX_RD_INTERVAL Clock Recovery & Channel EQ delays (`drm_dp_helper.c`):
+    assert(dpClockRecoveryDelayUs(0x14u, 0x00u) == 100u);
+    assert(dpClockRecoveryDelayUs(0x14u, 0x84u) == 100u);
+    assert(dpChannelEqDelayUs(0x80u) == 400u);
+    assert(dpChannelEqDelayUs(0x82u) == 8000u);
+    assert(dpClockRecoveryDelayUs(0x12u, 0x00u) == 400u);
+    assert(dpClockRecoveryDelayUs(0x12u, 0x01u) == 4000u);
+    assert(dpClockRecoveryDelayUs(0x12u, 0x02u) == 8000u);
+    assert(dpClockRecoveryDelayUs(0x12u, 0x03u) == 12000u);
+    assert(dpClockRecoveryDelayUs(0x12u, 0x04u) == 16000u);
+    assert(dpClockRecoveryDelayUs(0x12u, 0x09u) == 16000u);
+
+    // VESA DP CTS 4.3.1.4 CR retry state machine:
+    {
+        uint8_t sw = 0u, pre = 0u, prevSw = 0u;
+        uint32_t same = 0u;
+        const uint8_t reqP1[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x44u, 0x44u };
+        const uint8_t reqP2[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x88u, 0x88u };
+        const uint8_t reqP3[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0xccu, 0xccu };
+        const uint8_t reqV1[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x11u, 0x11u };
+        assert(dpCrAdvanceOrAbort(reqP1, 4u, &sw, &pre, &prevSw, &same) && sw == 0u && pre == 1u && same == 1u);
+        assert(dpCrAdvanceOrAbort(reqP2, 4u, &sw, &pre, &prevSw, &same) && sw == 0u && pre == 2u && same == 2u);
+        assert(dpCrAdvanceOrAbort(reqP3, 4u, &sw, &pre, &prevSw, &same) && sw == 0u && pre == 3u && same == 3u);
+        assert(dpCrAdvanceOrAbort(reqP3, 4u, &sw, &pre, &prevSw, &same) && sw == 0u && pre == 3u && same == 4u);
+        assert(dpCrAdvanceOrAbort(reqV1, 4u, &sw, &pre, &prevSw, &same) && sw == 1u && pre == 0u);
+    }
+    {
+        uint8_t sw = 0u, pre = 0u, prevSw = 0u;
+        uint32_t same = 0u;
+        const uint8_t stuckP1[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x44u, 0x44u };
+        for (uint32_t k = 1u; k <= 4u; ++k) {
+            assert(dpCrAdvanceOrAbort(stuckP1, 4u, &sw, &pre, &prevSw, &same) && same == k);
+        }
+        assert(!dpCrAdvanceOrAbort(stuckP1, 4u, &sw, &pre, &prevSw, &same));
+    }
+    {
+        uint8_t sw = 3u, pre = 0u, prevSw = 2u;
+        uint32_t same = 1u;
+        const uint8_t askV3[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x33u, 0x33u };
+        assert(!dpCrAdvanceOrAbort(askV3, 4u, &sw, &pre, &prevSw, &same));
+        sw = 0u; pre = 0u; prevSw = 0u; same = 0u;
+        assert(!dpCrAdvanceOrAbort(askV3, 0u, &sw, &pre, &prevSw, &same));
+        assert(!dpCrAdvanceOrAbort(askV3, 8u, &sw, &pre, &prevSw, &same));
+    }
+    {
+        int r4 = 1; uint8_t l4 = 4u;
+        uint32_t steps = 1u;
+        while (dpTrainFallback(false, failAll, &r4, 2, &l4)) {
+            steps++;
+            assert(steps <= kDpTrainMaxAttempts);
+        }
+        assert(steps == 5u && l4 == 2u && r4 == 0);
+    }
+    {
+        int rFull = 3; uint8_t lFull = 4u;
+        uint32_t steps = 1u;
+        for (;;) {
+            const uint8_t *st = (lFull == 2u && rFull == 0) ? cr1Only : failAll;
+            if (!dpTrainFallback(false, st, &rFull, 3, &lFull)) break;
+            steps++;
+            assert(steps <= kDpTrainMaxAttempts);
+        }
+        assert(steps == 12u && lFull == 1u && rFull == 0);
+    }
 }
 
 static void testDpoIntfTiming() {
@@ -308,6 +449,44 @@ static void testDpoIntfTiming() {
     // Short vbp+vsw triggers programmable fetch
     const DpoIntfTiming ts = computeDpoIntfTiming(1920u, 88u, 44u, 148u, 1080u, 10u, 5u, 10u, 0u, 0u, false);
     assert(ts.fetch != 0u);
+
+    EdidSummary dummyEdid = {};
+    DpTimingMode qhd60 = {};
+    qhd60.pclkKhz = 241500u; qhd60.vrefreshMhz = 59951u;
+    qhd60.hdisplay = 2560u; qhd60.hfp = 48u; qhd60.hsync = 32u; qhd60.hbp = 80u;
+    qhd60.vdisplay = 1440u; qhd60.vfp = 3u;  qhd60.vsync = 5u;  qhd60.vbp = 33u;
+
+    // Cross-layer NativeLegacyDisplay::dpoFits refresh-rate contract ([23, 241] Hz):
+    DpTimingMode fhd280 = qhd60;
+    fhd280.hdisplay = 1920u; fhd280.vdisplay = 1080u;
+    fhd280.pclkKhz = 649000u; fhd280.vrefreshMhz = 240000u;
+    assert(dpModeFitsAll(fhd280, dummyEdid, kRateHbr3, 4u, 2560u, 0u));
+    fhd280.vrefreshMhz = 280000u;
+    assert(!dpModeFitsAll(fhd280, dummyEdid, kRateHbr3, 4u, 2560u, 0u));
+    DpTimingMode low20 = qhd60;
+    low20.pclkKhz = 80000u; low20.vrefreshMhz = 20000u;
+    assert(!dpModeFitsAll(low20, dummyEdid, kRateHbr3, 2u, 2560u, 0u));
+
+    // Post-fallback published lane & bandwidth caps:
+    assert(dpEffectivePublishLaneCap(1u, 4u, 4u) == 4u);
+    assert(dpEffectivePublishLaneCap(1u, 4u, 2u) == 2u);
+    assert(dpEffectivePublishLaneCap(2u, 4u, 2u) == 2u);
+    const uint8_t fbCapLn = dpEffectivePublishLaneCap(1u, 4u, 2u);
+    assert(dpModeFitsAll(qhd60, dummyEdid, kRateHbr, 4u, 2560u, 0u));
+    assert(!dpModeFitsAll(qhd60, dummyEdid, kRateHbr, fbCapLn, 2560u, 0u));
+    assert(dpModeFitsAll(qhd60, dummyEdid, kRateHbr2, fbCapLn, 2560u, 0u));
+
+    int maxTr = dpUpdateMaxTrainableRateIdx(-1, 3, /*startRi=*/1, /*startLn=*/2u, /*trRi=*/1, /*trLn=*/2u);
+    assert(maxTr == 3);
+    assert(dpEffectivePublishBwCode(kRateHbr3, maxTr, kRateHbr) == kRateHbr3);
+    maxTr = dpUpdateMaxTrainableRateIdx(maxTr, 3, /*startRi=*/2, /*startLn=*/2u, /*trRi=*/1, /*trLn=*/2u);
+    assert(maxTr == 1);
+    const uint8_t fbCapBw = dpEffectivePublishBwCode(kRateHbr3, maxTr, kRateHbr);
+    assert(fbCapBw == kRateHbr);
+    assert(!dpModeFitsAll(qhd60, dummyEdid, fbCapBw, 2u, 2560u, 0u));
+    const int maxTrLnDrop = dpUpdateMaxTrainableRateIdx(-1, 2, /*startRi=*/1, /*startLn=*/4u, /*trRi=*/1, /*trLn=*/2u);
+    assert(maxTrLnDrop == 1);
+    assert(dpEffectivePublishBwCode(kRateHbr2, maxTrLnDrop, kRateHbr) == kRateHbr);
 }
 
 static void testMsaAndLinkBudget() {
@@ -597,6 +776,491 @@ static void testEdidBlockBridgeRetry() {
     assert(unplug.delayCalls == 1u);
 }
 
+static const uint8_t kLgUltraFine4kEdid[256] = {
+    0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00,0x1e,0x6d,0x7b,0x5b,0xa5,0x76,0x01,0x00,
+    0x0b,0x1e,0x01,0x04,0xb5,0x35,0x1e,0x78,0x80,0x3e,0x31,0xae,0x50,0x47,0xac,0x27,
+    0x0c,0x50,0x54,0x20,0x00,0x00,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
+    0x01,0x01,0x01,0x01,0x01,0x01,0x50,0xd0,0x00,0xa0,0xf0,0x70,0x3e,0x80,0x30,0x20,
+    0x63,0x0c,0x0d,0x27,0x21,0x00,0x00,0x1a,0x00,0x00,0x00,0xff,0x00,0x30,0x31,0x31,
+    0x4e,0x54,0x4b,0x46,0x32,0x54,0x39,0x30,0x39,0x0a,0x00,0x00,0x00,0xfd,0x00,0x30,
+    0x3c,0x1e,0x87,0x3c,0x01,0x0a,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0xfc,
+    0x00,0x4c,0x47,0x20,0x55,0x6c,0x74,0x72,0x61,0x46,0x69,0x6e,0x65,0x0a,0x02,0x98,
+    0x70,0x12,0x79,0x00,0x00,0x01,0x00,0x0c,0x8e,0x12,0x6e,0x0a,0x00,0x10,0x00,0x09,
+    0x50,0x78,0x4e,0x77,0x29,0x00,0x10,0x6b,0xed,0x88,0x22,0xd6,0x3b,0x47,0x15,0xae,
+    0x75,0x66,0x62,0x7c,0xaa,0xae,0xc2,0x03,0x00,0x3c,0xbb,0x9c,0x00,0x04,0x1f,0x0d,
+    0x4f,0x00,0x07,0x80,0x1f,0x00,0x61,0x07,0x35,0x00,0x00,0x00,0x07,0x00,0xa2,0x5b,
+    0x00,0x04,0xff,0x09,0x4f,0x00,0x07,0x80,0x1f,0x00,0x9f,0x05,0x28,0x00,0x00,0x00,
+    0x07,0x00,0x13,0x34,0x00,0x04,0x7f,0x07,0x4f,0x00,0x07,0x80,0x1f,0x00,0x37,0x04,
+    0x1e,0x00,0x00,0x00,0x07,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x2b,0x90
+};
+
+struct MockEddcSink {
+    const uint8_t *src;
+    uint32_t srcLen;
+    uint8_t  curSeg;
+    uint8_t  curOff;
+    bool     motWorks;
+    bool     ignoreSegment;
+    bool     failSegAttemptsOnce;
+    bool     abortOnDelay;
+    uint32_t segWrites;
+    uint32_t segChunkAttempts;
+    uint32_t delayCalls;
+};
+
+static bool mockEddcWriteSeg(void *ctx, uint8_t seg, bool noStop, uint32_t tries) {
+    (void)tries;
+    MockEddcSink *s = static_cast<MockEddcSink *>(ctx);
+    s->segWrites++;
+    if (!s->ignoreSegment) s->curSeg = seg;
+    if (!noStop) s->curSeg = 0u;
+    return true;
+}
+
+static bool mockEddcWriteOff(void *ctx, uint8_t off, bool noStop, uint32_t tries) {
+    (void)tries;
+    MockEddcSink *s = static_cast<MockEddcSink *>(ctx);
+    s->curOff = off;
+    if (s->curSeg > 0u && (off == 0x00u || off == 0x80u) && !s->motWorks) {
+        s->segChunkAttempts++;
+    }
+    if (!noStop) s->curSeg = 0u;
+    return true;
+}
+
+static bool mockEddcRead16(void *ctx, uint8_t *dst, bool noStop, uint32_t tries) {
+    (void)tries;
+    MockEddcSink *s = static_cast<MockEddcSink *>(ctx);
+    const bool motChainRead = noStop;
+    const bool corruptSeg1 = (s->curSeg > 0u && s->failSegAttemptsOnce && s->segChunkAttempts <= 2u);
+    const uint32_t absOff = static_cast<uint32_t>(s->curSeg) * 256u + s->curOff;
+    if ((!motChainRead || s->motWorks) && !corruptSeg1 && absOff + 16u <= s->srcLen) {
+        std::memcpy(dst, s->src + absOff, 16u);
+    } else {
+        std::memset(dst, 0xff, 16u);
+    }
+    s->curOff = static_cast<uint8_t>(s->curOff + 16u);
+    if (!noStop) s->curSeg = 0u;
+    return true;
+}
+
+static bool mockEddcDelayMs(void *ctx, uint32_t ms) {
+    (void)ms;
+    MockEddcSink *s = static_cast<MockEddcSink *>(ctx);
+    s->delayCalls++;
+    return !s->abortOnDelay;
+}
+
+static void fixEdidChecksum(uint8_t blk[128]) {
+    uint8_t sum = 0u;
+    for (uint32_t i = 0u; i < 127u; ++i) sum = static_cast<uint8_t>(sum + blk[i]);
+    blk[127] = static_cast<uint8_t>(0u - sum);
+}
+
+static void testLgUltraFineDisplayIdAndMultiBlockEdid() {
+    const EdidProductIdentity pid = decodeEdidProductIdentity(kLgUltraFine4kEdid, sizeof(kLgUltraFine4kEdid));
+    assert(pid.valid);
+    assert(std::strcmp(pid.mfg, "GSM") == 0);
+    assert(pid.vendorId == 0x1e6du);
+    assert(pid.productId == 0x5b7bu);
+    assert(pid.serialNumber == 0x000176a5u);
+    assert(pid.week == 11u && pid.year == 2020u);
+    assert(std::strcmp(pid.name, "LG UltraFine") == 0);
+
+    uint8_t zeroVendor[128];
+    std::memcpy(zeroVendor, kLgUltraFine4kEdid, 128u);
+    zeroVendor[8] = 0x00u; zeroVendor[9] = 0x00u;
+    zeroVendor[16] = 0xffu;
+    fixEdidChecksum(zeroVendor);
+    const EdidProductIdentity zpid = decodeEdidProductIdentity(zeroVendor, 128u);
+    assert(zpid.valid && zpid.mfg[0] == '\0' && zpid.vendorId == 0u && zpid.week == 0u && zpid.year == 2020u);
+
+    // Default `dp-wide=0` path (`parseEdidWithExtensions`): parses DisplayID Type I modes -> selects 2560x1440@60!
+    const EdidSummary lg = parseEdidWithExtensions(kLgUltraFine4kEdid, sizeof(kLgUltraFine4kEdid));
+    assert(lg.valid && lg.extCount == 2u && lg.extValid);
+    assert(lg.modeCount == 5u);
+
+    auto findMode = [&](const EdidSummary &s, uint16_t w, uint16_t h) -> const DpTimingMode * {
+        for (uint32_t i = 0u; i < s.modeCount; ++i) {
+            if (s.modes[i].hdisplay == w && s.modes[i].vdisplay == h) return &s.modes[i];
+        }
+        return nullptr;
+    };
+    const DpTimingMode *m4k  = findMode(lg, 3840u, 2160u);
+    const DpTimingMode *m3k  = findMode(lg, 3360u, 1890u);
+    const DpTimingMode *mQhd = findMode(lg, 2560u, 1440u);
+    const DpTimingMode *mFhd = findMode(lg, 1920u, 1080u);
+    const DpTimingMode *mVga = findMode(lg,  640u,  480u);
+    assert(m4k && m3k && mQhd && mFhd && mVga);
+    assert(mQhd->pclkKhz == 234590u && mQhd->vrefreshMhz == 60000u);
+    assert(mFhd->pclkKhz == 133320u && mFhd->vrefreshMhz == 60000u);
+
+    const int bestLg = pickBestDpMode(lg, kRateHbr2, 4u, 2560u, 0u);
+    assert(bestLg >= 0 && lg.modes[bestLg].hdisplay == 2560u && lg.modes[bestLg].vdisplay == 1440u);
+
+    uint8_t clean[kMaxEdidBytes] = {};
+    const uint32_t cleanLen256 = sanitizePublishedEdid(kLgUltraFine4kEdid, 256u, clean);
+    assert(cleanLen256 == 256u && clean[126] == 1u);
+    assert(edidBlockContentOk(clean, true) && edidBlockContentOk(clean + 128u, false));
+
+    // Full 3-block (384B) EDID: Block 1 = DisplayID 0x70, Block 2 = CTA-861 0x02 with audio & 720p60:
+    uint8_t edid384[384] = {};
+    std::memcpy(edid384, kLgUltraFine4kEdid, 256u);
+    std::memcpy(edid384 + 256u, kDellEdid + 128u, 128u);
+
+    MockEddcSink sinkMot = {};
+    sinkMot.src = edid384;
+    sinkMot.srcLen = sizeof(edid384);
+    sinkMot.motWorks = true;
+    EdidBlockIo motIo = { &sinkMot, mockEddcWriteOff, mockEddcRead16, mockEddcDelayMs };
+    EdidBlockStats motSt = {};
+    uint32_t segFails = 0u;
+    uint8_t out384[kMaxEdidBytes] = {};
+    assert(readEdidAllBlocksRobust(motIo, mockEddcWriteSeg, out384, &motSt, &segFails) == 384u);
+    assert(std::memcmp(out384, edid384, 384u) == 0 && segFails == 0u);
+    assert(sinkMot.segWrites == 1u && motSt.segAttempts == 0u);
+
+    MockEddcSink sinkSeg = {};
+    sinkSeg.src = edid384;
+    sinkSeg.srcLen = sizeof(edid384);
+    sinkSeg.motWorks = false;
+    sinkSeg.failSegAttemptsOnce = true;
+    EdidBlockIo segIo = { &sinkSeg, mockEddcWriteOff, mockEddcRead16, mockEddcDelayMs };
+    EdidBlockStats segSt = {};
+    std::memset(out384, 0, sizeof(out384));
+    assert(readEdidAllBlocksRobust(segIo, mockEddcWriteSeg, out384, &segSt, &segFails) == 384u);
+    assert(std::memcmp(out384, edid384, 384u) == 0 && segFails == 0u);
+    assert(sinkSeg.delayCalls == 1u);
+
+    const EdidSummary lg3 = parseEdidWithExtensions(out384, 384u);
+    assert(lg3.valid && lg3.extValid && lg3.basicAudio);
+    assert(findMode(lg3, 2560u, 1440u) != nullptr && findMode(lg3, 1280u, 720u) != nullptr);
+    assert(sanitizePublishedEdid(out384, 384u, clean) == 384u && clean[126] == 2u);
+
+    // `dp-wide=1` path (`parseEdidInto` + `parseEdidExtensions(..., /*addModes=*/false)` + `completeModes`):
+    // sets `extValid = true` and `basicAudio = true` from Block 2 CTA-861, adds DisplayID modes with
+    // `preferred` preserved, and ALSO parses Block 2 CTA-861 standard SVDs (`VIC 4` = 1280x720@60)!
+    EdidSummary lgWide = {};
+    parseEdidInto(out384, 384u, &lgWide);
+    assert(lgWide.valid && !lgWide.basicAudio && lgWide.modeCount == 2u);
+    parseEdidExtensions(out384, 384u, &lgWide, false);
+    assert(lgWide.extValid && lgWide.basicAudio && lgWide.modeCount == 2u);
+    opd2515_dpwide::Extras lgWideEx = {};
+    opd2515_dpwide::completeModes(out384, 384u, kRateHbr2, 4u, &lgWide, &lgWideEx);
+    assert(lgWideEx.badBlocks == 0u);
+    assert(findMode(lgWide, 3840u, 2160u) != nullptr && findMode(lgWide, 3840u, 2160u)->preferred == 1u);
+    assert(findMode(lgWide, 2560u, 1440u) != nullptr);
+    assert(findMode(lgWide, 1280u, 720u) != nullptr); // Block 2 CTA-861 VIC 4 SVD preserved in dp-wide=1!
+
+    MockEddcSink sinkNoSeg = {};
+    sinkNoSeg.src = edid384;
+    sinkNoSeg.srcLen = sizeof(edid384);
+    sinkNoSeg.motWorks = true;
+    sinkNoSeg.ignoreSegment = true;
+    EdidBlockIo noSegIo = { &sinkNoSeg, mockEddcWriteOff, mockEddcRead16, mockEddcDelayMs };
+    assert(readEdidAllBlocksRobust(noSegIo, mockEddcWriteSeg, out384, nullptr, &segFails) == 256u);
+    assert(segFails == 1u);
+
+    MockEddcSink sinkAbort = {};
+    sinkAbort.src = edid384;
+    sinkAbort.srcLen = sizeof(edid384);
+    sinkAbort.motWorks = false;
+    sinkAbort.failSegAttemptsOnce = true;
+    sinkAbort.abortOnDelay = true;
+    EdidBlockIo abortIo = { &sinkAbort, mockEddcWriteOff, mockEddcRead16, mockEddcDelayMs };
+    assert(readEdidAllBlocksRobust(abortIo, mockEddcWriteSeg, out384, nullptr, &segFails) == 0u);
+    assert(segFails == 1u); // HPD abort does not count as segmentFail
+
+    // DisplayID v2.0 (`0x20`) extension block containing BOTH Type VII (`0x22`, 21-byte stride)
+    // AND legacy Type I (`0x03`, 10 kHz units, e.g. 1920x1080@60) + DisplayID CTA (`0x81`, VIC 4 + VIC 97)
+    uint8_t did2[256] = {};
+    std::memcpy(did2, kLgUltraFine4kEdid, 128u);
+    did2[126] = 1u;
+    fixEdidChecksum(did2);
+    uint8_t *x = did2 + 128u;
+    x[0] = 0x70u; x[1] = 0x20u; x[2] = 53u;
+    // Block A: Type VII (`0x22`, rev=2 with 1 extra byte -> 21-byte stride), 2560x1440@60 preferred
+    x[5] = 0x22u; x[6] = 0x12u; x[7] = 21u;
+    std::memcpy(x + 8u, kLgUltraFine4kEdid + 128u + 42u + 20u, 20u);
+    x[8] = 0x5du; x[9] = 0x94u; x[10] = 0x03u;
+    x[11] = 0x84u; // preferred bit 7 = 1
+    x[28] = 0xaau;
+    // Block B: Type I (`0x03`, 10 kHz units) inside a DisplayID 2.0 (`0x20`) section (1920x1080@60)
+    x[29] = 0x03u; x[30] = 0x00u; x[31] = 20u;
+    std::memcpy(x + 32u, kLgUltraFine4kEdid + 128u + 42u + 40u, 20u);
+    // Block C: DisplayID CTA data block (`0x81`) advertising VIC 4 (1280x720@60) & VIC 90 (2560x1080@60)
+    x[52] = 0x81u; x[53] = 0x00u; x[54] = 3u;
+    x[55] = 0x42u; x[56] = 4u; x[57] = 90u;
+    uint8_t dsum = 0u;
+    for (uint32_t i = 1u; i < 5u + 53u; ++i) dsum = static_cast<uint8_t>(dsum + x[i]);
+    x[5u + 53u] = static_cast<uint8_t>(0u - dsum);
+    fixEdidChecksum(x);
+
+    const EdidSummary eDid2 = parseEdidWithExtensions(did2, sizeof(did2));
+    assert(eDid2.valid && eDid2.extValid);
+    const DpTimingMode *mDid2 = findMode(eDid2, 2560u, 1440u);
+    assert(mDid2 && mDid2->pclkKhz == 234590u && mDid2->preferred == 1u);
+    // Both Type I (`0x03`) and DisplayID CTA (`0x81`) modes MUST be parsed under DisplayID 2.0 (`0x20`)!
+    assert(findMode(eDid2, 1920u, 1080u) != nullptr);
+    assert(findMode(eDid2, 1280u, 720u) != nullptr);
+    assert(findMode(eDid2, 2560u, 1080u) != nullptr);
+
+    // Same DisplayID 2.0 vector through `dp-wide=1` (`completeModes`): preserves `preferred == 1u` & `0x81` SVDs!
+    {
+        uint8_t did2NoBase4k[256] = {};
+        std::memcpy(did2NoBase4k, did2, sizeof(did2));
+        // Replace Block 0 DTD #0 with an empty descriptor so 2560x1440@60 `preferred` comes solely from DisplayID!
+        std::memset(did2NoBase4k + 54u, 0, 18u);
+        did2NoBase4k[57] = 0x10u;
+        fixEdidChecksum(did2NoBase4k);
+        EdidSummary sWideDid2 = {};
+        opd2515_dpwide::Extras exDid2 = {};
+        parseEdidInto(did2NoBase4k, sizeof(did2NoBase4k), &sWideDid2);
+        parseEdidExtensions(did2NoBase4k, sizeof(did2NoBase4k), &sWideDid2, false);
+        opd2515_dpwide::completeModes(did2NoBase4k, sizeof(did2NoBase4k), kRateHbr2, 4u, &sWideDid2, &exDid2);
+        assert(exDid2.badBlocks == 0u && sWideDid2.extValid);
+        const DpTimingMode *wQhd = findMode(sWideDid2, 2560u, 1440u);
+        assert(wQhd && wQhd->preferred == 1u);
+        assert(findMode(sWideDid2, 1920u, 1080u) != nullptr);
+        assert(findMode(sWideDid2, 1280u, 720u) != nullptr);
+        assert(findMode(sWideDid2, 2560u, 1080u) != nullptr);
+    }
+
+    // Corrupt DisplayID inner checksum MUST be rejected in BOTH `dp-wide=0` and `dp-wide=1` (`completeModes`)!
+    x[8] ^= 0x01u;
+    fixEdidChecksum(x);
+    const EdidSummary eBadDid = parseEdidWithExtensions(did2, sizeof(did2));
+    assert(eBadDid.valid && !eBadDid.extValid && findMode(eBadDid, 2560u, 1440u) == nullptr);
+    {
+        EdidSummary eBadWide = {};
+        opd2515_dpwide::Extras exBad = {};
+        parseEdidInto(did2, sizeof(did2), &eBadWide);
+        parseEdidExtensions(did2, sizeof(did2), &eBadWide, false);
+        opd2515_dpwide::completeModes(did2, sizeof(did2), kRateHbr2, 4u, &eBadWide, &exBad);
+        assert(eBadWide.valid && !eBadWide.extValid && exBad.badBlocks == 1u);
+        assert(findMode(eBadWide, 2560u, 1440u) == nullptr && findMode(eBadWide, 1920u, 1080u) == nullptr);
+    }
+
+    uint8_t ovfDesc[20] = {};
+    ovfDesc[4] = 0xffu; ovfDesc[5] = 0xffu;
+    ovfDesc[6] = 0x4fu; ovfDesc[12] = 0x9fu; ovfDesc[13] = 0x05u; ovfDesc[14] = 0x28u;
+    DpTimingMode dummyM = {};
+    assert(!parseDisplayIdDetailedTiming(ovfDesc, false, &dummyM));
+
+    // Publication, S1 rebuild, seqcount mode-switch, single-flight work queue, and IODisplay sync tests:
+    {
+        const EdidSummary eLgPub = parseEdidWithExtensions(kLgUltraFine4kEdid, sizeof(kLgUltraFine4kEdid));
+        int qhdIdx = -1, fhdIdx = -1;
+        for (uint32_t i = 0u; i < eLgPub.modeCount; ++i) {
+            if (eLgPub.modes[i].hdisplay == 2560u && eLgPub.modes[i].vdisplay == 1440u) qhdIdx = static_cast<int>(i);
+            if (eLgPub.modes[i].hdisplay == 1920u && eLgPub.modes[i].vdisplay == 1080u) fhdIdx = static_cast<int>(i);
+        }
+        assert(qhdIdx >= 0 && fhdIdx >= 0);
+        uint8_t pubMap[32] = {};
+        uint32_t pubCnt = 0u, pubChosen = 0u;
+
+        assert(selectDpPublishedModes(true, true, true, true, eLgPub, qhdIdx, 0x0au, 4u, 0x0au, 4u, 2560u, 0u,
+                                      32u, pubMap, &pubCnt, &pubChosen));
+        assert(pubCnt == 3u && pubChosen < pubCnt && pubMap[pubChosen] == static_cast<uint8_t>(qhdIdx));
+        assert(selectDpPublishedModes(true, true, true, true, eLgPub, qhdIdx, 0x0au, 4u, 0x0au, 4u, 2560u, 0u,
+                                      1u, pubMap, &pubCnt, &pubChosen));
+        assert(pubCnt == 1u && pubChosen == 0u && pubMap[0] == static_cast<uint8_t>(qhdIdx));
+        assert(!selectDpPublishedModes(true, false, true, true, eLgPub, qhdIdx, 0x0au, 4u, 0x0au, 4u, 2560u, 0u,
+                                       32u, pubMap, &pubCnt, &pubChosen));
+        assert(!selectDpPublishedModes(true, true, false, true, eLgPub, fhdIdx, 0x06u, 4u, 0x14u, 2u, 2560u, 0u,
+                                       32u, pubMap, &pubCnt, &pubChosen));
+        assert(!selectDpPublishedModes(true, true, true, true, eLgPub, fhdIdx, 0x06u, 4u, 0x14u, 2u, 2560u, 0u,
+                                       32u, pubMap, &pubCnt, &pubChosen));
+        assert(!selectDpPublishedModes(true, true, true, true, eLgPub, fhdIdx, 0x06u, 2u, 0x14u, 2u, 2560u, 0u,
+                                       32u, pubMap, &pubCnt, &pubChosen));
+        // If `chosenEdidIdx` fits `fitTrained` but does NOT fit `fitCap` when `maxOutModes` truncates: MUST reject!
+        assert(!selectDpPublishedModesChecked(
+            true, true, true, true, 3u, /*chosenEdidIdx=*/2, 4u, 4u, /*maxOutModes=*/1u,
+            pubMap, &pubCnt, &pubChosen,
+            [](uint32_t) { return true; },
+            [](uint32_t idx) { return idx != 2u; }));
+
+        assert(!dpNeedsS1Rebuild(false, false, false, true, true));
+        assert(!dpNeedsS1Rebuild(true, false, false, false, false));
+        assert(dpNeedsS1Rebuild(true, false, false, false, true));
+        assert(dpNeedsS1Rebuild(true, false, true,  false, false));
+        assert(dpNeedsS1Rebuild(true, false, true,  true,  true));
+
+        assert(!dpShouldAbortTrain(true, false, false, true, false, false, false, false, 4));
+        assert(!dpShouldAbortTrain(true, false, false, true, false, false, false, false, 2));
+        assert(dpShouldAbortTrain(true, true, false, true, false, false, true, false, 4));
+        assert(dpShouldAbortTrain(true, false, true, true, false, false, false, false, 4));
+        assert(dpShouldAbortTrain(false, false, false, true, false, false, false, false, 4));
+        assert(dpShouldAbortTrain(true, false, false, false, false, false, false, false, 4));
+        assert(dpShouldAbortTrain(true, false, false, true, false, false, false, true, 4));
+        assert(dpShouldAbortTrain(true, false, false, true, false, false, false, false, 1)); // S1-only MUST abort S2 train!
+        assert(dpShouldAbortTrain(true, false, false, true, false, false, false, false, 0));
+
+        assert(dpShouldReconcileAfterModeSwitchFail(5u, 5u));  // recovers on BOTH dp-wide=0 and dp-wide=1
+        assert(!dpShouldReconcileAfterModeSwitchFail(5u, 6u)); // sleep/wake epoch advanced -> screenOn owns reconcile
+
+        bool retry = false;
+        uint8_t edidIdx = 0xffu;
+        assert(!finalizeDpModeEdidIdxAttempt(2u, 1u, 5u, 2u, 32u, 3u, 4u, &retry, &edidIdx));
+        assert(retry && edidIdx == 0xffu);
+        edidIdx = 2u;
+        assert(!finalizeDpModeEdidIdxAttempt(4u, 1u, 2u, 0xffu, 32u, 3u, 4u, &retry, &edidIdx));
+        assert(!retry && edidIdx == 0xffu);
+        uint64_t packedReq = 0ULL;
+        assert(finalizeDpModeEdidIdxAttempt(4u, 1u, 2u, 1u, 32u, 1u, 4u, &retry, &edidIdx, 9u, &packedReq));
+        assert(!retry && edidIdx == 1u && packedReq != 0ULL);
+
+        int decIdx = -1;
+        assert(decodeDpPendingModeReq(packedReq, 9u, true, 3u, &decIdx) && decIdx == 1);
+        assert(!decodeDpPendingModeReq(packedReq, 10u, true, 3u, &decIdx) && decIdx == -1);
+        assert(!decodeDpPendingModeReq(packedReq, 9u, false, 3u, &decIdx));
+        assert(!decodeDpPendingModeReq(packedReq, 9u, true, 1u, &decIdx));
+
+        {
+            int ri = 0; uint8_t ln = 4u;
+            const uint8_t crLostUpper2[6] = { 0x77u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+            assert(dpTrainFallback(true, crLostUpper2, &ri, 2, &ln) && ln == 2u && ri == 2);
+            ri = 0; ln = 2u;
+            const uint8_t crLostLane1[6] = { 0x07u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+            assert(dpTrainFallback(true, crLostLane1, &ri, 2, &ln) && ln == 1u && ri == 2);
+            ri = 0; ln = 1u;
+            const uint8_t crLostAll[6] = { 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+            assert(!dpTrainFallback(true, crLostAll, &ri, 2, &ln));
+        }
+
+        {
+            volatile uint32_t pending = 0u, running = 0u;
+            assert(!queueDpWorkBits(&pending, 0u));
+            assert(queueDpWorkBits(&pending, 1u << 6));
+            assert(tryEnterDpWork(&running) && running == 1u);
+            assert(nextDpWorkMaskOrExit(&pending, &running) == (1u << 6));
+            assert(queueDpWorkBits(&pending, 1u << 6));
+            assert(queueDpWorkBits(&pending, 1u << 7));
+            assert(!tryEnterDpWork(&running));
+            assert(nextDpWorkMaskOrExit(&pending, &running) == ((1u << 6) | (1u << 7)));
+            assert(nextDpWorkMaskOrExit(&pending, &running) == 0u && running == 0u);
+        }
+
+        {
+            uint8_t cleanBuf[512] = {};
+            const DpOutIoDisplayProps badProps = computeDpOutIoDisplayProps(nullptr, 0u, cleanBuf);
+            assert(!badProps.hasValidEdid && badProps.vendorId == 0x55d8u && badProps.productId == 0xd6u);
+
+            // Valid EDID with zero/non-PNP vendor bytes MUST normalize to `(0x55d8u, 0xd6u)` matching parent `IOMobileFramebuffer`!
+            uint8_t zeroVend128[128] = {};
+            std::memcpy(zeroVend128, zeroVendor, 128u);
+            zeroVend128[126] = 0u;
+            fixEdidChecksum(zeroVend128);
+            const DpOutIoDisplayProps zvProps = computeDpOutIoDisplayProps(zeroVend128, sizeof(zeroVend128), cleanBuf);
+            assert(zvProps.hasValidEdid && zvProps.vendorId == 0x55d8u && zvProps.productId == 0xd6u);
+
+            DpOutDisplaySyncState syncSt = {};
+            bool pubUuid = false;
+            assert(planDpOutDisplaySync(&syncSt, false, 0u, 0u, &pubUuid) == kDpOutDispNoAttach);
+            assert(pubUuid && !syncSt.attachInFlight && !syncSt.childAttached);
+
+            uint8_t dellEdid[128] = {};
+            std::memcpy(dellEdid, kDellEdid, 128u);
+            dellEdid[126] = 0u;
+            fixEdidChecksum(dellEdid);
+            const DpOutIoDisplayProps dellProps = computeDpOutIoDisplayProps(dellEdid, sizeof(dellEdid), cleanBuf);
+            assert(dellProps.hasValidEdid && dellProps.vendorId == 0x10acu && dellProps.productId == 0x2011u);
+            assert(planDpOutDisplaySync(&syncSt, true, dellProps.vendorId, dellProps.productId, &pubUuid) == kDpOutDispSpawnAttach);
+            assert(!pubUuid && syncSt.attachInFlight);
+
+            const DpOutIoDisplayProps lgProps = computeDpOutIoDisplayProps(kLgUltraFine4kEdid, sizeof(kLgUltraFine4kEdid), cleanBuf);
+            assert(lgProps.hasValidEdid && lgProps.vendorId == 0x1e6du && lgProps.productId == 0x5b7bu);
+            assert(planDpOutDisplaySync(&syncSt, true, lgProps.vendorId, lgProps.productId, &pubUuid) == kDpOutDispNoAttach);
+
+            bool finValid = false; uint32_t finV = 0u, finP = 0u;
+            assert(finishDpOutDisplayAttach(&syncSt, true, &finValid, &finV, &finP));
+            assert(finValid && finV == 0x1e6du && finP == 0x5b7bu);
+            assert(planDpOutDisplaySync(&syncSt, true, dellProps.vendorId, dellProps.productId, &pubUuid) == kDpOutDispRefreshChild);
+            assert(planDpOutDisplaySync(&syncSt, false, 0u, 0u, &pubUuid) == kDpOutDispRefreshChild);
+            assert(!syncSt.latestHasValidEdid && syncSt.latestVendorId == 0x55d8u && syncSt.latestProductId == 0xd6u);
+        }
+
+        // Regression (`[OPEN-1]`): When USB3 SuperSpeed Host is active (`usb3HostActive == true`) on a
+        // Pin C/E 4-lane Alt-Mode notification (`panMode == 1u`), `planQmpComForDp` keeps `usb3_dp_com`
+        // in 2-lane combo mode (`!needComReset`, `modeCtrl == 0x03`). S1 `s1Combo`, S2 `dpEffectiveMaxLanes`,
+        // `dpEffectivePublishLaneCap`, and `dpNeedsS1Rebuild` MUST all honor `s1Combo = !cplan.needComReset`
+        // (2 lanes while USB3 SS is live, then rebuild to 4 lanes once `usb3HostActive` becomes `false`).
+        {
+            const QmpComPlan cplanUsb3Live = planQmpComForDp(0x03u, /*comboTwoLane=*/false, /*reverse=*/false, /*usb3HostActive=*/true);
+            const bool s1ComboRecorded = !cplanUsb3Live.needComReset;
+            assert(s1ComboRecorded && cplanUsb3Live.modeCtrl == 0x03u);
+            assert(dpEffectiveWantCombo(/*panMode=*/1u, /*usb3HostActive=*/true));
+            assert(!dpEffectiveWantCombo(/*panMode=*/1u, /*usb3HostActive=*/false));
+            assert(dpEffectiveWantCombo(/*panMode=*/2u, /*usb3HostActive=*/false));
+            assert(dpEffectiveMaxLanes(/*panMode=*/1u, s1ComboRecorded, /*dpcdMaxLanes=*/4u) == 2u);
+            assert(dpEffectiveMaxLanes(/*panMode=*/1u, /*s1Combo=*/false, /*dpcdMaxLanes=*/4u) == 4u);
+            assert(dpEffectivePublishLaneCap(/*panMode=*/1u, /*dpcdMaxLanes=*/4u, /*trainedLanes=*/0u, s1ComboRecorded) == 2u);
+            assert(dpEffectivePublishLaneCap(/*panMode=*/1u, /*dpcdMaxLanes=*/4u, /*trainedLanes=*/4u, /*s1Combo=*/false) == 4u);
+            assert(!dpNeedsS1Rebuild(/*s1Up=*/true, /*sbuRev=*/false, s1ComboRecorded,
+                                     /*wantRev=*/false, dpEffectiveWantCombo(1u, /*usb3HostActive=*/true)));
+            assert(dpNeedsS1Rebuild(/*s1Up=*/true, /*sbuRev=*/false, s1ComboRecorded,
+                                    /*wantRev=*/false, dpEffectiveWantCombo(1u, /*usb3HostActive=*/false)));
+            assert(!dpNeedsS1RebuildForPan(/*s1Up=*/true, /*sbuRev=*/false, s1ComboRecorded,
+                                           /*panOrient=*/1u, /*panMode=*/1u, /*usb3HostActive=*/true));
+            assert(dpNeedsS1RebuildForPan(/*s1Up=*/true, /*sbuRev=*/false, s1ComboRecorded,
+                                          /*panOrient=*/1u, /*panMode=*/1u, /*usb3HostActive=*/false));
+            assert(dpNeedsS1RebuildForPan(/*s1Up=*/true, /*sbuRev=*/false, s1ComboRecorded,
+                                          /*panOrient=*/2u, /*panMode=*/1u, /*usb3HostActive=*/true));
+        }
+
+        // Regression (`[OPEN-2]`): `parseDisplayIdDetailedTiming` MUST reject adversarial `ha`, `va`,
+        // `hbl`, or `vbl` > `0x3fff` so `htot = ha + hbl` and `vtot = va + vbl` never exceed `0xffff`
+        // (16-bit `DP_TOTAL_HOR_VER` / `computeDpoIntfTiming` fields) or overflow 32-bit `vtot * htot`.
+        {
+            uint8_t badDid[256] = {};
+            std::memcpy(badDid, kLgUltraFine4kEdid, 256u);
+            badDid[126] = 1u;
+            fixEdidChecksum(badDid);
+            uint8_t *ext = badDid + 128u;
+            std::memset(ext, 0, 128u);
+            // 4-byte DisplayID section header at ext[1..4]; data blocks start at ext[5]; checksum at ext[5 + 23].
+            ext[0] = 0x70u; ext[1] = 0x12u; ext[2] = 23u; ext[3] = 0x00u; ext[4] = 0x00u;
+            ext[5] = 0x03u; ext[6] = 0x00u; ext[7] = 20u;
+            uint8_t *dtd = ext + 8u;
+            // rawClk = 14849 -> 148500 kHz, ha = 1920 (1919), hbl = 64000 (63999 -> htot = 65920 > 0xffff!),
+            // va = 1080 (1079), vbl = 65000 (64999 -> vtot = 66080 > 0xffff!).
+            dtd[0] = 0x01u; dtd[1] = 0x3au; dtd[2] = 0x00u; dtd[3] = 0x80u;
+            dtd[4] = 0x7fu; dtd[5] = 0x07u; // ha = 1920
+            dtd[6] = 0xffu; dtd[7] = 0xf9u; // hbl = 64000 (> 0x3fff!)
+            dtd[8] = 0x63u; dtd[9] = 0x00u; // hfp = 100
+            dtd[10] = 0x63u; dtd[11] = 0x00u; // hsw = 100
+            dtd[12] = 0x37u; dtd[13] = 0x04u; // va = 1080
+            dtd[14] = 0xe7u; dtd[15] = 0xfdu; // vbl = 65000 (> 0x3fff!)
+            dtd[16] = 0x09u; dtd[17] = 0x00u; // vfp = 10
+            dtd[18] = 0x09u; dtd[19] = 0x00u; // vsw = 10
+            uint8_t innerSum = 0u;
+            for (uint32_t i = 1u; i <= 4u + 23u; ++i) innerSum = static_cast<uint8_t>(innerSum + ext[i]);
+            ext[5u + 23u] = static_cast<uint8_t>((256u - innerSum) & 0xffu);
+            fixEdidChecksum(ext);
+
+            DpTimingMode tmpMode = {};
+            assert(!parseDisplayIdDetailedTiming(dtd, false, &tmpMode));
+            EdidSummary badSum = {};
+            parseEdidInto(badDid, 256u, &badSum);
+            const uint32_t baseModes = badSum.modeCount;
+            parseEdidExtensions(badDid, 256u, &badSum, true);
+            assert(badSum.extValid && badSum.modeCount == baseModes);
+        }
+
+        // Regression (`[OPEN-3]`): Post-S1-failure reconcile symmetry when `screenOff`, `enableMode <= 0`,
+        // or `!panLive` raced with an in-progress S1 probe while avoiding reconcile loops on active ports.
+        {
+            assert(!dpNeedsPostS1FailReconcile(/*curMode=*/4, /*screenOff=*/false, /*panLive=*/true, /*s1HasState=*/true));
+            assert(!dpNeedsPostS1FailReconcile(/*curMode=*/1, /*screenOff=*/false, /*panLive=*/true, /*s1HasState=*/true));
+            assert(!dpNeedsPostS1FailReconcile(/*curMode=*/4, /*screenOff=*/true,  /*panLive=*/false, /*s1HasState=*/false));
+            assert(dpNeedsPostS1FailReconcile(/*curMode=*/4, /*screenOff=*/true,  /*panLive=*/true,  /*s1HasState=*/true));
+            assert(dpNeedsPostS1FailReconcile(/*curMode=*/0, /*screenOff=*/false, /*panLive=*/true,  /*s1HasState=*/true));
+            assert(dpNeedsPostS1FailReconcile(/*curMode=*/4, /*screenOff=*/false, /*panLive=*/false, /*s1HasState=*/true));
+        }
+    }
+}
+
 int main() {
     testWas4783Arbitration();
     testQmpComCoexistence();
@@ -609,6 +1273,7 @@ int main() {
     testMsaAndLinkBudget();
     testDpAudioHelpersAndAudioReach();
     testEdidBlockBridgeRetry();
-    std::printf("dp_host_test: ALL PASS (11/11 suites)\n");
+    testLgUltraFineDisplayIdAndMultiBlockEdid();
+    std::printf("dp_host_test: ALL PASS (12/12 suites)\n");
     return 0;
 }

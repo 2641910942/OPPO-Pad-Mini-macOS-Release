@@ -86,11 +86,24 @@ enum DpCmdMask : uint32_t {
     kDpCmdErrors    = 1u << 11,
 };
 
+struct PanSnap {
+    uint8_t  port;
+    uint8_t  orient;
+    uint8_t  mux;
+    uint8_t  pin;
+    uint8_t  mode;
+    bool     hpd;
+    bool     irq;
+    uint32_t rxCnt;
+};
+
 struct DpState {
-    bool              inited;
+    volatile uint32_t inited;
     IOLock           *lock;
+    IOLock           *panLock;      // Leaf lock for `pan*` ONLY (never blocks PMIC-GLINK on `gDp.lock`)
     IOLock           *streamLock;
     thread_call_t     workCall;
+    volatile uint32_t workRunning;
     volatile uint32_t pendingCmd;
     volatile int32_t  enableMode;   // 0=OFF, 1=S1, 2=S2a(TPG), 3=S2b(DPU bars), 4=S3(macOS)
     volatile uint32_t screenOff;    // 1 while display sleep active (Opd2515Buttons)
@@ -114,7 +127,7 @@ struct DpState {
     bool              panHpd;
     bool              panIrq;
     uint32_t          panRxCnt;
-    uint64_t          lastLinkChangeMs;
+    volatile uint64_t lastLinkChangeMs;
 
     // Saved hardware values for clean S1 undo
     bool              savedDispAuxClk;
@@ -135,10 +148,11 @@ struct DpState {
     uint32_t          prevAuxLimits;
     bool              sbuEnabled;
     bool              sbuReverse;
+    bool              s1Combo;
 
     // Saved S2 clock/PHY/stream state
-    bool              linkClkOn;
-    bool              pixelClkOn;
+    volatile uint32_t linkClkOn;
+    volatile uint32_t pixelClkOn;
     uint32_t          prevLinkCbcr;
     uint32_t          prevLinkIntfCbcr;
     uint32_t          prevLinkRcgCfg;
@@ -147,6 +161,7 @@ struct DpState {
 
     // Active S2 link & mode state
     int               trainedRateIdx; // 0=RBR, 1=HBR, 2=HBR2, 3=HBR3
+    int               maxTrainableRateIdx; // -1 = unclamped; clamped on rate/lane fallback
     uint8_t           trainedLanes;
     uint8_t           trainSwing;
     uint8_t           trainPre;
@@ -156,7 +171,7 @@ struct DpState {
     bool              tpgOn;
     uint32_t          tmdsMaxKhz;
     int               chosenEdidIdx;
-    volatile int32_t  pendingEdidMode; // -1 = none
+    volatile uint64_t pendingModeReq; // (uint64_t(linkSeq) << 32) | edidIdx; 0 = none
     uint32_t          linkSeq;
 
     // Published link contract (seqcount-protected by lkGen; odd = write in progress)
@@ -186,7 +201,7 @@ struct DpState {
     bool              haveExtCaps;
     bool              haveLinkSt;
     DpcdCaps          dpcd;
-    uint8_t           edidBuf[256];
+    uint8_t           edidBuf[OPD2515_DP_EDID_MAX];
     uint32_t          edidLen;
     EdidSummary       edid;
     char              lastStage[32];
@@ -197,8 +212,6 @@ struct DpState {
     opd2515_dpwide::Limits limits;          // that mode's, for the list macOS gets: the mode on the link must be in it
     opd2515_dpwide::Plan   plan;            // of the mode on the link
     opd2515_dpwide::Extras extras;
-    uint8_t                edidMore[256];   // blocks 2 and 3
-    uint32_t               edidMoreLen;
     uint32_t               segmentFails;
     uint32_t               refused[opd2515_dpwide::kWhyCount];   // the screen's modes by verdict, from the last publication
     uint32_t               switchBack;      // a mode switch ended in the old mode because the link was not good enough
@@ -210,6 +223,47 @@ struct DpState {
 };
 
 DpState gDp;
+
+PanSnap snapPan() {
+    PanSnap s = {};
+    IOLock *lk = gDp.panLock;
+    if (lk) IOLockLock(lk);
+    s.port   = gDp.panPort;
+    s.orient = gDp.panOrient;
+    s.mux    = gDp.panMux;
+    s.pin    = gDp.panPin;
+    s.mode   = gDp.panMode;
+    s.hpd    = gDp.panHpd;
+    s.irq    = gDp.panIrq;
+    s.rxCnt  = gDp.panRxCnt;
+    if (lk) IOLockUnlock(lk);
+    return s;
+}
+
+inline bool isPanLive(const PanSnap &p) {
+    return p.orient != 0u && p.pin != 0u && p.hpd;
+}
+
+inline bool wantComboNow(const PanSnap &p) {
+    return dpEffectiveWantCombo(p.mode, opd2515_usb_is_ss_host_active() != 0);
+}
+
+inline bool s1HasStateNow() {
+    return (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) || gDp.savedQmpCom || gDp.sbuEnabled;
+}
+
+inline bool s1NeedsRebuildNow(const PanSnap &p) {
+    return dpNeedsS1RebuildForPan(s1HasStateNow(), gDp.sbuReverse, gDp.s1Combo,
+                                  p.orient, p.mode, opd2515_usb_is_ss_host_active() != 0);
+}
+
+bool shouldAbortDpTrain(bool reverseOrient) {
+    const PanSnap p = snapPan();
+    return dpShouldAbortTrain(isPanLive(p), p.orient == 2u, wantComboNow(p),
+                              s1HasStateNow(), gDp.sbuReverse, gDp.s1Combo, reverseOrient,
+                              __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u,
+                              __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE));
+}
 
 __attribute__((noinline))
 uint64_t dpNowMs() {
@@ -267,11 +321,14 @@ opd2515_dpwide::Limits wideLimits() {
 // The most the link can do with this screen and cable: rate index and lanes.
 __attribute__((noinline))
 void linkCapability(int *rateIdx, uint8_t *lanes) {
-    const int ri = findDpPllRateIndex(gDp.dpcd.maxBwCode);
-    uint8_t ln = gDp.dpcd.maxLanes;
-    if (gDp.panMode != 1u && ln > 2u) ln = 2u;   // the other two carry USB 3
-    *rateIdx = (ri < 0) ? 1 : ri;
-    *lanes   = ln ? ln : 2u;
+    const PanSnap pan = snapPan();
+    int ri = findDpPllRateIndex(gDp.dpcd.maxBwCode);
+    if (ri < 0) ri = 1;
+    if (gDp.maxTrainableRateIdx >= 0 && gDp.maxTrainableRateIdx < ri) {
+        ri = gDp.maxTrainableRateIdx;
+    }
+    *rateIdx = ri;
+    *lanes   = dpEffectiveMaxLanes(pan.mode, gDp.s1Combo, gDp.dpcd.maxLanes);
 }
 
 // ---- Pure Read-Only Gated Census (`dp regs`) ----
@@ -449,6 +506,11 @@ struct DpEdidReadCtx {
     uint32_t hpdAborts;
 };
 
+bool dpEdidWriteSegment(void *ctx, uint8_t seg, bool noStop, uint32_t tries) {
+    (void)ctx;
+    return auxTry(false, false, noStop, 0x30u, &seg, 1u, tries) == 0u;
+}
+
 bool dpEdidWriteOffset(void *ctx, uint8_t off, bool noStop, uint32_t tries) {
     (void)ctx;
     return auxTry(false, false, noStop, 0x50u, &off, 1u, tries) == 0u;
@@ -467,7 +529,7 @@ bool dpEdidDelayMs(void *ctx, uint32_t ms) {
     IOSleep(ms);
     IOLockLock(gDp.lock);
     // A system sleep may have ended everything meanwhile, before the display loses its power.
-    const bool hpdOk = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) && gDp.rests == rests;
+    const bool hpdOk = isPanLive(snapPan()) && gDp.rests == rests;
     if (!hpdOk) {
         DpEdidReadCtx *c = static_cast<DpEdidReadCtx *>(ctx);
         if (c) c->hpdAborts++;
@@ -503,65 +565,81 @@ bool waitIntr2Bit(uint32_t bit, uint32_t msLimit) {
     return false;
 }
 
+void queueDpCmd(uint32_t bits);
+
 // ---- Link Contract Publication (seqcount protected) ----
 __attribute__((noinline))
 void publishLinkLocked(bool up, const char *why) {
     __atomic_fetch_add(&gDp.lkGen, 1u, __ATOMIC_ACQ_REL); // odd = writing
     memset(&gDp.lk, 0, sizeof(gDp.lk));
+    const PanSnap pan = snapPan();
+    const bool panLive = isPanLive(pan);
+    const bool panMatchesS1 = !s1NeedsRebuildNow(pan);
+    const bool s2Up = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u);
     gDp.linkSeq++;
+    if (gDp.linkSeq == 0u) gDp.linkSeq = 1u;
     gDp.lk.seq = gDp.linkSeq;
-    gDp.lk.hpd = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) ? 1u : 0u;
+    gDp.lk.hpd = panLive ? 1u : 0u;
 
-    if (up && gDp.s2Active && gDp.trainedRateIdx >= 0 && gDp.trainedRateIdx < 4 &&
+    if (up && panLive && panMatchesS1 && s2Up && gDp.trainedRateIdx >= 0 && gDp.trainedRateIdx < 4 &&
         gDp.chosenEdidIdx >= 0 && static_cast<uint32_t>(gDp.chosenEdidIdx) < gDp.edid.modeCount) {
         const DpPllRateCfg &rc = kDpPllRates[gDp.trainedRateIdx];
         const opd2515_dpwide::Limits lim = gDp.limits;
         memset(gDp.refused, 0, sizeof(gDp.refused));
-        gDp.lk.up      = 1u;
-        gDp.lk.wideBus = gDp.plan.wideBus ? 1u : 0u;
-        gDp.lk.mixers  = gDp.plan.mixers;
-        gDp.lk.lanes   = gDp.trainedLanes;
-        gDp.lk.rateKhz = rc.linkKhz;
-        const uint64_t linkMaxPclk = (static_cast<uint64_t>(rc.linkKhz) * gDp.trainedLanes * 8ULL * 994ULL) / 24000ULL;
-        gDp.lk.maxPclkKhz = static_cast<uint32_t>(linkMaxPclk);
-        if (gDp.tmdsMaxKhz && gDp.tmdsMaxKhz < gDp.lk.maxPclkKhz) gDp.lk.maxPclkKhz = gDp.tmdsMaxKhz;
-
-        // Collect all fitting modes (against max trainable link & DPU width), chosen first or ordered by score
+        const uint8_t capBw = dpEffectivePublishBwCode(gDp.dpcd.maxBwCode,
+                                                       gDp.maxTrainableRateIdx, rc.bwCode);
+        const uint8_t capLn = dpEffectivePublishLaneCap(pan.mode, gDp.dpcd.maxLanes, gDp.trainedLanes, gDp.s1Combo);
         uint32_t n = 0u;
         uint32_t chosenOut = 0u;
-        const int maxRi = findDpPllRateIndex(gDp.dpcd.maxBwCode);
-        const uint8_t capBw = (maxRi >= 0 && maxRi < 4) ? kDpPllRates[maxRi].bwCode : rc.bwCode;
-        const uint8_t capLn = (gDp.panMode == 1u) ? gDp.dpcd.maxLanes
-                                                  : ((gDp.dpcd.maxLanes > 2u) ? 2u : gDp.dpcd.maxLanes);
+        const bool pubOk = selectDpPublishedModesChecked(
+            true, panLive, panMatchesS1, s2Up, gDp.edid.modeCount, gDp.chosenEdidIdx,
+            gDp.trainedLanes, capLn, OPD2515_DP_LINK_MODES,
+            gDp.linkMap, &n, &chosenOut,
+            [&](uint32_t idx) {
+                return opd2515_dpwide::checkMode(
+                           gDp.edid.modes[idx], gDp.edid, rc.bwCode, gDp.trainedLanes,
+                           gDp.tmdsMaxKhz, lim) == opd2515_dpwide::kFits;
+            },
+            [&](uint32_t idx) {
+                const opd2515_dpwide::Why verdict = opd2515_dpwide::checkMode(
+                    gDp.edid.modes[idx], gDp.edid, capBw, capLn, gDp.tmdsMaxKhz, lim);
+                if (lim.level != opd2515_dpwide::kOff) gDp.refused[verdict]++;
+                return verdict == opd2515_dpwide::kFits;
+            });
+        if (pubOk) {
+            gDp.lk.up      = 1u;
+            gDp.lk.wideBus = gDp.plan.wideBus ? 1u : 0u;
+            gDp.lk.mixers  = gDp.plan.mixers;
+            gDp.lk.lanes   = gDp.trainedLanes;
+            gDp.lk.rateKhz = rc.linkKhz;
+            const uint64_t linkMaxPclk = (static_cast<uint64_t>(rc.linkKhz) * gDp.trainedLanes * 8ULL * 994ULL) / 24000ULL;
+            gDp.lk.maxPclkKhz = static_cast<uint32_t>(linkMaxPclk);
+            if (gDp.tmdsMaxKhz && gDp.tmdsMaxKhz < gDp.lk.maxPclkKhz) gDp.lk.maxPclkKhz = gDp.tmdsMaxKhz;
 
-        for (uint32_t i = 0u; i < gDp.edid.modeCount && n < OPD2515_DP_LINK_MODES; ++i) {
-            const DpTimingMode &em = gDp.edid.modes[i];
-            const opd2515_dpwide::Why verdict = opd2515_dpwide::checkMode(em, gDp.edid, capBw, capLn, gDp.tmdsMaxKhz, lim);
-            if (lim.level != opd2515_dpwide::kOff) gDp.refused[verdict]++;
-            if (verdict != opd2515_dpwide::kFits) continue;
-            Opd2515DpMode &dm = gDp.lk.modes[n];
-            dm.pclkKhz     = em.pclkKhz;
-            dm.vrefreshMhz = em.vrefreshMhz;
-            dm.hdisplay    = em.hdisplay;
-            dm.hfp         = em.hfp;
-            dm.hsync       = em.hsync;
-            dm.hbp         = em.hbp;
-            dm.vdisplay    = em.vdisplay;
-            dm.vfp         = em.vfp;
-            dm.vsync       = em.vsync;
-            dm.vbp         = em.vbp;
-            dm.hsyncNeg    = em.hsyncNeg;
-            dm.vsyncNeg    = em.vsyncNeg;
-            dm.preferred   = em.preferred;
-            dm.interlaced  = em.interlaced;
-            gDp.linkMap[n] = static_cast<uint8_t>(i);
-            if (static_cast<int>(i) == gDp.chosenEdidIdx) chosenOut = n;
-            n++;
+            for (uint32_t k = 0u; k < n; ++k) {
+                const DpTimingMode &em = gDp.edid.modes[gDp.linkMap[k]];
+                Opd2515DpMode &dm = gDp.lk.modes[k];
+                dm.pclkKhz     = em.pclkKhz;
+                dm.vrefreshMhz = em.vrefreshMhz;
+                dm.hdisplay    = em.hdisplay;
+                dm.hfp         = em.hfp;
+                dm.hsync       = em.hsync;
+                dm.hbp         = em.hbp;
+                dm.vdisplay    = em.vdisplay;
+                dm.vfp         = em.vfp;
+                dm.vsync       = em.vsync;
+                dm.vbp         = em.vbp;
+                dm.hsyncNeg    = em.hsyncNeg;
+                dm.vsyncNeg    = em.vsyncNeg;
+                dm.preferred   = em.preferred;
+                dm.interlaced  = em.interlaced;
+            }
+            gDp.lk.nModes  = n;
+            gDp.lk.chosen  = chosenOut;
+            gDp.lk.edidLen = sanitizePublishedEdid(gDp.edidBuf, gDp.edidLen, gDp.lk.edid);
+        } else {
+            memset(gDp.refused, 0, sizeof(gDp.refused));
         }
-        gDp.lk.nModes  = n;
-        gDp.lk.chosen  = chosenOut;
-        gDp.lk.edidLen = (gDp.edidLen <= 256u) ? gDp.edidLen : 256u;
-        if (gDp.lk.edidLen) memcpy(gDp.lk.edid, gDp.edidBuf, gDp.lk.edidLen);
     }
 
     __atomic_fetch_add(&gDp.lkGen, 1u, __ATOMIC_ACQ_REL); // even = ready
@@ -579,7 +657,7 @@ void s2AudioOffLocked(const char *why) {
     //   3. Disable DP controller AUDIO_CFG bit 0 & restore SDP/ACR/levels regs
     opd2515_rproc_dp_audio_allow(0);
     opd2515_audio_dp_set_present(0, nullptr);
-    if (gDp.wDp.va && gDp.linkClkOn) {
+    if (gDp.wDp.va && __atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) != 0u) {
         volatile uint8_t *dp = gDp.wDp.va;
         mmioWr32(dp, kDpOffLink + kLinkAudioCfg, mmioRd32(dp, kDpOffLink + kLinkAudioCfg) & ~1u);
         mmioWr32(dp, kDpOffLink + kLinkAudioSdp, gDp.prevAudioSdp);
@@ -596,7 +674,8 @@ void s2AudioOnLocked(const char *why) {
     if (__atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0u) return;
     if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u ||
         __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) == 0u ||
-        !gDp.linkClkOn || !gDp.pixelClkOn || !gDp.wDp.va) {
+        __atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) == 0u || !gDp.wDp.va) {
         return;
     }
     if (!gDp.edid.basicAudio) {
@@ -725,7 +804,25 @@ bool s2PhyPowerOnLocked(int rateIdx, uint8_t lanes, bool reverseOrient) {
     mmioWr32(qmp, kQmpOffDpPhy + kPhyCfg, 0x19u);
     const bool k2 = waitBits(qmp, kQmpOffDpPhy + kPhyStatus,          3u, 3u, 10000u, 200u);
 
-    // 4. Late PHY lane bias & driver enables (`dp_catalog_ctrl_late_phy_init`)
+    gDp.pllLocked = (k0 && k1 && k2);
+    if (!gDp.pllLocked) {
+        sm8845_usbcon_printf("[dp] s2 phy: %uMbps x%u rev=%u -> lock=0 (crdy=%u cmn=%u phy=%u, raw crdy=0x%02x cmn=0x%02x st=0x%02x)\r\n",
+                             rc.linkKhz / 100u, lanes, reverseOrient ? 1u : 0u,
+                             k0 ? 1u : 0u, k1 ? 1u : 0u, k2 ? 1u : 0u,
+                             mmioRd32(qmp, kQmpOffDpPll + kSerdesCReadyStatus) & 0xffu,
+                             mmioRd32(qmp, kQmpOffDpPll + kSerdesCmnStatus) & 0xffu,
+                             mmioRd32(qmp, kQmpOffDpPhy + kPhyStatus) & 0xffu);
+    }
+    return gDp.pllLocked;
+}
+
+// Stock `dp_ctrl_link_setup` (`msm/dp/dp_ctrl.c`) & `phy-qcom-qmp-combo.c`:
+// `late_phy_init` MUST run AFTER `dptx0_link_clk` and `dptx0_link_intf_clk` are enabled.
+__attribute__((noinline))
+bool s2LatePhyInitLocked(int rateIdx, uint8_t lanes, bool reverseOrient) {
+    volatile uint8_t *qmp = gDp.wQmp.va;
+    const DpPllRateCfg &rc = kDpPllRates[rateIdx];
+
     uint8_t b0 = 0u, b1 = 0u, d0 = 0u, d1 = 0u;
     dpTxLaneBiasAndDrvr(lanes, reverseOrient, &b0, &b1, &d0, &d1);
     mmioWr32(qmp, kQmpOffDpTx0 + kTxHighzDrvrEn,     d0);
@@ -742,10 +839,10 @@ bool s2PhyPowerOnLocked(int rateIdx, uint8_t lanes, bool reverseOrient) {
     mmioWr32(qmp, kQmpOffDpTx1 + kTxLanePol, 0x0au);
     s2WriteSwingPre(rc.bwCode, 0u, 0u);
 
-    gDp.pllLocked = (k0 && k1 && k2 && k3);
-    sm8845_usbcon_printf("[dp] s2 phy: %uMbps x%u rev=%u -> lock=%u (crdy=%u cmn=%u phy=%u late=%u, raw crdy=0x%02x cmn=0x%02x st=0x%02x)\r\n",
+    gDp.pllLocked = gDp.pllLocked && k3;
+    sm8845_usbcon_printf("[dp] s2 phy: %uMbps x%u rev=%u -> lock=%u (late=%u, raw crdy=0x%02x cmn=0x%02x st=0x%02x)\r\n",
                          rc.linkKhz / 100u, lanes, reverseOrient ? 1u : 0u,
-                         gDp.pllLocked ? 1u : 0u, k0 ? 1u : 0u, k1 ? 1u : 0u, k2 ? 1u : 0u, k3 ? 1u : 0u,
+                         gDp.pllLocked ? 1u : 0u, k3 ? 1u : 0u,
                          mmioRd32(qmp, kQmpOffDpPll + kSerdesCReadyStatus) & 0xffu,
                          mmioRd32(qmp, kQmpOffDpPll + kSerdesCmnStatus) & 0xffu,
                          mmioRd32(qmp, kQmpOffDpPhy + kPhyStatus) & 0xffu);
@@ -755,7 +852,7 @@ bool s2PhyPowerOnLocked(int rateIdx, uint8_t lanes, bool reverseOrient) {
 __attribute__((noinline))
 bool s2LinkClksOnLocked() {
     volatile uint8_t *cc = gDp.wDispcc.va;
-    if (!gDp.linkClkOn) {
+    if (__atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) == 0u) {
         gDp.prevLinkCbcr     = mmioRd32(cc, kCcDptx0LinkCbcr);
         gDp.prevLinkIntfCbcr = mmioRd32(cc, kCcDptx0LinkIntfCbcr);
         gDp.prevLinkRcgCfg   = mmioRd32(cc, kCcDptx0LinkRcg + 4u);
@@ -770,23 +867,37 @@ bool s2LinkClksOnLocked() {
     const bool a = waitCbcrOn(cc, kCcDptx0LinkCbcr);
     const bool b = waitCbcrOn(cc, kCcDptx0LinkIntfCbcr);
     const bool u = waitBits(cc, kCcDptx0LinkRcg, kRcgCmdUpdate, 0u, 2000u, 10u);
-    gDp.linkClkOn = (a && b);
-    if (!gDp.linkClkOn || !u) {
+    if (!a || !b || !u) {
         sm8845_usbcon_printf("[dp] s2 clk: link FAILED (a=%u b=%u u=%u rcg=0x%08x link=0x%08x lintf=0x%08x)\r\n",
                              a ? 1u : 0u, b ? 1u : 0u, u ? 1u : 0u,
                              mmioRd32(cc, kCcDptx0LinkRcg),
                              mmioRd32(cc, kCcDptx0LinkCbcr),
                              mmioRd32(cc, kCcDptx0LinkIntfCbcr));
+        mmioWr32(cc, kCcDptx0LinkIntfCbcr, gDp.prevLinkIntfCbcr & ~kCbcrEnableBit);
+        mmioWr32(cc, kCcDptx0LinkCbcr,     gDp.prevLinkCbcr & ~kCbcrEnableBit);
+        __atomic_store_n(&gDp.linkClkOn, 0u, __ATOMIC_RELEASE);
+        return false;
     }
-    return gDp.linkClkOn && u;
+    __atomic_store_n(&gDp.linkClkOn, 1u, __ATOMIC_RELEASE);
+    return true;
 }
 
 __attribute__((noinline))
 void s2LinkClksOffLocked() {
-    if (!gDp.linkClkOn || !gDp.wDispcc.va) return;
+    if (__atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) == 0u || !gDp.wDispcc.va) return;
     mmioWr32(gDp.wDispcc.va, kCcDptx0LinkIntfCbcr, gDp.prevLinkIntfCbcr & ~kCbcrEnableBit);
     mmioWr32(gDp.wDispcc.va, kCcDptx0LinkCbcr,     gDp.prevLinkCbcr & ~kCbcrEnableBit);
-    gDp.linkClkOn = false;
+    __atomic_store_n(&gDp.linkClkOn, 0u, __ATOMIC_RELEASE);
+}
+
+// Restores QMP DP_PHY_PD_CTL without dropping S1 AUX (0x67 when s1Active, else 0x02).
+__attribute__((noinline))
+void s2PhyRestoreIdlePdLocked() {
+    if (gDp.wQmp.va) {
+        mmioWr32(gDp.wQmp.va, kQmpOffDpPhy + kPhyPdCtl,
+                 (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) ? 0x67u : 0x02u);
+    }
+    gDp.pllLocked = false;
 }
 
 __attribute__((noinline))
@@ -796,7 +907,7 @@ bool s2PixelClkOnLocked(int rateIdx, uint32_t pclkKhz, Pixel0Mnd *outMnd) {
     const Pixel0Mnd mnd = solvePixel0Mnd(pclkKhz, rc.vcoDivKhz);
     if (outMnd) *outMnd = mnd;
 
-    if (!gDp.pixelClkOn) {
+    if (__atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) == 0u) {
         gDp.prevPixelCbcr   = mmioRd32(cc, kCcDptx0Pixel0Cbcr);
         gDp.prevPixelRcgCfg = mmioRd32(cc, kCcDptx0Pixel0Rcg + 4u);
     }
@@ -813,18 +924,23 @@ bool s2PixelClkOnLocked(int rateIdx, uint32_t pclkKhz, Pixel0Mnd *outMnd) {
     mmioWr32(cc, kCcDptx0Pixel0Cbcr, mmioRd32(cc, kCcDptx0Pixel0Cbcr) | kCbcrEnableBit);
     const bool b = waitCbcrOn(cc, kCcDptx0Pixel0Cbcr);
     const bool u = waitBits(cc, kCcDptx0Pixel0Rcg, kRcgCmdUpdate, 0u, 2000u, 10u);
-    gDp.pixelClkOn = b;
     sm8845_usbcon_printf("[dp] s2 clk: pixel0=%ukHz (%ukHz * %u/%u) -> ok=%u u=%u cbcr=0x%08x\r\n",
                          pclkKhz, rc.vcoDivKhz, mnd.m, mnd.n, b ? 1u : 0u, u ? 1u : 0u,
                          mmioRd32(cc, kCcDptx0Pixel0Cbcr));
-    return b && u;
+    if (!b || !u) {
+        mmioWr32(cc, kCcDptx0Pixel0Cbcr, gDp.prevPixelCbcr & ~kCbcrEnableBit);
+        __atomic_store_n(&gDp.pixelClkOn, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    __atomic_store_n(&gDp.pixelClkOn, 1u, __ATOMIC_RELEASE);
+    return true;
 }
 
 __attribute__((noinline))
 void s2PixelClkOffLocked() {
-    if (!gDp.pixelClkOn || !gDp.wDispcc.va) return;
+    if (__atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) == 0u || !gDp.wDispcc.va) return;
     mmioWr32(gDp.wDispcc.va, kCcDptx0Pixel0Cbcr, gDp.prevPixelCbcr & ~kCbcrEnableBit);
-    gDp.pixelClkOn = false;
+    __atomic_store_n(&gDp.pixelClkOn, 0u, __ATOMIC_RELEASE);
 }
 
 __attribute__((noinline))
@@ -844,13 +960,18 @@ uint32_t s2ApplyTrainLevels(uint8_t bwCode, uint8_t lanes) {
     return dpcdWriteBytes(0x00103u, b, lanes);
 }
 
+__attribute__((noinline))
+void dpWaitTrainDelayUs(uint32_t delayUs) {
+    if (delayUs >= 1000u) IOSleep(delayUs / 1000u);
+    else                  IODelay(delayUs);
+}
+
 // Returns 0 = trained, 1 = CR failed, 2 = EQ failed
 __attribute__((noinline))
-int s2TrainOnceLocked(int rateIdx, uint8_t lanes, uint8_t statusOut[6]) {
+int s2TrainOnceLocked(int rateIdx, uint8_t lanes, bool reverseOrient, uint8_t statusOut[6]) {
     const DpPllRateCfg &rc = kDpPllRates[rateIdx];
-    const uint8_t rdInt = gDp.dpcd.raw[14] & 0x7fu;
-    const uint32_t crUs = 100u;
-    const uint32_t eqMs = (rdInt == 0u) ? 1u : (rdInt == 1u) ? 4u : (rdInt == 2u) ? 8u : (rdInt == 3u) ? 12u : 16u;
+    const uint32_t crUs = dpClockRecoveryDelayUs(gDp.dpcd.rev, gDp.dpcd.raw[14]);
+    const uint32_t eqUs = dpChannelEqDelayUs(gDp.dpcd.raw[14]);
 
     // 1. Clock Recovery (TPS1)
     mmioWr32(gDp.wDp.va, kDpOffLink + kLinkStateCtrl, 0u);
@@ -865,21 +986,18 @@ int s2TrainOnceLocked(int rateIdx, uint8_t lanes, uint8_t statusOut[6]) {
     (void)s2ApplyTrainLevels(rc.bwCode, lanes);
 
     uint8_t prevSwing = 0u;
-    uint32_t sameTries = 0u;
+    uint32_t sameSwingReads = 0u;
     bool crPassed = false;
-    for (uint32_t iter = 0u; iter < 16u; ++iter) {
-        IODelay(crUs);
+    for (uint32_t iter = 0u; iter < 24u; ++iter) {
+        dpWaitTrainDelayUs(crUs);
+        if (shouldAbortDpTrain(reverseOrient)) return 1;
         if (auxTry(true, true, false, 0x00202u, statusOut, 6u, 8u) != 0u) return 1;
         if (dpCrOk(statusOut, lanes)) {
             crPassed = true;
             break;
         }
-        if (gDp.trainSwing >= 3u) return 1;
-        dpAdjustLevels(statusOut, lanes, &gDp.trainSwing, &gDp.trainPre);
-        if (gDp.trainSwing != prevSwing) {
-            prevSwing = gDp.trainSwing;
-            sameTries = 0u;
-        } else if (++sameTries >= 4u) {
+        if (!dpCrAdvanceOrAbort(statusOut, lanes, &gDp.trainSwing, &gDp.trainPre,
+                                &prevSwing, &sameSwingReads)) {
             return 1;
         }
         (void)s2ApplyTrainLevels(rc.bwCode, lanes);
@@ -897,8 +1015,10 @@ int s2TrainOnceLocked(int rateIdx, uint8_t lanes, uint8_t statusOut[6]) {
     }
     (void)dpcdWrite1(0x00102u, pat);
     for (uint32_t iter = 0u; iter < 6u; ++iter) {
-        IOSleep(eqMs);
+        dpWaitTrainDelayUs(eqUs);
+        if (shouldAbortDpTrain(reverseOrient)) return 2;
         if (auxTry(true, true, false, 0x00202u, statusOut, 6u, 8u) != 0u) return 2;
+        if (!dpCrOk(statusOut, lanes)) return 2;
         if (dpEqOk(statusOut, lanes)) {
             gDp.trainTps = static_cast<uint8_t>(tps);
             return 0;
@@ -914,22 +1034,46 @@ bool s2TrainLinkLocked(int startRateIdx, int maxRateIdx, uint8_t startLanes, boo
     int ri = startRateIdx;
     uint8_t ln = startLanes;
     uint8_t st[6] = {};
+    const uint32_t rests = gDp.rests;
+
+    if (shouldAbortDpTrain(reverseOrient)) return false;
 
     // Wake sink to D0 active
     (void)dpcdWrite1(0x00600u, 0x01u);
 
-    for (uint8_t attempt = 1u; attempt <= 4u; ++attempt) {
+    for (uint8_t attempt = 1u; attempt <= kDpTrainMaxAttempts; ++attempt) {
         if (attempt > 1u) {
             mmioWr32(gDp.wDp.va, kDpOffLink + kLinkMainlinkCtrl,
                      mmioRd32(gDp.wDp.va, kDpOffLink + kLinkMainlinkCtrl) & ~1u);
             s2LinkClksOffLocked();
-            mmioWr32(gDp.wQmp.va, kQmpOffDpPhy + kPhyPdCtl, 0x02u);
+            s2PhyRestoreIdlePdLocked();
+            IOLockUnlock(gDp.lock);
             IOSleep(20);
+            IOLockLock(gDp.lock);
+            if (gDp.rests != rests ||
+                __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u ||
+                __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u ||
+                !gDp.dpcd.valid ||
+                shouldAbortDpTrain(reverseOrient)) {
+                return false;
+            }
+        } else if (shouldAbortDpTrain(reverseOrient)) {
+            return false;
         }
-        if (!gDp.panHpd) return false;
 
-        (void)s2PhyPowerOnLocked(ri, ln, reverseOrient);
-        if (!s2LinkClksOnLocked()) return false;
+        if (!s2PhyPowerOnLocked(ri, ln, reverseOrient)) {
+            s2PhyRestoreIdlePdLocked();
+            return false;
+        }
+        if (!s2LinkClksOnLocked()) {
+            s2PhyRestoreIdlePdLocked();
+            return false;
+        }
+        if (!s2LatePhyInitLocked(ri, ln, reverseOrient)) {
+            s2LinkClksOffLocked();
+            s2PhyRestoreIdlePdLocked();
+            return false;
+        }
 
         // Enable mainlink & configure link registers (explicitly clear FLUSH_MODE bits [24:23] & STATE_CTRL!)
         volatile uint8_t *dp = gDp.wDp.va;
@@ -955,7 +1099,7 @@ bool s2TrainLinkLocked(int startRateIdx, int maxRateIdx, uint8_t startLanes, boo
         if (gDp.dpcd.raw[13] & 1u) (void)dpcdWrite1(0x0010au, 0x01u);
 
         memset(st, 0, sizeof(st));
-        const int tr = s2TrainOnceLocked(ri, ln, st);
+        const int tr = s2TrainOnceLocked(ri, ln, reverseOrient, st);
         mmioWr32(dp, kDpOffLink + kLinkStateCtrl, 0u);
         (void)dpcdWrite1(0x00102u, 0x00u);
 
@@ -963,6 +1107,8 @@ bool s2TrainLinkLocked(int startRateIdx, int maxRateIdx, uint8_t startLanes, boo
             gDp.trainedRateIdx = ri;
             gDp.trainedLanes   = ln;
             gDp.trainTries     = attempt;
+            gDp.maxTrainableRateIdx = dpUpdateMaxTrainableRateIdx(
+                gDp.maxTrainableRateIdx, maxRateIdx, startRateIdx, startLanes, ri, ln);
             sm8845_usbcon_printf("[dp] s2 train: PASS try=%u %uMbps x%u TPS%u v=%u p=%u (202-207=%02x %02x %02x %02x %02x %02x)\r\n",
                                  attempt, rc.linkKhz / 100u, ln, gDp.trainTps, gDp.trainSwing, gDp.trainPre,
                                  st[0], st[1], st[2], st[3], st[4], st[5]);
@@ -971,11 +1117,22 @@ bool s2TrainLinkLocked(int startRateIdx, int maxRateIdx, uint8_t startLanes, boo
         sm8845_usbcon_printf("[dp] s2 train: FAIL try=%u stage=%s %uMbps x%u (202-207=%02x %02x %02x %02x %02x %02x)\r\n",
                              attempt, (tr == 1) ? "CR" : "EQ", rc.linkKhz / 100u, ln,
                              st[0], st[1], st[2], st[3], st[4], st[5]);
-        if (!dpTrainFallback(tr == 2, st, &ri, maxRateIdx, &ln)) {
+        if (shouldAbortDpTrain(reverseOrient) ||
+            !dpTrainFallback(tr == 2, st, &ri, maxRateIdx, &ln)) {
+            mmioWr32(dp, kDpOffLink + kLinkMainlinkCtrl,
+                     mmioRd32(dp, kDpOffLink + kLinkMainlinkCtrl) & ~1u);
+            s2LinkClksOffLocked();
+            s2PhyRestoreIdlePdLocked();
             return false;
         }
         IOSleep(2);
     }
+    if (gDp.wDp.va && __atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) != 0u) {
+        mmioWr32(gDp.wDp.va, kDpOffLink + kLinkMainlinkCtrl,
+                 mmioRd32(gDp.wDp.va, kDpOffLink + kLinkMainlinkCtrl) & ~1u);
+    }
+    s2LinkClksOffLocked();
+    s2PhyRestoreIdlePdLocked();
     return false;
 }
 
@@ -1005,17 +1162,43 @@ void clearErrorsLocked() {
 __attribute__((noinline))
 bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
     if (edidIdx < 0 || static_cast<uint32_t>(edidIdx) >= gDp.edid.modeCount) return false;
+    if (gDp.trainedRateIdx < 0 || gDp.trainedRateIdx >= 4) return false;
     const DpTimingMode &m = gDp.edid.modes[edidIdx];
     const DpPllRateCfg &rc = kDpPllRates[gDp.trainedRateIdx];
 
-    gDp.limits = wideLimits();
-    gDp.plan = opd2515_dpwide::planMode(m, gDp.limits);
-    if (gDp.plan.why != opd2515_dpwide::kFits) return false;
-    const bool wideBus = gDp.plan.wideBus;
+    const opd2515_dpwide::Limits lim = wideLimits();
+    const opd2515_dpwide::Plan plan = opd2515_dpwide::planMode(m, lim);
+    if (plan.why != opd2515_dpwide::kFits) return false;
+    const bool wideBus = plan.wideBus;
+
+    // L-20 two-phase barrier: clear `s2Active` & `dpuStreamOn` under leaf `streamLock` BEFORE
+    // quiescing P0 or mutating/gating `pixel0_clk`, so `opd2515_dp_stream()` cannot touch P0/Link MMIO.
+    if (gDp.streamLock) IOLockLock(gDp.streamLock);
+    const bool wasS2 = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u);
+    __atomic_store_n(&gDp.s2Active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDp.dpuStreamOn, 0u, __ATOMIC_RELEASE);
+    if (gDp.streamLock) IOLockUnlock(gDp.streamLock);
+
+    volatile uint8_t *dp = gDp.wDp.va;
+    const bool linkOn = (__atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) != 0u);
+    const bool pixOn  = (__atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) != 0u);
+    if (dp && linkOn && (wasS2 || pixOn || gDp.tpgOn)) {
+        if (pixOn) {
+            mmioWr32(dp, kDpOffP0 + kP0TpgMainCtrl,    0u);
+            mmioWr32(dp, kDpOffP0 + kP0BistEn,         0u);
+            mmioWr32(dp, kDpOffP0 + kP0TimingEngineEn, 0u);
+            gDp.tpgOn = false;
+        }
+        mmioWr32(dp, kDpOffLink + kLinkStateCtrl, 0x100u); // PUSH_IDLE
+        (void)waitIntr2Bit(kDpIntr2IdleSent, 30u);
+        mmioWr32(dp, kDpOffLink + kLinkStateCtrl, 0u);
+    }
 
     Pixel0Mnd mnd = {};
-    if (!s2PixelClkOnLocked(gDp.trainedRateIdx, gDp.plan.pixelKhz, &mnd)) return false;
+    if (!s2PixelClkOnLocked(gDp.trainedRateIdx, plan.pixelKhz, &mnd)) return false;
 
+    gDp.limits = lim;
+    gDp.plan = plan;
     const DpTuResult tu = (gDp.plan.mixers == 2u) ? opd2515_dpwide::wideTu(m, rc.bwCode, gDp.trainedLanes)
                                                   : calcDpTu(m, rc.bwCode, gDp.trainedLanes);
     uint32_t mvid = 0u, nvid = 0u;
@@ -1026,7 +1209,6 @@ bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
     const uint32_t hss  = static_cast<uint32_t>(m.hdisplay) + m.hfp;
     const uint32_t vss  = static_cast<uint32_t>(m.vdisplay) + m.vfp;
 
-    volatile uint8_t *dp = gDp.wDp.va;
     mmioWr32(dp, kDpOffLink + kLinkMainlinkCtrl,
              mmioRd32(dp, kDpOffLink + kLinkMainlinkCtrl) | (3u << 23));
     mmioWr32(dp, kDpOffLink + kLinkMisc0,
@@ -1077,8 +1259,10 @@ bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
     const bool mlRdy = waitBits(dp, kDpOffLink + kLinkMainlinkReady, 1u, 1u, 10000u, 200u);
 
     gDp.chosenEdidIdx = edidIdx;
-    gDp.lastLinkChangeMs = dpNowMs();
+    __atomic_store_n(&gDp.lastLinkChangeMs, dpNowMs(), __ATOMIC_RELEASE);
+    if (gDp.streamLock) IOLockLock(gDp.streamLock);
     __atomic_store_n(&gDp.s2Active, 1u, __ATOMIC_RELEASE);
+    if (gDp.streamLock) IOLockUnlock(gDp.streamLock);
     sm8845_usbcon_printf("[dp] s2 stream: %ux%u@%u.%03u pclk=%ukHz mvid=0x%x nvid=0x%x tu=0x%x vb=0x%08x vb2=0x%08x tpg=%u rdy=%u ml=0x%08x\r\n",
                          m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000u, m.vrefreshMhz % 1000u, m.pclkKhz,
                          mvid, nvid, tu.tuReg, tu.validBoundary, tu.validBoundary2,
@@ -1096,11 +1280,22 @@ bool s2ConfigureStreamLocked(int edidIdx, bool enableTpg) {
 __attribute__((noinline))
 void s2TeardownLocked(const char *reason) {
     s2AudioOffLocked(reason);
-    if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u && !gDp.linkClkOn && !gDp.pixelClkOn) {
+    const bool wasS2  = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u);
+    const bool linkOn = (__atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) != 0u);
+    const bool pixOn  = (__atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) != 0u);
+    if (!wasS2 && !linkOn && !pixOn && !gDp.pllLocked) {
         return;
     }
-    if (gDp.wDp.va && gDp.linkClkOn) {
-        if (gDp.pixelClkOn) {
+    // L-20 two-phase shutdown barrier: clear `s2Active` & `dpuStreamOn` under leaf `streamLock`
+    // BEFORE resetting DP Link/P0 registers or gating `pixel0_clk`/`link_clk`, so no concurrent
+    // `opd2515_dp_stream()` caller can enter or remain inside P0/Link MMIO while clocks gate off.
+    if (gDp.streamLock) IOLockLock(gDp.streamLock);
+    __atomic_store_n(&gDp.s2Active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDp.dpuStreamOn, 0u, __ATOMIC_RELEASE);
+    if (gDp.streamLock) IOLockUnlock(gDp.streamLock);
+
+    if (gDp.wDp.va && linkOn) {
+        if (pixOn) {
             mmioWr32(gDp.wDp.va, kDpOffP0 + kP0TpgMainCtrl,    0u);
             mmioWr32(gDp.wDp.va, kDpOffP0 + kP0BistEn,         0u);
             mmioWr32(gDp.wDp.va, kDpOffP0 + kP0TimingEngineEn, 0u);
@@ -1132,8 +1327,8 @@ void s2TeardownLocked(const char *reason) {
     }
     gDp.tpgOn = false;
     gDp.pllLocked = false;
-    __atomic_store_n(&gDp.dpuStreamOn, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gDp.s2Active, 0u, __ATOMIC_RELEASE);
+    gDp.plan = {};
+    __atomic_store_n(&gDp.pendingModeReq, 0ULL, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[dp] s2: teardown (%s)\r\n", reason ? reason : "-");
 }
 
@@ -1141,6 +1336,13 @@ __attribute__((noinline))
 bool s2BringupLocked(const char *why) {
     if (!gDp.dpcd.valid || !gDp.edid.valid || gDp.edid.modeCount == 0u) {
         setStage("s2-no-edid");
+        return false;
+    }
+    const PanSnap pan0 = snapPan();
+    if (!isPanLive(pan0) || __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE) < 2 ||
+        s1NeedsRebuildNow(pan0)) {
+        queueDpCmd(kDpCmdReconcile);
         return false;
     }
     // Check optional branch downstream TMDS clock cap (DPCD 0x080)
@@ -1162,6 +1364,14 @@ bool s2BringupLocked(const char *why) {
         gDp.tmdsMaxKhz = gDp.extras.tmdsKhz;
     }
 
+    const PanSnap pan = snapPan();
+    if (!isPanLive(pan) || __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE) < 2 ||
+        s1NeedsRebuildNow(pan)) {
+        queueDpCmd(kDpCmdReconcile);
+        return false;
+    }
+
     int maxRi = 1;          // HBR if the screen names no rate we know
     uint8_t maxLanes = 2u;  // Pin D / USB3+DP 2-lane combo, or all four
     linkCapability(&maxRi, &maxLanes);
@@ -1176,7 +1386,8 @@ bool s2BringupLocked(const char *why) {
     }
 
     const int startRi = pickMinRateIdxForMode(gDp.edid.modes[bestIdx].pclkKhz, maxRi, maxLanes);
-    const bool rev = (gDp.panOrient == 2u);
+    const bool rev = gDp.sbuReverse;
+    const uint32_t rests = gDp.rests;
     sm8845_usbcon_printf("[dp] s2: start (%s) mode=%ux%u@%u startRi=%d maxRi=%d ln=%u rev=%u tmds=%u\r\n",
                          why ? why : "-",
                          gDp.edid.modes[bestIdx].hdisplay, gDp.edid.modes[bestIdx].vdisplay,
@@ -1184,8 +1395,22 @@ bool s2BringupLocked(const char *why) {
                          startRi, maxRi, maxLanes, rev ? 1u : 0u, gDp.tmdsMaxKhz);
 
     if (!s2TrainLinkLocked(startRi, maxRi, maxLanes, rev)) {
-        setStage("s2-train-fail");
-        s2TeardownLocked("train-fail");
+        if (gDp.rests == rests) {
+            setStage("s2-train-fail");
+            s2TeardownLocked("train-fail");
+            const PanSnap pEnd = snapPan();
+            if (s1NeedsRebuildNow(pEnd)) {
+                queueDpCmd(kDpCmdReconcile);
+            }
+        }
+        return false;
+    }
+    if (gDp.rests != rests || __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u ||
+        shouldAbortDpTrain(rev)) {
+        if (gDp.rests == rests) {
+            s2TeardownLocked("train-abort");
+            queueDpCmd(kDpCmdReconcile);
+        }
         return false;
     }
 
@@ -1206,8 +1431,14 @@ bool s2BringupLocked(const char *why) {
         s2TeardownLocked("stream-fail");
         return false;
     }
-    setStage("s2-tpg-ok");
     publishLinkLocked(true, "s2-up");
+    if (!gDp.lk.up) {
+        setStage("s2-pan-abort");
+        s2TeardownLocked("pan-abort");
+        queueDpCmd(kDpCmdReconcile);
+        return false;
+    }
+    setStage("s2-tpg-ok");
     return true;
 }
 
@@ -1229,8 +1460,10 @@ void s1TeardownLocked(const char *reason) {
         mmioWr32(gDp.wQmp.va, kQmpOffDpPhy + kPhyAuxIntMask, 0x00u);
         mmioWr32(gDp.wQmp.va, kQmpOffDpPhy + kPhyPdCtl, 0x02u);
         if (!opd2515_usb_is_ss_host_active()) {
+            mmioWr32(gDp.wQmp.va, kQmpOffCom + kComTypecCtrl, gDp.prevComTypec);
             mmioWr32(gDp.wQmp.va, kQmpOffCom + kComPhyModeCtrl, gDp.prevComMode);
             mmioWr32(gDp.wQmp.va, kQmpOffCom + kComResetOvrdCtrl, gDp.prevComOvrd);
+            mmioWr32(gDp.wQmp.va, kQmpOffCom + kComPwrDownCtrl, gDp.prevComPd);
         }
         gDp.savedQmpCom = false;
     }
@@ -1257,18 +1490,19 @@ void s1TeardownLocked(const char *reason) {
         }
         gDp.savedGccAux = false;
     }
+    gDp.sbuReverse = false;
+    gDp.s1Combo = false;
     __atomic_store_n(&gDp.s1Active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDp.pendingModeReq, 0ULL, __ATOMIC_RELEASE);
+    gDp.maxTrainableRateIdx = -1;
     setStage(reason ? reason : "teardown");
     sm8845_usbcon_printf("[dp] s1: teardown (%s)\r\n", reason ? reason : "-");
 }
 
-// With wide modes on: EDID blocks 2 and 3, the modes the first parser leaves out, and what the screen says about compression and 4:2:0.
-// `there`: false when the first blocks ended with the screen unplugged, or with a system sleep that has shut the port down (dpEdidDelayMs).
+// With wide modes on: completes all read EDID blocks (0..3) with link-aware faster-clock swap and probes sink DSC/FEC DPCD caps.
 __attribute__((noinline))
-void wideProbeLocked(const EdidBlockIo &io, bool there) {
+void wideProbeLocked(bool there) {
     memset(&gDp.extras, 0, sizeof(gDp.extras));
-    memset(gDp.edidMore, 0, sizeof(gDp.edidMore));
-    gDp.edidMoreLen = 0u;
     gDp.sinkDsc = gDp.sinkFec = gDp.sinkVscSdp = 0u;
     if (!there || __atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE) == opd2515_dpwide::kOff) return;
 
@@ -1278,23 +1512,13 @@ void wideProbeLocked(const EdidBlockIo &io, bool there) {
     const uint8_t bw = kDpPllRates[ri].bwCode;
     opd2515_dpwide::completeModes(gDp.edidBuf, gDp.edidLen, bw, ln, &gDp.edid, &gDp.extras);
 
-    for (uint32_t b = 2u; b < 4u && b <= gDp.edidBuf[126] && gDp.edidLen == 256u; ++b) {
-        uint8_t segment = 1u;   // the segment holds until the transfer stops, so it is set again for each block
-        uint8_t *dst = gDp.edidMore + (b - 2u) * 128u;
-        if (auxTry(false, false, true, 0x30u, &segment, 1u, 4u) != 0u || !readEdidBlockLegacyMot(io, (b & 1u) ? 0x80u : 0x00u, dst, false)) {
-            gDp.segmentFails++;
-            break;
-        }
-        gDp.edidMoreLen = (b - 1u) * 128u;
-        opd2515_dpwide::completeBlock(dst, bw, ln, &gDp.edid, &gDp.extras);
-    }
     if (gDp.dpcd.rev >= 0x14u) {
         (void)auxTry(true, true, false, 0x00060u, &gDp.sinkDsc, 1u, 4u);
         (void)auxTry(true, true, false, 0x00090u, &gDp.sinkFec, 1u, 4u);
         (void)auxTry(true, true, false, 0x02210u, &gDp.sinkVscSdp, 1u, 4u);
     }
     sm8845_usbcon_printf("[dp] s1 wide: edid blocks=%u added=%u faster-dropped=%u full=%u bad=%u segfail=%u hdmi=%ukHz 420-only=%u 420-too=%u dsc=%u fec=%u\r\n",
-                         (gDp.edidLen + gDp.edidMoreLen) / 128u, gDp.extras.added, gDp.extras.swapped, gDp.extras.full, gDp.extras.badBlocks,
+                         gDp.edidLen / 128u, gDp.extras.added, gDp.extras.swapped, gDp.extras.full, gDp.extras.badBlocks,
                          gDp.segmentFails, gDp.extras.tmdsKhz, gDp.extras.y420Only, gDp.extras.y420Too, gDp.sinkDsc & 1u, gDp.sinkFec & 1u);
 }
 
@@ -1314,6 +1538,8 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
     gDp.dpcd = {};
     memset(&gDp.edid, 0, sizeof(gDp.edid));
     gDp.edidLen = 0u;
+    gDp.maxTrainableRateIdx = -1;
+    __atomic_store_n(&gDp.pendingModeReq, 0ULL, __ATOMIC_RELEASE);
     gDp.haveExtCaps = false;
     gDp.haveLinkSt = false;
 
@@ -1368,21 +1594,14 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
     }
     const bool usb3Live = (opd2515_usb_is_ss_host_active() != 0);
     const QmpComPlan cplan = planQmpComForDp(gDp.prevComMode, comboTwoLane, reverseOrient, usb3Live);
-    mmioWr32(gDp.wQmp.va, kQmpOffCom + kComPwrDownCtrl, 0x01u);
-    if (cplan.needComReset) {
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComResetOvrdCtrl, 0x0au);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComPhyModeCtrl, cplan.modeCtrl);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComSwReset, 0x01u);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComTypecCtrl, cplan.typecCtrl);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComSwiCtrl, 0x00u);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComSwReset, 0x00u);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComResetOvrdCtrl, 0x00u);
-    } else {
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComTypecCtrl, cplan.typecCtrl);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComPhyModeCtrl, cplan.modeCtrl);
-        const uint32_t curOvrd = mmioRd32(gDp.wQmp.va, kQmpOffCom + kComResetOvrdCtrl);
-        mmioWr32(gDp.wQmp.va, kQmpOffCom + kComResetOvrdCtrl, curOvrd & ~cplan.resetOvrdMaskClear);
+    const uint32_t curOvrd = cplan.needComReset ? 0u : mmioRd32(gDp.wQmp.va, kQmpOffCom + kComResetOvrdCtrl);
+    RegVal8 comSeq[10] = {};
+    const uint32_t comLen = buildQmpComInitSeq(cplan, curOvrd, comSeq);
+    for (uint32_t i = 0u; i < comLen; ++i) {
+        mmioWr32(gDp.wQmp.va, kQmpOffCom + comSeq[i].off, comSeq[i].val);
     }
+    gDp.s1Combo = !cplan.needComReset;
+    gDp.sbuReverse = reverseOrient;
 
     uint8_t st1 = 0u;
     const int sbuRc = opd2515_was4783_set_dp_aux(1, reverseOrient ? 1 : 0, &st1);
@@ -1428,7 +1647,7 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
     __atomic_store_n(&gDp.s1Active, 1u, __ATOMIC_RELEASE);
     const uint32_t hwv = mmioRd32(gDp.wDp.va, kDpOffAhb + kDpHwVersion);
     sm8845_usbcon_printf("[dp] s1: AUX ready (%s rev=%u combo=%u usb3=%u st1=0x%02x hwver=0x%08x)\r\n",
-                         why ? why : "-", reverseOrient ? 1u : 0u, comboTwoLane ? 1u : 0u,
+                         why ? why : "-", reverseOrient ? 1u : 0u, gDp.s1Combo ? 1u : 0u,
                          usb3Live ? 1u : 0u, st1, hwv);
 
     uint8_t probe1 = 0u;
@@ -1444,17 +1663,17 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
     if (gDp.dpcd.extCapsPresent) {
         if (auxTry(true, true, false, 0x02200u, gDp.dpcdExt, 16u, 8u) == 0u) {
             gDp.haveExtCaps = true;
-            const DpcdCaps ext = parseDpcdCaps(gDp.dpcdExt);
-            if (ext.valid) gDp.dpcd = ext;
+            gDp.dpcd = mergeDpcdExtCaps(gDp.dpcd, parseDpcdCaps(gDp.dpcdExt));
         }
     }
     if (auxTry(true, true, false, 0x00200u, gDp.dpcdLinkSt, 8u, 8u) == 0u) {
         gDp.haveLinkSt = true;
     }
-    sm8845_usbcon_printf("[dp] s1: DPCD OK rev=0x%02x maxBw=0x%02x maxLn=%u enh=%u tps3=%u tps4=%u ext=%u sinkCnt=0x%02x\r\n",
+    sm8845_usbcon_printf("[dp] s1: DPCD OK rev=0x%02x maxBw=0x%02x maxLn=%u enh=%u tps3=%u tps4=%u ext=%u rdInt=0x%02x sinkCnt=0x%02x\r\n",
                          gDp.dpcd.rev, gDp.dpcd.maxBwCode, gDp.dpcd.maxLanes,
                          gDp.dpcd.enhancedFrame ? 1u : 0u, gDp.dpcd.tps3Supported ? 1u : 0u,
                          gDp.dpcd.tps4Supported ? 1u : 0u, gDp.haveExtCaps ? 1u : 0u,
+                         gDp.dpcd.raw[14] & 0x7fu,
                          gDp.haveLinkSt ? gDp.dpcdLinkSt[0] : 0u);
 
     EdidBlockStats edidStats = {};
@@ -1465,19 +1684,21 @@ bool s1RunProbeLocked(bool reverseOrient, bool comboTwoLane, const char *why) {
         dpEdidRead16,
         dpEdidDelayMs,
     };
-    const bool edidOk = readEdidBlockRobust(edidIo, 0x00u, gDp.edidBuf, true, &edidStats);
-    if (edidOk) {
-        gDp.edidLen = 128u;
-        if (gDp.edidBuf[126] >= 1u) {
-            if (readEdidBlockRobust(edidIo, 0x80u, gDp.edidBuf + 128u, false, &edidStats)) gDp.edidLen = 256u;
-        }
-    }
+    gDp.edidLen = readEdidAllBlocksRobust(edidIo, dpEdidWriteSegment, gDp.edidBuf,
+                                          &edidStats, &gDp.segmentFails);
     sm8845_usbcon_printf("[dp] s1: EDID diag mot=%u seg=%u retry=%u hpd_abort=%u\r\n",
                          edidStats.motAttempts, edidStats.segAttempts,
                          edidStats.segRetries, edidCtx.hpdAborts);
+    if (edidCtx.hpdAborts != 0u || !isPanLive(snapPan())) {
+        gDp.edidLen = 0u;
+        s1TeardownLocked("edid-abort");
+        return false;
+    }
     parseEdidInto(gDp.edidBuf, gDp.edidLen, &gDp.edid);
     if (gDp.edid.valid) {
-        wideProbeLocked(edidIo, edidCtx.hpdAborts == 0u);
+        const bool wideOn = (__atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE) != opd2515_dpwide::kOff);
+        parseEdidExtensions(gDp.edidBuf, gDp.edidLen, &gDp.edid, !wideOn);
+        wideProbeLocked(true);
         setStage("edid-ok");
         const uint32_t pw = gDp.edid.modeCount ? gDp.edid.modes[0].hdisplay : 0u;
         const uint32_t ph = gDp.edid.modeCount ? gDp.edid.modes[0].vdisplay : 0u;
@@ -1499,46 +1720,68 @@ __attribute__((noinline))
 void reconcileLocked(const char *why) {
     const int32_t mode   = __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE);
     const bool asleep    = (__atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u);
-    const bool plugged   = (gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd);
-    const bool rev       = (gDp.panOrient == 2u);
-    const bool combo     = (gDp.panMode != 1u);
+    const PanSnap pan    = snapPan();
+    const bool plugged   = isPanLive(pan);
+    const bool rev       = (pan.orient == 2u);
+    const bool combo     = wantComboNow(pan);
 
     if (mode <= 0 || asleep || !plugged) {
         // Transient HPD bounce guard during/right after our own link/stream change
-        if (mode > 0 && !asleep && gDp.panOrient != 0u && gDp.panPin != 0u && !gDp.panHpd &&
+        if (mode > 0 && !asleep && pan.orient != 0u && pan.pin != 0u && !pan.hpd &&
             __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u) {
+            const uint64_t lastChg = __atomic_load_n(&gDp.lastLinkChangeMs, __ATOMIC_ACQUIRE);
             const uint64_t now = dpNowMs();
-            if (now >= gDp.lastLinkChangeMs && (now - gDp.lastLinkChangeMs) < 2500ULL) {
+            if (lastChg != 0ULL && (now <= lastChg || (now - lastChg) < 2500ULL)) {
+                const uint32_t rests = gDp.rests;
                 IOLockUnlock(gDp.lock);
                 IOSleep(300);
                 IOLockLock(gDp.lock);
-                if (gDp.panHpd) {
+                if (gDp.rests == rests &&
+                    __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u &&
+                    isPanLive(snapPan())) {
                     sm8845_usbcon_printf("[dp] transient HPD low debounced\r\n");
                     return;
                 }
             }
         }
-        stopDpuAndWaitLocked(asleep ? "sleep" : why);
-        s2TeardownLocked(asleep ? "sleep" : why);
-        if (!asleep) s1TeardownLocked(why);
-        else         setStage("sleep");
+        stopDpuAndWaitLocked((asleep && plugged) ? "sleep" : why);
+        s2TeardownLocked((asleep && plugged) ? "sleep" : why);
+        if (!asleep || !plugged || mode <= 0) s1TeardownLocked(why);
+        else                                  setStage("sleep");
         return;
     }
 
-    // If orientation changed while active, do a clean full rebuild
-    if (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u && gDp.sbuReverse != rev) {
-        stopDpuAndWaitLocked("orient-chg");
-        s2TeardownLocked("orient-chg");
-        s1TeardownLocked("orient-chg");
+    // If orientation or Pin C/D lane mode (`usb3_dp_com` `s1Combo`) changed while S1 is up, do a clean full rebuild
+    if (s1NeedsRebuildNow(pan)) {
+        const char *chgWhy = (gDp.sbuReverse != rev) ? "orient-chg" : "mode-chg";
+        stopDpuAndWaitLocked(chgWhy);
+        s2TeardownLocked(chgWhy);
+        s1TeardownLocked(chgWhy);
     }
 
     // Step 1: Ensure S1 (AUX + DPCD + EDID)
     if (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u || !gDp.edid.valid) {
         const uint32_t rests = gDp.rests;
-        if (!s1RunProbeLocked(rev, combo, why)) return;
+        const bool s1Ok = s1RunProbeLocked(rev, combo, why);
         if (gDp.rests != rests) return;   // it let go of the lock meanwhile, and a system sleep ended everything; "screen on" is queued
+        if (!s1Ok) {
+            const bool s1Has = (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) ||
+                               gDp.savedQmpCom || gDp.sbuEnabled ||
+                               gDp.savedDispAuxClk || gDp.savedGccAux;
+            if (dpNeedsPostS1FailReconcile(__atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE),
+                                           __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u,
+                                           isPanLive(snapPan()), s1Has)) {
+                queueDpCmd(kDpCmdReconcile);
+            }
+            return;
+        }
     }
-    if (mode == 1) {
+    int32_t curMode = __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE);
+    if (curMode <= 0 || __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u || !isPanLive(snapPan())) {
+        queueDpCmd(kDpCmdReconcile);
+        return;
+    }
+    if (curMode == 1) {
         stopDpuAndWaitLocked("mode=1");
         s2TeardownLocked("mode=1");
         setStage("edid-ok");
@@ -1549,67 +1792,83 @@ void reconcileLocked(const char *why) {
     if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u) {
         if (!s2BringupLocked(why)) return;
     }
+    curMode = __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE);
+    if (curMode < 2 || __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u || !isPanLive(snapPan())) {
+        opd2515_dpout_set_want(0u);
+        s2TeardownLocked("mode<2");
+        queueDpCmd(kDpCmdReconcile);
+        return;
+    }
 
     // Step 3: Route stream to TPG (mode=2), DPU RAM bars (mode=3), or macOS dual display (mode=4)
-    if (mode == 2) {
+    if (curMode == 2) {
         if (opd2515_dpout_is_hw_on() || __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) != 0u) {
             stopDpuAndWaitLocked("mode=2");
-            (void)s2ConfigureStreamLocked(gDp.chosenEdidIdx, true);
+            if (!s2ConfigureStreamLocked(gDp.chosenEdidIdx, true)) {
+                setStage("s2-stream-fail");
+                s2TeardownLocked("mode2-stream-fail");
+                return;
+            }
             publishLinkLocked(true, "mode=2-tpg");
+            if (!gDp.lk.up) {
+                setStage("s2-pan-abort");
+                s2TeardownLocked("mode2-pan-abort");
+                queueDpCmd(kDpCmdReconcile);
+                return;
+            }
         } else {
             opd2515_dpout_set_want(0u);
         }
         setStage("s2-tpg-ok");
-    } else if (mode == 3) {
-        opd2515_dpout_set_want(2u); // DPU RAM 8-color-bar test pattern
+    } else if (curMode == 3) {
         if (!gDp.lk.up) publishLinkLocked(true, "mode=3");
+        if (!gDp.lk.up) {
+            opd2515_dpout_set_want(0u);
+            setStage("s2-pan-abort");
+            s2TeardownLocked("mode3-pan-abort");
+            queueDpCmd(kDpCmdReconcile);
+            return;
+        }
+        opd2515_dpout_set_want(2u); // DPU RAM 8-color-bar test pattern
         setStage("s2b-dpu-bars");
-    } else if (mode >= 4) {
-        opd2515_dpout_set_want(1u); // Native macOS 27.3 dual display
+    } else if (curMode >= 4) {
         if (!gDp.lk.up) publishLinkLocked(true, "mode=4");
+        if (!gDp.lk.up) {
+            opd2515_dpout_set_want(0u);
+            setStage("s2-pan-abort");
+            s2TeardownLocked("mode4-pan-abort");
+            queueDpCmd(kDpCmdReconcile);
+            return;
+        }
+        opd2515_dpout_set_want(1u); // Native macOS 27.3 dual display
         setStage("s3-macos");
     }
 }
 
-// The second half of a mode switch with wide modes on. The published modes are those of the best link; if training ends below what the
-// new mode needs, the link would send a broken picture. Then the old mode comes back, or the best one that still fits.
-__attribute__((noinline))
-void wideModeSwitchLocked(int req) {
-    const int old = gDp.chosenEdidIdx;
-    const opd2515_dpwide::Limits lim = wideLimits();
-    if (!dpModeFitsLink(gDp.edid.modes[req].pclkKhz, kDpPllRates[gDp.trainedRateIdx].bwCode, gDp.trainedLanes, 24u)) {
-        int maxRi = 1;
-        uint8_t lanes = 2u;
-        linkCapability(&maxRi, &lanes);
-        s2TeardownLocked("retrain-mode");
-        if (!s2TrainLinkLocked(pickMinRateIdxForMode(gDp.edid.modes[req].pclkKhz, maxRi, lanes), maxRi, lanes, gDp.panOrient == 2u)) {
-            setStage("s2-retrain-fail");
-            s2TeardownLocked("train-fail");
-            return;
-        }
-    }
-    const uint8_t bw = kDpPllRates[gDp.trainedRateIdx].bwCode;
-    if (opd2515_dpwide::checkMode(gDp.edid.modes[req], gDp.edid, bw, gDp.trainedLanes, gDp.tmdsMaxKhz, lim) != opd2515_dpwide::kFits) {
-        gDp.switchBack++;
-        req = (old >= 0 && opd2515_dpwide::checkMode(gDp.edid.modes[old], gDp.edid, bw, gDp.trainedLanes, gDp.tmdsMaxKhz, lim) == opd2515_dpwide::kFits)
-                  ? old : opd2515_dpwide::pickBest(gDp.edid, bw, gDp.trainedLanes, gDp.tmdsMaxKhz, lim);
-    }
-    if (req >= 0 && s2ConfigureStreamLocked(req, true)) {
-        publishLinkLocked(true, "mode-switched");
-    } else {
-        setStage("s2-switch-fail");
-        s2TeardownLocked("switch-fail");
-    }
-}
-
-void queueDpCmd(uint32_t bits);
-
 __attribute__((noinline))
 void applyPendingModeSwitchLocked() {
-    const int32_t req = __atomic_exchange_n(&gDp.pendingEdidMode, -1, __ATOMIC_ACQ_REL);
-    if (req < 0 || static_cast<uint32_t>(req) >= gDp.edid.modeCount) return;
-    if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u) return;
+    const uint64_t packed = __atomic_exchange_n(&gDp.pendingModeReq, 0ULL, __ATOMIC_ACQ_REL);
+    int req = -1;
+    if (!decodeDpPendingModeReq(packed, gDp.linkSeq, gDp.lk.up != 0u, gDp.edid.modeCount, &req)) return;
+    if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u ||
+        gDp.trainedRateIdx < 0 || gDp.trainedRateIdx >= 4) {
+        return;
+    }
     if (req == gDp.chosenEdidIdx) return;
+
+    const PanSnap pan0 = snapPan();
+    if (!isPanLive(pan0) || __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE) < 2) {
+        return;
+    }
+    const opd2515_dpwide::Limits lim0 = wideLimits();
+    const uint8_t capBw0 = dpEffectivePublishBwCode(
+        gDp.dpcd.maxBwCode, gDp.maxTrainableRateIdx, kDpPllRates[gDp.trainedRateIdx].bwCode);
+    const uint8_t capLn0 = dpEffectivePublishLaneCap(pan0.mode, gDp.dpcd.maxLanes, gDp.trainedLanes, gDp.s1Combo);
+    if (opd2515_dpwide::checkMode(gDp.edid.modes[req], gDp.edid, capBw0, capLn0, gDp.tmdsMaxKhz, lim0) !=
+        opd2515_dpwide::kFits) {
+        return;
+    }
 
     sm8845_usbcon_printf("[dp] mode switch: %d -> %d (%ux%u@%u)\r\n",
                          gDp.chosenEdidIdx, req,
@@ -1624,25 +1883,90 @@ void applyPendingModeSwitchLocked() {
         IOSleep(10);
     }
 
-    if (__atomic_load_n(&gDp.wideLevel, __ATOMIC_ACQUIRE) != opd2515_dpwide::kOff) {
-        wideModeSwitchLocked(req);
-        if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u) queueDpCmd(kDpCmdReconcile);   // no link: once more from the start, with the best mode
+    const PanSnap pan = snapPan();
+    const bool rev = (pan.orient == 2u);
+    if (!isPanLive(pan) || __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE) < 2) {
+        s2TeardownLocked("mode-unplug");
+        queueDpCmd(kDpCmdReconcile);
         return;
     }
+    if (s1NeedsRebuildNow(pan)) {
+        s2TeardownLocked("mode-pan-chg");
+        queueDpCmd(kDpCmdReconcile);
+        return;
+    }
+
+    const int prevIdx = gDp.chosenEdidIdx;
+    const opd2515_dpwide::Limits lim = wideLimits();
+    const bool wideOn = (lim.level != opd2515_dpwide::kOff);
     const DpTimingMode &nm = gDp.edid.modes[req];
     const DpPllRateCfg &curRc = kDpPllRates[gDp.trainedRateIdx];
-    if (!dpModeFitsLink(nm.pclkKhz, curRc.bwCode, gDp.trainedLanes, 24u)) {
-        int maxRi = findDpPllRateIndex(gDp.dpcd.maxBwCode);
-        if (maxRi < 0) maxRi = 1;
-        const int needRi = pickMinRateIdxForMode(nm.pclkKhz, maxRi, gDp.trainedLanes);
+    const uint32_t rests = gDp.rests;
+    if (opd2515_dpwide::checkMode(nm, gDp.edid, curRc.bwCode, gDp.trainedLanes, gDp.tmdsMaxKhz, lim) !=
+        opd2515_dpwide::kFits) {
+        int maxRi = 1;
+        uint8_t capLanes = 2u;
+        linkCapability(&maxRi, &capLanes);
+        capLanes = dpEffectivePublishLaneCap(pan.mode, capLanes, gDp.trainedLanes, gDp.s1Combo);
+        if (capLanes == 0u) capLanes = 2u;
+        const int needRi = pickMinRateIdxForMode(nm.pclkKhz, maxRi, capLanes);
         s2TeardownLocked("retrain-mode");
-        if (!s2TrainLinkLocked(needRi, maxRi, gDp.trainedLanes, gDp.panOrient == 2u)) {
-            setStage("s2-retrain-fail");
+        if (!s2TrainLinkLocked(needRi, maxRi, capLanes, rev)) {
+            if (dpShouldReconcileAfterModeSwitchFail(rests, gDp.rests)) {
+                opd2515_dpout_set_want(0u);
+                setStage("s2-retrain-fail");
+                s2TeardownLocked("retrain-fail");
+                queueDpCmd(kDpCmdReconcile);
+            }
+            return;
+        }
+        if (gDp.rests != rests || __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u ||
+            shouldAbortDpTrain(rev)) {
+            if (dpShouldReconcileAfterModeSwitchFail(rests, gDp.rests)) {
+                s2TeardownLocked("retrain-abort");
+                queueDpCmd(kDpCmdReconcile);
+            }
             return;
         }
     }
-    if (s2ConfigureStreamLocked(req, true)) {
+
+    int useIdx = req;
+    const DpPllRateCfg &trainedRc = kDpPllRates[gDp.trainedRateIdx];
+    if (opd2515_dpwide::checkMode(gDp.edid.modes[useIdx], gDp.edid, trainedRc.bwCode, gDp.trainedLanes,
+                                  gDp.tmdsMaxKhz, lim) != opd2515_dpwide::kFits) {
+        if (wideOn) gDp.switchBack++;
+        if (prevIdx >= 0 && static_cast<uint32_t>(prevIdx) < gDp.edid.modeCount &&
+            opd2515_dpwide::checkMode(gDp.edid.modes[prevIdx], gDp.edid, trainedRc.bwCode, gDp.trainedLanes,
+                                      gDp.tmdsMaxKhz, lim) == opd2515_dpwide::kFits) {
+            useIdx = prevIdx;
+        } else {
+            useIdx = opd2515_dpwide::pickBest(gDp.edid, trainedRc.bwCode, gDp.trainedLanes, gDp.tmdsMaxKhz, lim);
+        }
+        sm8845_usbcon_printf("[dp] mode switch: mode %d oversubscribes %uMbps x%u -> fallback %d\r\n",
+                             req, trainedRc.linkKhz / 100u, gDp.trainedLanes, useIdx);
+        if (useIdx < 0) {
+            opd2515_dpout_set_want(0u);
+            setStage("s2-retrain-nomode");
+            s2TeardownLocked("retrain-nomode");
+            if (dpShouldReconcileAfterModeSwitchFail(rests, gDp.rests)) queueDpCmd(kDpCmdReconcile);
+            return;
+        }
+    }
+
+    if (s2ConfigureStreamLocked(useIdx, true)) {
         publishLinkLocked(true, "mode-switched");
+        if (!gDp.lk.up) {
+            opd2515_dpout_set_want(0u);
+            setStage("s2-pan-abort");
+            s2TeardownLocked("mode-pan-abort");
+            queueDpCmd(kDpCmdReconcile);
+        }
+    } else {
+        opd2515_dpout_set_want(0u);
+        setStage("s2-stream-fail");
+        s2TeardownLocked("mode-stream-fail");
+        if (dpShouldReconcileAfterModeSwitchFail(rests, gDp.rests)) queueDpCmd(kDpCmdReconcile);
     }
 }
 
@@ -1665,6 +1989,10 @@ void dumpWide() {
     int ri = 1;
     uint8_t ln = 2u;
     linkCapability(&ri, &ln);
+    const PanSnap pan = snapPan();
+    const bool s2Up = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u);
+    ln = dpEffectivePublishLaneCap(pan.mode, ln, s2Up ? gDp.trainedLanes : 0u, gDp.s1Combo);
+    if (ln == 0u) ln = 2u;
     for (uint32_t i = 0u; i < gDp.edid.modeCount && gDp.edid.valid; ++i) {
         const DpTimingMode &m = gDp.edid.modes[i];
         const opd2515_dpwide::Why w = opd2515_dpwide::checkMode(m, gDp.edid, kDpPllRates[ri].bwCode, ln, gDp.tmdsMaxKhz, lim);
@@ -1687,8 +2015,9 @@ void dumpErrors() {
 }
 
 void onDpWork(thread_call_param_t, thread_call_param_t) {
+    if (!tryEnterDpWork(&gDp.workRunning)) return;
     for (;;) {
-        const uint32_t mask = __atomic_exchange_n(&gDp.pendingCmd, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t mask = nextDpWorkMaskOrExit(&gDp.pendingCmd, &gDp.workRunning);
         if (mask == 0u) break;
         if (mask & kDpCmdRegs) dumpRegsRo();
         if (mask & kDpCmdSbuRead) {
@@ -1733,18 +2062,18 @@ void onDpWork(thread_call_param_t, thread_call_param_t) {
 }
 
 void queueDpCmd(uint32_t bits) {
-    __atomic_fetch_or(&gDp.pendingCmd, bits, __ATOMIC_ACQ_REL);
+    if (!queueDpWorkBits(&gDp.pendingCmd, bits)) return;
     if (gDp.workCall) thread_call_enter(gDp.workCall);
 }
 
 void dpResetHook(void) {
     if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u && gDp.wDp.va) {
-        if (gDp.pixelClkOn) {
+        if (__atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) != 0u) {
             mmioWr32(gDp.wDp.va, kDpOffP0 + kP0TpgMainCtrl,    0u);
             mmioWr32(gDp.wDp.va, kDpOffP0 + kP0BistEn,         0u);
             mmioWr32(gDp.wDp.va, kDpOffP0 + kP0TimingEngineEn, 0u);
         }
-        if (gDp.linkClkOn) {
+        if (__atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) != 0u) {
             mmioWr32(gDp.wDp.va, kDpOffLink + kLinkStateCtrl, 0x100u);
             mmioWr32(gDp.wDp.va, kDpOffLink + kLinkMainlinkCtrl, 0u);
         }
@@ -1802,30 +2131,43 @@ int cmdDp(const char *line) {
 extern "C" int opd2515_dp_console(const char *line) { return cmdDp(line); }
 
 extern "C" void opd2515_dp_init(void) {
-    if (gDp.inited) return;
-    gDp.inited = true;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) != 0u) return;
+    IOLock *lock = IOLockAlloc();
+    IOLock *panLock = IOLockAlloc();
+    IOLock *streamLock = IOLockAlloc();
+    thread_call_t workCall = thread_call_allocate(onDpWork, nullptr);
+    if (!lock || !panLock || !streamLock || !workCall) {
+        if (workCall) thread_call_free(workCall);
+        if (streamLock) IOLockFree(streamLock);
+        if (panLock) IOLockFree(panLock);
+        if (lock) IOLockFree(lock);
+        return;
+    }
     gDp.enableMode = 4; // Plug-and-play S3 native macOS dual display (0 boot MMIO/I2C writes until PAN HPD=1)
     gDp.trainedRateIdx = -1;
+    gDp.maxTrainableRateIdx = -1;
     gDp.chosenEdidIdx = -1;
-    gDp.pendingEdidMode = -1;
+    gDp.pendingModeReq = 0ULL;
     uint32_t wide = 0u;
     if (PE_parse_boot_argn("dp-wide", &wide, sizeof(wide)) && wide < opd2515_dpwide::kLevels) gDp.wideLevel = wide;
     setStage("idle");
-    gDp.lock = IOLockAlloc();
-    gDp.streamLock = IOLockAlloc();
-    gDp.workCall = thread_call_allocate(onDpWork, nullptr);
-    if (!gDp.lock || !gDp.streamLock || !gDp.workCall) return;
+    gDp.lock = lock;
+    gDp.panLock = panLock;
+    gDp.streamLock = streamLock;
+    gDp.workCall = workCall;
+    __atomic_store_n(&gDp.inited, 1u, __ATOMIC_RELEASE);
     sm8845_usbcon_register_reset_hook(dpResetHook);
     sm8845_usbcon_register_cmd(cmdDp);
 }
 
 extern "C" void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t mux,
                                       uint8_t pin, uint8_t mode, int hpdHigh, int hpdIrq) {
-    if (!gDp.inited || !gDp.lock) return;
-    IOLockLock(gDp.lock);
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u || !gDp.panLock) return;
+    IOLockLock(gDp.panLock);
     const bool prevHpd    = gDp.panHpd;
     const uint8_t prevPin = gDp.panPin;
     const uint8_t prevOri = gDp.panOrient;
+    const uint8_t prevMod = gDp.panMode;
     gDp.panPort   = portIndex;
     gDp.panOrient = orient;
     gDp.panMux    = mux;
@@ -1834,27 +2176,29 @@ extern "C" void opd2515_dp_on_altmode(uint8_t portIndex, uint8_t orient, uint8_t
     gDp.panHpd    = (hpdHigh != 0);
     gDp.panIrq    = (hpdIrq != 0);
     gDp.panRxCnt++;
+    IOLockUnlock(gDp.panLock);
+
     const int32_t enMode = __atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE);
     const bool isActive  = (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u);
     const bool s2Up      = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u);
-    IOLockUnlock(gDp.lock);
 
     if (enMode <= 0) return;
 
     if (orient == 0u || pin == 0u || hpdHigh == 0) {
         if (isActive || prevHpd) queueDpCmd(kDpCmdReconcile);
-    } else if (!isActive || (enMode >= 2 && !s2Up) || !prevHpd || pin != prevPin || orient != prevOri) {
+    } else if (!isActive || (enMode >= 2 && !s2Up) || !prevHpd || pin != prevPin || orient != prevOri || mode != prevMod) {
         queueDpCmd(kDpCmdReconcile);
     }
 }
 
 extern "C" int opd2515_dp_has_active_display(void) {
-    if (!gDp.inited) return 0;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u) return 0;
     // Do not wait for link training from a sysctl. Busy/unstable is a veto.
     if (!gDp.lock || !IOLockTryLock(gDp.lock)) return 1;
+    const PanSnap pan = snapPan();
     const uint32_t pending = __atomic_load_n(&gDp.pendingCmd, __ATOMIC_ACQUIRE);
     const bool active = opd_idle::activeDisplay({
-        gDp.panOrient, gDp.panPin, gDp.panHpd, gDp.lk.up != 0,
+        pan.orient, pan.pin, pan.hpd, gDp.lk.up != 0,
         __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0,
         __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) != 0 || opd2515_dpout_is_hw_on(),
         __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0,
@@ -1864,14 +2208,16 @@ extern "C" int opd2515_dp_has_active_display(void) {
 }
 
 extern "C" int opd2515_dp_is_active(void) {
-    if (!gDp.inited) return 0;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u) return 0;
+    const PanSnap pan = snapPan();
     return (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) ||
-           (gDp.panPin != 0u && gDp.panOrient != 0u) ? 1 : 0;
+           (pan.pin != 0u && pan.orient != 0u) ? 1 : 0;
 }
 
 extern "C" int opd2515_dp_wants_4lane(void) {
-    if (!gDp.inited) return 0;
-    return (gDp.panPin != 0u && gDp.panMode == 1u) ? 1 : 0;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u) return 0;
+    const PanSnap pan = snapPan();
+    return (pan.pin != 0u && pan.mode == 1u) ? 1 : 0;
 }
 
 extern "C" uint32_t opd2515_dp_get_wide(void) {
@@ -1880,7 +2226,10 @@ extern "C" uint32_t opd2515_dp_get_wide(void) {
 
 extern "C" void opd2515_dp_set_wide(uint32_t level) {
     if (level >= opd2515_dpwide::kLevels) return;
-    if (__atomic_exchange_n(&gDp.wideLevel, level, __ATOMIC_ACQ_REL) != level && gDp.inited) queueDpCmd(kDpCmdRetrain);
+    if (__atomic_exchange_n(&gDp.wideLevel, level, __ATOMIC_ACQ_REL) != level &&
+        __atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) != 0u) {
+        queueDpCmd(kDpCmdRetrain);
+    }
 }
 
 extern "C" int opd2515_dp_get_enable_mode(void) {
@@ -1888,7 +2237,7 @@ extern "C" int opd2515_dp_get_enable_mode(void) {
 }
 
 extern "C" int opd2515_dp_set_enable_mode(int mode) {
-    if (!gDp.inited || !gDp.lock) return -1;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u || !gDp.lock) return -1;
     if (mode < 0 || mode > 4) return -1;
     __atomic_store_n(&gDp.enableMode, mode, __ATOMIC_RELEASE);
     sm8845_usbcon_printf("[dp] enable=%d\r\n", mode);
@@ -1897,32 +2246,38 @@ extern "C" int opd2515_dp_set_enable_mode(int mode) {
 }
 
 extern "C" void opd2515_dp_set_screen_off(int off) {
-    if (!gDp.inited || !gDp.lock) return;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u || !gDp.lock) return;
     const uint32_t want = off ? 1u : 0u;
     const uint32_t prev = __atomic_exchange_n(&gDp.screenOff, want, __ATOMIC_ACQ_REL);
     if (prev == want) return;
     if (want) {
-        if (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u ||
-            __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) != 0u ||
+            opd2515_dpout_is_hw_on()) {
             queueDpCmd(kDpCmdReconcile);
         }
-    } else if (__atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE) > 0 &&
-               gDp.panOrient != 0u && gDp.panPin != 0u && gDp.panHpd) {
+    } else if ((__atomic_load_n(&gDp.enableMode, __ATOMIC_ACQUIRE) > 0 && isPanLive(snapPan())) ||
+               __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) != 0u) {
         queueDpCmd(kDpCmdReconcile);
     }
 }
 
 // Nothing of it uses the display's clocks any more. Without a lock: also asked by the last core before a sleep.
 extern "C" bool opd2515_dp_is_idle(void) {
-    if (!gDp.inited) return true;
-    return __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u && __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) == 0u &&
-           __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) == 0u && !gDp.linkClkOn && !gDp.pixelClkOn;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u) return true;
+    return __atomic_load_n(&gDp.s1Active, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) == 0u &&
+           __atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) == 0u;
 }
 
 // Before the display loses its power: with the screen off the stream is gone or on its way, but the side channel (AUX) of a connected screen
 // stays up. It is ended here as if the screen had been unplugged; "screen on" finds it again. Returns whether everything rests.
 extern "C" bool opd2515_dp_rest(void) {
-    if (!gDp.inited || !gDp.lock) return true;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u || !gDp.lock) return true;
     IOLockLock(gDp.lock);   // always: the worker may be in the middle of finding a screen, before anything counts as active
     if (!opd2515_dp_is_idle() && __atomic_load_n(&gDp.screenOff, __ATOMIC_ACQUIRE) != 0u) {
         stopDpuAndWaitLocked("sleep");
@@ -1939,7 +2294,7 @@ extern "C" bool opd2515_dp_rest(void) {
 extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
-    if (!gDp.inited) return false;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u) return false;
     for (uint32_t i = 0u; i < 64u; ++i) {
         const uint32_t g0 = __atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE);
         if (g0 & 1u) { IODelay(10); continue; }
@@ -1952,30 +2307,37 @@ extern "C" bool opd2515_dp_get_link(struct Opd2515DpLink *out) {
 }
 
 extern "C" int opd2515_dp_set_mode(uint32_t index) {
-    if (!gDp.inited) return -1;
-    uint32_t up = 0u, n = 0u;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u) return -1;
     uint8_t edidIdx = 0xffu;
+    uint64_t packedReq = 0ULL;
+    bool ok = false;
     for (uint32_t i = 0u; i < 64u; ++i) {
         const uint32_t g0 = __atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE);
         if (g0 & 1u) { IODelay(10); continue; }
-        up = gDp.lk.up;
-        n  = gDp.lk.nModes;
-        if (index < n && index < OPD2515_DP_LINK_MODES) edidIdx = gDp.linkMap[index];
+        const uint32_t up  = gDp.lk.up;
+        const uint32_t seq = gDp.lk.seq;
+        const uint32_t n   = gDp.lk.nModes;
+        const uint8_t cand = (index < n && index < OPD2515_DP_LINK_MODES) ? gDp.linkMap[index] : 0xffu;
         __asm__ volatile("dmb ish" ::: "memory");
-        if (__atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE) == g0) break;
-        up = 0u;
+        const uint32_t g1 = __atomic_load_n(&gDp.lkGen, __ATOMIC_ACQUIRE);
+        bool retry = false;
+        ok = finalizeDpModeEdidIdxAttempt(g0, up, n, cand, OPD2515_DP_LINK_MODES,
+                                          index, g1, &retry, &edidIdx, seq, &packedReq);
+        if (!retry) break;
     }
-    if (!up || edidIdx == 0xffu) return -1;
-    __atomic_store_n(&gDp.pendingEdidMode, static_cast<int32_t>(edidIdx), __ATOMIC_RELEASE);
+    if (!ok || edidIdx == 0xffu || packedReq == 0ULL) return -1;
+    __atomic_store_n(&gDp.pendingModeReq, packedReq, __ATOMIC_RELEASE);
     queueDpCmd(kDpCmdSetMode);
     return 0;
 }
 
 extern "C" void opd2515_dp_stream(bool on) {
-    if (!gDp.inited || !gDp.streamLock || !gDp.wDp.va) return;
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u || !gDp.streamLock || !gDp.wDp.va) return;
     IOLockLock(gDp.streamLock);
-    gDp.lastLinkChangeMs = dpNowMs();
-    const bool active = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u) && gDp.linkClkOn && gDp.pixelClkOn;
+    __atomic_store_n(&gDp.lastLinkChangeMs, dpNowMs(), __ATOMIC_RELEASE);
+    const bool active = (__atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE) != 0u) &&
+                        (__atomic_load_n(&gDp.linkClkOn, __ATOMIC_ACQUIRE) != 0u) &&
+                        (__atomic_load_n(&gDp.pixelClkOn, __ATOMIC_ACQUIRE) != 0u);
     if (on && active) {
         mmioWr32(gDp.wDp.va, kDpOffP0 + kP0TpgMainCtrl,    0u);
         mmioWr32(gDp.wDp.va, kDpOffP0 + kP0BistEn,         0u);
@@ -2000,7 +2362,7 @@ extern "C" void opd2515_dp_stream(bool on) {
 
 extern "C" __attribute__((noinline)) void opd2515_dp_format_status(char *buf, uint32_t bufSize) {
     if (!buf || bufSize == 0u) return;
-    if (!gDp.inited || !gDp.lock) {
+    if (__atomic_load_n(&gDp.inited, __ATOMIC_ACQUIRE) == 0u || !gDp.lock) {
         snprintf(buf, bufSize, "en=0 s1=0 s2=0 ready=0");
         return;
     }
@@ -2010,9 +2372,10 @@ extern "C" __attribute__((noinline)) void opd2515_dp_format_status(char *buf, ui
     const uint32_t s2    = __atomic_load_n(&gDp.s2Active, __ATOMIC_ACQUIRE);
     const uint32_t dpu   = __atomic_load_n(&gDp.dpuStreamOn, __ATOMIC_ACQUIRE);
     const uint32_t aud   = __atomic_load_n(&gDp.audioActive, __ATOMIC_ACQUIRE);
-    const uint8_t orient = gDp.panOrient, mux = gDp.panMux, pin = gDp.panPin, mode = gDp.panMode;
-    const bool hpd       = gDp.panHpd, irq = gDp.panIrq;
-    const uint32_t rx    = gDp.panRxCnt;
+    const PanSnap pan    = snapPan();
+    const uint8_t orient = pan.orient, mux = pan.mux, pin = pan.pin, mode = pan.mode;
+    const bool hpd       = pan.hpd, irq = pan.irq;
+    const uint32_t rx    = pan.rxCnt;
     const uint8_t st1    = gDp.wasSt1;
     const bool dOk       = gDp.dpcd.valid;
     const uint8_t dRev   = gDp.dpcd.rev, dBw = gDp.dpcd.maxBwCode, dLn = gDp.dpcd.maxLanes;

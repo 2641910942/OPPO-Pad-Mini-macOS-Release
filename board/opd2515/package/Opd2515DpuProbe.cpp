@@ -2766,6 +2766,7 @@ bool dpoStartPipeLocked(uint32_t half, uint32_t pageCount) {
     opd2515_dpwide::commit(io, mixers);
 
     const uint32_t f0 = mmioRd32(gDir.mdss, in + 0xacu);
+    mmioWr32(gDir.mdss, kDpoTopClear, kDpoUnderBit);
     mmioWr32(gDir.mdss, in, 1u);
     __atomic_store_n(&gDpo.hwOn, 1u, __ATOMIC_RELEASE);
     gDpo.activeHalf = half;
