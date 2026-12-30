@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 404100797 <404100797@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:05:00 +0800
+Subject: [PATCH] opd2515: match 4 KiB page-tail mach_absolute_time routine in timebase-user=1 fixup
+
+With timebase-user=1 and the 5/4 timebase scale (19.2 MHz -> 24 MHz),
+ml_timebase_user_fixup() scans each validated 4 KiB text page for the
+10-word (40-byte) libsystem_kernel mach_absolute_time sequence ending in
+the first two words of the CNTVCTSS_EL0 path (`ldr x1, [x3]; mrs x0,
+cntvctss_el0`), patching words [6..8] in place.
+
+In macOS 27.3 (26C5035r) universal /usr/lib/system/libsystem_kernel.dylib,
+the arm64 slice (loaded by iOS Simulator processes and standalone arm64
+binaries) places this sequence at slice offset 0x0fdc (file offset 0x70fdc,
+mod 4096 = 0xfdc): all 9 words that are matched and/or modified (words
+[0..8], 0x0fdc..0x0fff) fit strictly within the 4 KiB page, while only the
+unmodified 10th word (`mrs x0, cntvctss_el0`, 0xd53be0c0) sits at 0x1000
+on the next 4 KiB page. Because the loop bounded `i + 10 <= 1024`, it
+skipped offset 0xfdc completely, leaving arm64 processes reading the raw
+unscaled 19.2 MHz counter while kernel timers ran at 24 MHz and causing
+iOS Simulator daemons to spin in timer loops unless timebase-user=0 was
+forced system-wide.
+
+Match the exact 9-word prefix exclusively at the 4 KiB page tail
+(word index 1015, byte offset 0xfdc) in both ml_timebase_user_fixup()
+and ubc_subr.c's symmetric cs_timebase_find_hits() (used by
+cs_text_fixup_hash, cs_text_fixup_signed_copy, and
+cs_timebase_page_has_fixup). Pass `base_offset` into
+cs_timebase_find_hits() and skip offsets with page_off > 0xfdc so
+multi-page and non-4K-aligned buffers mirror ml_timebase_user_fixup()
+1:1 without scanning across 4 KiB page boundaries, and publish
+ml_timebase_user_fixups with release/acquire atomics so 4 KiB and 16 KiB
+APFS/CS revalidation always reverts the patched 3 words back to their
+original signed bytes.
+---
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -502,10 +502,11 @@
+  * timebase-user=1 with the 5/4 scale: mach_absolute_time in userspace without a trap. libsystem_kernel's routine has no scaled
+  * read, so its counter path is changed in place when the page that holds it has passed code signing validation (vm_fault.c,
+  * beside the text fixups): the instruction that adds the commpage offset is preceded by x0 += x0 >> 2, which is
+  * floor(counter * 5 / 4) exactly, the kernel's own conversion. The three changed words end in the first word of the
+- * CNTVCTSS_EL0 path, which is not taken with the type this kernel then publishes (USER_TIMEBASE_SPEC). A copy of the routine
+- * that is not found whole inside one page stays as it is and reads the unscaled counter.
++ * CNTVCTSS_EL0 path, which is not taken with the type this kernel then publishes (USER_TIMEBASE_SPEC). When all nine
++ * matched/modified words (0..8) lie at the 4 KiB page tail (offset 0xfdc) and only the unmodified 10th word spills onto
++ * the next page, the 9-word tail is patched as well; any other page-straddling copy stays unscaled.
+  */
+ bool ml_timebase_user_scaled(void);
+ bool
+ ml_timebase_user_scaled(void)
+@@ -526,25 +527,27 @@
+ 	/* isb; 1: ldr x1,[x3]; mrs x0,cntvct_el0; ldr x2,[x3]; cmp x1,x2; b.ne 1b; add x0,x0,x1; ret; ldr x1,[x3]; mrs x0,cntvctss_el0 */
+ 	static const uint32_t routine[10] = {
+ 		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0, 0xf9400061, 0xd53be0c0
+ 	};
++	const unsigned int nwords = PAGE_SIZE / sizeof(uint32_t);
+ 	uint32_t *words = page;
+ 	unsigned int changed = 0;
+ 
+-	if (!ml_timebase_user_scaled()) {
++	if (page == NULL || !ml_timebase_user_scaled()) {
+ 		return 0;
+ 	}
+-	for (unsigned int i = 0; i + 10 <= PAGE_SIZE / sizeof(uint32_t); i++) {
+-		if (words[i] != routine[0] || memcmp(&words[i], routine, sizeof(routine)) != 0) {
++	for (unsigned int i = 0; i + 9 <= nwords; i++) {
++		const size_t match_bytes = (i + 10 <= nwords) ? sizeof(routine) : 9 * sizeof(uint32_t);
++		if (words[i] != routine[0] || memcmp(&words[i], routine, match_bytes) != 0) {
+ 			continue;
+ 		}
+ 		words[i + 6] = 0x8b400800;      /* add x0, x0, x0, lsr #2 */
+ 		words[i + 7] = 0x8b010000;      /* add x0, x0, x1 */
+ 		words[i + 8] = 0xd65f03c0;      /* ret */
+ 		changed++;
+ 	}
+ 	if (changed) {
+-		ml_timebase_user_fixups = ml_timebase_user_fixups + changed;
++		os_atomic_add(&ml_timebase_user_fixups, changed, release);
+ 	}
+ 	return changed;
+ }
+ 
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -7155,26 +7155,40 @@
+ };
+ static const uint32_t cs_tb_original[3] = {
+ 	0x8b010000, 0xd65f03c0, 0xf9400061
+ };
+-#define CS_TB_PATCH_OFF (6 * sizeof(uint32_t))
+-#define CS_TB_PATCH_LEN (3 * sizeof(uint32_t))
+-#define CS_TB_MAX_HITS  8
++#define CS_TB_TAIL_WORDS 9
++#define CS_TB_TAIL_LEN   (CS_TB_TAIL_WORDS * sizeof(uint32_t))
++#define CS_TB_PATCH_OFF  (6 * sizeof(uint32_t))
++#define CS_TB_PATCH_LEN  (3 * sizeof(uint32_t))
++#define CS_TB_MAX_HITS   8
+ 
+ static uint32_t
+-cs_timebase_find_hits(const uint8_t *source, size_t length, size_t hits[CS_TB_MAX_HITS])
++cs_timebase_find_hits(const uint8_t *source, size_t length, uint64_t base_offset,
++    size_t hits[CS_TB_MAX_HITS])
+ {
+ 	uint32_t count = 0;
+-	if (os_atomic_load(&ml_timebase_user_fixups, relaxed) == 0 ||
+-	    source == NULL || length < sizeof(cs_tb_patched)) {
++	if (os_atomic_load(&ml_timebase_user_fixups, acquire) == 0 ||
++	    source == NULL || length < CS_TB_TAIL_LEN) {
+ 		return 0;
+ 	}
+-	for (size_t off = 0; off + sizeof(cs_tb_patched) <= length && count < CS_TB_MAX_HITS; off += sizeof(uint32_t)) {
++	const size_t start_off = (size_t)((sizeof(uint32_t) - (base_offset & (sizeof(uint32_t) - 1))) &
++	    (sizeof(uint32_t) - 1));
++	for (size_t off = start_off; off <= length - CS_TB_TAIL_LEN && count < CS_TB_MAX_HITS; off += sizeof(uint32_t)) {
++		const size_t page_off = (size_t)((base_offset + (uint64_t)off) & (PAGE_SIZE - 1));
++		if (page_off > PAGE_SIZE - CS_TB_TAIL_LEN) {
++			continue;
++		}
++		const bool page_tail = (page_off == PAGE_SIZE - CS_TB_TAIL_LEN);
++		const size_t match_len = page_tail ? CS_TB_TAIL_LEN : sizeof(cs_tb_patched);
++		if (length - off < match_len) {
++			continue;
++		}
+ 		uint32_t w0;
+ 		memcpy(&w0, source + off, sizeof(w0));
+-		if (w0 == cs_tb_patched[0] && memcmp(source + off, cs_tb_patched, sizeof(cs_tb_patched)) == 0) {
++		if (w0 == cs_tb_patched[0] && memcmp(source + off, cs_tb_patched, match_len) == 0) {
+ 			hits[count++] = off + CS_TB_PATCH_OFF;
+-			off += sizeof(cs_tb_patched) - sizeof(uint32_t);
++			off += match_len - sizeof(uint32_t);
+ 		}
+ 	}
+ 	return count;
+ }
+@@ -7182,9 +7196,9 @@
+ bool
+ cs_timebase_page_has_fixup(const void *kva)
+ {
+ 	size_t hits[CS_TB_MAX_HITS];
+-	return cs_timebase_find_hits((const uint8_t *)kva, PAGE_SIZE, hits) != 0;
++	return cs_timebase_find_hits((const uint8_t *)kva, PAGE_SIZE, 0, hits) != 0;
+ }
+ #endif
+ static void
+ cs_text_fixup_hash(struct vnode *vp, memory_object_offset_t offset, const void *data,
+@@ -7194,9 +7208,9 @@
+ 	uint8_t snapshot[256];
+ 	bool affected = false;
+ #if __arm64__
+ 	size_t tb_hits[CS_TB_MAX_HITS];
+-	uint32_t tb_count = cs_timebase_find_hits(source, length, tb_hits);
++	uint32_t tb_count = cs_timebase_find_hits(source, length, (uint64_t)offset, tb_hits);
+ 	if (tb_count > 0) {
+ 		affected = true;
+ 	}
+ #endif
+@@ -7281,9 +7295,10 @@
+ #if __arm64__
+ 	{
+ 		size_t tb_hits[CS_TB_MAX_HITS];
+ 		const uint8_t *source = snapshot ? snapshot : (const uint8_t *)data;
+-		uint32_t tb_count = cs_timebase_find_hits(source, length, tb_hits);
++		const uint64_t base_offset = offset >= 0 ? (uint64_t)offset : 0;
++		uint32_t tb_count = cs_timebase_find_hits(source, length, base_offset, tb_hits);
+ 		if (tb_count > 0) {
+ 			if (snapshot == NULL) {
+ 				snapshot = kalloc_data(length, Z_WAITOK);
+ 				if (snapshot == NULL) {

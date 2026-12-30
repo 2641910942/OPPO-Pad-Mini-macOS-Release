@@ -238,6 +238,19 @@ class UniXnuKernelPatchTests(unittest.TestCase):
                 '[pm] no answer (%s %u->%lu, %s): %s',
                 "getNotificationPhaseString(context->notifyType), clientName);",
             ],
+            "0087-opd2515-cs-lazy-fetch-skip-pagein-throttle.patch": [
+                "!(fault_info != NULL && fault_info->fi_cs_lazy_fetch)",
+                "object->paging_in_progress > vm_object_pagein_throttle",
+            ],
+            "0088-opd2515-timebase-user-fixup-page-tail.patch": [
+                "for (unsigned int i = 0; i + 9 <= nwords; i++)",
+                "os_atomic_add(&ml_timebase_user_fixups, changed, release);",
+                "CS_TB_TAIL_WORDS 9",
+                "os_atomic_load(&ml_timebase_user_fixups, acquire)",
+                "page_off > PAGE_SIZE - CS_TB_TAIL_LEN",
+                "cs_timebase_find_hits(source, length, (uint64_t)offset, tb_hits);",
+                "cs_timebase_find_hits(source, length, base_offset, tb_hits);",
+            ],
         }
         for name, needles in required.items():
             self.assertIn(name, entries, f"Required patch missing from series: {name}")

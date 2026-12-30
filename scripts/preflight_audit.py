@@ -1784,6 +1784,8 @@ def gate_c_host_unit_test(
                 [
                     ROOT / "board/opd2515/patches/xnu/0023-opd2515-upl-abort-needed-and-decmpfs-4k-verify.patch",
                     ROOT / "board/opd2515/patches/xnu/0044-opd2515-cs-bitmap-skip-text-fixup-pages.patch",
+                    ROOT / "board/opd2515/patches/xnu/0087-opd2515-cs-lazy-fetch-skip-pagein-throttle.patch",
+                    ROOT / "board/opd2515/patches/xnu/0088-opd2515-timebase-user-fixup-page-tail.patch",
                     ROOT / "board/opd2515/patches/xnu/series",
                 ],
             )

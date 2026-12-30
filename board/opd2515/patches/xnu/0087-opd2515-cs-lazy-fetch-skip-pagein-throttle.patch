@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 404100797 <404100797@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:25:00 +0800
+Subject: [PATCH] opd2515: skip vm_object_pagein_throttle wait inside vm_fault_cs_lazy_fetch
+
+With cs-lazy=1, vm_fault_page() holds a paging_in_progress reference on
+the external vnode vm_object (via vm_object_paging_begin) while calling
+cs_native4k_lazy_authenticate(), which in turn calls
+vm_fault_cs_lazy_fetch() -> nested vm_fault_page() on the same vm_object
+with fault_info->fi_cs_lazy_fetch = TRUE and interruptible = THREAD_UNINT.
+
+When more than vm_object_pagein_throttle (16) processes fault concurrently
+on the same large signed file (e.g., 35 iOS Simulator daemons booting
+simultaneously against dyld_sim_shared_cache_arm64), every outer caller
+holds paging_in_progress, driving object->paging_in_progress above
+vm_object_pagein_throttle. All nested vm_fault_cs_lazy_fetch() calls then
+enter vm_object_paging_throttle_wait(object, THREAD_UNINT) and deadlock
+indefinitely waiting for each other to release paging_in_progress (also
+starving vm_object_copy_delayed() in concurrent MAP_PRIVATE mmap callers).
+
+Bypass the pagein throttle check when fault_info->fi_cs_lazy_fetch is set
+so in-flight lazy CS authentications can complete and drain
+paging_in_progress.
+---
+ osfmk/vm/vm_fault.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -1897,7 +1897,9 @@
+ 					return VM_FAULT_RETRY;
+ 				}
+ 			}
+-			if (!object->internal && !object->phys_contiguous && object->paging_in_progress > vm_object_pagein_throttle) {
++			if (!object->internal && !object->phys_contiguous &&
++			    !(fault_info != NULL && fault_info->fi_cs_lazy_fetch) &&
++			    object->paging_in_progress > vm_object_pagein_throttle) {
+ 				/*
+ 				 * If there are too many outstanding page
+ 				 * requests pending on this external object, we
+-- 
+2.39.0
