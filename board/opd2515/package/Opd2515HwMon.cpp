@@ -1319,7 +1319,7 @@ static void registerSysctls() {
     regChild(&gOidHotspot, "hotspot", static_cast<int>(CTLTYPE_STRUCT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), sysctlHotspot, "S,OpdHotspotState",
              "Hotspot: its state; root writes OpdHotspotSet");
     regChild(&gOidDispPromotion, "disp_promotion", kRwInt, sysctlDispPromotion, "I", "Adaptive ProMotion refresh preset (0=off, 1=balanced, 2=saver, 3=reading, 4=boot-default; bounded by System Settings Hz)");
-    regChild(&gOidDispPromotionStatus, "disp_promotion_status", kRoString, sysctlDispPromotionStatus, "A", "Live adaptive ProMotion state (mode, user_hz, panel_hz, idle_rate, idle_refresh, idle_pace)");
+    regChild(&gOidDispPromotionStatus, "disp_promotion_status", kRoString, sysctlDispPromotionStatus, "A", "Live adaptive ProMotion state (mode, user_hz, panel_hz, idle_rate, idle_refresh, idle_pace, idle_after)");
     regChild(&gOidUsbOtg,      "usb_otg",      kRwInt,    sysctlUsbOtg,      "I", "USB-C OTG mode (0=off, 1=USB 2.0 + 5V VBUS, 2=USB 3.x exp)");
     regChild(&gOidUsbIdleTimeout, "usb_idle_timeout", kRwInt, sysctlUsbIdleTimeout, "I", "USB-C OTG idle auto-off timeout in seconds (0=off, 30..3600)");
     regChild(&gOidUsbVbusMa,   "usb_vbus_ma",  kRwInt,    sysctlUsbVbusMa,   "I", "USB-C OTG 5V VBUS current limit in mA (100..1500, <10C clamped 500)");

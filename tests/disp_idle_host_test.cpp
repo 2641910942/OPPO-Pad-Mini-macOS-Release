@@ -88,10 +88,10 @@ int main() {
 
     // ProMotion preset resolution and strict System Settings ceiling enforcement.
     ProMotionConfig cfg{};
-    assert(resolveProMotionMode(kProMotionOff, &cfg) && cfg.idleRateHz == 0u && cfg.idleRefreshHz == 0u && cfg.idlePaceFps == 0u);
-    assert(resolveProMotionMode(kProMotionBalanced, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 10u && cfg.idlePaceFps == 0u);
-    assert(resolveProMotionMode(kProMotionSaver, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 5u && cfg.idlePaceFps == 30u);
-    assert(resolveProMotionMode(kProMotionReading, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 2u && cfg.idlePaceFps == 24u);
+    assert(resolveProMotionMode(kProMotionOff, &cfg) && cfg.idleRateHz == 0u && cfg.idleRefreshHz == 0u && cfg.idlePaceFps == 0u && cfg.idlePaceAfterMs == 0u);
+    assert(resolveProMotionMode(kProMotionBalanced, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 10u && cfg.idlePaceFps == 30u && cfg.idlePaceAfterMs == 3000u);
+    assert(resolveProMotionMode(kProMotionSaver, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 5u && cfg.idlePaceFps == 30u && cfg.idlePaceAfterMs == 800u);
+    assert(resolveProMotionMode(kProMotionReading, &cfg) && cfg.idleRateHz == 60u && cfg.idleRefreshHz == 2u && cfg.idlePaceFps == 24u && cfg.idlePaceAfterMs == 800u);
     assert(!resolveProMotionMode(4u, &cfg));
     assert(!resolveProMotionMode(0xffffffffu, &cfg));
     assert(!resolveProMotionMode(kProMotionBalanced, nullptr));
@@ -125,7 +125,7 @@ int main() {
 
     Controller c{};
     initController(c, true); // opd-dispidle=1
-    assert(c.mode == kProMotionBalanced && c.idleRateHz == 60u && c.idleRefreshHz == 10u && c.idlePaceFps == 0u);
+    assert(c.mode == kProMotionBalanced && c.idleRateHz == 60u && c.idleRefreshHz == 10u && c.idlePaceFps == 30u && c.idlePaceAfterMs == 3000u);
     uint32_t ct = 1000u;
     uint32_t curHz = 120u;
     for (uint32_t i = 0; i < 160u; ++i, ct += 12u) {
@@ -146,20 +146,84 @@ int main() {
 
     // Re-enable 0 -> 2 (Saver): idleState was reset, so tick 1 must NOT immediately enter slow/low.
     ApplyResult rSaver = applyPreset(c, kProMotionSaver);
-    assert(rSaver.ok && !rSaver.clearAutoref && c.mode == kProMotionSaver && c.idleRefreshHz == 5u && c.idlePaceFps == 30u);
+    assert(rSaver.ok && !rSaver.clearAutoref && c.mode == kProMotionSaver && c.idleRefreshHz == 5u && c.idlePaceFps == 30u && c.idlePaceAfterMs == 800u);
     TickAction aFirst = tickController(c, ct + 5000u, 1u, kNever, false, 120u, 120u, false);
     assert(aFirst.active && !aFirst.wantSlowAutoref && c.idleLow == 0u);
 
     // Boot-default restore from Saver returns Balanced (since bootDispIdle=true).
     ApplyResult rRestore = applyPreset(c, kProMotionBootDefault);
-    assert(rRestore.ok && c.mode == kProMotionBalanced && c.idleRefreshHz == 10u && c.idlePaceFps == 0u);
+    assert(rRestore.ok && c.mode == kProMotionBalanced && c.idleRefreshHz == 10u && c.idlePaceFps == 30u && c.idlePaceAfterMs == 3000u);
     assert(!applyPreset(c, 5u).ok);
 
-    // inferProMotionMode syncs serial overrides cleanly.
+    // inferProMotionMode distinguishes Balanced (refresh=10, pace=30) vs Saver (refresh=5, pace=30) cleanly.
     assert(inferProMotionMode(0u, 0u, 0u, kProMotionBalanced) == kProMotionOff);
+    assert(inferProMotionMode(60u, 10u, 30u, kProMotionOff) == kProMotionBalanced);
     assert(inferProMotionMode(60u, 5u, 30u, kProMotionOff) == kProMotionSaver);
     assert(inferProMotionMode(60u, 2u, 24u, kProMotionOff) == kProMotionReading);
     assert(inferProMotionMode(90u, 15u, 0u, kProMotionBalanced) == kProMotionBalanced);
+
+    // Tear-free pack/unpack mirror contract.
+    {
+        const uint64_t p0 = packIdlePace(0u, 0u);
+        assert(unpackIdlePaceFps(p0) == 0u && unpackIdlePaceAfterMs(p0) == 0u);
+        const uint64_t pBal = packIdlePace(30u, kPaceAfterBalancedMs);
+        assert(unpackIdlePaceFps(pBal) == 30u && unpackIdlePaceAfterMs(pBal) == 3000u);
+        const uint64_t pSav = packIdlePace(30u, kPaceAfterDefaultMs);
+        assert(unpackIdlePaceFps(pSav) == 30u && unpackIdlePaceAfterMs(pSav) == 800u);
+    }
+
+    // syncIdlePace round-trip preserves Balanced 3000 ms quiet window (OPEN-3 regression).
+    {
+        Controller cs{};
+        initController(cs, true);
+        assert(cs.mode == kProMotionBalanced && cs.idlePaceFps == 30u && cs.idlePaceAfterMs == 3000u);
+        syncIdlePace(cs, 0u);
+        assert(cs.idlePaceFps == 0u && cs.idlePaceAfterMs == 0u);
+        syncIdlePace(cs, 30u);
+        assert(cs.mode == kProMotionBalanced && cs.idlePaceFps == 30u && cs.idlePaceAfterMs == 3000u);
+        applyPreset(cs, kProMotionSaver);
+        syncIdlePace(cs, 30u);
+        assert(cs.mode == kProMotionSaver && cs.idlePaceFps == 30u && cs.idlePaceAfterMs == 800u);
+    }
+
+    // computeIdlePaceNs: time-advance triad, afterMs==0 off, media 60fps floor, powerFree bypass, concurrent input guard.
+    {
+        const uint64_t ms = 1000000ULL;
+        const uint32_t expected30 = idlePaceDelayNs(30u, 120u, 120u, false);
+        const uint32_t expected60 = idlePaceDelayNs(30u, 120u, 120u, true);
+        assert(expected30 > 0u && expected60 > 0u && expected60 < expected30);
+        // afterMs == 0 means disabled (D2 contract).
+        assert(computeIdlePaceNs(30u, 0u, 120u, 120u, 10000ULL * ms, 0ULL, 0ULL, false, false) == 0u);
+        // Power Free mode bypasses pacing even when completely untouched (OPEN-1).
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 10000ULL * ms, 1000ULL * ms, 0ULL, false, true) == 0u);
+        // Time-advance triad on touch input (last touch at t=5000ms, window=3000ms):
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 4999ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u); // concurrent future input
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 7999ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u); // 2999ms < 3000ms -> active
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 8000ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30); // exact 3000ms -> paced
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30); // post-burst quiet -> paced
+        // External HID input (USB/BT mouse/trackpad) wakes immediately even while touch is stale:
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 19500ULL * ms, false, false) == 0u);
+        // Active audio/video playback raises quiet floor to 60 fps:
+        assert(computeIdlePaceNs(30u, 3000u, 120u, 120u, 20000ULL * ms, 5000ULL * ms, 0ULL, true, false) == expected60);
+        // Non-zero sub-minimum afterMs clamps to 200 ms; excessive afterMs clamps to 60000 ms:
+        assert(computeIdlePaceNs(30u, 50u, 120u, 120u, 5199ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u);
+        assert(computeIdlePaceNs(30u, 50u, 120u, 120u, 5200ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30);
+        assert(computeIdlePaceNs(30u, 120000u, 120u, 120u, 64999ULL * ms, 5000ULL * ms, 0ULL, false, false) == 0u);
+        assert(computeIdlePaceNs(30u, 120000u, 120u, 120u, 65000ULL * ms, 5000ULL * ms, 0ULL, false, false) == expected30);
+    }
+
+    // setIdleRefresh / setIdleRate resync idlePaceAfterMs across Balanced <-> Saver transitions (OPEN-3).
+    {
+        Controller cr{};
+        initController(cr, true);
+        assert(cr.mode == kProMotionBalanced && cr.idleRefreshHz == 10u && cr.idlePaceAfterMs == 3000u);
+        setIdleRefresh(cr, 5u);
+        assert(cr.mode == kProMotionSaver && cr.idleRefreshHz == 5u && cr.idlePaceAfterMs == 800u);
+        setIdleRefresh(cr, 10u);
+        assert(cr.mode == kProMotionBalanced && cr.idleRefreshHz == 10u && cr.idlePaceAfterMs == 3000u);
+        cr.idleLow = 1u;
+        assert(setIdleRate(cr, 0u) && cr.idleLow == 0u);
+    }
 
     std::puts("disp_idle_host_test: OK");
 }

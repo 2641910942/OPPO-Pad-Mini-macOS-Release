@@ -71,9 +71,10 @@ struct Want {
 
 // ProMotion adaptive refresh presets (strictly bounded by user's macOS System Settings refresh rate):
 //   0 = Off (fixed System Settings refresh rate, no idle slowdown)
-//   1 = Balanced (stock opd-dispidle=1: 60 Hz panel when userHz > 60, 10 Hz GRAM transfer, native pacing)
-//   2 = Battery Saver (60 Hz panel, 5 Hz GRAM transfer, 30 fps idle compositor pacing)
-//   3 = Reading Ultra Saver (60 Hz panel, 2 Hz GRAM transfer, 24 fps idle compositor pacing)
+//   1 = Balanced (default opd-dispidle=1: 60 Hz panel when userHz > 60, 10 Hz still GRAM transfer,
+//       30 fps hands-off compositor pacing after 3.0 s without input; instant wake on touch/HID, 60 fps media floor)
+//   2 = Battery Saver (60 Hz panel, 5 Hz GRAM transfer, 30 fps idle compositor pacing after 800 ms)
+//   3 = Reading Ultra Saver (60 Hz panel, 2 Hz GRAM transfer, 24 fps idle compositor pacing after 800 ms)
 //   4 = Restore boot default (write-only sentinel used by opd-tuned so `opd-dispidle=0` is never clobbered)
 constexpr uint32_t kProMotionOff         = 0u;
 constexpr uint32_t kProMotionBalanced    = 1u;
@@ -81,31 +82,46 @@ constexpr uint32_t kProMotionSaver       = 2u;
 constexpr uint32_t kProMotionReading     = 3u;
 constexpr uint32_t kProMotionMaxMode     = kProMotionReading;
 constexpr uint32_t kProMotionBootDefault = 4u;
+constexpr uint32_t kPaceAfterDefaultMs   = 800u;
+constexpr uint32_t kPaceAfterBalancedMs  = 3000u;
 
 struct ProMotionConfig {
-    uint32_t idleRateHz;    // target panel Hz when idle (only active when < userHz)
-    uint32_t idleRefreshHz; // DPU->panel GRAM transfer Hz when still (0 = off)
-    uint32_t idlePaceFps;   // idle compositor VSync pace fps (0 = off, strictly < userHz)
+    uint32_t idleRateHz;      // target panel Hz when idle (only active when < userHz)
+    uint32_t idleRefreshHz;   // DPU->panel GRAM transfer Hz when still (0 = off)
+    uint32_t idlePaceFps;     // idle compositor VSync pace fps (0 = off, strictly < userHz)
+    uint32_t idlePaceAfterMs; // quiet input ms before idlePaceFps engages (0 = off)
 };
 
 inline bool resolveProMotionMode(uint32_t mode, ProMotionConfig *out) {
     if (!out || mode > kProMotionMaxMode) return false;
     switch (mode) {
     case kProMotionOff:
-        *out = { 0u, 0u, 0u };
+        *out = { 0u, 0u, 0u, 0u };
         return true;
     case kProMotionBalanced:
-        *out = { 60u, 10u, 0u };
+        *out = { 60u, 10u, 30u, kPaceAfterBalancedMs };
         return true;
     case kProMotionSaver:
-        *out = { 60u, 5u, 30u };
+        *out = { 60u, 5u, 30u, kPaceAfterDefaultMs };
         return true;
     case kProMotionReading:
-        *out = { 60u, 2u, 24u };
+        *out = { 60u, 2u, 24u, kPaceAfterDefaultMs };
         return true;
     default:
         return false;
     }
+}
+
+// Pack (idlePaceFps, idlePaceAfterMs) into a single atomic uint64_t so lockless readers
+// never observe a torn (fps, afterMs) pair across mode transitions.
+inline uint64_t packIdlePace(uint32_t fps, uint32_t afterMs) {
+    return (static_cast<uint64_t>(afterMs) << 32) | static_cast<uint64_t>(fps);
+}
+inline uint32_t unpackIdlePaceFps(uint64_t packed) {
+    return static_cast<uint32_t>(packed & 0xffffffffULL);
+}
+inline uint32_t unpackIdlePaceAfterMs(uint64_t packed) {
+    return static_cast<uint32_t>(packed >> 32);
 }
 
 // Match an arbitrary (rate, refresh, pace) tuple back to a known preset, or kProMotionOff if all 0.
@@ -120,6 +136,29 @@ inline uint32_t inferProMotionMode(uint32_t rate, uint32_t refresh, uint32_t pac
     return fallbackMode;
 }
 
+// Pure zero-kernel-dependency idle compositor pacing policy:
+//   - Returns 0 (native userHz) when powerFree, fps==0, afterMs==0, or within afterMs of touch/HID input.
+//   - Non-zero afterMs is bounded to [200, 60000] ms; after quiet window, enforces 60 fps floor during mediaActive.
+inline uint32_t idlePaceDelayNs(uint32_t idleFps, uint32_t userHz, uint32_t panelHz, bool videoActive);
+inline uint32_t computeIdlePaceNs(uint32_t idleFps, uint32_t afterMs, uint32_t userHz, uint32_t panelHz,
+                                  uint64_t nowNs, uint64_t lastTouchNs, uint64_t lastHidNs,
+                                  bool mediaActive, bool powerFree) {
+    if (powerFree || idleFps < 15u || afterMs == 0u) return 0u;
+    const uint32_t effUserHz = userHz ? userHz : 120u;
+    if (idleFps >= effUserHz) return 0u;
+    uint32_t clampedMs = afterMs;
+    if (clampedMs < 200u) clampedMs = 200u;
+    else if (clampedMs > 60000u) clampedMs = 60000u;
+    const uint64_t windowNs = static_cast<uint64_t>(clampedMs) * 1000000ULL;
+    auto isRecent = [&](uint64_t tsNs) -> bool {
+        if (tsNs == 0ULL) return false;
+        if (nowNs <= tsNs) return true; // concurrent input right after nowNs is recent
+        return (nowNs - tsNs) < windowNs;
+    };
+    if (isRecent(lastTouchNs) || isRecent(lastHidNs)) return 0u;
+    return idlePaceDelayNs(idleFps, effUserHz, panelHz, mediaActive);
+}
+
 // Stateful ProMotion controller (caller serializes access with a lock).
 // Keeps preset config, idle state machine, and low-rate gate atomic and free of disable TOCTOU races.
 struct Controller {
@@ -128,6 +167,7 @@ struct Controller {
     uint32_t idleRateHz;
     uint32_t idleRefreshHz;
     uint32_t idlePaceFps;
+    uint32_t idlePaceAfterMs;
     uint32_t idleLow;         // 1 when policy wants idleRateHz
     uint32_t lowCnt;
     uint32_t highCnt;
@@ -151,6 +191,7 @@ inline void initController(Controller &c, bool bootDispIdle) {
     c.idleRateHz = cfg.idleRateHz;
     c.idleRefreshHz = cfg.idleRefreshHz;
     c.idlePaceFps = cfg.idlePaceFps;
+    c.idlePaceAfterMs = cfg.idlePaceAfterMs;
 }
 
 inline ApplyResult applyPreset(Controller &c, uint32_t requestedMode) {
@@ -159,10 +200,11 @@ inline ApplyResult applyPreset(Controller &c, uint32_t requestedMode) {
     if (!resolveProMotionMode(effective, &cfg)) return { false, false, false };
     const bool wasOff = (c.idleRateHz == 0u && c.idleRefreshHz == 0u);
     const bool nowOn  = (cfg.idleRateHz != 0u || cfg.idleRefreshHz != 0u);
-    c.mode          = effective;
-    c.idleRateHz    = cfg.idleRateHz;
-    c.idleRefreshHz = cfg.idleRefreshHz;
-    c.idlePaceFps   = cfg.idlePaceFps;
+    c.mode            = effective;
+    c.idleRateHz      = cfg.idleRateHz;
+    c.idleRefreshHz   = cfg.idleRefreshHz;
+    c.idlePaceFps     = cfg.idlePaceFps;
+    c.idlePaceAfterMs = cfg.idlePaceAfterMs;
     // Reset idle state machine on off->on or off transitions so stale timestamps never fire on tick 1.
     if (!nowOn || wasOff) c.idleState = {};
     const bool clearAutoref = (cfg.idleRefreshHz == 0u);
@@ -173,6 +215,55 @@ inline ApplyResult applyPreset(Controller &c, uint32_t requestedMode) {
         launchWorker = true;
     }
     return { true, clearAutoref, launchWorker };
+}
+
+// Synchronize an explicit `fb idle_fps <fps>` override into Controller without clobbering
+// Balanced mode's 3000 ms quiet window when re-applying 30 fps.
+inline void syncIdlePace(Controller &c, uint32_t fps) {
+    c.idlePaceFps = fps;
+    c.mode = inferProMotionMode(c.idleRateHz, c.idleRefreshHz, c.idlePaceFps, c.mode);
+    if (fps == 0u) {
+        c.idlePaceAfterMs = 0u;
+    } else if (c.mode == kProMotionBalanced) {
+        c.idlePaceAfterMs = kPaceAfterBalancedMs;
+    } else {
+        c.idlePaceAfterMs = kPaceAfterDefaultMs;
+    }
+}
+
+// Re-sync idlePaceAfterMs whenever manual `dpu idle rate`/`refresh` shifts the inferred preset
+// (e.g., Balanced refresh=10 <-> Saver refresh=5 both share rate=60, pace=30).
+inline void resyncIdlePaceAfterMs(Controller &c) {
+    if (c.idlePaceFps == 0u) {
+        c.idlePaceAfterMs = 0u;
+    } else if (c.mode == kProMotionBalanced) {
+        c.idlePaceAfterMs = kPaceAfterBalancedMs;
+    } else {
+        c.idlePaceAfterMs = kPaceAfterDefaultMs;
+    }
+}
+
+inline bool setIdleRate(Controller &c, uint32_t rateHz) {
+    const bool wasOff = (c.idleRateHz == 0u && c.idleRefreshHz == 0u);
+    bool launchWorker = false;
+    c.idleRateHz = rateHz;
+    if (rateHz == 0u && c.idleLow != 0u) {
+        c.idleLow = 0u;
+        c.highCnt++;
+        launchWorker = true;
+    }
+    if (wasOff && rateHz != 0u) c.idleState = {};
+    c.mode = inferProMotionMode(c.idleRateHz, c.idleRefreshHz, c.idlePaceFps, c.mode);
+    resyncIdlePaceAfterMs(c);
+    return launchWorker;
+}
+
+inline void setIdleRefresh(Controller &c, uint32_t refreshHz) {
+    const bool wasOff = (c.idleRateHz == 0u && c.idleRefreshHz == 0u);
+    c.idleRefreshHz = refreshHz;
+    if (wasOff && refreshHz != 0u) c.idleState = {};
+    c.mode = inferProMotionMode(c.idleRateHz, c.idleRefreshHz, c.idlePaceFps, c.mode);
+    resyncIdlePaceAfterMs(c);
 }
 
 // Compute the panel Hz that the kMaskFpsIdle worker should switch to (never returns 0).

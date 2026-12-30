@@ -22,6 +22,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
 #include <string.h>
@@ -1244,13 +1245,56 @@ static void govTickOnce() {
     }
 
     // 3. Shared UI/Input Activity + CPU Dynamic Governor (7B.2)
+    // Poll IOHIDSystem::HIDIdleTime (non-blocking, ~20 Hz = every 4th 12 ms tick) so external
+    // USB/Bluetooth mice, Magic Trackpads, keyboards, and game controllers advance
+    // opd2515_ui_hid_abs monotonically even without userspace ping helpers.
+    const bool off = opd2515_buttons_is_screen_off() != 0;
+    if (!off) {
+        static uint32_t sHidPollDiv = 3u;
+        if (++sHidPollDiv >= 4u) {
+            sHidPollDiv = 0u;
+            static IOService *sHidSystemSvc = nullptr;
+            static uint32_t sHidLookupCooldown = 40u;
+            if (!sHidSystemSvc && ++sHidLookupCooldown >= 40u) {
+                sHidLookupCooldown = 0u;
+                if (OSDictionary *match = IOService::serviceMatching("IOHIDSystem")) {
+                    if (OSIterator *iter = IOService::getMatchingServices(match)) {
+                        if (IOService *svc = OSDynamicCast(IOService, iter->getNextObject())) {
+                            svc->retain();
+                            sHidSystemSvc = svc;
+                        }
+                        iter->release();
+                    }
+                    match->release();
+                }
+            }
+            if (sHidSystemSvc) {
+                const uint64_t hidNowAbs = mach_absolute_time();
+                OSObject *idleObj = sHidSystemSvc->copyProperty("HIDIdleTime");
+                if (OSNumber *idleNum = OSDynamicCast(OSNumber, idleObj)) {
+                    const uint64_t idleNs = idleNum->unsigned64BitValue();
+                    if (idleNs < 1000ULL * NSEC_PER_MSEC) {
+                        uint64_t idleAbs = 0ULL;
+                        nanoseconds_to_absolutetime(idleNs, &idleAbs);
+                        const uint64_t evAbs = (hidNowAbs > idleAbs) ? (hidNowAbs - idleAbs) : 1ULL;
+                        uint64_t curHid = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+                        while (evAbs > curHid &&
+                               !__atomic_compare_exchange_n(&opd2515_ui_hid_abs, &curHid, evAbs,
+                                                            false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+                    }
+                }
+                OSSafeReleaseNULL(idleObj);
+            }
+        }
+    }
     const uint64_t fastSwapAbs = __atomic_load_n(&opd2515_ui_fast_swap_abs, __ATOMIC_ACQUIRE);
     const uint64_t touchAbs    = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
     const uint64_t hidAbs      = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
     const bool inputActive     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 400ULL) ||
                                  (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 400ULL);
+    const bool recentInput     = (touchAbs != 0ULL && absDeltaMs(nowAbs, touchAbs) < 2500ULL) ||
+                                 (hidAbs   != 0ULL && absDeltaMs(nowAbs, hidAbs)   < 2500ULL);
     const bool fastSwapActive  = (fastSwapAbs != 0ULL && absDeltaMs(nowAbs, fastSwapAbs) < 60ULL);
-    const bool off             = opd2515_buttons_is_screen_off() != 0;
     const bool pacedOff        = opd2515_buttons_is_sleep_paced() != 0;
     const bool swapBoostOn     = (__atomic_load_n(&opd2515_ui_swap_boost, __ATOMIC_ACQUIRE) != 0u);
     const bool uiActive        = !off && (inputActive || (fastSwapActive && swapBoostOn));
@@ -1274,28 +1318,30 @@ static void govTickOnce() {
         const bool turbo = (__atomic_load_n(&gGov.turboOn, __ATOMIC_ACQUIRE) != 0u);
         const bool burstEn = (__atomic_load_n(&gGov.burstOn, __ATOMIC_ACQUIRE) != 0u);
 
+        const uint32_t powerModeNow = __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
         const bool allCoreHot = (busiest[0] >= 750u && busiest[1] >= 750u && ts.overallMaxDeciC >= 650);
         const uint32_t bgCapPerfKhz = govTickBgCap(uiActive);
         const uint32_t diskKhz = gDiskFloor.step(static_cast<uint32_t>(sm8845_ufs_get_io_ops()), tickMs, gTuneDisk);
-        const uint32_t videoKhz = videoFloorKhz(nowAbs < __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED), gPowerMode == kPowerSaver ? kVideoFloorOff : gTuneVideo);
+        const uint32_t videoKhz = videoFloorKhz(nowAbs < __atomic_load_n(&vt_host_fast_until, __ATOMIC_RELAXED), powerModeNow == kPowerSaver ? kVideoFloorOff : gTuneVideo);
         const uint32_t workKhz = diskKhz > videoKhz ? diskKhz : videoKhz;
         const bool lowest = gGov.shutdown.latchedReason != 0u || blindNow != ThermalBlind::kSees;
 
         // M2-A Fast-loop elastic burst (1-2s window at die < policy limit && shell < 41C) + G0 continuous-render floor
         InteractiveBurstConfig burstCfg = {};
-        burstCfg.maxDieDeciC = interactiveBurstMaxDieDeciC(pol, gTuneDieC);
+        burstCfg.maxDieDeciC = interactiveBurstMaxDieDeciC(pol, gTuneDieC, powerModeNow);
         const bool hardCapTripped = (gGov.tcap[0].capIdx < gGov.tcap[0].ceilFloorIdx) ||
                                     (gGov.tcap[1].capIdx < gGov.tcap[1].ceilFloorIdx);
         const uint32_t renderFloorKhz = activeRenderFloorKhz(
-            gGov.renderSt, tickMs, burstEn && gPowerMode != kPowerSaver,
-            off || pacedOff, p, lowest, fastSwapActive, 1996800u);
+            gGov.renderSt, tickMs, burstEn && powerModeNow != kPowerSaver,
+            off || pacedOff, p, lowest, fastSwapActive, 1996800u,
+            recentInput || powerModeNow == kPowerFree);
         // Trigger burst ONLY on real touch/HID interaction or sustained continuous rendering
         // (debounced >=48ms by renderFloorKhz) under heavy CPU demand — NEVER background disk I/O!
         const bool burstTrig = inputActive ||
                                (renderFloorKhz != 0u && (busiest[0] >= 700u || busiest[1] >= 700u));
         const bool burstDem  = (busiest[0] >= 550u || busiest[1] >= 550u || sumBusyPm >= 1200u);
         burstActive = interactiveBurstStep(burstCfg, gGov.burstSt, tickMs,
-                                           burstEn && gPowerMode != kPowerSaver,
+                                           burstEn && powerModeNow != kPowerSaver,
                                            off || pacedOff, lowest,
                                            ts.overallMaxDeciC, gGov.lastShellDeciC,
                                            hardCapTripped, burstTrig, burstDem,
@@ -1309,15 +1355,15 @@ static void govTickOnce() {
             nanoseconds_to_absolutetime(static_cast<uint64_t>(awakeMs) * NSEC_PER_MSEC, &hold);
             opd2515_psci_idle_set_ui_until(nowAbs + hold);
         }
-        const bool ownHold = gPowerMode == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
+        const bool ownHold = powerModeNow == kPowerStock && (gTuneHoldMhz | gTuneHoldMs) != 0u;   // whoever chose how long and how fast has chosen the all-core limit too
         const bool mcUserOverride = (__atomic_load_n(&gMcHotCapUserOverride, __ATOMIC_ACQUIRE) != 0u);
         for (uint32_t d = 0; d < kScmiMaxDomains; ++d) {
             const uint32_t topIdx = gScmi.dom[d].topSustainedIdx;
             const uint32_t holdKhz = gTuneHoldMhz != 0u ? gTuneHoldMhz * 1000u : kStockHoldKhz[d];
-            const bool later = gPowerMode == kPowerStock && cpuHoldLater(gHoldLoadMs[d], gTuneHoldMs,
+            const bool later = powerModeNow == kPowerStock && cpuHoldLater(gHoldLoadMs[d], gTuneHoldMs,
                 gGov.dom[d].curIdx >= scmiLevelAtMostKhz(gScmi.dom[d].levels, gScmi.dom[d].numLevels, holdKhz), tickMs);
             const bool bounceLifted = later || (!off && burstLiftsCpuBounce(inputActive, burstActive, ownHold));
-            const uint32_t modeIdx = powerModeTopIdx(gPowerMode, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, holdKhz,
+            const uint32_t modeIdx = powerModeTopIdx(powerModeNow, gScmi.dom[d].levels, gScmi.dom[d].numLevels, d, holdKhz,
                                                      gBounce[d], gGov.dom[d].curIdx, tickMs, bounceLifted);
             const uint32_t ucap = __atomic_load_n(&gUserCpuCapKhz[d], __ATOMIC_ACQUIRE);
             const uint32_t mcap = __atomic_load_n(&gMcHotCapKhz[d], __ATOMIC_ACQUIRE);
@@ -2571,7 +2617,7 @@ extern "C" void opd2515_thermal_get_gpu_policy(uint8_t *outPressure,
     if (outPressure)     *outPressure     = blind ? 3u : press;
     if (outPassiveDeciC) *outPassiveDeciC = pol.gpuPassiveDeciC;
     if (outCoolDeciC)    *outCoolDeciC    = pol.gpuCoolDeciC;
-    if (outCapTable)     *outCapTable     = blind ? kBlindGpuMhz : gPowerMode == kPowerSaver ? kSaverGpuMhz : pol.gpuShellCapMhz;
+    if (outCapTable)     *outCapTable     = blind ? kBlindGpuMhz : __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE) == kPowerSaver ? kSaverGpuMhz : pol.gpuShellCapMhz;
 }
 
 extern "C" uint32_t opd2515_thermal_get_profile(void) {
@@ -2590,7 +2636,7 @@ extern "C" int opd2515_thermal_set_profile(uint32_t p) {
 }
 
 static void powerModeApply(void) {
-    const uint32_t mode = gPowerMode;
+    const uint32_t mode = __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
     opd2515_amp_busy = powerModeBusyToPrime(mode) && gTuneBusyMid == 0u ? 1u : 0u;
     const uint8_t want = powerModeProfile(mode, gOwnProfile);
     if (__atomic_load_n(&gGov.profile, __ATOMIC_ACQUIRE) != want) applyThermalProfile(want, false);
@@ -2598,12 +2644,12 @@ static void powerModeApply(void) {
     sm8845_usbcon_printf("\r\n[freq] power mode: %s\r\n", kNames[mode]);
 }
 
-extern "C" uint32_t opd2515_power_mode_get(void) { return gPowerMode; }
-extern "C" int opd2515_power_saver_on(void) { return gPowerMode == kPowerSaver ? 1 : 0; }
+extern "C" uint32_t opd2515_power_mode_get(void) { return __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE); }
+extern "C" int opd2515_power_saver_on(void) { return __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE) == kPowerSaver ? 1 : 0; }
 
 extern "C" int opd2515_power_mode_set(uint32_t mode) {
     if (mode > kPowerNone) return -1;
-    gPowerMode = mode;
+    __atomic_store_n(&gPowerMode, mode, __ATOMIC_RELEASE);
     powerModeApply();
     return 0;
 }

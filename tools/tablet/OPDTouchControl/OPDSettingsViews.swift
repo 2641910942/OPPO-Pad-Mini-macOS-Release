@@ -643,18 +643,18 @@ private struct OPDProMotionSection: View {
             )
         case 1:
             return OPDL10n.s(
-                en: "Default: drops panel to 60 Hz (when ceiling > 60 Hz) after 1.5 s idle and slows GRAM transfer to 10 Hz after 250 ms. Instant wake on touch/input.",
-                zh: "默认推荐：静止 250 ms 将画面传输降至 10 Hz，1.5 秒无动画将面板降至 60 Hz（系统上限 > 60 Hz 时）；触控或键鼠输入 0 延迟恢复上限。"
+                en: "Default: drops panel to 60 Hz after 1.5 s still, slows GRAM transfer to 10 Hz after 250 ms, and paces untouched background animations to 30 fps after 3 s without input (instant wake on touch/input; 60 fps floor during video/audio playback).",
+                zh: "默认推荐：静止 250 ms 将画面传输降至 10 Hz，1.5 秒无动画将面板降至 60 Hz，3 秒无输入将后台静默动画步调降至 30 fps（触控/键鼠 0 延迟恢复上限，音视频播放自动保底 60 fps）。"
             )
         case 2:
             return OPDL10n.s(
-                en: "Battery Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 5 Hz still GRAM transfer + 30 fps idle compositor pacing (instant ceiling wake on touch/input; 60 fps floor during HW-decoded video).",
-                zh: "省电优先：静止 1.5 秒面板降至 60 Hz（上限 > 60 Hz 时）+ 5 Hz 静止传输 + 800 ms 无输入降至 30 fps 合成步调（触控/键鼠 0 延迟恢复上限，硬件解码视频自动保底 60 fps），60 Hz 上限下也能显著省电。"
+                en: "Battery Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 5 Hz still GRAM transfer + 30 fps idle compositor pacing (instant ceiling wake on touch/input; 60 fps floor during video/audio playback).",
+                zh: "省电优先：静止 1.5 秒面板降至 60 Hz（上限 > 60 Hz 时）+ 5 Hz 静止传输 + 800 ms 无输入降至 30 fps 合成步调（触控/键鼠 0 延迟恢复上限，音视频播放自动保底 60 fps），60 Hz 上限下也能显著省电。"
             )
         default:
             return OPDL10n.s(
-                en: "Reading Ultra Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 2 Hz still GRAM transfer + 24 fps idle pacing for static documents/code reading (instant wake on input; 60 fps floor during HW-decoded video).",
-                zh: "阅读极致：静止面板降至 60 Hz（上限 > 60 Hz 时）+ 2 Hz 静止传输 + 24 fps 空闲步调，适合静态看文档/代码阅读（触控/键鼠瞬间恢复上限，硬件解码视频自动保底 60 fps）。"
+                en: "Reading Ultra Saver: 60 Hz idle panel (when ceiling > 60 Hz) + 2 Hz still GRAM transfer + 24 fps idle pacing for static documents/code reading (instant wake on input; 60 fps floor during video/audio playback).",
+                zh: "阅读极致：静止面板降至 60 Hz（上限 > 60 Hz 时）+ 2 Hz 静止传输 + 24 fps 空闲步调，适合静态看文档/代码阅读（触控/键鼠瞬间恢复上限，音视频播放自动保底 60 fps）。"
             )
         }
     }

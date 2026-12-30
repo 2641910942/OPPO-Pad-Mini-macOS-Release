@@ -42,6 +42,7 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int  opd2515_qmp_send(const char *msg);
 uint8_t opd2515_thermal_get_pressure(void);
+uint32_t opd2515_power_mode_get(void);
 void    opd2515_thermal_get_gpu_policy(uint8_t *outPressure, int32_t *outPassiveDeciC,
                                        int32_t *outCoolDeciC, const uint32_t **outCapTable);
 uint32_t opd2515_thermal_get_profile_gen(void);
@@ -1765,6 +1766,20 @@ static bool gpuIsUiActive(uint64_t nowAbs) {
     return false;
 }
 
+static bool gpuIsHandsOff(uint64_t nowAbs) {
+    if (opd2515_buttons_is_screen_off()) return true;
+    const uint64_t touchAbs = __atomic_load_n(&opd2515_ui_touch_abs, __ATOMIC_ACQUIRE);
+    const uint64_t hidAbs   = __atomic_load_n(&opd2515_ui_hid_abs, __ATOMIC_ACQUIRE);
+    auto recent = [&](uint64_t t, uint64_t ms) -> bool {
+        if (t == 0ULL) return false;
+        if (nowAbs <= t) return true;
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(nowAbs - t, &ns);
+        return ns < ms * NSEC_PER_MSEC;
+    };
+    return !recent(touchAbs, 3000ULL) && !recent(hidAbs, 3000ULL);
+}
+
 extern "C" int opd2515_power_saver_on(void);   // Opd2515ThermalPower.cpp
 static volatile uint32_t gGpuMemPref = 0u;   // s6 tune gpu.mem
 
@@ -1974,9 +1989,11 @@ void gpuDcvsTick() {
     }
 
     const uint32_t utilPct = uiActive ? 50u : __atomic_load_n(&gGpuIdleUtilPct, __ATOMIC_ACQUIRE);
+    const bool handsOff = !uiActive && gpuIsHandsOff(nowAbs) &&
+                          (opd2515_power_mode_get() != opd2515_power::kPowerFree);
     const uint32_t nextOpp = opd2515_power::gpuDcvsStep(
         gGpuMhz, gDcvs, busyNs, spanNs, fenceMoved, uiActive, gpuDeci, checkTherm, press,
-        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp, gMinMhz);
+        nowNs / 1000000ULL, utilPct, passiveDeci, coolDeci, capTable, bwGxCapOpp, gMinMhz, handsOff);
     __atomic_store_n(&gGpuBusyPct, gDcvs.lastBusyPct, __ATOMIC_RELEASE);
 
     const bool effMinBw = opd2515_power::gpuLeastBwStays(__atomic_load_n(&gGpuMinbwWant, __ATOMIC_ACQUIRE) != 0u, prevMinBw,

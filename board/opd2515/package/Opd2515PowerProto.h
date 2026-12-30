@@ -903,8 +903,9 @@ inline bool darkBusyAllowed(const TsensSummary &s, uint32_t domain, bool dark, b
 // How far the processor may go, the user's choice (kern.opd2515.power_mode). None: nobody has chosen, only the governor's own limits.
 enum PowerMode : uint32_t { kPowerStock = 0u, kPowerSaver = 1u, kPowerFree = 2u, kPowerNone = 3u };
 constexpr uint32_t kPowerAtStart = kPowerNone;
-constexpr uint32_t kStockHoldKhz[kScmiMaxDomains] = { 2361600u, 2227200u };   // where the stock system holds a lasting load
-constexpr uint32_t kSaverCapKhz[kScmiMaxDomains]  = { 1900800u, 1862400u };   // 57 % of the top clock for about a quarter of its current (OPPO's power table)
+constexpr uint32_t kStockHoldKhz[kScmiMaxDomains]     = { 2361600u, 2227200u };   // where the stock system holds a lasting load
+constexpr uint32_t kStockBurstCapKhz[kScmiMaxDomains] = { 2611200u, 2841600u };   // gentle app-launch burst ceiling in stock mode (3.32/3.80 GHz reserved for Free)
+constexpr uint32_t kSaverCapKhz[kScmiMaxDomains]      = { 1900800u, 1862400u };   // 57 % of the top clock for about a quarter of its current (OPPO's power table)
 constexpr uint32_t kSaverGpuMhz[4] = { 826u, 826u, 646u, 403u };              // by thermal pressure, as ThermalPolicyParams::gpuShellCapMhz
 // Soft predictive ceiling floor per profile/domain: Balanced/Perf/Free hold Stock Android's steady floor
 // (2361.6 / 2227.2 MHz); Legacy keeps 1996.8 MHz. Hard capIdx (> dieHot, >= 105/112/114 C) & shell caps still step down to 384 MHz.
@@ -975,11 +976,18 @@ inline uint32_t cpuBounceStep(CpuBounce &st, uint32_t maxIdx, uint32_t limitIdx,
 }
 
 // The highest level that the mode allows a cluster now. holdKhz: where the stock mode holds a lasting load.
+// In kPowerStock, lifted bursts stay within the efficiency sweet-spot (kStockBurstCapKhz, or explicit holdKhz
+// if tuned higher) so app launches avoid the 3.32/3.80 GHz 16 W voltage cliff; kPowerFree/kPowerNone unlock all levels.
 inline uint32_t powerModeTopIdx(uint32_t mode, const ScmiPerfLevel *levels, uint32_t count, uint32_t domain, uint32_t holdKhz,
                                 CpuBounce &st, uint32_t curIdx, uint32_t dtMs, bool lifted) {
     if (count == 0u) return 0u;
     if (mode == kPowerSaver) return scmiLevelAtMostKhz(levels, count, kSaverCapKhz[domain]);
-    if (mode == kPowerStock) return cpuBounceStep(st, count - 1u, scmiLevelAtMostKhz(levels, count, holdKhz), curIdx, dtMs, lifted);
+    if (mode == kPowerStock) {
+        const uint32_t burstTopIdx = scmiLevelAtMostKhz(levels, count, kStockBurstCapKhz[domain]);
+        const uint32_t holdIdx     = scmiLevelAtMostKhz(levels, count, holdKhz);
+        const uint32_t topIdx      = (burstTopIdx > holdIdx) ? burstTopIdx : holdIdx;
+        return cpuBounceStep(st, topIdx, holdIdx, curIdx, dtMs, lifted);
+    }
     return count - 1u;
 }
 
@@ -1066,8 +1074,8 @@ struct InteractiveBurstConfig {
     int32_t  maxShellDeciC  = 410;   // < 41.0 C (shellGear < 8, shellPressure == 0)
 };
 
-inline int32_t interactiveBurstMaxDieDeciC(const ThermalPolicyParams &pol, uint32_t tuneDieC) {
-    int32_t lim = 950;
+inline int32_t interactiveBurstMaxDieDeciC(const ThermalPolicyParams &pol, uint32_t tuneDieC, uint32_t powerMode = kPowerNone) {
+    int32_t lim = (powerMode == kPowerStock && tuneDieC == 0u) ? 800 : 950;
     if (tuneDieC != 0u && pol.boostMaxTempDeciC > kTsensInvalidDeciC && pol.boostMaxTempDeciC < lim) {
         lim = pol.boostMaxTempDeciC;
     } else if (pol.dieHotDeciC > kTsensInvalidDeciC && pol.dieHotDeciC + 30 < lim) {
@@ -1179,14 +1187,15 @@ inline uint32_t activeRenderFloorKhz(ActiveRenderFloorState &st,
                                      uint8_t pressure,
                                      bool shutdownLatched,
                                      bool fastSwapActive,
-                                     uint32_t floorKhz = 1996800u) {
+                                     uint32_t floorKhz = 1996800u,
+                                     bool recentInput = true) {
     if (!enabled || screenOff || shutdownLatched || pressure >= 2u) {
         st.flipStreak = 0u;
         st.holdMs = 0u;
         st.active = false;
         return 0u;
     }
-    if (fastSwapActive) {
+    if (fastSwapActive && recentInput) {
         if (st.flipStreak < 4u) st.flipStreak++;
         if (st.flipStreak >= 4u) {
             st.active = true;
@@ -1248,7 +1257,7 @@ inline CpuDomainBurstCaps computeCpuDomainBurstCaps(const ScmiPerfLevel *levels,
         if (bidx < effShellCap) effShellCap = bidx;
     }
     if (modeIdx < effShellCap) effShellCap = modeIdx;
-    uint32_t maxBoostIdx = (modeIdx > topSustainedIdx) ? modeIdx : topSustainedIdx;
+    uint32_t maxBoostIdx = modeIdx;
     if (userCapKhz > 0u && uidx < maxBoostIdx) {
         maxBoostIdx = uidx;
     }
@@ -1436,7 +1445,8 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
                             uint8_t pressure, uint64_t nowMs, uint32_t targetUtilPct = 50u,
                             int32_t gpuPassiveDeciC = 1050, int32_t gpuCoolDeciC = 1000,
                             const uint32_t *pressureCapMhz = nullptr,
-                            uint32_t externalCapOpp = 0u, uint32_t leastMhz = 0u) {
+                            uint32_t externalCapOpp = 0u, uint32_t leastMhz = 0u,
+                            bool handsOff = false) {
     if (spanNs == 0u || st.maxOpp < 1u) return st.curOpp;
     if (busyNs > spanNs) busyNs = spanNs;
     const uint64_t spanMs = (spanNs + 500000ULL) / 1000000ULL;
@@ -1488,12 +1498,12 @@ inline uint32_t gpuDcvsStep(const uint32_t *oppMhz, GpuDcvsState &st,
         st.quietRenderStreak  = 0u;
     }
     const uint64_t baseUtil = (targetUtilPct >= 25u && targetUtilPct <= 95u) ? targetUtilPct : 50u;
-    const uint64_t util = (st.activeRender && baseUtil > 55u) ? 55ULL : baseUtil;
+    const uint64_t util = (!handsOff && st.activeRender && baseUtil > 55u) ? 55ULL : baseUtil;
     const uint64_t needMhz = (busyNs * curMhz * 100ULL) / (spanNs * util); // MHz for ~util% utilization
     const bool holdOpp2Floor = (st.curOpp == 2u && st.activeRender && fenceMoved && workMhz >= 65ULL);
 
     uint32_t want = st.curOpp;
-    if (st.fullRunMs >= 50ULL || (uiActive && busyPct > 85u)) {
+    if ((!handsOff && st.fullRunMs >= 50ULL) || (uiActive && busyPct > 85u)) {
         want = st.maxOpp;
     } else if (gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL) > st.curOpp) {
         uint32_t up = gpuOppForMhz(oppMhz, st.maxOpp, (needMhz * 11ULL) / 10ULL);

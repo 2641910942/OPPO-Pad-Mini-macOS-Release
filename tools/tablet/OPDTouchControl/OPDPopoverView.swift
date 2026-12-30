@@ -679,7 +679,17 @@ struct OPDPopoverView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.88))
                 Spacer()
-                Text(s.tsensMaxC > -50 ? String(format: OPDL10n.s(en: "Peak %.1f°C", zh: "峰值 %.1f°C"), s.tsensMaxC) : "TSENS --")
+                let tempBadge: String = {
+                    guard s.tsensMaxC > -50 else { return "TSENS --" }
+                    if s.batValid && s.batTempC > 0 && s.batTempC < 90 {
+                        return String(
+                            format: OPDL10n.s(en: "Die %.0f°C · Bat %.0f°C", zh: "芯片 %.0f°C · 电池 %.0f°C"),
+                            s.tsensMaxC, s.batTempC
+                        )
+                    }
+                    return String(format: OPDL10n.s(en: "Die %.1f°C", zh: "芯片 %.1f°C"), s.tsensMaxC)
+                }()
+                Text(tempBadge)
                     .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(tColor)
                     .padding(.horizontal, 6)
