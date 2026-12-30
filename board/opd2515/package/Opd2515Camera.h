@@ -15,6 +15,9 @@ void opd2515_camera_set_screen_off(int off);
 void opd2515_camera_emergency_off(void);
 // The setting camera.af: 1 (default) = the rear camera focuses by itself, 0 = its focus motor is not used.
 void opd2515_camera_set_af(uint32_t on);
+// Tap-to-focus ROI: packed = (xPct << 8) | yPct in upright [1..99], 0 = reset to center (50,50).
+int      opd2515_camera_tap_focus(uint32_t packed);
+uint32_t opd2515_camera_get_af_roi(void);
 
 // Bridge for Opd2515CameraService (IOUserClient -> kernel streaming engine)
 int  opd2515_camera_uc_get_caps(uint64_t out[4]);

@@ -1097,12 +1097,36 @@ static void testExposureBeforeEachSearch() {
     EXPECT_TRUE(!w.exposure && w.lens && rests);
 }
 
+static void testSharpnessRoi() {
+    // 120x96 RAW10 frame (stride=160): sharp vertical stripes ONLY in top-left corner, flat elsewhere.
+    const uint32_t W = 120u, H = 96u, stride = 160u;
+    std::vector<uint8_t> frame(static_cast<size_t>(stride) * H, 0u);
+    for (uint32_t y = 0u; y < H; ++y) {
+        uint8_t *row = frame.data() + static_cast<size_t>(y) * stride;
+        for (uint32_t g = 0u; g < (W >> 2); ++g) {
+            const bool inCorner = (y < 36u && g < 12u);
+            const uint8_t a = inCorner ? 180u : 120u;
+            const uint8_t b = inCorner ? 60u  : 120u;
+            row[g * 5u + 0u] = a;
+            row[g * 5u + 1u] = a;
+            row[g * 5u + 2u] = b;
+            row[g * 5u + 3u] = b;
+            row[g * 5u + 4u] = 0u;
+        }
+    }
+    const AfMeasure mCorner = measureSharpnessRoi(frame.data(), W, H, stride, 64u, 15u, 15u);
+    const AfMeasure mFlat   = measureSharpnessRoi(frame.data(), W, H, stride, 64u, 85u, 85u);
+    EXPECT_TRUE(mCorner.sharp > 1000u);
+    EXPECT_EQ(mFlat.sharp, 0u);
+}
+
 int main() {
     testMotorCommandsAreStock();
     testRange();
     testPark();
     testParse();
     testSharpness();
+    testSharpnessRoi();
     testMotorOnTheBus();
     testMotorWithoutAnswer();
     testFocusOnAndOff();

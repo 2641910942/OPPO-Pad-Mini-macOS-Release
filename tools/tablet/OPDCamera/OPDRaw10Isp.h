@@ -415,6 +415,489 @@ static inline bool debayerRaw10ToNv12(const uint8_t *raw,
     return ok;
 }
 
+// ---- Full-Resolution 13MP/8MP High-Quality ISP Pipeline (5x5 MHC + 3x3 CCM + Bilinear + Adaptive USM) ----
+namespace hd {
+
+struct ActiveRect {
+    uint32_t offX;
+    uint32_t offY;
+    uint32_t fitW;
+    uint32_t fitH;
+};
+
+static inline int32_t clampI32(int32_t v, int32_t lo, int32_t hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline void initHdIspState(IspState *st) {
+    if (!st) return;
+    constexpr double kPi = 3.14159265358979323846;
+    for (uint32_t i = 0u; i < 1024u; ++i) {
+        const double x = static_cast<double>(i) / 1023.0;
+        double s = (x <= 0.0031308) ? (12.92 * x)
+                                    : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
+        s = s - 0.032 * std::sin(2.0 * kPi * s); // Gentle S-curve preserving 0.0 / 0.5 / 1.0
+        int v = static_cast<int>(s * 255.0 + 0.5);
+        if (v < 0) v = 0;
+        if (v > 255) v = 255;
+        st->gammaLut[i] = static_cast<uint8_t>(v);
+    }
+    st->gainRQ10 = 1350u;
+    st->gainGQ10 = 1024u;
+    st->gainBQ10 = 1450u;
+    st->inited   = true;
+}
+
+static inline void unpackRaw10Slice(const uint8_t *raw,
+                                    uint32_t rawW, uint32_t rawH, uint32_t rawStride,
+                                    uint32_t blackLevel,
+                                    uint16_t *dst,
+                                    uint32_t yBegin, uint32_t yEnd) {
+    if (!raw || !dst || rawW < 4u || rawH < 4u) return;
+    if (yBegin > rawH) yBegin = rawH;
+    if (yEnd > rawH) yEnd = rawH;
+    const uint32_t groups = rawW >> 2;
+    for (uint32_t y = yBegin; y < yEnd; ++y) {
+        const uint8_t *srcRow = raw + static_cast<size_t>(y) * rawStride;
+        uint16_t *dstRow = dst + static_cast<size_t>(y) * rawW;
+        for (uint32_t g = 0u, x = 0u; g < groups; ++g, x += 4u) {
+            const uint8_t *p = srcRow + g * 5u;
+            const uint8_t lsb = p[4];
+            const uint32_t v0 = (static_cast<uint32_t>(p[0]) << 2) | (lsb & 3u);
+            const uint32_t v1 = (static_cast<uint32_t>(p[1]) << 2) | ((lsb >> 2) & 3u);
+            const uint32_t v2 = (static_cast<uint32_t>(p[2]) << 2) | ((lsb >> 4) & 3u);
+            const uint32_t v3 = (static_cast<uint32_t>(p[3]) << 2) | ((lsb >> 6) & 3u);
+            dstRow[x + 0u] = (v0 > blackLevel) ? static_cast<uint16_t>(v0 - blackLevel) : 0u;
+            dstRow[x + 1u] = (v1 > blackLevel) ? static_cast<uint16_t>(v1 - blackLevel) : 0u;
+            dstRow[x + 2u] = (v2 > blackLevel) ? static_cast<uint16_t>(v2 - blackLevel) : 0u;
+            dstRow[x + 3u] = (v3 > blackLevel) ? static_cast<uint16_t>(v3 - blackLevel) : 0u;
+        }
+    }
+}
+
+static inline void shadeLinearRgb(int32_t linR, int32_t linG, int32_t linB,
+                                  uint32_t gR, uint32_t gB,
+                                  const uint8_t gammaLut[1024],
+                                  uint8_t *outR, uint8_t *outG, uint8_t *outB,
+                                  AwbAccum *awb) {
+    if (linR < 0) linR = 0; else if (linR > 1023) linR = 1023;
+    if (linG < 0) linG = 0; else if (linG > 1023) linG = 1023;
+    if (linB < 0) linB = 0; else if (linB > 1023) linB = 1023;
+    if (awb) {
+        awb->sumR += static_cast<uint64_t>(linR);
+        awb->sumG += static_cast<uint64_t>(linG);
+        awb->sumB += static_cast<uint64_t>(linB);
+        awb->samples++;
+    }
+    const int32_t wR = static_cast<int32_t>((static_cast<uint32_t>(linR) * gR) >> 10);
+    const int32_t wG = static_cast<int32_t>((static_cast<uint32_t>(linG) * 1094u) >> 10);
+    const int32_t wB = static_cast<int32_t>((static_cast<uint32_t>(linB) * gB) >> 10);
+    // Row-normalized 3x3 sRGB CCM (each row sums to 1024 -> exact neutral grey preservation)
+    const int32_t cR = clampI32((1331 * wR - 205 * wG - 102 * wB + 512) >> 10, 0, 1023);
+    const int32_t cG = clampI32((-128 * wR + 1280 * wG - 128 * wB + 512) >> 10, 0, 1023);
+    const int32_t cB = clampI32(( -77 * wR - 205 * wG + 1306 * wB + 512) >> 10, 0, 1023);
+    *outR = gammaLut[cR];
+    *outG = gammaLut[cG];
+    *outB = gammaLut[cB];
+}
+
+static inline void demosaicBggrMhcInterior(const uint16_t *rm2, const uint16_t *rm1,
+                                           const uint16_t *rc,
+                                           const uint16_t *rp1, const uint16_t *rp2,
+                                           uint32_t sx, uint32_t phase,
+                                           uint32_t gR, uint32_t gB,
+                                           const uint8_t gammaLut[1024],
+                                           uint8_t *outR, uint8_t *outG, uint8_t *outB,
+                                           AwbAccum *awb) {
+    const int32_t c  = rc[sx];
+    const int32_t n1 = rm1[sx], s1 = rp1[sx], w1 = rc[sx - 1u], e1 = rc[sx + 1u];
+    const int32_t n2 = rm2[sx], s2 = rp2[sx], w2 = rc[sx - 2u], e2 = rc[sx + 2u];
+    const int32_t diag = static_cast<int32_t>(rm1[sx - 1u]) + rm1[sx + 1u] + rp1[sx - 1u] + rp1[sx + 1u];
+    const int32_t farV = n2 + s2;
+    const int32_t farH = w2 + e2;
+
+    int32_t linR, linG, linB;
+    switch (phase) {
+    case 0u: // B
+        linB = c;
+        linG = (4 * c + 2 * (n1 + s1 + w1 + e1) - (farV + farH) + 4) >> 3;
+        linR = (12 * c + 4 * diag - 3 * (farV + farH) + 8) >> 4;
+        break;
+    case 1u: // Gb
+        linG = c;
+        linB = (10 * c + 8 * (w1 + e1) - 2 * diag - 2 * farH + farV + 8) >> 4;
+        linR = (10 * c + 8 * (n1 + s1) - 2 * diag - 2 * farV + farH + 8) >> 4;
+        break;
+    case 2u: // Gr
+        linG = c;
+        linR = (10 * c + 8 * (w1 + e1) - 2 * diag - 2 * farH + farV + 8) >> 4;
+        linB = (10 * c + 8 * (n1 + s1) - 2 * diag - 2 * farV + farH + 8) >> 4;
+        break;
+    default: // R
+        linR = c;
+        linG = (4 * c + 2 * (n1 + s1 + w1 + e1) - (farV + farH) + 4) >> 3;
+        linB = (12 * c + 4 * diag - 3 * (farV + farH) + 8) >> 4;
+        break;
+    }
+    shadeLinearRgb(linR, linG, linB, gR, gB, gammaLut, outR, outG, outB, awb);
+}
+
+static inline void demosaicBggrMhcAny(const uint16_t *bayer, uint32_t rawW, uint32_t rawH,
+                                      uint32_t sx, uint32_t sy,
+                                      uint32_t gR, uint32_t gB,
+                                      const uint8_t gammaLut[1024],
+                                      uint8_t *outR, uint8_t *outG, uint8_t *outB,
+                                      AwbAccum *awb) {
+    const uint32_t phase = ((sy & 1u) << 1) | (sx & 1u);
+    if (sx >= 2u && sx + 2u < rawW && sy >= 2u && sy + 2u < rawH) {
+        const uint16_t *rc = bayer + static_cast<size_t>(sy) * rawW;
+        demosaicBggrMhcInterior(rc - 2u * rawW, rc - rawW, rc, rc + rawW, rc + 2u * rawW,
+                                sx, phase, gR, gB, gammaLut, outR, outG, outB, awb);
+        return;
+    }
+    const uint32_t xm1 = (sx >= 1u) ? (sx - 1u) : 1u;
+    const uint32_t xp1 = (sx + 1u < rawW) ? (sx + 1u) : (rawW - 2u);
+    const uint32_t xm2 = (sx >= 2u) ? (sx - 2u) : (2u - sx);
+    const uint32_t xp2 = (sx + 2u < rawW) ? (sx + 2u) : (2u * rawW - 4u - sx);
+    const uint32_t ym1 = (sy >= 1u) ? (sy - 1u) : 1u;
+    const uint32_t yp1 = (sy + 1u < rawH) ? (sy + 1u) : (rawH - 2u);
+    const uint32_t ym2 = (sy >= 2u) ? (sy - 2u) : (2u - sy);
+    const uint32_t yp2 = (sy + 2u < rawH) ? (sy + 2u) : (2u * rawH - 4u - sy);
+
+    const uint16_t *rm2 = bayer + static_cast<size_t>(ym2) * rawW;
+    const uint16_t *rm1 = bayer + static_cast<size_t>(ym1) * rawW;
+    const uint16_t *rc  = bayer + static_cast<size_t>(sy)  * rawW;
+    const uint16_t *rp1 = bayer + static_cast<size_t>(yp1) * rawW;
+    const uint16_t *rp2 = bayer + static_cast<size_t>(yp2) * rawW;
+
+    const int32_t c  = rc[sx];
+    const int32_t n1 = rm1[sx], s1 = rp1[sx], w1 = rc[xm1], e1 = rc[xp1];
+    const int32_t n2 = rm2[sx], s2 = rp2[sx], w2 = rc[xm2], e2 = rc[xp2];
+    const int32_t diag = static_cast<int32_t>(rm1[xm1]) + rm1[xp1] + rp1[xm1] + rp1[xp1];
+    const int32_t farV = n2 + s2;
+    const int32_t farH = w2 + e2;
+
+    int32_t linR, linG, linB;
+    switch (phase) {
+    case 0u:
+        linB = c;
+        linG = (4 * c + 2 * (n1 + s1 + w1 + e1) - (farV + farH) + 4) >> 3;
+        linR = (12 * c + 4 * diag - 3 * (farV + farH) + 8) >> 4;
+        break;
+    case 1u:
+        linG = c;
+        linB = (10 * c + 8 * (w1 + e1) - 2 * diag - 2 * farH + farV + 8) >> 4;
+        linR = (10 * c + 8 * (n1 + s1) - 2 * diag - 2 * farV + farH + 8) >> 4;
+        break;
+    case 2u:
+        linG = c;
+        linR = (10 * c + 8 * (w1 + e1) - 2 * diag - 2 * farH + farV + 8) >> 4;
+        linB = (10 * c + 8 * (n1 + s1) - 2 * diag - 2 * farV + farH + 8) >> 4;
+        break;
+    default:
+        linR = c;
+        linG = (4 * c + 2 * (n1 + s1 + w1 + e1) - (farV + farH) + 4) >> 3;
+        linB = (12 * c + 4 * diag - 3 * (farV + farH) + 8) >> 4;
+        break;
+    }
+    shadeLinearRgb(linR, linG, linB, gR, gB, gammaLut, outR, outG, outB, awb);
+}
+
+static inline ActiveRect computeActiveRect(uint32_t rawW, uint32_t rawH, uint32_t rotCwDeg,
+                                           uint32_t dstW, uint32_t dstH) {
+    const uint32_t rot = (rotCwDeg / 90u) * 90u % 360u;
+    if (rot == 0u || rot == 180u) return { 0u, 0u, dstW, dstH };
+    const uint32_t effW = rawH, effH = rawW;
+    uint32_t fitW = dstW, fitH = dstH;
+    if (static_cast<uint64_t>(effW) * dstH > static_cast<uint64_t>(effH) * dstW) {
+        fitH = static_cast<uint32_t>((static_cast<uint64_t>(dstW) * effH) / effW) & ~1u;
+    } else {
+        fitW = static_cast<uint32_t>((static_cast<uint64_t>(dstH) * effW) / effH) & ~1u;
+    }
+    if (fitW < 2u) fitW = 2u;
+    if (fitH < 2u) fitH = 2u;
+    return { ((dstW - fitW) >> 1) & ~1u, ((dstH - fitH) >> 1) & ~1u, fitW, fitH };
+}
+
+static inline bool isDirect1To1Path(uint32_t rawW, uint32_t rawH, uint32_t rotCwDeg,
+                                    uint32_t dstW, uint32_t dstH) {
+    const uint32_t rot = (rotCwDeg / 90u) * 90u % 360u;
+    return (rot == 0u || rot == 180u) && dstW == rawW && dstH == rawH;
+}
+
+static inline void demosaicBayerToRgb888Slice(const uint16_t *bayer,
+                                              uint32_t rawW, uint32_t rawH,
+                                              uint8_t *rgb888,
+                                              uint32_t syBegin, uint32_t syEnd,
+                                              const IspState *st,
+                                              AwbAccum *outAwb) {
+    if (!bayer || !rgb888 || !st || rawW < 4u || rawH < 4u) return;
+    if (syBegin > rawH) syBegin = rawH;
+    if (syEnd > rawH) syEnd = rawH;
+    const uint32_t gR = st->gainRQ10, gB = st->gainBQ10;
+    const uint8_t *lut = st->gammaLut;
+    AwbAccum acc = {};
+    for (uint32_t sy = syBegin; sy < syEnd; ++sy) {
+        uint8_t *outRow = rgb888 + static_cast<size_t>(sy) * rawW * 3u;
+        const bool sampleRow = ((sy & 15u) == 0u);
+        const bool interiorY = (sy >= 2u && sy + 2u < rawH);
+        const uint16_t *rc = bayer + static_cast<size_t>(sy) * rawW;
+        for (uint32_t sx = 0u; sx < rawW; ++sx) {
+            AwbAccum *awbPtr = (sampleRow && ((sx & 15u) == 0u)) ? &acc : nullptr;
+            uint8_t *px = outRow + static_cast<size_t>(sx) * 3u;
+            if (interiorY && sx >= 2u && sx + 2u < rawW) {
+                demosaicBggrMhcInterior(rc - 2u * rawW, rc - rawW, rc, rc + rawW, rc + 2u * rawW,
+                                        sx, ((sy & 1u) << 1) | (sx & 1u), gR, gB, lut, &px[0], &px[1], &px[2], awbPtr);
+            } else {
+                demosaicBggrMhcAny(bayer, rawW, rawH, sx, sy, gR, gB, lut, &px[0], &px[1], &px[2], awbPtr);
+            }
+        }
+    }
+    if (outAwb) *outAwb = acc;
+}
+
+static inline void sampleRgb888Bilinear(const uint8_t *rgb888, uint32_t rawW, uint32_t rawH,
+                                        uint32_t sxFixed8, uint32_t syFixed8,
+                                        uint8_t *outR, uint8_t *outG, uint8_t *outB) {
+    uint32_t x0 = sxFixed8 >> 8, y0 = syFixed8 >> 8;
+    uint32_t fx = sxFixed8 & 0xffu, fy = syFixed8 & 0xffu;
+    if (x0 + 1u >= rawW) { x0 = rawW - 1u; fx = 0u; }
+    if (y0 + 1u >= rawH) { y0 = rawH - 1u; fy = 0u; }
+    const uint32_t x1 = (fx != 0u) ? (x0 + 1u) : x0;
+    const uint32_t y1 = (fy != 0u) ? (y0 + 1u) : y0;
+    const uint32_t wx0 = 256u - fx, wx1 = fx, wy0 = 256u - fy, wy1 = fy;
+    const uint32_t w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+    const uint8_t *row0 = rgb888 + static_cast<size_t>(y0) * rawW * 3u;
+    const uint8_t *row1 = rgb888 + static_cast<size_t>(y1) * rawW * 3u;
+    const uint8_t *p00 = row0 + static_cast<size_t>(x0) * 3u;
+    const uint8_t *p10 = row0 + static_cast<size_t>(x1) * 3u;
+    const uint8_t *p01 = row1 + static_cast<size_t>(x0) * 3u;
+    const uint8_t *p11 = row1 + static_cast<size_t>(x1) * 3u;
+    *outR = static_cast<uint8_t>((w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0] + 32768u) >> 16);
+    *outG = static_cast<uint8_t>((w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1] + 32768u) >> 16);
+    *outB = static_cast<uint8_t>((w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2] + 32768u) >> 16);
+}
+
+static inline bool scaleRotateRgb888ToNv12Slice(const uint8_t *rgb888,
+                                                uint32_t rawW, uint32_t rawH,
+                                                uint32_t rotCwDeg,
+                                                uint8_t *dstY, uint32_t dstYStride,
+                                                uint8_t *dstUV, uint32_t dstUVStride,
+                                                uint32_t dstW, uint32_t dstH,
+                                                uint32_t yBegin, uint32_t yEnd,
+                                                bool mirrorX = false) {
+    if (!rgb888 || !dstY || !dstUV || rawW < 4u || rawH < 4u || dstW < 4u || dstH < 4u) return false;
+    if ((dstW & 1u) != 0u || (dstH & 1u) != 0u) return false;
+    if (yBegin > dstH) yBegin = dstH;
+    if (yEnd > dstH) yEnd = dstH;
+    yBegin &= ~1u; yEnd &= ~1u;
+    if (yBegin >= yEnd) return true;
+
+    const uint32_t rot = (rotCwDeg / 90u) * 90u % 360u;
+    const uint32_t effW = (rot == 90u || rot == 270u) ? rawH : rawW;
+    const uint32_t effH = (rot == 90u || rot == 270u) ? rawW : rawH;
+    const YuvMatrix yuv = formatIsBt709(dstH) ? kBt709 : kBt601;
+
+    uint32_t cropX0 = 0u, cropY0 = 0u, cropW = effW, cropH = effH;
+    const ActiveRect ar = computeActiveRect(rawW, rawH, rot, dstW, dstH);
+    const uint32_t fitW = ar.fitW, fitH = ar.fitH, offX = ar.offX, offY = ar.offY;
+    if (rot == 0u || rot == 180u) {
+        if (static_cast<uint64_t>(effW) * dstH > static_cast<uint64_t>(effH) * dstW) {
+            cropW = static_cast<uint32_t>((static_cast<uint64_t>(effH) * dstW) / dstH);
+            if (cropW < 2u) cropW = 2u;
+            cropX0 = (effW - cropW) >> 1;
+        } else if (static_cast<uint64_t>(effW) * dstH < static_cast<uint64_t>(effH) * dstW) {
+            cropH = static_cast<uint32_t>((static_cast<uint64_t>(effW) * dstH) / dstW);
+            if (cropH < 2u) cropH = 2u;
+            cropY0 = (effH - cropH) >> 1;
+        }
+    }
+
+    if (fitW < dstW || fitH < dstH) {
+        for (uint32_t y = yBegin; y < yEnd; ++y) std::memset(dstY + static_cast<size_t>(y) * dstYStride, 16, dstW);
+        for (uint32_t y = (yBegin >> 1); y < (yEnd >> 1); ++y) std::memset(dstUV + static_cast<size_t>(y) * dstUVStride, 128, dstW);
+    }
+
+    constexpr uint32_t kMaxMapDim = 4608u;
+    uint32_t mapExF[kMaxMapDim];
+    uint32_t mapEyF[kMaxMapDim];
+    const uint32_t lutW = (fitW <= kMaxMapDim) ? fitW : kMaxMapDim;
+    const uint32_t lutH = (fitH <= kMaxMapDim) ? fitH : kMaxMapDim;
+    const uint32_t maxEffXF = (effW - 1u) << 8, maxEffYF = (effH - 1u) << 8;
+
+    for (uint32_t i = 0u; i < lutW; ++i) {
+        const uint32_t srcI = mirrorX ? (fitW - 1u - i) : i;
+        int64_t f = (static_cast<int64_t>(cropX0) << 8) +
+                    (((static_cast<int64_t>(srcI) * 2 + 1) * static_cast<int64_t>(cropW) * 128) / fitW) - 128;
+        if (f < 0) f = 0; else if (f > static_cast<int64_t>(maxEffXF)) f = maxEffXF;
+        mapExF[i] = static_cast<uint32_t>(f);
+    }
+    for (uint32_t i = 0u; i < lutH; ++i) {
+        int64_t f = (static_cast<int64_t>(cropY0) << 8) +
+                    (((static_cast<int64_t>(i) * 2 + 1) * static_cast<int64_t>(cropH) * 128) / fitH) - 128;
+        if (f < 0) f = 0; else if (f > static_cast<int64_t>(maxEffYF)) f = maxEffYF;
+        mapEyF[i] = static_cast<uint32_t>(f);
+    }
+
+    const uint32_t maxRawXF = (rawW - 1u) << 8, maxRawYF = (rawH - 1u) << 8;
+    const uint32_t dyStart = (yBegin > offY) ? yBegin : offY;
+    const uint32_t dyStop  = (yEnd < offY + fitH) ? yEnd : (offY + fitH);
+
+    for (uint32_t dy = dyStart; dy < dyStop; dy += 2u) {
+        const uint32_t fy = dy - offY;
+        if (fy + 1u >= lutH) break;
+        const uint32_t ey0 = mapEyF[fy], ey1 = mapEyF[fy + 1u];
+        uint8_t *yRow0 = dstY + static_cast<size_t>(dy) * dstYStride;
+        uint8_t *yRow1 = yRow0 + dstYStride;
+        uint8_t *uvRow = dstUV + static_cast<size_t>(dy >> 1) * dstUVStride;
+
+        for (uint32_t fx = 0u; fx + 1u < lutW; fx += 2u) {
+            const uint32_t dx = offX + fx;
+            const uint32_t ex0 = mapExF[fx], ex1 = mapExF[fx + 1u];
+            uint32_t sx[4], sy[4];
+            if (rot == 90u) {
+                sx[0] = ey0; sy[0] = maxRawYF - ex0; sx[1] = ey0; sy[1] = maxRawYF - ex1;
+                sx[2] = ey1; sy[2] = maxRawYF - ex0; sx[3] = ey1; sy[3] = maxRawYF - ex1;
+            } else if (rot == 270u) {
+                sx[0] = maxRawXF - ey0; sy[0] = ex0; sx[1] = maxRawXF - ey0; sy[1] = ex1;
+                sx[2] = maxRawXF - ey1; sy[2] = ex0; sx[3] = maxRawXF - ey1; sy[3] = ex1;
+            } else if (rot == 180u) {
+                sx[0] = maxRawXF - ex0; sy[0] = maxRawYF - ey0; sx[1] = maxRawXF - ex1; sy[1] = maxRawYF - ey0;
+                sx[2] = maxRawXF - ex0; sy[2] = maxRawYF - ey1; sx[3] = maxRawXF - ex1; sy[3] = maxRawYF - ey1;
+            } else {
+                sx[0] = ex0; sy[0] = ey0; sx[1] = ex1; sy[1] = ey0;
+                sx[2] = ex0; sy[2] = ey1; sx[3] = ex1; sy[3] = ey1;
+            }
+            uint8_t rr[4], gg[4], bb[4];
+            sampleRgb888Bilinear(rgb888, rawW, rawH, sx[0], sy[0], &rr[0], &gg[0], &bb[0]);
+            sampleRgb888Bilinear(rgb888, rawW, rawH, sx[1], sy[1], &rr[1], &gg[1], &bb[1]);
+            sampleRgb888Bilinear(rgb888, rawW, rawH, sx[2], sy[2], &rr[2], &gg[2], &bb[2]);
+            sampleRgb888Bilinear(rgb888, rawW, rawH, sx[3], sy[3], &rr[3], &gg[3], &bb[3]);
+
+            yRow0[dx]     = rgbToY(yuv, rr[0], gg[0], bb[0]);
+            yRow0[dx + 1] = rgbToY(yuv, rr[1], gg[1], bb[1]);
+            yRow1[dx]     = rgbToY(yuv, rr[2], gg[2], bb[2]);
+            yRow1[dx + 1] = rgbToY(yuv, rr[3], gg[3], bb[3]);
+            rgbToCbCr(yuv,
+                      (static_cast<uint32_t>(rr[0]) + rr[1] + rr[2] + rr[3] + 2u) >> 2,
+                      (static_cast<uint32_t>(gg[0]) + gg[1] + gg[2] + gg[3] + 2u) >> 2,
+                      (static_cast<uint32_t>(bb[0]) + bb[1] + bb[2] + bb[3] + 2u) >> 2,
+                      &uvRow[dx], &uvRow[dx + 1]);
+        }
+    }
+    return true;
+}
+
+static inline bool demosaicDirect1To1ToNv12Slice(const uint16_t *bayer,
+                                                 uint32_t rawW, uint32_t rawH,
+                                                 uint32_t rotCwDeg,
+                                                 uint8_t *dstY, uint32_t dstYStride,
+                                                 uint8_t *dstUV, uint32_t dstUVStride,
+                                                 uint32_t yBegin, uint32_t yEnd,
+                                                 const IspState *st,
+                                                 AwbAccum *outAwb,
+                                                 bool mirrorX = false) {
+    if (!bayer || !dstY || !dstUV || !st || rawW < 4u || rawH < 4u) return false;
+    if ((rawW & 1u) != 0u || (rawH & 1u) != 0u) return false;
+    if (yBegin > rawH) yBegin = rawH;
+    if (yEnd > rawH) yEnd = rawH;
+    yBegin &= ~1u; yEnd &= ~1u;
+    if (yBegin >= yEnd) return true;
+
+    const uint32_t rot = (rotCwDeg / 90u) * 90u % 360u;
+    const bool flipY = (rot == 180u);
+    const bool flipX = (rot == 180u) ^ mirrorX;
+    const uint32_t gR = st->gainRQ10, gB = st->gainBQ10;
+    const uint8_t *lut = st->gammaLut;
+    const YuvMatrix yuv = formatIsBt709(rawH) ? kBt709 : kBt601;
+    AwbAccum acc = {};
+
+    for (uint32_t y = yBegin; y < yEnd; y += 2u) {
+        uint8_t *yRow0 = dstY + static_cast<size_t>(y) * dstYStride;
+        uint8_t *yRow1 = yRow0 + dstYStride;
+        uint8_t *uvRow = dstUV + static_cast<size_t>(y >> 1) * dstUVStride;
+        const uint32_t sy0 = flipY ? (rawH - 1u - y) : y;
+        const uint32_t sy1 = flipY ? (rawH - 2u - y) : (y + 1u);
+        const bool sampleAwb = ((y & 15u) == 0u);
+        const bool fastY = (sy0 >= 2u && sy0 + 2u < rawH && sy1 >= 2u && sy1 + 2u < rawH);
+        const uint16_t *rc0 = bayer + static_cast<size_t>(sy0) * rawW;
+        const uint16_t *rc1 = bayer + static_cast<size_t>(sy1) * rawW;
+
+        for (uint32_t x = 0u; x < rawW; x += 2u) {
+            const uint32_t sx0 = flipX ? (rawW - 1u - x) : x;
+            const uint32_t sx1 = flipX ? (rawW - 2u - x) : (x + 1u);
+            uint8_t r0, g0, b0, r1, g1, b1, r2, g2, b2, r3, g3, b3;
+            AwbAccum *awbPtr = (sampleAwb && ((x & 15u) == 0u)) ? &acc : nullptr;
+            if (fastY && sx0 >= 2u && sx0 + 2u < rawW && sx1 >= 2u && sx1 + 2u < rawW) {
+                demosaicBggrMhcInterior(rc0 - 2u * rawW, rc0 - rawW, rc0, rc0 + rawW, rc0 + 2u * rawW,
+                                        sx0, ((sy0 & 1u) << 1) | (sx0 & 1u), gR, gB, lut, &r0, &g0, &b0, awbPtr);
+                demosaicBggrMhcInterior(rc0 - 2u * rawW, rc0 - rawW, rc0, rc0 + rawW, rc0 + 2u * rawW,
+                                        sx1, ((sy0 & 1u) << 1) | (sx1 & 1u), gR, gB, lut, &r1, &g1, &b1, nullptr);
+                demosaicBggrMhcInterior(rc1 - 2u * rawW, rc1 - rawW, rc1, rc1 + rawW, rc1 + 2u * rawW,
+                                        sx0, ((sy1 & 1u) << 1) | (sx0 & 1u), gR, gB, lut, &r2, &g2, &b2, nullptr);
+                demosaicBggrMhcInterior(rc1 - 2u * rawW, rc1 - rawW, rc1, rc1 + rawW, rc1 + 2u * rawW,
+                                        sx1, ((sy1 & 1u) << 1) | (sx1 & 1u), gR, gB, lut, &r3, &g3, &b3, nullptr);
+            } else {
+                demosaicBggrMhcAny(bayer, rawW, rawH, sx0, sy0, gR, gB, lut, &r0, &g0, &b0, awbPtr);
+                demosaicBggrMhcAny(bayer, rawW, rawH, sx1, sy0, gR, gB, lut, &r1, &g1, &b1, nullptr);
+                demosaicBggrMhcAny(bayer, rawW, rawH, sx0, sy1, gR, gB, lut, &r2, &g2, &b2, nullptr);
+                demosaicBggrMhcAny(bayer, rawW, rawH, sx1, sy1, gR, gB, lut, &r3, &g3, &b3, nullptr);
+            }
+            yRow0[x]     = rgbToY(yuv, r0, g0, b0);
+            yRow0[x + 1] = rgbToY(yuv, r1, g1, b1);
+            yRow1[x]     = rgbToY(yuv, r2, g2, b2);
+            yRow1[x + 1] = rgbToY(yuv, r3, g3, b3);
+            rgbToCbCr(yuv,
+                      (static_cast<uint32_t>(r0) + r1 + r2 + r3 + 2u) >> 2,
+                      (static_cast<uint32_t>(g0) + g1 + g2 + g3 + 2u) >> 2,
+                      (static_cast<uint32_t>(b0) + b1 + b2 + b3 + 2u) >> 2,
+                      &uvRow[x], &uvRow[x + 1]);
+        }
+    }
+    if (outAwb) *outAwb = acc;
+    return true;
+}
+
+static inline void sharpenYPlaneSlice(const uint8_t *srcY, uint32_t srcStride,
+                                      uint8_t *dstY, uint32_t dstStride,
+                                      const ActiveRect &ar,
+                                      uint32_t yBegin, uint32_t yEnd,
+                                      int32_t strengthQ8 = 230,
+                                      int32_t coring = 2,
+                                      int32_t maxDelta = 24) {
+    if (!srcY || !dstY || ar.fitW < 4u || ar.fitH < 4u) return;
+    const uint32_t minY = ar.offY + 1u, maxY = ar.offY + ar.fitH - 1u;
+    const uint32_t minX = ar.offX + 1u, maxX = ar.offX + ar.fitW - 1u;
+    const uint32_t y0 = (yBegin > minY) ? yBegin : minY;
+    const uint32_t y1 = (yEnd < maxY) ? yEnd : maxY;
+    if (y0 >= y1) return;
+
+    for (uint32_t y = y0; y < y1; ++y) {
+        const uint8_t *rm = srcY + static_cast<size_t>(y - 1u) * srcStride;
+        const uint8_t *rc = srcY + static_cast<size_t>(y)      * srcStride;
+        const uint8_t *rp = srcY + static_cast<size_t>(y + 1u) * srcStride;
+        uint8_t *out      = dstY + static_cast<size_t>(y)      * dstStride;
+        for (uint32_t x = minX; x < maxX; ++x) {
+            const int32_t c = rc[x];
+            const int32_t blur = (4 * c + 2 * (rm[x] + rp[x] + rc[x - 1u] + rc[x + 1u]) +
+                                  (rm[x - 1u] + rm[x + 1u] + rp[x - 1u] + rp[x + 1u]) + 8) >> 4;
+            const int32_t diff = c - blur;
+            int32_t adj = 0;
+            if (diff > coring) {
+                adj = ((diff - coring) * strengthQ8) >> 8;
+                if (adj > maxDelta) adj = maxDelta;
+            } else if (diff < -coring) {
+                adj = ((diff + coring) * strengthQ8) >> 8;
+                if (adj < -maxDelta) adj = -maxDelta;
+            }
+            const int32_t v = c + adj;
+            out[x] = static_cast<uint8_t>(v < 16 ? 16 : (v > 235 ? 235 : v));
+        }
+    }
+}
+
+} // namespace hd
+
 } // namespace opd2515_isp
 
 #endif // OPD2515_RAW10_ISP_H

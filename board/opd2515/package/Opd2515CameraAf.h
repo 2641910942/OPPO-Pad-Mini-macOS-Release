@@ -164,6 +164,49 @@ struct AfMeasure {
 
 constexpr uint32_t kSharpMax = 40000000u;      // reached only next to black
 
+static inline AfMeasure measureSharpnessRoi(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride,
+                                            uint32_t black, uint32_t cxPct, uint32_t cyPct) {
+    AfMeasure m = { 0u, 0u };
+    if (!frame || w < 24u || h < 12u) return m;
+    if (cxPct > 100u) cxPct = 50u;
+    if (cyPct > 100u) cyPct = 50u;
+    const uint32_t winW = w / 3u;
+    const uint32_t winH = h / 3u;
+    const uint32_t halfW = winW / 2u;
+    const uint32_t halfH = winH / 2u;
+    const uint32_t cx = (w * cxPct) / 100u;
+    const uint32_t cy = (h * cyPct) / 100u;
+    const uint32_t x0 = (cx > halfW) ? ((cx + halfW <= w) ? (cx - halfW) : (w - winW)) : 0u;
+    const uint32_t y0 = (cy > halfH) ? ((cy + halfH <= h) ? (cy - halfH) : (h - winH)) : 0u;
+    const uint32_t x1 = (x0 + winW <= w) ? (x0 + winW) : w;
+    const uint32_t y1 = (y0 + winH <= h) ? (y0 + winH) : h;
+    const uint32_t g0 = x0 >> 2, g1 = x1 >> 2;
+    if (g1 <= g0) return m;
+    uint64_t edges = 0ULL, sum = 0ULL;
+    uint32_t n = 0u;
+    for (uint32_t y = y0 & ~1u; y < y1; y += 4u) {  // even rows: B Gb B Gb
+        const uint8_t *p = frame + static_cast<uint64_t>(y) * stride + g0 * 5u;
+        int32_t prev = -1;
+        for (uint32_t g = g0; g < g1; ++g, p += 5u) {
+            const int32_t a = (static_cast<int32_t>(p[1]) << 2) | ((p[4] >> 2) & 3);
+            const int32_t b = (static_cast<int32_t>(p[3]) << 2) | ((p[4] >> 6) & 3);
+            const int32_t two = a + b;
+            edges += static_cast<uint64_t>((a - b) * (a - b));
+            if (prev >= 0) edges += static_cast<uint64_t>((two - prev) * (two - prev)) >> 2;
+            prev = two;
+            sum += static_cast<uint64_t>(two);
+            ++n;
+        }
+    }
+    if (n == 0u) return m;
+    const uint64_t mean = sum / (2ULL * n);
+    if (mean <= black) return m;
+    m.mean = static_cast<uint32_t>(mean) - black;
+    const uint64_t q = (edges << 16) / (static_cast<uint64_t>(n) * m.mean * m.mean);
+    m.sharp = (q > kSharpMax) ? kSharpMax : static_cast<uint32_t>(q);
+    return m;
+}
+
 static inline AfMeasure measureSharpness(const uint8_t *frame, uint32_t w, uint32_t h, uint32_t stride,
                                          uint32_t black) {
     AfMeasure m = { 0u, 0u };

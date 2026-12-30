@@ -224,12 +224,54 @@ static void testGreyStaysGrey() {
     }
 }
 
+static void testHdMhcCcmBilinearAndSharpen() {
+    const uint32_t W = 64u, H = 48u, stride = 80u;
+    std::vector<uint8_t> raw;
+    packBggr10Patch(raw, W, H, stride, 576u, 576u, 576u); // neutral grey (512 + blackLevel 64)
+    std::vector<uint16_t> unpacked(W * H, 0u);
+    std::vector<uint8_t> yPlane(W * H, 0u), uvPlane(W * (H / 2u), 0u), rgb(W * H * 3u, 0u), yCopy(W * H, 0u);
+
+    IspState st = {};
+    opd2515_isp::hd::initHdIspState(&st);
+    st.gainRQ10 = 1094u;
+    st.gainBQ10 = 1094u;
+
+    for (uint32_t rot : { 0u, 90u, 180u, 270u }) {
+        opd2515_isp::hd::unpackRaw10Slice(raw.data(), W, H, stride, 64u, unpacked.data(), 0u, H);
+        AwbAccum acc = {};
+        if (opd2515_isp::hd::isDirect1To1Path(W, H, rot, W, H)) {
+            EXPECT_TRUE(opd2515_isp::hd::demosaicDirect1To1ToNv12Slice(
+                unpacked.data(), W, H, rot, yPlane.data(), W, uvPlane.data(), W, 0u, H, &st, &acc, false));
+        } else {
+            opd2515_isp::hd::demosaicBayerToRgb888Slice(unpacked.data(), W, H, rgb.data(), 0u, H, &st, &acc);
+            EXPECT_TRUE(opd2515_isp::hd::scaleRotateRgb888ToNv12Slice(
+                rgb.data(), W, H, rot, yPlane.data(), W, uvPlane.data(), W, W, H, 0u, H, false));
+        }
+        const auto ar = opd2515_isp::hd::computeActiveRect(W, H, rot, W, H);
+        std::memcpy(yCopy.data(), yPlane.data(), yPlane.size());
+        opd2515_isp::hd::sharpenYPlaneSlice(yCopy.data(), W, yPlane.data(), W, ar, 0u, H);
+
+        // Row-normalized CCM keeps neutral grey exact (Cb/Cr ~ 128) and preserves portrait pillarbox bars
+        const uint8_t midY  = yPlane[(H / 2u) * W + (W / 2u)];
+        const uint8_t midCb = uvPlane[(H / 4u) * W + (W / 2u)];
+        const uint8_t midCr = uvPlane[(H / 4u) * W + (W / 2u) + 1u];
+        EXPECT_TRUE(midY > 150u && midY < 220u);
+        EXPECT_TRUE(midCb >= 126u && midCb <= 130u);
+        EXPECT_TRUE(midCr >= 126u && midCr <= 130u);
+        if (rot == 90u || rot == 270u) {
+            EXPECT_TRUE(yPlane[(H / 2u) * W + 0u] == 16u);
+            EXPECT_TRUE(yPlane[(H / 2u) * W + (W - 1u)] == 16u);
+        }
+    }
+}
+
 int main() {
     testFlatGreyAndAwbConvergence();
     testBlackLevelFloor();
     testFourWayRotationsAndPillarbox();
     testColourIsTheSameInEveryFormat();
     testGreyStaysGrey();
+    testHdMhcCcmBilinearAndSharpen();
     if (gFail != 0) {
         std::fprintf(stderr, "camera_isp_host_test: %d FAILURES\n", gFail);
         return 1;

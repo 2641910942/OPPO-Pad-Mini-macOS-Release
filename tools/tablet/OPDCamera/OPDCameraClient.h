@@ -84,9 +84,9 @@ public:
         return IOConnectCallScalarMethod(conn_, kCamUcGetCaps, nullptr, 0, out, &outCnt) == KERN_SUCCESS;
     }
 
-    bool startStream(CamId cam, CamStreamInfo *info) {
+    bool startStream(CamId cam, CamStreamInfo *info, uint32_t mode = kCamModeBinned) {
         if (!open()) return false;
-        const uint64_t in[2] = { static_cast<uint64_t>(cam), 0ULL };
+        const uint64_t in[2] = { static_cast<uint64_t>(cam), static_cast<uint64_t>(mode) };
         uint64_t out[4] = {};
         uint32_t outCnt = 4;
         const kern_return_t kr = IOConnectCallScalarMethod(conn_, kCamUcStart, in, 2, out, &outCnt);
@@ -136,7 +136,12 @@ public:
 
     const uint8_t *slotData(uint32_t slotIdx) const {
         if (!shmBase_ || slotIdx >= kCamRingSlots) return nullptr;
-        return shmBase_ + kCamShmHeaderBytes + static_cast<size_t>(slotIdx) * kCamSlotBytes;
+        const Opd2515CamShmHeader *h = header();
+        const size_t slotBytes = (h && h->magic == kCamShmMagic && h->slotBytes >= 0x400000u)
+            ? static_cast<size_t>(h->slotBytes) : static_cast<size_t>(kCamSlotBytes);
+        const size_t off = kCamShmHeaderBytes + static_cast<size_t>(slotIdx) * slotBytes;
+        if (off + slotBytes > shmSize_) return nullptr;
+        return shmBase_ + off;
     }
 
 private:

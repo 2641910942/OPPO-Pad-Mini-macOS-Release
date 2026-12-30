@@ -27,6 +27,11 @@ enum CamId : uint32_t {
     kCamCount = 2u,
 };
 
+enum CamMode : uint32_t {
+    kCamModeBinned = 0u, // 2x2 binned 30fps (1632x1224 front / 2104x1560 rear)
+    kCamModeFull   = 1u, // Full-res unbinned 20fps (3264x2448 front / 4160x3120 rear)
+};
+
 // Verified physical addresses (capture/live.dts & gcc-alor.ko & regmap_cambistmclkcc.txt).
 constexpr uint64_t kTlmmActivePa        = 0x0f100000ULL;
 constexpr uint32_t kTlmmStride          = 0x1000u;
@@ -234,7 +239,7 @@ static inline SmartSensExpRegs encodeSmartSensExposure(CamId cam,
 
     SmartSensExpRegs r = {};
     r.coarseGainAddr = (cam == kCamFront) ? 0x3e08u : 0x3e09u;
-    r.fineGainAddr   = static_cast<uint16_t>(r.coarseGainAddr - 1u);
+    r.fineGainAddr   = 0x3e07u; // SmartSens DGAIN fine (0x80..0xff = 1.0x..1.992x) on both SC820CS & SC1320CS
     r.vtsHi2         = static_cast<uint8_t>((frameLengthLines >> 16) & 0x7fu);
     r.vtsHi          = static_cast<uint8_t>((frameLengthLines >> 8) & 0xffu);
     r.vtsLo          = static_cast<uint8_t>(frameLengthLines & 0xffu);
@@ -279,6 +284,91 @@ static inline bool stepAutoExposure(uint32_t *ioLineCount,
     return true;
 }
 
+// Flicker-free damped AE with 50 Hz (10 ms) anti-banding quantization:
+//   - Deadband [44..68] around target 56 prevents micro-hunting.
+//   - 50% exponential damping + [0.75x..1.35x] per-step slew clamp eliminates overshoot oscillation.
+//   - When exposure >= 10 ms (`bandLines`, 640 for Rear SC1320CS / 500 for Front SC820CS),
+//     locks lineCount to integer multiples of `bandLines` (or maxLines at saturation) with
+//     hysteresis (prefers smooth analog gain in [1.0x..2.25x] before jumping shutter bands),
+//     eliminating 50 Hz indoor LED/fluorescent flicker completely.
+static inline bool stepAutoExposureSmooth(uint32_t *ioLineCount,
+                                          uint32_t *ioGainQ10,
+                                          uint32_t vts,
+                                          uint32_t greenMean8,
+                                          uint32_t bandLines,
+                                          bool tightDeadband = false) {
+    if (!ioLineCount || !ioGainQ10 || vts <= 8u) return false;
+    const uint32_t dbLo = tightDeadband ? 50u : 44u;
+    const uint32_t dbHi = tightDeadband ? 62u : 68u;
+    if (greenMean8 >= dbLo && greenMean8 <= dbHi) return false;
+
+    const uint32_t maxLines = (vts > 20u) ? (vts - 16u) : (vts - 5u);
+    const uint32_t curLines = (*ioLineCount >= 4u) ? *ioLineCount : 4u;
+    const uint32_t curGain  = (*ioGainQ10 >= 0x0400u) ? *ioGainQ10 : 0x0400u;
+    const uint64_t cur      = static_cast<uint64_t>(curLines) * static_cast<uint64_t>(curGain);
+
+    uint64_t rawWant = (greenMean8 == 0u) ? (cur * 2ULL) : (cur * 56ULL / greenMean8);
+    // 50% damping prevents overshoot across sensor latency frames
+    uint64_t want = (cur + rawWant) >> 1;
+    const uint64_t maxStep = (cur * 135ULL) / 100ULL;
+    const uint64_t minStep = (cur * 75ULL)  / 100ULL;
+    if (want > maxStep) want = maxStep;
+    if (want < minStep) want = minStep;
+
+    const uint64_t minTotal = 4ULL * 0x0400ULL;
+    const uint64_t maxTotal = static_cast<uint64_t>(maxLines) * 0x4000ULL;
+    if (want < minTotal) want = minTotal;
+    if (want > maxTotal) want = maxTotal;
+
+    uint32_t newLines = curLines;
+    uint32_t newGain  = curGain;
+
+    if (bandLines >= 32u && want >= static_cast<uint64_t>(bandLines) * 0x0400ULL) {
+        const uint32_t maxBands = maxLines / bandLines;
+        const uint32_t maxBandLines = (maxBands > 0u) ? (maxBands * bandLines) : maxLines;
+
+        // Check if keeping current quantized exposure keeps gain in hysteresis window [1.0x .. 2.25x]
+        const bool curAligned = (curLines == maxLines) ||
+                                (curLines >= bandLines && (curLines % bandLines) == 0u);
+        uint32_t chosenLines = 0u;
+        if (curAligned) {
+            const uint64_t gKeep = want / curLines;
+            if (gKeep >= 0x0400ULL && (gKeep <= 0x0900ULL || curLines >= maxBandLines)) {
+                chosenLines = curLines;
+            }
+        }
+        if (chosenLines == 0u) {
+            // Choose largest 10ms multiple <= want/1.0x (preferring low gain), capped at maxBandLines
+            uint32_t k = static_cast<uint32_t>((want / 0x0400ULL) / bandLines);
+            if (k < 1u) k = 1u;
+            if (k > maxBands) k = maxBands;
+            chosenLines = (k > 0u) ? (k * bandLines) : maxLines;
+            // Only exceed maxBandLines (up to maxLines) when even max analog gain (16x) is insufficient
+            if (chosenLines == maxBandLines && maxLines > maxBandLines + (bandLines >> 2) &&
+                want / maxBandLines > 0x3c00ULL) {
+                chosenLines = maxLines;
+            }
+        }
+        uint64_t g = (want + (chosenLines >> 1)) / chosenLines;
+        if (g < 0x0400ULL) g = 0x0400ULL;
+        if (g > 0x4000ULL) g = 0x4000ULL;
+        newLines = chosenLines;
+        newGain  = static_cast<uint32_t>(g);
+    } else {
+        // Bright sunlight (< 10ms shutter): free shutter down to 4 lines at 1.0x gain
+        uint64_t l = want / 0x0400ULL;
+        if (l < 4ULL) l = 4ULL;
+        if (l > maxLines) l = maxLines;
+        newLines = static_cast<uint32_t>(l);
+        newGain  = 0x0400u;
+    }
+
+    if (newLines == *ioLineCount && newGain == *ioGainQ10) return false;
+    *ioLineCount = newLines;
+    *ioGainQ10   = newGain;
+    return true;
+}
+
 // Compute effective CW rotation (0/90/180/270) to make sensor image upright for current tablet display rotation.
 // The rule is Android's for a picture (CaptureRequest.JPEG_ORIENTATION): the sensor's angle (sensor-position-roll in the
 // stock device tree: 270 front, 90 rear) plus how far the tablet is turned clockwise, minus that for the front camera, which looks the other way.
@@ -291,6 +381,36 @@ static inline uint32_t computeUprightRotationCw(CamId cam, uint32_t displayRotCw
         return (270u + 360u - disp) % 360u;
     }
     return (90u + disp) % 360u;
+}
+
+// Map an upright viewfinder tap point (uxPct, uyPct in [0..100]) back into raw sensor percentage coords [0..100],
+// accounting for sensor CW upright rotation and optional horizontal mirror (front selfie preview).
+static inline void mapUprightPctToSensorPct(CamId cam,
+                                            uint32_t displayRotCwDeg,
+                                            uint32_t uxPct,
+                                            uint32_t uyPct,
+                                            bool mirrorX,
+                                            uint32_t *outSxPct,
+                                            uint32_t *outSyPct) {
+    if (!outSxPct || !outSyPct) return;
+    if (uxPct > 100u) uxPct = 50u;
+    if (uyPct > 100u) uyPct = 50u;
+    const uint32_t ex = mirrorX ? (100u - uxPct) : uxPct;
+    const uint32_t ey = uyPct;
+    const uint32_t rot = computeUprightRotationCw(cam, displayRotCwDeg);
+    if (rot == 90u) {
+        *outSxPct = ey;
+        *outSyPct = 100u - ex;
+    } else if (rot == 270u) {
+        *outSxPct = 100u - ey;
+        *outSyPct = ex;
+    } else if (rot == 180u) {
+        *outSxPct = 100u - ex;
+        *outSyPct = 100u - ey;
+    } else {
+        *outSxPct = ex;
+        *outSyPct = ey;
+    }
 }
 
 // Ring buffer slot picker: choose next slot that is neither currently armed nor currently held by reader.
@@ -345,19 +465,19 @@ static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
 // Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
 // Layout in the single IOBufferMemoryDescriptor:
 //   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
-//   [0x0001000 .. 0x1001000) : 4 x 4 MiB RAW10 DMA slots mapped contiguously at IOVA 0x10000000..0x11000000
+//   [0x0001000 .. 0x4001000) : 4 x 16 MiB RAW10 DMA slots mapped contiguously at IOVA 0x10000000..0x14000000
 constexpr uint32_t kCamShmMagic         = 0x43414d31u; // "CAM1"
 constexpr uint32_t kCamShmVersion       = 1u;
 constexpr uint32_t kCamShmHeaderBytes   = 0x1000u;     // 4 KiB
-constexpr uint32_t kCamSlotBytes        = 0x400000u;   // 4 MiB per slot (covers 2104x1560 RAW10 = 4,118,400 B)
-constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytes; // 16 MiB (8 L3 tables)
+constexpr uint32_t kCamSlotBytes        = 0x1000000u;  // 16 MiB per slot (covers 4160x3120 RAW10 = 16,224,000 B)
+constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytes; // 64 MiB (32 L3 tables)
 constexpr uint32_t kCamShmTotalBytes    = kCamShmHeaderBytes + kCamRingDmaBytes;
 constexpr uint8_t  kCamBufFillByte      = 0xa5u;
 
 // IOUserClient externalMethod selectors (Phase 4 CMIOExtension <-> Opd2515CameraUserClient).
 enum CamUcSelector : uint32_t {
     kCamUcGetCaps   = 0u, // out[0]=flags, out[1]=frontChipId|(rearChipId<<16), out[2]=displayRotDeg, out[3]=shmBytes
-    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned) -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes
+    kCamUcStart     = 1u, // in[0]=camId (0=front,1=rear), in[1]=mode (0=binned,1=full) -> out[0]=w, out[1]=h, out[2]=stride, out[3]=slotBytes
     kCamUcStop      = 2u, // in[0]=camId
     kCamUcWaitFrame = 3u, // in[0]=lastSeq, in[1]=timeoutMs -> out[0]=seq, out[1]=slotIdx, out[2]=timestampNs, out[3]=displayRotDeg
     kCamUcGetStats  = 4u, // out[0]=frames, out[1]=drops, out[2]=smmuBank, out[3]=smmuFsr
@@ -368,12 +488,12 @@ struct Opd2515CamShmHeader {
     uint32_t version;       // kCamShmVersion
     uint32_t activeCam;     // 0=front, 1=rear, 0xffffffff=idle
     uint32_t streaming;     // 1 while actively capturing
-    uint32_t width;         // active frame width (1632 or 2104)
-    uint32_t height;        // active frame height (1224 or 1560)
-    uint32_t stride;        // RAW10 16-byte aligned row stride (2048 or 2640)
+    uint32_t width;         // active frame width (1632/3264 or 2104/4160)
+    uint32_t height;        // active frame height (1224/2448 or 1560/3120)
+    uint32_t stride;        // RAW10 16-byte aligned row stride (2048/4080 or 2640/5200)
     uint32_t blackLevel;    // 65 (SC820CS) or 64 (SC1320CS)
     uint32_t slotCount;     // kCamRingSlots (4)
-    uint32_t slotBytes;     // kCamSlotBytes (0x400000)
+    uint32_t slotBytes;     // kCamSlotBytes (0x1000000)
     uint32_t dataOffset;    // kCamShmHeaderBytes (0x1000)
     uint32_t latestSlot;    // index [0..3] of newest complete frame
     uint64_t frameSeq;      // monotonically increasing frame sequence number
@@ -463,6 +583,53 @@ static inline uint32_t measureRaw10GreenMean8(const uint8_t *frame,
     const uint32_t mean8 = static_cast<uint32_t>(sum / cnt);
     const uint32_t bl8 = blackLevel >> 2;
     return (mean8 > bl8) ? (mean8 - bl8) : 0u;
+}
+
+// Weighted tap-to-meter ROI 8-bit green mean (75% local 24%x24% tap box + 25% full-frame average).
+// Used for both front (fixed-focus tap-to-expose) and rear (tap-to-focus + tap-to-expose) cameras.
+static inline uint32_t measureRaw10GreenMean8Roi(const uint8_t *frame,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t stride,
+                                                 uint32_t blackLevel,
+                                                 uint32_t sxPct,
+                                                 uint32_t syPct) {
+    if (!frame || width < 16u || height < 16u) return 0u;
+    if (sxPct > 100u) sxPct = 50u;
+    if (syPct > 100u) syPct = 50u;
+
+    const uint32_t fullMean = measureRaw10GreenMean8(frame, width, height, stride, blackLevel);
+    const uint32_t winW = (width * 24u) / 100u;
+    const uint32_t winH = (height * 24u) / 100u;
+    const uint32_t halfW = winW >> 1;
+    const uint32_t halfH = winH >> 1;
+    const uint32_t cx = (width * sxPct) / 100u;
+    const uint32_t cy = (height * syPct) / 100u;
+    const uint32_t x0 = (cx > halfW) ? ((cx + halfW <= width) ? (cx - halfW) : (width - winW)) : 0u;
+    const uint32_t y0 = (cy > halfH) ? ((cy + halfH <= height) ? (cy - halfH) : (height - winH)) : 0u;
+    const uint32_t x1 = (x0 + winW <= width) ? (x0 + winW) : width;
+    const uint32_t y1 = (y0 + winH <= height) ? (y0 + winH) : height;
+
+    const uint32_t g0 = x0 >> 2;
+    const uint32_t g1 = x1 >> 2;
+    if (g1 <= g0) return fullMean;
+
+    uint64_t sum = 0ULL;
+    uint64_t cnt = 0ULL;
+    const uint32_t yStart = y0 & ~1u;
+    for (uint32_t y = yStart; y + 1u < y1; y += 8u) {
+        const uint8_t *r0 = frame + static_cast<uint64_t>(y) * stride;
+        const uint8_t *r1 = r0 + stride;
+        for (uint32_t g = g0; g < g1; g += 2u) {
+            sum += static_cast<uint64_t>(r0[g * 5u + 1u]) + static_cast<uint64_t>(r1[g * 5u + 0u]);
+            cnt += 2ULL;
+        }
+    }
+    if (cnt == 0ULL) return fullMean;
+    const uint32_t roiMeanRaw = static_cast<uint32_t>(sum / cnt);
+    const uint32_t bl8 = blackLevel >> 2;
+    const uint32_t roiMean = (roiMeanRaw > bl8) ? (roiMeanRaw - bl8) : 0u;
+    return (roiMean * 3u + fullMean + 2u) >> 2; // 75% tap ROI + 25% full frame
 }
 
 } // namespace opd2515_cam

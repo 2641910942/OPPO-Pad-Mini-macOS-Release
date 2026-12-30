@@ -100,12 +100,32 @@ static void testClassificationConstants() {
     EXPECT_EQ(kOpdCameraTransportOther, 0x6F746872u);    // 'othr'
 }
 
+static void testHdFormatOrder() {
+    uint32_t rear[5][2] = {};
+    const uint32_t nRear = opdCameraHdFormatOrder(4160u, 3120u, 2104u, 1560u, true, rear);
+    EXPECT_EQ(nRear, 5u);
+    EXPECT_EQ(rear[0][0], 4160u); EXPECT_EQ(rear[0][1], 3120u);
+    EXPECT_EQ(rear[1][0], 2104u); EXPECT_EQ(rear[1][1], 1560u);
+    EXPECT_EQ(rear[2][0], 1920u); EXPECT_EQ(rear[2][1], 1080u);
+    EXPECT_EQ(rear[3][0], 1280u); EXPECT_EQ(rear[3][1], 720u);
+    EXPECT_EQ(rear[4][0], 640u);  EXPECT_EQ(rear[4][1], 480u);
+
+    uint32_t front[5][2] = {};
+    const uint32_t nFront = opdCameraHdFormatOrder(3264u, 2448u, 1632u, 1224u, false, front);
+    EXPECT_EQ(nFront, 4u);
+    EXPECT_EQ(front[0][0], 3264u); EXPECT_EQ(front[0][1], 2448u);
+    EXPECT_EQ(front[1][0], 1632u); EXPECT_EQ(front[1][1], 1224u);
+    EXPECT_EQ(front[2][0], 1280u); EXPECT_EQ(front[2][1], 720u);
+    EXPECT_EQ(front[3][0], 640u);  EXPECT_EQ(front[3][1], 480u);
+}
+
 int main() {
     testFormatOrderFrontNativeFirst();
     testFormatOrderRearNativeFirst();
     testFormatOrderDeduplicatesStandards();
     testFormatOrderSwappedAspectNative();
     testClassificationConstants();
+    testHdFormatOrder();
     if (gFail != 0) {
         std::fprintf(stderr, "camera_format_list_host_test: %d assertion(s) failed\n", gFail);
         return 1;
