@@ -14,6 +14,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class SwitchRunner {
     private static final String ASSET_NAME = "opd_switch_core.sh";
@@ -21,6 +22,43 @@ final class SwitchRunner {
     private static final int MAX_ASSET_BYTES = 256 * 1024;
     private static final long DEFAULT_TIMEOUT_SEC = 30L;
     private static final Object SCRIPT_LOCK = new Object();
+    // Per process, not per Activity. The shell's flock still arbitrates other clients.
+    private static final AtomicBoolean WRITING = new AtomicBoolean();
+    private static volatile boolean rebootPending;
+
+    static boolean writePending() {
+        return WRITING.get() || rebootPending;
+    }
+
+    static String pendingMessage() {
+        return rebootPending ? "系统已接受重启请求，请等待启动完成。"
+                : "上一项操作仍可能生效，请等待授权或操作结束后刷新，勿重复提交。";
+    }
+
+    private static void finishWrite(int exitCode, boolean reboot) {
+        if (reboot && exitCode == 0) rebootPending = true;
+        WRITING.set(false);
+    }
+
+    private static void releaseAfterExit(Process writer, boolean reboot) {
+        if (!writer.isAlive()) {
+            finishWrite(writer.exitValue(), reboot);
+            return;
+        }
+        // A timeout only bounds the UI wait. su may still be awaiting authorization.
+        Thread watcher = new Thread(() -> {
+            for (;;) {
+                try {
+                    finishWrite(writer.waitFor(), reboot);
+                    return;
+                } catch (InterruptedException ignored) {
+                    // An interruption is not evidence of process exit.
+                }
+            }
+        }, "opd-sw-writer-exit");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
 
     static final class ExecResult {
         final int exitCode;
@@ -94,22 +132,22 @@ final class SwitchRunner {
     }
 
     ExecResult run(String... args) {
-        String scriptPath;
-        try {
-            scriptPath = ensureCoreScript();
-        } catch (IOException e) {
-            return new ExecResult(-1, "", "Failed to extract core script: " + e.getMessage(), false);
+        boolean readOnly = args.length > 0 && "status".equals(args[0]);
+        boolean reboot = args.length == 1 && ("to-macos".equals(args[0]) || "to-gbl".equals(args[0]));
+        if (!readOnly && !WRITING.compareAndSet(false, true)) {
+            return new ExecResult(75, "", pendingMessage(), false);
         }
-
-        String suCmd;
-        try {
-            suCmd = OpdSwitchCore.buildSuCommand(scriptPath, args);
-        } catch (IllegalArgumentException e) {
-            return new ExecResult(-2, "", "Blocked invalid command: " + e.getMessage(), false);
-        }
-
         Process proc = null;
         try {
+            if (!readOnly && rebootPending) return new ExecResult(75, "", pendingMessage(), false);
+            String suCmd;
+            try {
+                suCmd = OpdSwitchCore.buildSuCommand(ensureCoreScript(), args);
+            } catch (IOException e) {
+                return new ExecResult(-1, "", "Failed to extract core script: " + e.getMessage(), false);
+            } catch (IllegalArgumentException e) {
+                return new ExecResult(-2, "", "Blocked invalid command: " + e.getMessage(), false);
+            }
             ProcessBuilder pb = new ProcessBuilder("su", "-c", suCmd);
             proc = pb.start();
             try {
@@ -129,6 +167,10 @@ final class SwitchRunner {
             tErr.start();
 
             boolean finished = proc.waitFor(DEFAULT_TIMEOUT_SEC, TimeUnit.SECONDS);
+            if (!finished && !readOnly) {
+                // Continue draining the output. A live writer retains the kernel guard.
+                return new ExecResult(124, "", "等待超时，结果未确认。" + pendingMessage(), true);
+            }
             if (!finished) {
                 proc.destroyForcibly();
             }
@@ -144,13 +186,17 @@ final class SwitchRunner {
             );
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            if (proc != null) proc.destroyForcibly();
-            return new ExecResult(-3, "", "Interrupted", false);
+            if (readOnly && proc != null) proc.destroyForcibly();
+            return new ExecResult(-3, "", readOnly ? "体检已中断。" : "等待已中断，结果未确认。" + pendingMessage(), false);
         } catch (IOException e) {
             return new ExecResult(127, "", "su execution failed: " + e.getMessage(), false);
         } finally {
-            if (proc != null) {
-                proc.destroy();
+            if (readOnly) {
+                if (proc != null) proc.destroy();
+            } else if (proc == null) {
+                WRITING.set(false);
+            } else {
+                releaseAfterExit(proc, reboot);
             }
         }
     }

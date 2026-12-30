@@ -49,14 +49,19 @@ EFISP_MODIFIED=0
 UNBOUND_REBOOT_DEVS=""
 
 cleanup_tmp() {
-  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ]; then
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
+  if [ -n "$LOCK_DIR" ] && [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ] &&
+     [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ] &&
+     [ "$(cat "$LOCK_DIR/v2" 2>/dev/null)" = "v2:$$" ]; then
+    move_marker "$LOCK_DIR" "$WORK_TMP/done-marker" 2>/dev/null || true
   fi
   if [ -n "$WORK_TMP" ] && [ -d "$WORK_TMP" ]; then
     rm -rf "$WORK_TMP" 2>/dev/null || true
   fi
 }
-trap cleanup_tmp EXIT HUP INT TERM
+trap cleanup_tmp EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mk_work_tmp() {
   if [ -n "$WORK_TMP" ]; then
@@ -65,8 +70,9 @@ mk_work_tmp() {
   if command -v mktemp >/dev/null 2>&1; then
     WORK_TMP="$(mktemp -d "$TMP_BASE/opd-sw.XXXXXX")"
   else
-    WORK_TMP="$TMP_BASE/opd-sw.$$.$(date +%s 2>/dev/null || echo 0)"
-    mkdir "$WORK_TMP"
+    candidate="$TMP_BASE/opd-sw.$$.$(date +%s 2>/dev/null || echo 0)"
+    mkdir -m 700 "$candidate" || return 74
+    WORK_TMP="$candidate"
   fi
 }
 
@@ -81,42 +87,123 @@ ensure_root_for_write() {
   return 0
 }
 
+# The guard is an advisory flock on the open TMP_BASE directory itself.
+# It covers only cooperating writers; no replaceable lock file or PID is
+# authoritative. All APK invocations use the same /data/local/tmp inode.
+# The kernel releases it on last close or reboot. mksh sets CLOEXEC on
+# 'exec 9<...', so pass the same open description to flock on stdin and
+# to device-writing dd processes on fd 8 in case their parent is killed.
+take_guard() {
+  # Never let an Android caller split the guard with TMPDIR overrides.
+  if [ -d /system/bin ] && [ "$TMP_BASE" != /data/local/tmp ]; then return 74; fi
+  [ -d "$TMP_BASE" ] && [ ! -L "$TMP_BASE" ] || return 74
+  exec 9<"$TMP_BASE" || return 74
+  if [ -x /system/bin/flock ]; then
+    # Toybox writes a diagnostic on syscall errors, but not for contention.
+    reason="$(/system/bin/flock -n 0 <&9 2>&1)" || {
+      if [ -n "$reason" ]; then echo "$reason" >&2; return 74; fi
+      return 75
+    }
+  elif [ -n "${OPD_SW_TMP_DIR:-}" ] && [ ! -d /system/bin ]; then
+    # Host regression tests only. macOS does not ship a flock utility.
+    python3 -c 'import fcntl,sys
+try: fcntl.flock(8, fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError: sys.exit(75)' 8<&9 || return $?
+  else
+    return 74
+  fi
+}
+
+# Stage and withdraw complete directories on the same filesystem. A crash
+# must never leave a half-published marker indistinguishable from a live
+# legacy mkdir. On Android, -nT also prevents nesting in a competing lock.
+move_marker() {
+  [ ! -e "$2" ] && [ ! -L "$2" ] || return 75
+  if [ -x /system/bin/mv ]; then
+    /system/bin/mv -nT "$1" "$2" 8<&9 || return 74
+  elif [ -n "${OPD_SW_TMP_DIR:-}" ] && [ ! -d /system/bin ]; then
+    python3 -c 'import os,sys; os.rename(sys.argv[1],sys.argv[2])' "$1" "$2" 8<&9 || return 74
+  else
+    return 74
+  fi
+  [ ! -e "$1" ] && [ -d "$2" ] || return 75
+}
+
+# Keep the legacy marker during all writes so older module/CLI clients
+# see a live PID. A complete v2 marker without the guard is necessarily
+# stale, even if a new process now has that PID. Never kill any process.
+retire_marker() {
+  old="$1"
+  [ -d "$old" ] && [ ! -L "$old" ] || return 74
+  for part in "$old/pid" "$old/v2"; do
+    [ ! -L "$part" ] || return 74
+    [ ! -e "$part" ] || [ -f "$part" ] || return 74
+  done
+  entries="$(ls -A "$old")" || return 74
+  case "$entries" in
+    ""|pid|v2|"$(printf 'pid\nv2')") ;;
+    *) return 74 ;;
+  esac
+  owner=""
+  version=""
+  if [ -f "$old/pid" ]; then owner="$(cat "$old/pid")" || return 74; fi
+  if [ -f "$old/v2" ]; then version="$(cat "$old/v2")" || return 74; fi
+  case "$owner" in
+    "") # A legacy writer may still be between mkdir and publishing pid.
+      # Only reclaim interrupted v2 publication under the kernel guard.
+      case "$version" in
+        v2:[1-9]*) case "${version#v2:}" in *[!0-9]*) return 74 ;; esac ;;
+        *) return 75 ;;
+      esac ;;
+    *[!0-9]*|0*) return 74 ;;
+    *) if [ "$version" != "v2:$owner" ]; then
+         if kill -0 "$owner" 2>/dev/null || [ -d "/proc/$owner" ]; then
+           return 75
+         fi
+       fi ;;
+  esac
+  # Only retire a recognized marker. Recheck the owner before moving it.
+  # Full exclusion requires all writers to participate in take_guard.
+  [ ! -L "$old" ] && [ -d "$old" ] || return 74
+  [ "$(cat "$old/pid" 2>/dev/null || true)" = "$owner" ] || return 75
+  [ "$(cat "$old/v2" 2>/dev/null || true)" = "$version" ] || return 75
+  move_marker "$old" "$WORK_TMP/old-marker" || return $?
+  echo "已自动回收上次中断留下的切换标记。"
+}
+
 acquire_rmw_lock() {
   target_lock="$TMP_BASE/opd-sw-rmw.lock"
-  tries=0
-  no_pid_ticks=0
-  while [ "$tries" -lt 25 ]; do
-    if mkdir "$target_lock" 2>/dev/null; then
-      LOCK_DIR="$target_lock"
-      printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
-      return 0
-    fi
-    if [ -f "$target_lock/pid" ]; then
-      no_pid_ticks=0
-      holder="$(cat "$target_lock/pid" 2>/dev/null | tr -d ' \t\r\n')"
-      if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-        stale="$target_lock.stale.$$"
-        if mv "$target_lock" "$stale" 2>/dev/null; then
-          rm -rf "$stale" 2>/dev/null || true
-          continue
-        fi
-      fi
+  take_guard || {
+    rc=$?
+    if [ "$rc" = 75 ]; then
+      echo "另一任务持有切换锁，请等待完成后刷新。未写入启动项。" >&2
     else
-      no_pid_ticks=$((no_pid_ticks + 1))
-      if [ "$no_pid_ticks" -ge 5 ]; then
-        stale="$target_lock.stale.$$"
-        if mv "$target_lock" "$stale" 2>/dev/null; then
-          rm -rf "$stale" 2>/dev/null || true
-          no_pid_ticks=0
-          continue
-        fi
-      fi
+      echo "无法获取系统文件锁，请检查系统支持和访问权限。未写入启动项。" >&2
     fi
-    tries=$((tries + 1))
-    sleep 1 2>/dev/null || true
-  done
-  echo "ERROR: another opd-switch write operation is already in progress ($target_lock)" >&2
-  return 1
+    return "$rc"
+  }
+  mk_work_tmp || return 74
+  if [ -e "$target_lock" ] || [ -L "$target_lock" ]; then
+    retire_marker "$target_lock" || {
+      rc=$?
+      if [ "$rc" = 75 ]; then
+        echo "另一切换任务仍在运行或标记已变化，未写入启动项。" >&2
+      else
+        echo "切换标记异常或无权访问。已保留现场，未写入启动项。" >&2
+      fi
+      return "$rc"
+    }
+  fi
+  # From here to the end of the transaction, never drop the lock or
+  # discard the readback backup on a catchable termination signal.
+  # Keep the original verification, rollback and reboot paths intact.
+  trap '' HUP INT TERM
+  mkdir -m 700 "$WORK_TMP/new-marker" || return 74
+  (set -C; printf 'v2:%s\n' "$$" > "$WORK_TMP/new-marker/v2" &&
+           printf '%s\n' "$$" > "$WORK_TMP/new-marker/pid") || return 74
+  move_marker "$WORK_TMP/new-marker" "$target_lock" || return $?
+  LOCK_DIR="$target_lock"
+  [ "$(cat "$LOCK_DIR/pid")" = "$$" ] && [ "$(cat "$LOCK_DIR/v2")" = "v2:$$" ] || return 74
 }
 
 get_prop() {
@@ -666,7 +753,7 @@ cmd_status() {
 rollback_efisp_tail() {
   if [ "$EFISP_MODIFIED" = "1" ] && [ -n "$WORK_TMP" ] && [ -f "$WORK_TMP/orig.bin" ]; then
     echo "WARN: rolling back efisp tail_lba=$EFISP_TAIL_LBA to original sector..." >&2
-    dd if="$WORK_TMP/orig.bin" of="$EFISP_DEV" bs=4096 seek="$EFISP_TAIL_LBA" count=1 conv=notrunc 2>/dev/null || true
+    dd if="$WORK_TMP/orig.bin" of="$EFISP_DEV" bs=4096 seek="$EFISP_TAIL_LBA" count=1 conv=notrunc 8<&9 2>/dev/null || true
     sync
     if [ -b "$EFISP_DEV" ] && command -v blockdev >/dev/null 2>&1; then
       blockdev --flushbufs "$EFISP_DEV" 2>/dev/null || true
@@ -755,7 +842,7 @@ write_efisp_slot0() {
     return 0
   fi
 
-  if ! dd if="$WORK_TMP/new.bin" of="$EFISP_DEV" bs=4096 seek="$EFISP_TAIL_LBA" count=1 conv=notrunc 2>/dev/null; then
+  if ! dd if="$WORK_TMP/new.bin" of="$EFISP_DEV" bs=4096 seek="$EFISP_TAIL_LBA" count=1 conv=notrunc 8<&9 2>/dev/null; then
     echo "ERROR: dd write to efisp tail_lba=$EFISP_TAIL_LBA failed" >&2
     return 3
   fi
@@ -822,7 +909,7 @@ program_sdam_reason() {
   fi
 
   oct="$(printf '%03o' "$new")"
-  if ! printf "\\$oct" | dd of="$SDAM_DEV" bs=1 seek=72 count=1 conv=notrunc 2>/dev/null; then
+  if ! printf "\\$oct" | dd of="$SDAM_DEV" bs=1 seek=72 count=1 conv=notrunc 8<&9 2>/dev/null; then
     echo "ERROR: sdam@7148 write failed" >&2
     rebind_reboot_drv
     return 3

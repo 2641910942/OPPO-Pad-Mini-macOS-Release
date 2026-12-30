@@ -1967,6 +1967,12 @@ def gate_c_host_unit_test(
             "tests/OpdSwitchCoreHostTest.java",
             "scripts/reboot_to_macos.sh",
         ]),
+        ("test_switch_serialization", "tests/test_switch_serialization.py", [
+            "tools/android/opd-switch/opd_switch_core.sh",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/OpdSwitchCore.java",
+            "tools/android/opd-switch-app/src/org/opd2515/osswitch/SwitchRunner.java",
+            "tests/test_android_os_switch.py",
+        ]),
         ("test_check_prereqs", "tests/test_check_prereqs.py", [
             "scripts/check_prereqs.sh", "scripts/boot_macos.sh", "scripts/patch_bootimg_args.py", "scripts/fastboot_guard.py",
         ]),

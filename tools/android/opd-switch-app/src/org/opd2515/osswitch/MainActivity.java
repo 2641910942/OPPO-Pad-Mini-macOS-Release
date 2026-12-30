@@ -177,7 +177,8 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         dismissActiveDialog();
-        executor.shutdownNow();
+        // Let any confirmed transaction finish even if the UI is recreated.
+        executor.shutdown();
     }
 
     @Override
@@ -688,8 +689,38 @@ public final class MainActivity extends Activity {
         seg.setAlpha(enabled ? 1.0f : 0.45f);
     }
 
+    private boolean showPendingWrite() {
+        if (!SwitchRunner.writePending()) return false;
+        pendingMacosPrompt = false;
+        lastStatus = null;
+        setCapsule(vCur, "待刷新", pal.warnFill, pal.warnText);
+        setBusy(false); // Only refresh remains enabled, including after Activity recreation.
+        setCapsule(vHeaderBadge, "切换中", pal.warnFill, pal.warnText);
+        vBlocker.setText(SwitchRunner.pendingMessage());
+        vBlocker.setVisibility(View.VISIBLE);
+        vLog.setText(SwitchRunner.pendingMessage());
+        return true;
+    }
+
+    private void showWriteFailure(SwitchRunner.ExecResult res) {
+        if (showPendingWrite()) {
+            setLogExpanded(true);
+            vLog.setText("exit=" + res.exitCode + "\n" + res.stdout + res.stderr);
+            return;
+        }
+        lastStatus = null;
+        setCapsule(vCur, "待刷新", pal.warnFill, pal.warnText);
+        setBusy(false);
+        setLogExpanded(true);
+        setCapsule(vHeaderBadge, res.exitCode == 75 ? "切换忙，请刷新" : "请重新体检",
+                pal.warnFill, pal.warnText);
+        vBlocker.setText("未能确认操作成功，请刷新体检结果后再决定是否重试。");
+        vBlocker.setVisibility(View.VISIBLE);
+        vLog.setText("exit=" + res.exitCode + "\n" + res.stdout + res.stderr);
+    }
+
     private void refreshStatus(final boolean keepLog) {
-        if (isBusy) return;
+        if (isBusy || showPendingWrite()) return;
         setBusy(true);
         setCapsule(vHeaderBadge, "体检中", pal.segTrack, pal.textSecondary);
         if (!keepLog) {
@@ -698,7 +729,7 @@ public final class MainActivity extends Activity {
         executor.execute(() -> {
             final SwitchRunner.ExecResult res = runner.run("status", "--json");
             mainHandler.post(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (isFinishing() || isDestroyed() || showPendingWrite()) return;
                 setBusy(false);
 
                 boolean rootDenied = OpdSwitchCore.isRootDenied(res.exitCode, res.stdout, res.stderr);
@@ -793,7 +824,7 @@ public final class MainActivity extends Activity {
     }
 
     private void runSwitchAction(final String subcmd, String progressMsg) {
-        if (isBusy) return;
+        if (isBusy || showPendingWrite()) return;
         pendingMacosPrompt = false;
         dismissActiveDialog();
         setBusy(true);
@@ -803,24 +834,29 @@ public final class MainActivity extends Activity {
             final SwitchRunner.ExecResult res = runner.run(subcmd);
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                setBusy(false);
-                vLog.setText("exit=" + res.exitCode + "\n" + res.stdout + res.stderr);
+                if (res.exitCode == 0) {
+                    setCapsule(vHeaderBadge, "正在重启", pal.segTrack, pal.textPrimary);
+                    vLog.setText("系统已接受重启请求，请等待启动完成。");
+                    return; // Do not re-enable the switch while reboot is pending.
+                }
+                showWriteFailure(res);
             });
         });
     }
 
     private void runSetDefault(final String targetOs) {
-        if (isBusy) return;
+        if (isBusy || showPendingWrite()) return;
         setBusy(true);
         vLog.setText("正在将默认启动系统设为 " + targetOs + "（不重启）…");
         executor.execute(() -> {
             final SwitchRunner.ExecResult res = runner.run("set-default", targetOs);
             mainHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                setBusy(false);
                 if (res.exitCode != 0) {
-                    setLogExpanded(true);
+                    showWriteFailure(res);
+                    return;
                 }
+                setBusy(false);
                 vLog.setText("exit=" + res.exitCode + "\n" + res.stdout + res.stderr);
                 refreshStatus(true);
             });
