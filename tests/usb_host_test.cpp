@@ -589,6 +589,8 @@ static void testHostGateAndInterlocks() {
 
     HostGate g = {};
     CHECK(hostGateStep(&g, true, true, 1u, false, 1000u, 1000u) == 0);
+    // Out-of-order / rolled-back timestamp (`nowMs < g.sinceMs`) MUST wait (0), never underflow into 1!
+    CHECK(hostGateStep(&g, true, true, 1u, false, 997u, 1000u) == 0);
     CHECK(hostGateStep(&g, true, true, 1u, false, 1999u, 1000u) == 0);
     CHECK(hostGateStep(&g, true, true, 1u, false, 2000u, 1000u) == 1);
 
@@ -803,6 +805,791 @@ static void testPoweredPdDockCableLiveAndInterlock() {
     CHECK(ev.mux == 3u && ev.pin == 4u && ev.mode == kModeUsbDp && ev.hpdHigh && ev.hpdIrq);
 }
 
+static void testUcsiSetUorAndAutoUorGate() {
+    // 1. Wire encoding matches Linux `drivers/usb/typec/ucsi/ucsi.h` & `ucsi.c:1442-1445`:
+    //    UCSI_SET_UOR(0x09) | CONNECTOR(1 << 16) | ROLE_HOST(1 << 23) | ACCEPT_ROLE_SWAPS(1 << 25) = 0x02810009
+    CHECK(kUcsiCmdSetUorDfp == 0x02810009ULL);
+
+    uint8_t rx[kPmicGlinkMaxMsg], tx[kPmicGlinkMaxMsg];
+    auto readLe64 = [](const uint8_t *p) -> uint64_t {
+        return static_cast<uint64_t>(getLe32(p)) | (static_cast<uint64_t>(getLe32(p + 4)) << 32);
+    };
+    auto makeWriteAck = [&](uint32_t rc) {
+        std::memset(rx, 0, kUcsiWriteAckBytes);
+        putLe32(rx + 0, kOwnerUcsi);
+        putLe32(rx + 4, kPmicGlinkTypeReq);
+        putLe32(rx + 8, kUcsiOpWrite);
+        putLe32(rx + 12, rc);
+    };
+
+    // 2. Real captured LG UltraFine 4K (24MD4KL) attach vector (`raw = 0x202b0a44`:
+    //    connected=1, powerSource=0, opMode=PD(3), partnerUsb=1, partnerAltMode=0, partnerType=DFP(1)).
+    UcsiSm sm = {};
+    sm.state = kUcsiReady;
+    sm.version = 0x0210u;
+    sm.bufBytes = kUcsiV2BufBytes;
+    sm.statusValid = true;
+    sm.generation = 10u;
+    sm.conn = decodeConnectorStatus(0x202b0a44u, 0u);
+    CHECK(sm.conn.connected && !sm.conn.powerSource && sm.conn.opMode == kOpModePd);
+    CHECK(sm.conn.partnerUsb && !sm.conn.partnerAltMode && sm.conn.partnerType == kPartnerDfp);
+
+    AutoUorGate gate = {};
+    // Pre-debounce: t=1000 ms (0 ms elapsed) and t=1799 ms (799 ms elapsed) MUST wait (return 1).
+    CHECK(autoUorStep(&gate, true, false, false, false, false, sm, 1000ULL) == 1);
+    CHECK(gate.armed && !gate.firedForAttach);
+    CHECK(autoUorStep(&gate, true, false, false, false, false, sm, 1799ULL) == 1);
+    // Unsigned clock rollback guard (`nowMs < sinceMs`): MUST wait, never underflow into firing.
+    CHECK(autoUorStep(&gate, true, false, false, false, false, sm, 900ULL) == 1);
+
+    // Negative cases during debounce:
+    //   a) DELL P2725DE swaps itself to UFP at +60 ms (`0x402b0800`) -> disarms cleanly (0 SET_UOR).
+    {
+        AutoUorGate dellGate = gate;
+        UcsiSm dellSm = sm;
+        dellSm.conn = decodeConnectorStatus(0x402b0800u, 0u);
+        CHECK(autoUorStep(&dellGate, true, false, false, false, false, dellSm, 1060ULL) == 0);
+        CHECK(!dellGate.armed && !dellGate.firedForAttach);
+    }
+    //   b) Non-PD Type-C 3.0A Rp charger (`0x002d5204`, `partner=NONE, opmode=TypeC30A(5)`) -> never arms;
+    //      whereas real cold-ESP-boot LG UltraFine 4K/5K upstream PD attach (`0x200b0844`: `partner=DFP,
+    //      opmode=PD(3), src=0, partnerUsb=0, partnerAltMode=0`, captured live on `gen=2` before any USB host
+    //      link exists on either side!) MUST arm and fire `SET_UOR(DFP)` after 800 ms, while `0x200b0040 <->
+    //      0x200b0000` `changeBits`-only notifications MUST NOT report `ucsiDidConnectorChange == true`
+    //      (preventing 70-line log spam and `thread_call_enter_delayed` deadline-reset livelock on `otgCall`).
+    {
+        AutoUorGate rpGate = {};
+        UcsiSm rpSm = sm;
+        rpSm.conn = decodeConnectorStatus(0x002d5204u, 0u);
+        CHECK(rpSm.conn.partnerType == kPartnerNone && rpSm.conn.opMode == kOpModeTypeC30A);
+        CHECK(autoUorStep(&rpGate, true, false, false, false, false, rpSm, 1000ULL) == 0);
+        CHECK(!rpGate.armed && !rpGate.firedForAttach);
+
+        // Transition on same `gen=2` from `0x002d5204` -> `0x200b0844` (real captured cold-boot LG UltraFine):
+        UcsiSm lgColdSm = rpSm;
+        lgColdSm.conn = decodeConnectorStatus(0x200b0844u, 0u);
+        CHECK(!lgColdSm.conn.partnerUsb && !lgColdSm.conn.partnerAltMode);
+        CHECK(ucsiDidConnectorChange(true, 0x002d5204u, lgColdSm.generation, lgColdSm.attachSeq, lgColdSm));
+        // Repeated `0x200b0000` <-> `0x200b0040` `changeBits`-only toggles MUST NOT report connector change!
+        lgColdSm.conn = decodeConnectorStatus(0x200b0000u, 0u);
+        CHECK(!ucsiDidConnectorChange(true, 0x200b0844u, lgColdSm.generation, lgColdSm.attachSeq, lgColdSm));
+        lgColdSm.conn = decodeConnectorStatus(0x200b0040u, 0u);
+        CHECK(!ucsiDidConnectorChange(true, 0x200b0000u, lgColdSm.generation, lgColdSm.attachSeq, lgColdSm));
+
+        AutoUorGate lgColdGate = {};
+        CHECK(autoUorStep(&lgColdGate, true, false, false, false, false, lgColdSm, 2000ULL) == 1);
+        CHECK(lgColdGate.armed && !lgColdGate.firedForAttach);
+        CHECK(!autoUorReadyToFireOnUcsiIdle(lgColdGate, lgColdSm, 2799ULL));
+        lgColdSm.state = kUcsiAckChange;
+        CHECK(!autoUorReadyToFireOnUcsiIdle(lgColdGate, lgColdSm, 2800ULL));
+        lgColdSm.state = kUcsiReady;
+        CHECK(autoUorReadyToFireOnUcsiIdle(lgColdGate, lgColdSm, 2800ULL));
+        CHECK(autoUorStep(&lgColdGate, true, false, false, false, false, lgColdSm, 2800ULL) == 2);
+        CHECK(!lgColdGate.armed && lgColdGate.firedForAttach);
+        CHECK(!autoUorReadyToFireOnUcsiIdle(lgColdGate, lgColdSm, 2800ULL));
+    }
+    //   c) Confirmed Mac/Linux USB host enumerates DWC3 (`cableLive == true, needCableRepoll == false`) ->
+    //      disarms cleanly AND latches `hostSeenForAttach` for `sm.attachSeq` so even if the host computer
+    //      later enters >8s USB L2 bus suspend (`sm8845_usbcon` soft-reconnect clearing `cableLive -> false`
+    //      while 5V PD VBUS keeps `attachSeq` unchanged), `SET_UOR(DFP)` is NEVER sent to the sleeping host!
+    //      Conversely, a fail-closed TOCTOU repoll (`cableLive == true, needCableRepoll == true`) MUST NOT
+    //      latch `hostSeenForAttach`, allowing `SET_UOR(DFP)` to arm once DWC3 probe confirms `cableLive == false`.
+    {
+        UcsiSm hostSm = sm;
+        hostSm.attachSeq = 7u;
+        AutoUorGate macGate = gate;
+        // Fail-closed repoll (`needCableRepoll = true`): disarms transiently without latching `hostSeenForAttach`!
+        CHECK(autoUorStep(&macGate, true, /*cableLive=*/true, false, false, false,
+                          hostSm, 1500ULL, kAutoUorDebounceMs, /*needCableRepoll=*/true) == 0);
+        CHECK(!macGate.armed && !macGate.firedForAttach && !macGate.hostSeenForAttach);
+        // Once repoll resolves `cableLive == false`, monitor can still arm normally:
+        CHECK(autoUorStep(&macGate, true, /*cableLive=*/false, false, false, false, hostSm, 1750ULL) == 1);
+        CHECK(macGate.armed);
+
+        // Confirmed USB data host (`cableLive == true, needCableRepoll == false`) latches `hostSeenForAttach`!
+        CHECK(autoUorStep(&macGate, true, /*cableLive=*/true, false, false, false,
+                          hostSm, 1900ULL, kAutoUorDebounceMs, /*needCableRepoll=*/false) == 0);
+        CHECK(!macGate.armed && !macGate.firedForAttach && macGate.hostSeenForAttach && macGate.hostAttachSeq == 7u);
+        // 10 seconds later, host sleeps in USB L2 (`cableLive` drops to `false` on same `attachSeq == 7`):
+        // MUST stay suppressed (`return 0`, 0 `SET_UOR`)!
+        CHECK(autoUorStep(&macGate, true, /*cableLive=*/false, false, false, false, hostSm, 12000ULL) == 0);
+        CHECK(autoUorStep(&macGate, true, /*cableLive=*/false, false, false, false, hostSm, 13000ULL) == 0);
+        CHECK(!macGate.armed && macGate.hostSeenForAttach);
+        // Switching cable to LG UltraFine 4K (`attachSeq` bumps 7 -> 8) clears `hostSeenForAttach` and arms!
+        hostSm.attachSeq = 8u;
+        hostSm.generation = 11u;
+        CHECK(autoUorStep(&macGate, true, /*cableLive=*/false, false, false, false, hostSm, 14000ULL) == 1);
+        CHECK(macGate.armed && !macGate.hostSeenForAttach);
+    }
+    //   d) Debounce reached while UCSI state machine is busy (`!ucsiCanIssueRoleCmd`, including right after
+    //      a real `kUcsiOpNotify` packet puts a `12 B READ_REQ` in flight on PMIC-GLINK!): MUST hold armed
+    //      (`return 1`, `!firedForAttach`) and fire (`return 2`) only after UCSI finishes refreshing status
+    //      and returns to idle `kUcsiReady`!
+    {
+        AutoUorGate busyGate = gate;
+        UcsiSm busySm = sm;
+        uint8_t notifyPkt[kUcsiNotifyBytes] = {};
+        putLe32(notifyPkt + 0, kOwnerUcsi);
+        putLe32(notifyPkt + 4, 2u);
+        putLe32(notifyPkt + 8, kUcsiOpNotify);
+        putLe32(notifyPkt + 12, 1u << 1); // connector 1 changed
+        CHECK(ucsiReceive(&busySm, notifyPkt, sizeof(notifyPkt), tx) == 12u);
+        CHECK(!ucsiCanIssueRoleCmd(busySm) && ucsiNeedsTick(busySm));
+        CHECK(autoUorStep(&busyGate, true, false, false, false, false, busySm, 1850ULL) == 1);
+        CHECK(busyGate.armed && !busyGate.firedForAttach);
+
+        // Complete the notification read + status refresh (still PD DFP `0x200b0844`):
+        makeReadResp(rx, 1u << 1);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        CHECK(busySm.state == kUcsiAskStatus && !ucsiCanIssueRoleCmd(busySm));
+        CHECK(autoUorStep(&busyGate, true, false, false, false, false, busySm, 1900ULL) == 1);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b0844u, 0u);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(busySm.state == kUcsiReady && ucsiCanIssueRoleCmd(busySm));
+        CHECK(autoUorStep(&busyGate, true, false, false, false, false, busySm, 1910ULL) == 2);
+        CHECK(!busyGate.armed && busyGate.firedForAttach);
+    }
+
+    // At t=1800 ms (exact 800 ms debounce), LG UltraFine 4K still at `partner=DFP` -> fires SET_UOR(DFP)!
+    CHECK(autoUorStep(&gate, true, false, false, false, false, sm, 1800ULL) == 2);
+    CHECK(!gate.armed && gate.firedForAttach);
+
+    const uint32_t wLen = ucsiRequestDfpRole(&sm, tx);
+    CHECK(wLen == kUcsiV2MsgBytes);
+    CHECK(sm.state == kUcsiSetUor && sm.uorAttempts == 1u && ucsiNeedsTick(sm));
+    CHECK(getLe32(tx + 8) == kUcsiOpWrite && readLe64(tx + 12 + kUcsiOffControl) == kUcsiCmdSetUorDfp);
+
+    // Write ACK -> 12 B READ_REQ; BUSY -> keeps polling; CMD_COMPLETE + ConnectorChange(1) -> ACK_CC_CI(Command)
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&sm, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciBusy);
+    CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 0u && sm.polling && sm.state == kUcsiSetUor);
+
+    makeReadResp(rx, kCciCmdComp | (1u << 1)); // connector 1 changed alongside completion
+    CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+    CHECK(sm.state == kUcsiAckUor && sm.uorSucceeded == 1u && !sm.uorLastFailed && sm.changePending);
+    CHECK(readLe64(tx + 12 + kUcsiOffControl) == kUcsiCmdAckCommand);
+
+    // ACK_COMPLETE transitions straight into GET_CONNECTOR_STATUS refresh -> reads UFP + AltMode (`0x406b0800`)
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&sm, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciAckComp | (1u << 1));
+    CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+    CHECK(sm.state == kUcsiAskStatus && sm.changeRead && !sm.changePending);
+    CHECK(readLe64(tx + 12 + kUcsiOffControl) == kUcsiCmdGetConnStat);
+
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&sm, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kSm8845pStatusCci, 0x406b0800u, 0u);
+    CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+    CHECK(sm.state == kUcsiAckStatus && sm.conn.partnerType == kPartnerUfp && sm.conn.partnerAltMode);
+
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&sm, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciAckComp);
+    CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+    CHECK(sm.state == kUcsiAckChange && readLe64(tx + 12 + kUcsiOffControl) == kUcsiCmdAckChange);
+
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&sm, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciAckComp);
+    CHECK(ucsiReceive(&sm, rx, kUcsiV2MsgBytes, tx) == 0u);
+    CHECK(sm.state == kUcsiReady && !sm.polling);
+
+    // 3. Rejection path (e.g. pure TB3 27MD5KA returning kCciError): ACKs cleanly, preserves partner,
+    //    and `firedForAttach` prevents ANY retry loop until confirmed physical unplug (`present=0`).
+    UcsiSm tb3 = {};
+    tb3.state = kUcsiReady;
+    tb3.version = 0x0210u;
+    tb3.bufBytes = kUcsiV2BufBytes;
+    tb3.statusValid = true;
+    tb3.everSampledStatus = true;
+    tb3.lastKnownConnected = true;
+    tb3.generation = 15u;
+    tb3.attachSeq = 3u;
+    tb3.conn = decodeConnectorStatus(0x202b0a44u, 0u);
+
+    AutoUorGate tb3Gate = {};
+    CHECK(autoUorStep(&tb3Gate, true, false, false, false, false, tb3, 2000ULL) == 1);
+    CHECK(autoUorStep(&tb3Gate, true, false, false, false, false, tb3, 2800ULL) == 2);
+    CHECK(ucsiRequestDfpRole(&tb3, tx) == kUcsiV2MsgBytes);
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&tb3, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciCmdComp | kCciError);
+    CHECK(ucsiReceive(&tb3, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+    CHECK(tb3.state == kUcsiAckUor && tb3.uorRejected == 1u && tb3.uorLastFailed);
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&tb3, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciAckComp);
+    CHECK(ucsiReceive(&tb3, rx, kUcsiV2MsgBytes, tx) == 0u);
+    CHECK(tb3.state == kUcsiReady && tb3.statusValid && tb3.conn.partnerType == kPartnerDfp);
+    // Subsequent ticks while still plugged in MUST NOT re-fire!
+    CHECK(autoUorStep(&tb3Gate, true, false, false, false, false, tb3, 5000ULL) == 0);
+    // Even if UCSI restarted and bumped `generation` (with `attachSeq` unchanged), `firedForAttach` stays latched!
+    tb3.generation = 16u;
+    CHECK(autoUorStep(&tb3Gate, true, false, false, false, false, tb3, 9000ULL) == 0);
+
+    // Coalesced physical unplug+replug (`statusValid && lastKnownConnected && connected && connectChange`,
+    // e.g. quick replug or USB-C KVM switch where `!connected` was never sampled): drive REAL
+    // `kUcsiOpNotify` -> `READ_REQ(CCI=1<<1)` -> `kUcsiAskStatus` -> `kUcsiAckStatus` -> `kUcsiAckChange`
+    // TWICE back-to-back (without poking `connectChangeLatched`!) after a non-`changeRead` status query
+    // that had `connectChange=1` (proving `connectChangeLatched` is cleared on `kUcsiReady`).
+    auto driveRealConnectorNotify = [&](UcsiSm *target, uint32_t word0) {
+        uint8_t notifyPkt[kUcsiNotifyBytes] = {};
+        putLe32(notifyPkt + 0, kOwnerUcsi);
+        putLe32(notifyPkt + 4, 2u); // PMIC-GLINK notification type
+        putLe32(notifyPkt + 8, kUcsiOpNotify);
+        putLe32(notifyPkt + 12, 1u << 1); // connector 1 changed
+        CHECK(ucsiReceive(target, notifyPkt, sizeof(notifyPkt), tx) == 12u);
+        makeReadResp(rx, 1u << 1);
+        CHECK(ucsiReceive(target, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        CHECK(target->state == kUcsiAskStatus && target->changeRead);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(target, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, word0, 0u);
+        CHECK(ucsiReceive(target, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        CHECK(target->state == kUcsiAckStatus);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(target, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp);
+        CHECK(ucsiReceive(target, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        CHECK(target->state == kUcsiAckChange);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(target, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp);
+        CHECK(ucsiReceive(target, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(target->state == kUcsiReady && !target->connectChangeLatched);
+    };
+    {
+        UcsiSm kvm = tb3;
+        AutoUorGate kvmGate = tb3Gate;
+        // First simulate a non-`changeRead` status query returning `connectChange=1` (e.g. post-UOR refresh
+        // without `CCI` connector-change bit): settling into `kUcsiReady` MUST clear `connectChangeLatched`!
+        (void)ucsiIssue(&kvm, kUcsiAskStatus, tx, kUcsiCmdGetConnStat);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(&kvm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, 0x202b4a44u, 0u); // bumps attachSeq 3 -> 4
+        CHECK(ucsiReceive(&kvm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u);
+        CHECK(ucsiReceive(&kvm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp);
+        CHECK(ucsiReceive(&kvm, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(kvm.state == kUcsiReady && !kvm.connectChangeLatched && kvm.attachSeq == 4u);
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 10000ULL) == 1);
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 10800ULL) == 2);
+
+        // KVM switch #2 via REAL `kUcsiOpNotify` path (identical `0x202b4a44u` rawStatus!) ->
+        // MUST bump attachSeq 4 -> 5, report `ucsiDidConnectorChange == true` so `onUcsiRx` wakes `onOtg`, and rearm!
+        const bool prevValid2 = kvm.statusValid;
+        const uint32_t prevRaw2 = kvm.conn.rawStatus;
+        const uint32_t prevGen2 = kvm.generation;
+        const uint32_t prevAtt2 = kvm.attachSeq;
+        driveRealConnectorNotify(&kvm, 0x202b4a44u);
+        CHECK(kvm.attachSeq == 5u && kvm.conn.rawStatus == prevRaw2);
+        CHECK(ucsiDidConnectorChange(prevValid2, prevRaw2, prevGen2, prevAtt2, kvm));
+        CHECK(!ucsiDidConnectorChange(kvm.statusValid, kvm.conn.rawStatus, kvm.generation, kvm.attachSeq, kvm));
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 11000ULL) == 1);
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 11800ULL) == 2);
+
+        // KVM switch #3 back-to-back via REAL `kUcsiOpNotify` -> MUST bump attachSeq 5 -> 6, wake `onOtg`, and rearm!
+        const bool prevValid3 = kvm.statusValid;
+        const uint32_t prevRaw3 = kvm.conn.rawStatus;
+        const uint32_t prevGen3 = kvm.generation;
+        const uint32_t prevAtt3 = kvm.attachSeq;
+        driveRealConnectorNotify(&kvm, 0x202b4a44u);
+        CHECK(kvm.attachSeq == 6u && kvm.conn.rawStatus == prevRaw3);
+        CHECK(ucsiDidConnectorChange(prevValid3, prevRaw3, prevGen3, prevAtt3, kvm));
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 12000ULL) == 1);
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 12800ULL) == 2);
+
+        // Explicit `ucsiRestart(&kvm, tx, /*bumpBackoff=*/false)` (`kCmdUcsiInit`/`kCmdUcsiForceInit`
+        // after PMIC-GLINK flap) MUST preserve `attachSeq == 6` & `generation` while resetting `restarts=0`!
+        kvm.restarts = 3u;
+        const uint32_t prevGenKvm = kvm.generation;
+        CHECK(ucsiRestart(&kvm, tx, false) == 12u);
+        CHECK(kvm.state == kUcsiFirstRead && kvm.restarts == 0u);
+        CHECK(kvm.attachSeq == 6u && kvm.generation == prevGenKvm && kvm.everSampledStatus && kvm.lastKnownConnected);
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, false, kvm, 15000ULL) == 0); // still latched for attachSeq=6!
+    }
+
+    // Confirmed physical unplug (`present=0`) rearms `tb3Gate` for the next monitor plug-in.
+    tb3.conn = decodeConnectorStatus(0x00005844u, 0u);
+    CHECK(!tb3.conn.connected);
+    CHECK(autoUorStep(&tb3Gate, true, false, false, false, false, tb3, 9500ULL) == 0);
+    CHECK(!tb3Gate.firedForAttach);
+
+    // 4. Role-command silence timeout (22 polls = 5050 ms -> kUcsiFailed):
+    //    - `ucsiTrackStable` MUST NOT wipe `restarts = 0` at +5000 ms while `kUcsiSetUor` is hung!
+    //    - Post-PPM-reset initial `GET_CONNECTOR_STATUS` (`!statusValid`, `connectChange=1`) MUST NOT bump
+    //      `attachSeq` when `everSampledStatus && lastKnownConnected` were already true before timeout!
+    UcsiSm hung = tb3;
+    hung.conn = decodeConnectorStatus(0x202b0a44u, 0u);
+    hung.restarts = 2u;
+    hung.validSinceMs = 1000ULL;
+    CHECK(ucsiRequestDfpRole(&hung, tx) == kUcsiV2MsgBytes);
+    uint64_t simMs = 2000ULL;
+    while (hung.state != kUcsiFailed) {
+        CHECK(ucsiNeedsTick(hung));
+        simMs += ucsiPollDelayMs(hung);
+        ucsiTrackStable(&hung, simMs);
+        (void)ucsiTick(&hung, tx);
+        ucsiTrackStable(&hung, simMs);
+    }
+    CHECK(simMs >= 7000ULL);
+    CHECK(hung.state == kUcsiFailed && !hung.statusValid && hung.restarts == 2u && hung.uorAttempts == 2u);
+    CHECK(ucsiTick(&hung, tx) == 12u && hung.state == kUcsiFirstRead && hung.restarts == 3u);
+    CHECK(hung.uorAttempts == 2u && hung.uorRejected == 1u && hung.attachSeq == 3u && hung.lastKnownConnected);
+    // Simulate post-PPM-reset initial status read with `connectChange=1` while same TB3 cable stayed plugged in:
+    hung.version = 0x0210u;
+    hung.bufBytes = kUcsiV2BufBytes;
+    (void)ucsiIssue(&hung, kUcsiAskStatus, tx, kUcsiCmdGetConnStat);
+    makeReadResp(rx, kSm8845pStatusCci, 0x202b4a44u, 0u);
+    CHECK(ucsiReceive(&hung, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+    CHECK(hung.attachSeq == 3u); // MUST NOT bump on timeout recovery!
+    makeWriteAck(0u);
+    CHECK(ucsiReceive(&hung, rx, kUcsiWriteAckBytes, tx) == 12u);
+    makeReadResp(rx, kCciAckComp);
+    CHECK(ucsiReceive(&hung, rx, kUcsiV2MsgBytes, tx) == 0u);
+    CHECK(hung.state == kUcsiReady && !hung.connectChangeLatched);
+    // And a real KVM switch right after post-PPM-reset recovery MUST NOT be swallowed!
+    driveRealConnectorNotify(&hung, 0x202b4a44u);
+    CHECK(hung.attachSeq == 4u);
+
+    // 5. Stale usbcon configured-latch, TOCTOU sequence guard & fail-closed MMIO probe filter
+    CHECK(isDwc3DeviceLinkActive(true, 0x00000000u));              // U0/ON with GDSC ON, not halted
+    CHECK(!isDwc3DeviceLinkActive(false, 0x00000000u));            // GDSC OFF -> never active
+    CHECK(!isDwc3DeviceLinkActive(true, kDstsDevCtrlHlt));         // DEVCTRLHLT -> not active
+    CHECK(!isDwc3DeviceLinkActive(true, 3u << 18));                // L2/Suspend (no host SOFs) -> not active
+    CHECK(evaluateDwc3DeviceLinkProbe(false, 0u, false, 0u));      // GDSC map failed -> fail CLOSED (true)
+    CHECK(!evaluateDwc3DeviceLinkProbe(true, 0u, false, 0u));      // GDSC OFF -> inactive (false)
+    CHECK(evaluateDwc3DeviceLinkProbe(true, kGdscPwrOnBit, false, 0u)); // DWC3 map failed -> fail CLOSED (true)
+    CHECK(!evaluateDwc3DeviceLinkProbe(true, kGdscPwrOnBit, true, 3u << 18)); // GDSC ON + L2 idle -> inactive (false)
+    CHECK(evaluateDwc3DeviceLinkProbe(true, kGdscPwrOnBit, true, 0u));       // GDSC ON + U0/ON -> active (true)
+    CHECK(effectiveUsbconCableLive(true, false, false));           // No prior unplug -> live
+    CHECK(!effectiveUsbconCableLive(true, true, false));           // Unplugged & no new SOFs -> stale (false)
+    CHECK(effectiveUsbconCableLive(true, true, true));             // Replugged into Mac with live SOFs -> true
+
+    // Sequence-guarded TOCTOU tests (`UsbconUnplugLatch`):
+    {
+        UsbconUnplugLatch latch = {};
+        uint32_t pseq = 0u;
+        bool repoll = false;
+        // a) Unprobed concurrent unplug (`beginUsbconDwcProbe` saw `!sawUnplug`, then `noteUsbconUnplug`
+        //    ran while unlocked): MUST fail CLOSED (`true`) and set `repoll = true`!
+        CHECK(!beginUsbconDwcProbe(&latch, true, true, &pseq));
+        noteUsbconUnplug(&latch);
+        CHECK(resolveUsbconCableLive(&latch, true, true, false, pseq, false, &repoll));
+        CHECK(repoll && latch.sawUnplug);
+
+        // b) Stale pre-unplug `dwcLinkActive = true` MUST NOT wipe a newer unplug (`latch.seq != pseq`)!
+        CHECK(beginUsbconDwcProbe(&latch, true, true, &pseq) && pseq == 1u);
+        noteUsbconUnplug(&latch); // concurrent unplug bumps seq 1 -> 2 while probing DWC3!
+        repoll = false;
+        CHECK(resolveUsbconCableLive(&latch, true, true, true, pseq, /*dwcLinkActive=*/true, &repoll));
+        CHECK(repoll && latch.sawUnplug && latch.seq == 2u);
+
+        // c) Next poll probes DWC3 cleanly at `seq == 2` with `dwcLinkActive = false` (monitor without host):
+        //    returns `cableLive == false` (`repoll == false`) so `SET_UOR(DFP)` can proceed!
+        CHECK(beginUsbconDwcProbe(&latch, true, true, &pseq) && pseq == 2u);
+        CHECK(!resolveUsbconCableLive(&latch, true, true, true, pseq, /*dwcLinkActive=*/false, &repoll));
+        CHECK(!repoll && latch.sawUnplug);
+
+        // d) Replugging a real Mac (`dwcLinkActive = true` with matching `seq == 2`) clears `sawUnplug`!
+        CHECK(beginUsbconDwcProbe(&latch, true, true, &pseq) && pseq == 2u);
+        CHECK(resolveUsbconCableLive(&latch, true, true, true, pseq, /*dwcLinkActive=*/true, &repoll));
+        CHECK(!repoll && !latch.sawUnplug);
+
+        // e) Stale `!usbconConfigured` resolution with mismatched `probeSeq` MUST NOT wipe a newer `noteUsbconUnplug`!
+        noteUsbconUnplug(&latch); // seq == 3
+        CHECK(beginUsbconDwcProbe(&latch, true, true, &pseq) && pseq == 3u);
+        noteUsbconUnplug(&latch); // concurrent unplug + reconfigure bumps seq 3 -> 4!
+        CHECK(!resolveUsbconCableLive(&latch, /*usbconConfigured=*/false, false, true, pseq, false, &repoll));
+        CHECK(latch.sawUnplug && latch.seq == 4u);
+        // Matching sequence with `!usbconConfigured` clears cleanly:
+        CHECK(!resolveUsbconCableLive(&latch, /*usbconConfigured=*/false, false, false, 0u, false, &repoll));
+        CHECK(!latch.sawUnplug);
+
+        // f) Transient MMIO map failure (`probeMapOk == false`) fails CLOSED (`cableLive = true`) AND keeps
+        //    `sawUnplug = true` + `repoll = true` (never clearing `sawUnplug` or masquerading as confirmed U0)!
+        bool mapOk = true;
+        CHECK(evaluateDwc3DeviceLinkProbe(false, 0u, false, 0u, &mapOk) && !mapOk);
+        CHECK(evaluateDwc3DeviceLinkProbe(true, kGdscPwrOnBit, false, 0u, &mapOk) && !mapOk);
+        CHECK(!evaluateDwc3DeviceLinkProbe(true, 0u, false, 0u, &mapOk) && mapOk);
+        noteUsbconUnplug(&latch); // seq == 5
+        CHECK(beginUsbconDwcProbe(&latch, true, true, &pseq) && pseq == 5u);
+        repoll = false;
+        CHECK(resolveUsbconCableLive(&latch, true, true, true, pseq, true, &repoll, /*probeMapOk=*/false));
+        CHECK(repoll && latch.sawUnplug);
+    }
+
+    // 7. `DpAltAttachState`: current-attach DP Alt-Mode suppresses `SET_UOR(DFP)`, while stale DP state
+    //    from a previous monitor (e.g. screen-off DP unplug or async `onDpWork` teardown / coalesced KVM
+    //    switch where `pin=0` was skipped) NEVER deadlocks a newly attached PD DFP monitor!
+    {
+        DpAltAttachState dpSt = {};
+        UcsiSm dpSm = sm;
+        dpSm.everSampledStatus = true;
+        dpSm.lastKnownConnected = true;
+        dpSm.attachSeq = 1u;
+        AltmodeEvent enterEv = {};
+        enterEv.svid = kSvidDisplayPort;
+        enterEv.pin = 4u; // Pin C
+        enterEv.orientation = kOrientNormal;
+        noteDpAltEvent(&dpSt, enterEv, dpSm);
+        CHECK(isDpAltActiveOnAttach(dpSt, dpSm));
+
+        // Genuine DP Alt-Mode on current `attachSeq == 1` suppresses `autoUorStep`:
+        AutoUorGate dpGate = {};
+        CHECK(autoUorStep(&dpGate, true, false, false, false, isDpAltActiveOnAttach(dpSt, dpSm), dpSm, 2000ULL) == 0);
+        CHECK(!dpGate.armed);
+
+        // Surviving UCSI timeout while same monitor stays plugged in (`!statusValid, lastKnownConnected=true`):
+        dpSm.statusValid = false;
+        syncDpAltWithUcsi(&dpSt, dpSm);
+        CHECK(isDpAltActiveOnAttach(dpSt, dpSm));
+        dpSm.statusValid = true;
+        syncDpAltWithUcsi(&dpSt, dpSm);
+        CHECK(isDpAltActiveOnAttach(dpSt, dpSm));
+
+        // Scenario A: Screen-off unplug (`pin=0` or UCSI `!connected`) clears `dpAltOnAttach`, so replugging
+        // LG UltraFine 4K (`attachSeq = 2`) arms `autoUorStep` (`return 1`) and fires `SET_UOR(DFP)` (`return 2`)
+        // regardless of whether `Opd2515Dp` still had `s1Active == 1`!
+        dpSm.conn = decodeConnectorStatus(0x00005844u, 0u); // disconnected
+        syncDpAltWithUcsi(&dpSt, dpSm);
+        CHECK(!isDpAltActiveOnAttach(dpSt, dpSm));
+        dpSm.conn = decodeConnectorStatus(0x202b0a44u, 0u); // LG UltraFine 4K replugged
+        dpSm.attachSeq = 2u;
+        dpSm.generation = 20u;
+        syncDpAltWithUcsi(&dpSt, dpSm);
+        CHECK(!isDpAltActiveOnAttach(dpSt, dpSm));
+        CHECK(autoUorStep(&dpGate, true, false, false, false, isDpAltActiveOnAttach(dpSt, dpSm), dpSm, 3000ULL) == 1);
+        CHECK(autoUorStep(&dpGate, true, false, false, false, isDpAltActiveOnAttach(dpSt, dpSm), dpSm, 3800ULL) == 2);
+
+        // Scenario B: Coalesced KVM switch directly from active DP monitor (`attachSeq = 2`) to LG UltraFine 4K
+        // (`attachSeq = 3`) where PMIC coalesced `pin=0` -> `syncDpAltWithUcsi` clears `dpSt` on `attachSeq` bump!
+        noteDpAltEvent(&dpSt, enterEv, dpSm);
+        CHECK(isDpAltActiveOnAttach(dpSt, dpSm));
+        dpSm.attachSeq = 3u;
+        dpSm.generation = 21u;
+        syncDpAltWithUcsi(&dpSt, dpSm);
+        CHECK(!isDpAltActiveOnAttach(dpSt, dpSm));
+        CHECK(autoUorStep(&dpGate, true, false, false, false, isDpAltActiveOnAttach(dpSt, dpSm), dpSm, 5000ULL) == 1);
+        CHECK(autoUorStep(&dpGate, true, false, false, false, isDpAltActiveOnAttach(dpSt, dpSm), dpSm, 5800ULL) == 2);
+
+        // Scenario C: Single-packet `onAltmodeRx(pin=4)` arrives on an empty port (`statusValid=true, !connected`)
+        // OR while a 4-packet UCSI connector-change status refresh is already in flight: intermediate UCSI RX
+        // packets (#1 notify, #2 CCI read, #3 write ACK) MUST NOT wipe `dpSt`, and packet #4 (`GET_CONNECTOR_STATUS`)
+        // MUST bind `dpSt.attachSeq` to the new `attachSeq`!
+        UcsiSm raceSm = {};
+        raceSm.state = kUcsiReady;
+        raceSm.version = 0x0210u;
+        raceSm.bufBytes = kUcsiV2BufBytes;
+        raceSm.statusValid = true;
+        raceSm.everSampledStatus = true;
+        raceSm.lastKnownConnected = false;
+        raceSm.conn = decodeConnectorStatus(0x00005844u, 0u); // empty port
+        DpAltAttachState raceDp = {};
+        noteDpAltEvent(&raceDp, enterEv, raceSm);
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 0u);
+
+        auto stepUcsiAndSync = [&](const uint8_t *inPkt, uint32_t inLen) {
+            const UcsiState prevSt = raceSm.state;
+            const bool prevVal = raceSm.statusValid;
+            const bool prevRef = ucsiStatusRefreshPending(raceSm);
+            (void)ucsiReceive(&raceSm, inPkt, inLen, tx);
+            if (ucsiShouldSyncDpAlt(prevSt, prevVal, raceSm, prevRef)) {
+                syncDpAltWithUcsi(&raceDp, raceSm);
+            }
+        };
+        uint8_t nPkt[kUcsiNotifyBytes] = {};
+        putLe32(nPkt + 0, kOwnerUcsi);
+        putLe32(nPkt + 4, 2u);
+        putLe32(nPkt + 8, kUcsiOpNotify);
+        putLe32(nPkt + 12, 1u << 1);
+        stepUcsiAndSync(nPkt, sizeof(nPkt));             // Packet #1: notify
+        CHECK(raceDp.activeOnAttach);
+        makeReadResp(rx, 1u << 1);
+        stepUcsiAndSync(rx, kUcsiV2MsgBytes);            // Packet #2: CCI read -> AskStatus
+        CHECK(raceDp.activeOnAttach);
+        makeWriteAck(0u);
+        stepUcsiAndSync(rx, kUcsiWriteAckBytes);         // Packet #3: Write ACK
+        CHECK(raceDp.activeOnAttach);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b4844u, 0u);
+        stepUcsiAndSync(rx, kUcsiV2MsgBytes);            // Packet #4: GET_CONNECTOR_STATUS (attachSeq -> 1)
+        CHECK(raceSm.attachSeq == 1u && raceDp.activeOnAttach && raceDp.attachSeq == 1u);
+        CHECK(isDpAltActiveOnAttach(raceDp, raceSm));
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        CHECK(raceSm.state == kUcsiReady && isDpAltActiveOnAttach(raceDp, raceSm));
+
+        // Now start a coalesced switch (`attachSeq` 1 -> 2): Packet #1 arrives first, THEN `noteDpAltEvent`
+        // for monitor #2 arrives while status refresh is pending, THEN Packets #2..#4 complete:
+        stepUcsiAndSync(nPkt, sizeof(nPkt));             // Packet #1: notify in flight!
+        noteDpAltEvent(&raceDp, enterEv, raceSm);        // AltMode push for monitor #2 while refresh pending!
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 0u);
+        makeReadResp(rx, 1u << 1); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b4844u, 0u);
+        stepUcsiAndSync(rx, kUcsiV2MsgBytes);            // Packet #4 bumps attachSeq 1 -> 2 and binds raceDp!
+        CHECK(raceSm.attachSeq == 2u && raceDp.activeOnAttach && raceDp.attachSeq == 2u);
+        CHECK(isDpAltActiveOnAttach(raceDp, raceSm));
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        CHECK(raceSm.state == kUcsiReady);
+
+        // Regression (`[OPEN-1]`):
+        //   (a) `noteDpAltEvent` arriving during `kUcsiAckStatus` (`changeRead == true`, post-sample) MUST
+        //       bind immediately to Monitor #1's `attachSeq` (`3`), never leaving `attachSeq == 0` unbound.
+        //   (b) `noteDpAltEvent` arriving while a non-connector-change `notifyReadPending` (`CCI=0`) is in
+        //       flight during `kUcsiReady` MUST bind to Monitor #1's `attachSeq` (`3`) as soon as the pending
+        //       read settles (`prevRefreshPending -> !ucsiStatusRefreshPending`), so a subsequent coalesced
+        //       KVM switch (`attachSeq` `3 -> 4`, `pin=0` coalesced) to an LG UltraFine 4K PD DFP monitor
+        //       clears Monitor #1's stale `activeOnAttach` instead of deadlocking `SET_UOR(DFP)`!
+        raceDp = {};
+        stepUcsiAndSync(nPkt, sizeof(nPkt));             // Monitor #1 connector-change notify
+        makeReadResp(rx, 1u << 1); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b4844u, 0u);
+        stepUcsiAndSync(rx, kUcsiV2MsgBytes);            // `kUcsiAskStatus -> kUcsiAckStatus` (`changeRead=true`, `attachSeq=3`)
+        CHECK(raceSm.state == kUcsiAckStatus && raceSm.changeRead && raceSm.attachSeq == 3u);
+        noteDpAltEvent(&raceDp, enterEv, raceSm);        // AltMode event during `kUcsiAckStatus`!
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 3u);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        // Also test AltMode event arriving while `notifyReadPending == true` for `kCciAckComp`:
+        raceDp = {};
+        putLe32(nPkt + 12, kCciAckComp);
+        stepUcsiAndSync(nPkt, sizeof(nPkt));             // `notifyReadPending = true` in `kUcsiAckStatus`
+        CHECK(raceSm.notifyReadPending);
+        noteDpAltEvent(&raceDp, enterEv, raceSm);
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 0u);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes); // settles `notifyReadPending -> false`!
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 3u);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        CHECK(raceSm.state == kUcsiReady && raceDp.attachSeq == 3u);
+
+        // Also test non-status `notifyReadPending` (`CCI=0`) in `kUcsiReady`:
+        raceDp = {};
+        putLe32(nPkt + 12, 0u);
+        stepUcsiAndSync(nPkt, sizeof(nPkt));
+        CHECK(raceSm.notifyReadPending && ucsiStatusRefreshPending(raceSm));
+        noteDpAltEvent(&raceDp, enterEv, raceSm);        // HPD IRQ AltMode push while `CCI=0` read in flight
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 0u);
+        makeReadResp(rx, 0u); stepUcsiAndSync(rx, kUcsiV2MsgBytes); // `CCI=0` read completes without AskStatus!
+        CHECK(!ucsiStatusRefreshPending(raceSm));
+        CHECK(raceDp.activeOnAttach && raceDp.attachSeq == 3u);
+
+        // Now perform a fast coalesced KVM switch (`attachSeq` 3 -> 4, `pin=0` coalesced) directly to LG UltraFine 4K (`0x200b4844`):
+        putLe32(nPkt + 12, 1u << 1);
+        stepUcsiAndSync(nPkt, sizeof(nPkt));
+        makeReadResp(rx, 1u << 1); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b4844u, 0u);
+        stepUcsiAndSync(rx, kUcsiV2MsgBytes);            // `attachSeq` 3 -> 4!
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        makeWriteAck(0u); stepUcsiAndSync(rx, kUcsiWriteAckBytes);
+        makeReadResp(rx, kCciAckComp); stepUcsiAndSync(rx, kUcsiV2MsgBytes);
+        CHECK(raceSm.state == kUcsiReady && raceSm.attachSeq == 4u);
+        CHECK(!raceDp.activeOnAttach && raceDp.attachSeq == 0u);
+        CHECK(!isDpAltActiveOnAttach(raceDp, raceSm));
+        AutoUorGate kvmGate = {};
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, isDpAltActiveOnAttach(raceDp, raceSm), raceSm, 30000ULL) == 1);
+        CHECK(autoUorStep(&kvmGate, true, false, false, false, isDpAltActiveOnAttach(raceDp, raceSm), raceSm, 30800ULL) == 2);
+    }
+
+    // 6. `shouldRearmOtgForAutoDock`: 5V OTG auto-off / manual off MUST keep `otgCall` alive for
+    //    self-powered PD monitors/docks while doing 0 extra wakeups on an empty port or bus-powered OTG leave.
+    {
+        UcsiSm emptySm = {};
+        emptySm.statusValid = true;
+        emptySm.conn = decodeConnectorStatus(0x00005844u, 0u); // disconnected
+        AutoUorGate ug = {};
+        HostGate hg = {};
+        UsbconUnplugLatch ul = {};
+        CHECK(!shouldRearmOtgForAutoDock(true, false, false, emptySm, ug, hg, ul));
+        CHECK(!shouldRearmOtgForAutoDock(false, false, false, sm, ug, hg, ul));
+
+        // Bus-powered OTG device (`powerSource == true`) leaving OTG host mode -> do NOT rearm!
+        UcsiSm busPowered = {};
+        busPowered.statusValid = true;
+        busPowered.conn.connected = true;
+        busPowered.conn.powerSource = true;
+        busPowered.conn.partnerType = kPartnerUfp;
+        hg.wanted = true;
+        CHECK(!shouldRearmOtgForAutoDock(true, /*byOtgLeavingHost=*/true, /*inHost=*/true, busPowered, ug, hg, ul));
+
+        // Self-powered PD DFP monitor (`!powerSource`, e.g. LG UltraFine 4K) attached when 5V OTG idle-expires
+        // (both before `ug.armed` is set and while `ug.armed` is mid-debounce) -> MUST rearm `otgCall`!
+        hg.wanted = false;
+        UcsiSm pdMon = {};
+        pdMon.statusValid = true;
+        pdMon.conn = decodeConnectorStatus(0x202b0a44u, 0u); // connected, !powerSource, PD DFP
+        CHECK(shouldRearmOtgForAutoDock(true, false, false, pdMon, ug, hg, ul));
+        ug.armed = true;
+        CHECK(shouldRearmOtgForAutoDock(true, true, false, emptySm, ug, hg, ul));
+        ug.armed = false;
+        ul.sawUnplug = true;
+        CHECK(shouldRearmOtgForAutoDock(true, false, false, emptySm, ug, hg, ul));
+    }
+
+    // 7. `[OPEN-1]` regression: `kUcsiOpNotify` in `kUcsiReady` followed by `kCciBusy` OR truncated V2
+    //    `kUcsiOpRead` (`kUcsiV2MsgBytes - 1`) MUST keep `notifyReadPending` & `ucsiNeedsTick` alive,
+    //    poll via `ucsiTick`, and complete `GET_CONNECTOR_STATUS -> ACK_CC_CI` without stranding
+    //    `changePending == true` with `ucsiNeedsTick == false`!
+    {
+        UcsiSm busySm = {};
+        busySm.state = kUcsiReady;
+        busySm.version = 0x0210u;
+        busySm.bufBytes = kUcsiV2BufBytes;
+        busySm.statusValid = true;
+        busySm.everSampledStatus = true;
+        busySm.lastKnownConnected = false;
+        busySm.conn = decodeConnectorStatus(0x00005844u, 0u);
+
+        uint8_t nPkt[kUcsiNotifyBytes] = {};
+        putLe32(nPkt + 0, kOwnerUcsi);
+        putLe32(nPkt + 4, 2u);
+        putLe32(nPkt + 8, kUcsiOpNotify);
+        putLe32(nPkt + 12, 1u << 1);
+        CHECK(ucsiReceive(&busySm, nPkt, sizeof(nPkt), tx) == 12u);
+        CHECK(busySm.notifyReadPending && busySm.changePending && !ucsiCanIssueRoleCmd(busySm));
+
+        // 1st read returns `kCciBusy`: must stay `notifyReadPending && polling && ucsiNeedsTick`!
+        makeReadResp(rx, kCciBusy);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(busySm.state == kUcsiReady && busySm.notifyReadPending && busySm.polling &&
+              busySm.changePending && ucsiNeedsTick(busySm));
+        CHECK(ucsiTick(&busySm, tx) == 12u);
+
+        // 2nd read is a truncated 543-byte V2 reply (`kUcsiV2MsgBytes - 1`): `strictReply` MUST reject
+        // it into `ucsiBadReply` without dropping `notifyReadPending` or `ucsiNeedsTick`!
+        makeReadResp(rx, 1u << 1);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes - 1u, tx) == 0u);
+        CHECK(busySm.errors == 1u && busySm.notifyReadPending && busySm.polling &&
+              busySm.changePending && ucsiNeedsTick(busySm));
+        CHECK(ucsiTick(&busySm, tx) == 12u);
+
+        // 3rd read returns valid `CCI = (1 << 1)`: issues `GET_CONNECTOR_STATUS` and completes cleanly!
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        CHECK(busySm.state == kUcsiAskStatus && !busySm.notifyReadPending && busySm.changeRead && !busySm.changePending);
+        makeWriteAck(0u); CHECK(ucsiReceive(&busySm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b4844u, 0u);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u); CHECK(ucsiReceive(&busySm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp); CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        makeWriteAck(0u); CHECK(ucsiReceive(&busySm, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp); CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(busySm.state == kUcsiReady && !ucsiNeedsTick(busySm) && ucsiCanIssueRoleCmd(busySm));
+
+        // Also verify `kUcsiOpNotify(cci = 0)` -> `kCciBusy` -> `CCI = 0` clears `polling = false` cleanly:
+        putLe32(nPkt + 12, 0u);
+        CHECK(ucsiReceive(&busySm, nPkt, sizeof(nPkt), tx) == 12u);
+        makeReadResp(rx, kCciBusy);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == 0u && busySm.polling && ucsiNeedsTick(busySm));
+        CHECK(ucsiTick(&busySm, tx) == 12u);
+        makeReadResp(rx, 0u);
+        CHECK(ucsiReceive(&busySm, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(!busySm.notifyReadPending && !busySm.polling && !ucsiNeedsTick(busySm));
+    }
+
+    // 8. `[OPEN-2]` regression: `ucsiTrackStable` MUST NOT wipe `restarts = 0` at `+5000 ms` while
+    //    `notifyReadPending` is hung in `kUcsiReady` (expiring on tick 251 = `5020 ms`), preserving
+    //    automatic backoff recovery!
+    {
+        UcsiSm hungNotif = {};
+        hungNotif.state = kUcsiReady;
+        hungNotif.version = 0x0210u;
+        hungNotif.bufBytes = kUcsiV2BufBytes;
+        hungNotif.statusValid = true;
+        hungNotif.restarts = 2u;
+        hungNotif.validSinceMs = 1000ULL;
+        hungNotif.conn = decodeConnectorStatus(0x200b0844u, 0u);
+
+        uint8_t nPkt[kUcsiNotifyBytes] = {};
+        putLe32(nPkt + 0, kOwnerUcsi);
+        putLe32(nPkt + 4, 2u);
+        putLe32(nPkt + 8, kUcsiOpNotify);
+        putLe32(nPkt + 12, 1u << 1);
+        CHECK(ucsiReceive(&hungNotif, nPkt, sizeof(nPkt), tx) == 12u);
+
+        uint64_t tMs = 1500ULL;
+        while (hungNotif.state != kUcsiFailed) {
+            CHECK(ucsiNeedsTick(hungNotif));
+            tMs += ucsiPollDelayMs(hungNotif);
+            ucsiTrackStable(&hungNotif, tMs);
+            (void)ucsiTick(&hungNotif, tx);
+            ucsiTrackStable(&hungNotif, tMs);
+        }
+        CHECK(tMs >= 6520ULL);
+        CHECK(hungNotif.state == kUcsiFailed && hungNotif.restarts == 2u && hungNotif.restartPending);
+        CHECK(ucsiPollDelayMs(hungNotif) == 4000u);
+    }
+
+    // 9. `[OPEN-3]` regression: unplugging a `hostSeenForAttach == true` Mac (or `firedForAttach == true`
+    //    partner) and plugging an LG UltraFine 4K monitor while UCSI is in `kUcsiFailed` backoff MUST
+    //    advance `attachSeq` once `kUcsiAskStatus` samples the new monitor, clearing the old device's latch!
+    {
+        UcsiSm swapFailed = {};
+        swapFailed.state = kUcsiFailed;
+        swapFailed.version = 0x0210u;
+        swapFailed.bufBytes = kUcsiV2BufBytes;
+        swapFailed.statusValid = false;
+        swapFailed.everSampledStatus = true;
+        swapFailed.lastKnownConnected = true;
+        swapFailed.attachSeq = 4u;
+
+        AutoUorGate swapGate = {};
+        swapGate.hostSeenForAttach = true;
+        swapGate.hostAttachSeq = 4u;
+        swapGate.firedForAttach = true;
+        swapGate.firedAttachSeq = 4u;
+
+        // Cable swap during `kUcsiFailed` backoff emits `kUcsiOpNotify(cci = 1 << 1)`:
+        uint8_t nPkt[kUcsiNotifyBytes] = {};
+        putLe32(nPkt + 0, kOwnerUcsi);
+        putLe32(nPkt + 4, 2u);
+        putLe32(nPkt + 8, kUcsiOpNotify);
+        putLe32(nPkt + 12, 1u << 1);
+        CHECK(ucsiReceive(&swapFailed, nPkt, sizeof(nPkt), tx) == 0u);
+        CHECK(swapFailed.restartPending && swapFailed.connectorChangedWhileInvalid);
+
+        // Backoff timer fires `ucsiTick -> ucsiRestart`, preserving `connectorChangedWhileInvalid`:
+        CHECK(ucsiTick(&swapFailed, tx) == 12u && swapFailed.state == kUcsiFirstRead);
+        CHECK(swapFailed.connectorChangedWhileInvalid);
+
+        // Fast-forward init to `kUcsiAskStatus`, where the newly plugged LG UltraFine 4K (`0x200b0844` or `0x200b4844`) is sampled:
+        swapFailed.version = 0x0210u;
+        swapFailed.bufBytes = kUcsiV2BufBytes;
+        (void)ucsiIssue(&swapFailed, kUcsiAskStatus, tx, kUcsiCmdGetConnStat);
+        makeReadResp(rx, kSm8845pStatusCci, 0x200b0844u, 0u); // even if PPM cleared connectChange bit!
+        CHECK(ucsiReceive(&swapFailed, rx, kUcsiV2MsgBytes, tx) == kUcsiV2MsgBytes);
+        CHECK(swapFailed.attachSeq == 5u && !swapFailed.connectorChangedWhileInvalid);
+        makeWriteAck(0u); CHECK(ucsiReceive(&swapFailed, rx, kUcsiWriteAckBytes, tx) == 12u);
+        makeReadResp(rx, kCciAckComp); CHECK(ucsiReceive(&swapFailed, rx, kUcsiV2MsgBytes, tx) == 0u);
+        CHECK(swapFailed.state == kUcsiReady);
+
+        // `AutoUorGate` MUST drop the old Mac's `attachSeq=4` latch, arm on `attachSeq=5`, and fire `SET_UOR(DFP)`!
+        CHECK(autoUorStep(&swapGate, true, false, false, false, false, swapFailed, 20000ULL) == 1);
+        CHECK(!swapGate.hostSeenForAttach && !swapGate.firedForAttach);
+        CHECK(autoUorStep(&swapGate, true, false, false, false, false, swapFailed, 20800ULL) == 2);
+    }
+}
+
 static void testConnectorStatusReplies() {
     uint8_t rx[kPmicGlinkMaxMsg], tx[kPmicGlinkMaxMsg];
     auto accepted = [&](uint32_t cci, uint32_t bytes = kUcsiV2MsgBytes) {
@@ -849,6 +1636,7 @@ int main() {
     testBatterySleepPoll();
     testOtgVbusPolicyAndPackets();
     testPoweredPdDockCableLiveAndInterlock();
-    std::printf("usb_host_test: ALL PASS (11/11 suites)\n");
+    testUcsiSetUorAndAutoUorGate();
+    std::printf("usb_host_test: ALL PASS (12/12 suites)\n");
     return 0;
 }

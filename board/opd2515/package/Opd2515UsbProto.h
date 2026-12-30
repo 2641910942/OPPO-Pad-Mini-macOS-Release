@@ -219,6 +219,10 @@ constexpr uint64_t kUcsiCmdNotifClear  = kUcsiCmdSetNotif;
 constexpr uint64_t kUcsiCmdNotifAll    = kUcsiCmdSetNotif | (0xdbe7ULL << 16);
 constexpr uint64_t kUcsiCmdGetCap      = 0x06ULL;
 constexpr uint64_t kUcsiCmdGetConnCap  = 0x07ULL | (1ULL << 16); // connector 1
+constexpr uint64_t kUcsiCmdSetUor      = 0x09ULL;
+constexpr uint64_t kUcsiSetUorDfp      = 1ULL << 23;             // TYPEC_HOST (DFP)
+constexpr uint64_t kUcsiSetUorAccept   = 1ULL << 25;             // UCSI_SET_UOR_ACCEPT_ROLE_SWAPS
+constexpr uint64_t kUcsiCmdSetUorDfp   = kUcsiCmdSetUor | (1ULL << 16) | kUcsiSetUorDfp | kUcsiSetUorAccept;
 constexpr uint64_t kUcsiCmdGetConnStat = 0x12ULL | (1ULL << 16); // connector 1
 
 enum UcsiPartnerType : uint8_t {
@@ -350,6 +354,8 @@ enum UcsiState : uint8_t {
     kUcsiAskStatus,
     kUcsiAckStatus,
     kUcsiAckChange,
+    kUcsiSetUor,
+    kUcsiAckUor,
     kUcsiReady,
     kUcsiFailed,
 };
@@ -366,14 +372,23 @@ struct UcsiSm {
     uint32_t  changes;
     uint32_t  errors;
     uint32_t  generation;
+    uint32_t  attachSeq;
+    uint32_t  uorAttempts;
+    uint32_t  uorSucceeded;
+    uint32_t  uorRejected;
     uint64_t  control;
     bool      retryWrite;
     bool      txBackoff;
     bool      polling;
     bool      changePending;
     bool      changeRead;
+    bool      notifyReadPending;
+    bool      connectorChangedWhileInvalid;
     bool      statusValid;
+    bool      everSampledStatus;
+    bool      lastKnownConnected;
     bool      connectChangeLatched;
+    bool      uorLastFailed;
     bool      statusRetry;    // reread the status once its failed read is acknowledged
     uint8_t   statusRetries;
     bool      restartPending; // a notification arrived in kUcsiFailed, or a restart did not settle
@@ -417,6 +432,19 @@ static inline bool ucsiStatusOutstanding(const UcsiSm &u) {
     return u.state == kUcsiAskStatus || (u.state == kUcsiAckStatus && u.statusRetry);
 }
 
+static inline bool ucsiRoleCmdOutstanding(const UcsiSm &u) {
+    return u.state == kUcsiSetUor || u.state == kUcsiAckUor;
+}
+
+static inline bool ucsiCanIssueRoleCmd(const UcsiSm &u) {
+    return u.state == kUcsiReady && !u.polling && !u.notifyReadPending &&
+           !u.changePending && !u.changeRead && !u.retryWrite && !u.txBackoff;
+}
+
+static inline bool ucsiStatusRefreshPending(const UcsiSm &u) {
+    return ucsiStatusOutstanding(u) || u.notifyReadPending || u.changePending;
+}
+
 static inline bool ucsiInitState(const UcsiSm &u) {
     return u.state >= kUcsiFirstRead && u.state < kUcsiAskStatus;
 }
@@ -452,13 +480,14 @@ static inline uint32_t ucsiPollDelayMs(const UcsiSm &u) {
     }
     if (u.txBackoff || ucsiInitSilent(u)) return kUcsiBackoffMs;
     if (ucsiRereading(u)) return ucsiStatusDelayMs(u.budgetPolls);
-    if (!ucsiStatusOutstanding(u)) return 20u;
+    if (!ucsiStatusOutstanding(u) && !ucsiRoleCmdOutstanding(u)) return 20u;
     return ucsiStatusDelayMs(u.polls);
 }
 
 static inline bool ucsiNeedsTick(const UcsiSm &u) {
-    // Cover silence before the first ACK as well as a lost retry.
-    return u.polling || ucsiStatusOutstanding(u) || u.restartPending || ucsiInitSilent(u);
+    // Cover silence before the first ACK as well as a lost retry or notification READ_REQ.
+    return u.polling || u.notifyReadPending || ucsiStatusOutstanding(u) ||
+           ucsiRoleCmdOutstanding(u) || u.restartPending || ucsiInitSilent(u);
 }
 
 // Call before and after each ucsiReceive and ucsiTick. The restart backoff resets once a valid
@@ -473,7 +502,10 @@ static inline void ucsiTrackStable(UcsiSm *u, uint64_t nowMs) {
         return;
     }
     if (nowMs < u->validSinceMs) return;
-    if (!ucsiStatusOutstanding(*u) && nowMs - u->validSinceMs >= kUcsiStableMs) u->restarts = 0u;
+    if (!ucsiNeedsTick(*u) && !u->changePending && !u->changeRead &&
+        nowMs - u->validSinceMs >= kUcsiStableMs) {
+        u->restarts = 0u;
+    }
 }
 
 static inline uint32_t ucsiStart(UcsiSm *u, uint8_t *out) {
@@ -489,7 +521,15 @@ static inline uint32_t ucsiIssue(UcsiSm *u, UcsiState next, uint8_t *out, uint64
     u->txBackoff = false;
     u->polls   = 0u;
     u->polling = false;
+    u->notifyReadPending = false;
     return buildUcsiWriteReq(out, u->bufBytes, ctrl);
+}
+
+static inline uint32_t ucsiRequestDfpRole(UcsiSm *u, uint8_t *out) {
+    if (!u || !out || !ucsiCanIssueRoleCmd(*u)) return 0u;
+    u->uorAttempts++;
+    u->uorLastFailed = false;
+    return ucsiIssue(u, kUcsiSetUor, out, kUcsiCmdSetUorDfp);
 }
 
 static inline void ucsiSendRejected(UcsiSm &u, uint32_t outLen) {
@@ -508,7 +548,9 @@ static inline void ucsiInvalidatePartner(UcsiSm *u) {
 // Reread the outstanding command without resetting its original retry budget.
 static inline uint32_t ucsiBadReply(UcsiSm *u) {
     ++u->errors;
-    if (u->state == kUcsiAskStatus) u->polling = true;
+    if (u->state == kUcsiAskStatus || ucsiRoleCmdOutstanding(*u) || u->notifyReadPending) {
+        u->polling = true;
+    }
     return 0u;
 }
 
@@ -521,9 +563,10 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
         u->bufBytes = kUcsiV2BufBytes;
     }
     if (r.cci & kCciBusy) {
-        u->polling = (u->state != kUcsiReady);
+        u->polling = (u->state != kUcsiReady || u->notifyReadPending || u->changePending);
         return 0u;
     }
+    u->notifyReadPending = false;
     if (cciConnectorChange(r.cci) != 0u && !u->changeRead && u->state >= kUcsiAskStatus) {
         u->changePending = true;
     }
@@ -592,7 +635,26 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
                 (cs.connectChange && !u->connectChangeLatched)) {
                 u->generation++;
             }
-            if (cs.connectChange) u->connectChangeLatched = true;
+            // Track distinct physical cable attaches (`attachSeq`) separately from `generation`:
+            //   - Bumps on first connected sample after boot, on `!lastKnownConnected -> connected`,
+            //     and on coalesced physical unplug+replug (`statusValid && lastKnownConnected &&
+            //     cs.connected && cs.connectChange && !connectChangeLatched`).
+            //   - Does NOT bump when recovering from a UCSI timeout (`!statusValid` with
+            //     `everSampledStatus && lastKnownConnected`), preventing infinite SET_UOR reset loops.
+            if (!u->everSampledStatus) {
+                u->everSampledStatus = true;
+                if (cs.connected) u->attachSeq++;
+            } else if (!u->lastKnownConnected && cs.connected) {
+                u->attachSeq++;
+            } else if ((u->statusValid || u->connectorChangedWhileInvalid) &&
+                       u->lastKnownConnected && cs.connected &&
+                       (cs.connectChange || (u->connectorChangedWhileInvalid && !u->statusValid)) &&
+                       !u->connectChangeLatched) {
+                u->attachSeq++;
+            }
+            u->connectorChangedWhileInvalid = false;
+            u->lastKnownConnected = cs.connected;
+            u->connectChangeLatched = cs.connectChange;
             u->conn        = cs;
             u->statusValid = true;
             u->statusRetries = 0u;
@@ -615,6 +677,7 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
                 u->changeRead    = true;
                 return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
             }
+            u->connectChangeLatched = false;
             u->state   = kUcsiReady;
             u->polling = false;
             return 0u;
@@ -633,12 +696,39 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
             return 0u;
         }
         break;
+    case kUcsiSetUor:
+        if (r.cci & kCciFailed) {
+            u->uorRejected++;
+            u->uorLastFailed = true;
+            return ucsiIssue(u, kUcsiAckUor, out, kUcsiCmdAckCommand);
+        }
+        if (r.cci & kCciCmdComp) {
+            u->uorSucceeded++;
+            u->uorLastFailed = false;
+            return ucsiIssue(u, kUcsiAckUor, out, kUcsiCmdAckCommand);
+        }
+        break;
+    case kUcsiAckUor:
+        if (r.cci & kCciAckComp) {
+            if (u->changePending || !u->uorLastFailed) {
+                const bool hadChange = u->changePending;
+                u->changePending = false;
+                u->changeRead    = hadChange;
+                return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
+            }
+            u->connectChangeLatched = false;
+            u->state   = kUcsiReady;
+            u->polling = false;
+            return 0u;
+        }
+        break;
     case kUcsiReady:
         if (u->changePending) {
             u->changePending = false;
             u->changeRead    = true;
             return ucsiIssue(u, kUcsiAskStatus, out, kUcsiCmdGetConnStat);
         }
+        u->polling = false;
         return 0u;
     default:
         return 0u;
@@ -648,20 +738,45 @@ static inline uint32_t ucsiAdvance(UcsiSm *u, const UcsiReadReply &r, uint8_t *o
     return 0u;
 }
 
+// Compares connector state fields (`rawStatus` upper 16 bits = opMode/connected/powerSource/partnerFlags/
+// partnerType, plus `generation` & `attachSeq`), ignoring transient lower-16-bit `changeBits` (e.g. `0x0040`
+// Negotiated Power Level Change <-> `0x0000` after `ACK_CC_CI`) so recurring PD notifications neither spam
+// `[usb] conn-chg` nor starve `otgCall` by resetting its `thread_call_enter_delayed` deadline.
+static inline bool ucsiDidConnectorChange(bool prevValid, uint32_t prevRaw,
+                                          uint32_t prevGen, uint32_t prevAttach,
+                                          const UcsiSm &u) {
+    if (prevValid != u.statusValid) return true;
+    if (!u.statusValid) return false;
+    return ((u.conn.rawStatus ^ prevRaw) & 0xffff0000u) != 0u ||
+           u.generation != prevGen ||
+           u.attachSeq != prevAttach;
+}
+
 static inline uint32_t ucsiReceive(UcsiSm *u, const uint8_t *msg, uint32_t len, uint8_t *out) {
     if (!u || !msg) return 0u;
     if (u->retryWrite) return 0u; // a rejected command cannot own a completion
-    if (len < kPmicGlinkHdrBytes) return u->state == kUcsiAskStatus ? ucsiBadReply(u) : 0u;
+    const bool strictReply = (u->state == kUcsiAskStatus || ucsiRoleCmdOutstanding(*u) || u->notifyReadPending);
+    if (len < kPmicGlinkHdrBytes) return strictReply ? ucsiBadReply(u) : 0u;
     if (getLe32(msg + 0) != kOwnerUcsi || u->state == kUcsiIdle) return 0u;
     const uint32_t op = getLe32(msg + 8);
     if (u->state == kUcsiFailed && op != kUcsiOpNotify) return 0u;
     if (op == kUcsiOpNotify) {
         uint32_t cci = 0u;
         if (!parseUcsiNotify(msg, len, &cci)) return 0u;
+        if (!u->statusValid && cciConnectorChange(cci) != 0u) {
+            u->connectorChangedWhileInvalid = true;
+        }
         if (u->state == kUcsiFailed) {
             u->restartPending = true; // ucsiTick restarts after ucsiPollDelayMs
             return 0u;
         }
+        if (cciConnectorChange(cci) != 0u && !u->changeRead && u->state >= kUcsiAskStatus) {
+            u->changePending = true;
+        }
+        if (u->state == kUcsiReady && !u->notifyReadPending) {
+            u->polls = 0u;
+        }
+        u->notifyReadPending = true;
         return buildUcsiReadReq(out);
     }
     if (op == kUcsiOpWrite) {
@@ -677,46 +792,74 @@ static inline uint32_t ucsiReceive(UcsiSm *u, const uint8_t *msg, uint32_t len, 
     if (op == kUcsiOpRead) {
         UcsiReadReply rep = {};
         if (!parseUcsiReadReply(msg, len, &rep) || !rep.valid ||
-            (u->state == kUcsiAskStatus &&
+            (strictReply &&
              ((len != kUcsiV1MsgBytes && len != kUcsiV2MsgBytes) ||
               (u->version && (rep.version != u->version || rep.bufBytes != u->bufBytes)))))
             return ucsiBadReply(u);
         return ucsiAdvance(u, rep, out);
     }
-    return u->state == kUcsiAskStatus ? ucsiBadReply(u) : 0u;
+    return strictReply ? ucsiBadReply(u) : 0u;
+}
+
+// Restarts the UCSI OPM state machine while preserving cross-session monotonic counters
+// (`generation` for HostGate, `attachSeq`/`everSampledStatus`/`lastKnownConnected` for AutoUorGate,
+// and `uor*` diagnostics). Used identically by timeout auto-restart (`bumpBackoff=true`) and
+// explicit/PMIC-GLINK re-init (`bumpBackoff=false`).
+static inline uint32_t ucsiRestart(UcsiSm *u, uint8_t *out, bool bumpBackoff) {
+    if (!u) return 0u;
+    const uint32_t generation   = u->generation;
+    const uint32_t attachSeq    = u->attachSeq;
+    const bool everSampled      = u->everSampledStatus;
+    const bool lastConnected    = u->lastKnownConnected;
+    const bool connChgInvalid   = u->connectorChangedWhileInvalid;
+    const uint32_t uorAttempts  = u->uorAttempts;
+    const uint32_t uorSucceeded = u->uorSucceeded;
+    const uint32_t uorRejected  = u->uorRejected;
+    const uint8_t restarts      = u->restarts;
+    const uint32_t n            = ucsiStart(u, out);
+    u->generation                   = generation;
+    u->attachSeq                    = attachSeq;
+    u->everSampledStatus            = everSampled;
+    u->lastKnownConnected           = lastConnected;
+    u->connectorChangedWhileInvalid = connChgInvalid;
+    u->uorAttempts                  = uorAttempts;
+    u->uorSucceeded                 = uorSucceeded;
+    u->uorRejected                  = uorRejected;
+    if (bumpBackoff) {
+        u->restarts = (restarts <= kUcsiRestartMaxShift)
+            ? static_cast<uint8_t>(restarts + 1u)
+            : restarts;
+    }
+    return n;
 }
 
 static inline uint32_t ucsiTick(UcsiSm *u, uint8_t *out) {
     if (!u || !ucsiNeedsTick(*u)) return 0u;
     if (u->state == kUcsiFailed) {
-        const uint32_t generation = u->generation; // HostGate compares generations across restarts
-        const uint8_t restarts = u->restarts;
-        const uint32_t n = ucsiStart(u, out);
-        u->generation = generation;
-        u->restarts   = restarts <= kUcsiRestartMaxShift ? static_cast<uint8_t>(restarts + 1u) : restarts;
-        return n;
+        return ucsiRestart(u, out, true);
     }
     const bool init = ucsiInitState(*u);
-    const uint32_t limit = ucsiInitBudget(*u)        ? kUcsiInitSilentPolls :
-                           ucsiStatusOutstanding(*u) ? kUcsiStatusMaxPolls : kUcsiMaxPolls;
+    const bool roleCmd = ucsiRoleCmdOutstanding(*u);
+    const uint32_t limit = ucsiInitBudget(*u)                        ? kUcsiInitSilentPolls :
+                           (ucsiStatusOutstanding(*u) || roleCmd)    ? kUcsiStatusMaxPolls : kUcsiMaxPolls;
     const uint32_t ticks = ucsiSharedBudget(*u) ? ++u->budgetPolls : ++u->polls;
     u->txBackoff = false;
     if (ticks > limit) {
         ucsiInvalidatePartner(u);
         u->state   = kUcsiFailed;
         u->polling = false;
+        u->notifyReadPending = false;
         u->retryWrite = false;
         u->statusRetry = false;
         u->statusRetries = 0u;
-        // An init that failed, or a restart whose status has not held for kUcsiStableMs, restarts
-        // without a notification, up to and including the 32 s step. The firmware notifies only
-        // after an init has enabled notifications.
-        u->restartPending = (init || u->restarts != 0u) && u->restarts <= kUcsiRestartMaxShift;
+        // An init or role command that timed out, or a restart whose status has not held for
+        // kUcsiStableMs, restarts without waiting for a notification (up to the 32 s step).
+        u->restartPending = (init || roleCmd || u->restarts != 0u) && u->restarts <= kUcsiRestartMaxShift;
         return 0u;
     }
     // A retry can be lost, including a failed GLINK send. Keep its timer
-    // armed until ucsiIssue leaves the status read or this budget expires.
-    u->polling = ucsiStatusOutstanding(*u);
+    // armed until ucsiIssue leaves the status/role command or this budget expires.
+    u->polling = ucsiStatusOutstanding(*u) || ucsiRoleCmdOutstanding(*u) || u->notifyReadPending;
     if (u->retryWrite) {
         u->retryWrite = false;
         return buildUcsiWriteReq(out, u->bufBytes, u->control);
@@ -861,7 +1004,7 @@ static inline int hostGateStep(HostGate *g, bool open, bool connected, uint32_t 
         g->sinceMs = nowMs;
     }
     if (inHost && !want) return -1;
-    if (!inHost && want && (nowMs - g->sinceMs) >= debounceMs) return 1;
+    if (!inHost && want && nowMs >= g->sinceMs && (nowMs - g->sinceMs) >= debounceMs) return 1;
     return 0;
 }
 
@@ -901,6 +1044,246 @@ static inline bool isUsbconCableLiveDecided(bool usbconConfigured, bool telUp, b
 // own-bus VBUS boost, connected UFP dock, or DP Alt-Mode is active.
 static inline bool fastChgBlockedByUsb(bool hostActive, bool ownBus, bool ufpOrDpActive = false) {
     return hostActive || ownBus || ufpOrDpActive;
+}
+
+// Automatic UCSI `SET_UOR(DFP)` policy for self-powered USB-PD monitors & docks (e.g. LG UltraFine
+// 4K `24MD4KL` Titan Ridge / TI TPS65983B): as an 85 W PD Power Source (`Rp`), the monitor enters
+// the PD contract as `DFP` (`partner=DFP`, `src=0`, `opmode=PD`, `partnerUsb=1`) and waits for the
+// host OPM to request a USB-PD Data Role Swap (`SET_UOR = DFP`) before running VDM DP Alt-Mode
+// discovery. Monitors that swap on their own (e.g. DELL P2725DE in ~60 ms) or real Mac/PC USB hosts
+// (which enumerate DWC3 device mode within ~200-400 ms) settle well inside `kAutoUorDebounceMs`.
+constexpr uint32_t kAutoUorDebounceMs = 800u;
+
+struct AutoUorGate {
+    bool     armed;
+    bool     firedForAttach;    // Latched for `firedAttachSeq` until confirmed unplug or new `attachSeq`
+    uint32_t firedAttachSeq;
+    bool     hostSeenForAttach; // Latched when confirmed live USB host observed on `hostAttachSeq` (survives >8s USB L2 suspend)
+    uint32_t hostAttachSeq;
+    uint32_t gen;
+    uint64_t sinceMs;
+};
+
+struct DpAltAttachState {
+    bool     activeOnAttach;
+    uint32_t attachSeq;
+};
+
+static inline void syncDpAltWithUcsi(DpAltAttachState *d, const UcsiSm &u) {
+    if (!d) return;
+    if (u.statusValid && !u.conn.connected) {
+        d->activeOnAttach = false;
+        d->attachSeq      = 0u;
+        return;
+    }
+    if (u.statusValid && u.conn.connected) {
+        if (d->attachSeq != 0u && u.attachSeq != d->attachSeq) {
+            d->activeOnAttach = false;
+            d->attachSeq      = 0u;
+        } else if (d->activeOnAttach && d->attachSeq == 0u) {
+            d->attachSeq = u.attachSeq;
+        }
+    }
+}
+
+static inline bool ucsiShouldSyncDpAlt(UcsiState prevState, bool prevValid, const UcsiSm &u,
+                                       bool prevRefreshPending = false) {
+    return (prevState == kUcsiAskStatus && u.state == kUcsiAckStatus && u.statusValid) ||
+           (prevValid && !u.statusValid) ||
+           (prevRefreshPending && !ucsiStatusRefreshPending(u));
+}
+
+static inline void noteDpAltEvent(DpAltAttachState *d, const AltmodeEvent &ev,
+                                  const UcsiSm &u) {
+    if (!d || ev.svid != kSvidDisplayPort) return;
+    const bool live = (ev.pin != 0u && ev.orientation != kOrientNone);
+    d->activeOnAttach = live;
+    d->attachSeq      = (live && u.statusValid && u.conn.connected && !ucsiStatusRefreshPending(u))
+                            ? u.attachSeq
+                            : 0u;
+}
+
+static inline bool isDpAltActiveOnAttach(const DpAltAttachState &d, const UcsiSm &u) {
+    if (!d.activeOnAttach) return false;
+    if (!u.statusValid) return !u.everSampledStatus || u.lastKnownConnected;
+    if (!u.conn.connected) return false;
+    return d.attachSeq == 0u || d.attachSeq == u.attachSeq;
+}
+
+static inline bool isDwc3DeviceLinkActive(bool gdscOn, uint32_t dsts) {
+    if (!gdscOn || (dsts & kDstsDevCtrlHlt) != 0u) return false;
+    const uint32_t linkSt = (dsts >> 18) & 0xfu;
+    // DWC_usb31 HS/SS device link state 0 = U0/ON (active host SOFs). Disconnected / monitor-without-host
+    // sits in 3 (L2/Suspend idle), 4 (SS.Disabled), or 5 (Rx.Detect).
+    return linkSt == 0u;
+}
+
+// Evaluates a read-only MMIO probe of `gcc_usb30_prim_gdsc` + `DWC3(DSTS)`.
+// Fails CLOSED (`true` = assume Mac/PC host link may be active) if either MMIO map fails,
+// matching `isUsbconCableLiveDecided` (`!telUp -> true`), while reporting `*outMapOk = false`
+// so transient map failure triggers a repoll rather than latching a permanent confirmed-host flag.
+static inline bool evaluateDwc3DeviceLinkProbe(bool haveGdscMap, uint32_t gdscVal,
+                                               bool haveDwcMap, uint32_t dstsVal,
+                                               bool *outMapOk = nullptr) {
+    if (!haveGdscMap) {
+        if (outMapOk) *outMapOk = false;
+        return true;
+    }
+    if ((gdscVal & kGdscPwrOnBit) == 0u) {
+        if (outMapOk) *outMapOk = true;
+        return false;
+    }
+    if (!haveDwcMap) {
+        if (outMapOk) *outMapOk = false;
+        return true;
+    }
+    if (outMapOk) *outMapOk = true;
+    return isDwc3DeviceLinkActive(true, dstsVal);
+}
+
+static inline bool effectiveUsbconCableLive(bool rawCableLive, bool sawUnplugWhileConfigured,
+                                            bool dwcLinkActive) {
+    if (!rawCableLive) return false;
+    if (!sawUnplugWhileConfigured) return true;
+    return dwcLinkActive;
+}
+
+// Sequence-stamped TOCTOU guard around unlocked `probeDwc3DeviceLinkActive()` MMIO reads:
+//   - Prevents a pre-unplug `dwcLinkActive == true` read from wiping a concurrent unplug that
+//     arrived while `gUsb.lock` was dropped (`l->seq != probeSeq`).
+//   - Fails CLOSED (`true` + `*outNeedRepoll = true`) if `sawUnplug` became true or bumped `seq`
+//     during the unlocked window without a matching DWC3 probe for the new `seq`.
+struct UsbconUnplugLatch {
+    bool     sawUnplug;
+    uint32_t seq;
+};
+
+static inline void noteUsbconUnplug(UsbconUnplugLatch *l) {
+    if (!l) return;
+    l->sawUnplug = true;
+    l->seq++;
+}
+
+static inline bool beginUsbconDwcProbe(UsbconUnplugLatch *l, bool usbconConfigured,
+                                       bool rawCableLive, uint32_t *outProbeSeq) {
+    if (outProbeSeq) *outProbeSeq = 0u;
+    if (!l) return false;
+    if (!usbconConfigured) {
+        l->sawUnplug = false;
+        return false;
+    }
+    if (l->sawUnplug && rawCableLive) {
+        if (outProbeSeq) *outProbeSeq = l->seq;
+        return true;
+    }
+    return false;
+}
+
+static inline bool resolveUsbconCableLive(UsbconUnplugLatch *l, bool usbconConfigured,
+                                          bool rawCableLive, bool didProbe,
+                                          uint32_t probeSeq, bool dwcLinkActive,
+                                          bool *outNeedRepoll = nullptr,
+                                          bool probeMapOk = true) {
+    if (outNeedRepoll) *outNeedRepoll = false;
+    if (!l) return false;
+    if (!usbconConfigured) {
+        if (!didProbe || l->seq == probeSeq) {
+            l->sawUnplug = false;
+        }
+        return false;
+    }
+    if (didProbe && probeMapOk && dwcLinkActive && l->seq == probeSeq) {
+        l->sawUnplug = false;
+    }
+    if (!rawCableLive) return false;
+    if (!l->sawUnplug) return true;
+    if (didProbe && probeMapOk && l->seq == probeSeq) return dwcLinkActive;
+    if (outNeedRepoll) *outNeedRepoll = true;
+    return true;
+}
+
+static inline bool shouldRearmOtgForAutoDock(bool autoDockEnabled, bool byOtgLeavingHost,
+                                             bool inHost, const UcsiSm &u,
+                                             const AutoUorGate &uorGate,
+                                             const HostGate &hostGate,
+                                             const UsbconUnplugLatch &unplugLatch) {
+    if (!autoDockEnabled) return false;
+    if (uorGate.armed || unplugLatch.sawUnplug) return true;
+    if (!byOtgLeavingHost && (inHost || hostGate.wanted)) return true;
+    return u.statusValid && u.conn.connected && !u.conn.powerSource;
+}
+
+// Returns: 0 = disarmed/idle, 1 = debouncing or waiting for UCSI idle (re-poll), 2 = issue SET_UOR(DFP) now.
+static inline int autoUorStep(AutoUorGate *g, bool autoDockEnabled, bool cableLive,
+                              bool inHost, bool vbusOn, bool dpAltOnAttach,
+                              const UcsiSm &u, uint64_t nowMs,
+                              uint32_t debounceMs = kAutoUorDebounceMs,
+                              bool needCableRepoll = false) {
+    if (!g) return 0;
+    if (u.statusValid && !u.conn.connected) {
+        g->armed             = false;
+        g->firedForAttach    = false;
+        g->firedAttachSeq    = 0u;
+        g->hostSeenForAttach = false;
+        g->hostAttachSeq     = 0u;
+        g->gen               = u.generation;
+        g->sinceMs           = 0u;
+        return 0;
+    }
+    if (g->firedForAttach && u.attachSeq != g->firedAttachSeq) {
+        g->firedForAttach = false;
+    }
+    if (g->hostSeenForAttach && u.attachSeq != g->hostAttachSeq) {
+        g->hostSeenForAttach = false;
+    }
+    if (cableLive && !needCableRepoll && u.statusValid && u.conn.connected && u.attachSeq != 0u) {
+        g->hostSeenForAttach = true;
+        g->hostAttachSeq     = u.attachSeq;
+    }
+    if (!autoDockEnabled || cableLive || inHost || vbusOn || dpAltOnAttach ||
+        g->firedForAttach || g->hostSeenForAttach) {
+        g->armed = false;
+        return 0;
+    }
+    // Note: UCSI `Connector Partner Flags` bit 0 (`partnerUsb`, word0 bit 21) indicates *currently active*
+    // USB data mode on the connector (not partner capability). On a clean cold boot before `SET_UOR(DFP)`,
+    // a PD-sourcing monitor has no xHCI USB host while OPD2515 is still in UFP device mode, so SOCCP reports
+    // `partnerUsb == 0` (`raw = 0x200b0844`). Do not require `partnerUsb == true`.
+    const bool candidate = u.statusValid && u.conn.connected &&
+                           !u.conn.powerSource &&
+                           u.conn.opMode == kOpModePd &&
+                           u.conn.partnerType == kPartnerDfp &&
+                           !u.conn.partnerAltMode;
+    if (!candidate) {
+        g->armed = false;
+        return 0;
+    }
+    if (!g->armed || g->gen != u.generation) {
+        g->armed   = true;
+        g->gen     = u.generation;
+        g->sinceMs = nowMs;
+    }
+    if (nowMs < g->sinceMs || (nowMs - g->sinceMs) < debounceMs) {
+        return 1;
+    }
+    if (!ucsiCanIssueRoleCmd(u)) {
+        return 1;
+    }
+    g->armed          = false;
+    g->firedForAttach = true;
+    g->firedAttachSeq = u.attachSeq;
+    return 2;
+}
+
+// True when `AutoUorGate` has already completed its debounce for `u.generation` and `u` just settled into
+// `kUcsiReady` (`ucsiCanIssueRoleCmd(u)`), allowing `onUcsiRx` to wake `onOtg` with 0 ms delay before the
+// next recurring PD `0x0040` notification arrives.
+static inline bool autoUorReadyToFireOnUcsiIdle(const AutoUorGate &g, const UcsiSm &u,
+                                                uint64_t nowMs,
+                                                uint32_t debounceMs = kAutoUorDebounceMs) {
+    return g.armed && !g.firedForAttach && !g.hostSeenForAttach &&
+           g.gen == u.generation && ucsiCanIssueRoleCmd(u) &&
+           nowMs >= g.sinceMs && (nowMs - g.sinceMs) >= debounceMs;
 }
 
 // ---------------------------------------------------------------------------
