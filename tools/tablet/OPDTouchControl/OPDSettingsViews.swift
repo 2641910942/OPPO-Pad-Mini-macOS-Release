@@ -417,7 +417,7 @@ private struct OPDIdleDisplaySection: View {
                       enabled == nil || actual == (enabled == true ? 2 : 0) else {
                     mode = previous
                     switch error {
-                    case "unauthorized": feedback = "请从当前登录用户的「应用程序」打开控制面板后重试。"
+                    case "unauthorized": feedback = OPDL10n.idleDisplayUnauthorized
                     case "idle_display_save_failed": feedback = "无法保存息屏偏好，已恢复原设置。"
                     case "idle_display_restore_pending": feedback = "无法保存息屏偏好，正在重试恢复原设置。请稍后重新读取。"
                     case "idle_display_write_failed": feedback = "无法更改内核息屏设置，请稍后重试。"

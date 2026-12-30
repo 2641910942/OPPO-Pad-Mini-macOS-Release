@@ -32,6 +32,11 @@ struct L10nSwiftTestMain {
         expect(OPDL10n.language == .chinese, "default language must preserve Chinese")
         expect(OPDL10n.s(en: "Hello", zh: "你好") == "你好", "default localization must pick zh")
 
+        // Idle display requires the system install in the active desktop session.
+        let app = "/Applications/OPDTouchControl.app"
+        let zhHint = OPDL10n.idleDisplayUnauthorized
+        expect(zhHint.contains(app) && !zhHint.contains("~" + app), "Chinese hint must name the system app")
+
         // Symlink to /dev/zero must be rejected by O_NOFOLLOW|O_NONBLOCK without hanging/OOM.
         try? FileManager.default.createSymbolicLink(atPath: sharedPath, withDestinationPath: "/dev/zero")
         defaults.removeObject(forKey: OPDL10n.defaultsKey)
@@ -53,6 +58,9 @@ struct L10nSwiftTestMain {
         OPDL10n.resetCacheForTesting()
         expect(OPDL10n.language == .english, "valid shared file must select english")
         expect(OPDL10n.s(en: "Hello", zh: "你好") == "Hello", "english localization must pick en")
+        let enHint = OPDL10n.idleDisplayUnauthorized
+        expect(enHint != zhHint && enHint.contains(app) && !enHint.contains("~" + app),
+               "English hint must name the system app")
 
         // setLanguage persists to UserDefaults and the shared file, and updates cache immediately.
         OPDL10n.setLanguage(.english)

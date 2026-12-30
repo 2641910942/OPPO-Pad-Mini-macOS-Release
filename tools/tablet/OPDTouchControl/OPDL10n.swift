@@ -120,6 +120,11 @@ enum OPDL10n {
         isChinese ? zh : en
     }
 
+    static var idleDisplayUnauthorized: String {
+        s(en: "To change display sleep, open /Applications/OPDTouchControl.app from the active desktop and try again.",
+          zh: "请在当前登录的桌面上打开系统「应用程序」中的 /Applications/OPDTouchControl.app，再更改息屏设置。")
+    }
+
     private static func isLaunchdManaged() -> Bool {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
