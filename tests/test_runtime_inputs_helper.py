@@ -864,6 +864,396 @@ class TestPrepareRuntimeInputs(unittest.TestCase):
                 },
             )
 
+    @staticmethod
+    def _make_fat_macho(slices: list[tuple[int, int, bytes]], is_64: bool = False) -> bytes:
+        magic = b"\xca\xfe\xba\xbf" if is_64 else b"\xca\xfe\xba\xbe"
+        entry_sz = 32 if is_64 else 20
+        cursor = 8 + len(slices) * entry_sz
+        hdr = bytearray(magic + struct.pack(">I", len(slices)))
+        payload = bytearray()
+        for cputype, cpusubtype, body in slices:
+            if is_64:
+                hdr += struct.pack(">IIQQII", cputype, cpusubtype, cursor, len(body), 12, 0)
+            else:
+                hdr += struct.pack(">IIIII", cputype, cpusubtype, cursor, len(body), 12)
+            payload += body
+            cursor += len(body)
+        return bytes(hdr + payload)
+
+    def test_parse_macho_fat_slices_and_reject_malformed(self) -> None:
+        fat32 = self._make_fat_macho([
+            (0x01000007, 3, b"X86_"),
+            (0x0100000C, 0, b"A64_"),
+            (0x0100000C, 2, b"A64E"),
+            (0x0100000C, 0x80000002, b"A64X"),
+        ])
+        self.assertEqual(self.mod.fat_slice_names(fat32), {"x86_64", "arm64", "arm64e"})
+
+        fat64 = self._make_fat_macho([(0x0100000C, 0, b"A64_"), (0x0100000C, 2, b"A64E")], is_64=True)
+        self.assertEqual(self.mod.fat_slice_names(fat64), {"arm64", "arm64e"})
+
+        # Thin arm64e Mach-O must be rejected
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+        # Zero slices, truncated header, and out-of-bounds slice must be rejected
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(b"\xca\xfe\xba\xbe" + struct.pack(">I", 0))
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(b"\xca\xfe\xba\xbe" + struct.pack(">I", 2) + b"\x00" * 10)
+        oob = b"\xca\xfe\xba\xbe" + struct.pack(">I", 1) + struct.pack(">IIIII", 0x0100000C, 0, 28, 999, 12) + b"ABCD"
+        with self.assertRaises(ValueError):
+            self.mod.parse_macho_fat_slices(oob)
+
+    def test_validate_sim_libsystem_dir_pins_and_negative_cases(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            d = td_p / "sim"
+            d.mkdir()
+            pins = []
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                blob = self._make_fat_macho([
+                    (0x0100000C, 0, f"arm64-{idx}".encode()),
+                    (0x0100000C, 2, f"arm64e-{idx}".encode()),
+                ])
+                (d / name).write_bytes(blob)
+                pins.append({"name": name, "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()})
+
+            with patch.object(self.mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)):
+                meta = self.mod.validate_sim_libsystem_dir(d, check_pins=True)
+                self.assertEqual(set(meta["files"].keys()), {p["name"] for p in pins})
+
+                # 1-byte mutation fails pin check
+                k = d / "libsystem_kernel.dylib"
+                orig = k.read_bytes()
+                k.write_bytes(orig[:-1] + bytes([orig[-1] ^ 0x01]))
+                with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                    self.mod.validate_sim_libsystem_dir(d, check_pins=True)
+
+                # Thin arm64e-only dylib fails even with check_pins=False
+                k.write_bytes(self._make_fat_macho([(0x0100000C, 2, b"only-arm64e")]))
+                with self.assertRaisesRegex(ValueError, "missing required universal slices"):
+                    self.mod.validate_sim_libsystem_dir(d, check_pins=False)
+
+                # Symlinked dylib is rejected
+                k.unlink()
+                target = td_p / "outside.dylib"
+                target.write_bytes(orig)
+                k.symlink_to(target)
+                with self.assertRaisesRegex(ValueError, "symlinked"):
+                    self.mod.validate_sim_libsystem_dir(d, check_pins=True)
+
+                # Symlinked directory is rejected
+                link_dir = td_p / "sim-link"
+                link_dir.symlink_to(d)
+                with self.assertRaisesRegex(ValueError, "not a real directory"):
+                    self.mod.validate_sim_libsystem_dir(link_dir, check_pins=True)
+
+    def test_extract_sim_libsystem_from_os_dmg_atomic_and_rollback(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_dmg = td_p / "os.dmg"
+            fake_dmg.write_bytes(b"DMG")
+            out_dir = td_p / "out"
+
+            blobs: dict[str, bytes] = {}
+            pins = []
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                b = self._make_fat_macho([
+                    (0x0100000C, 0, f"k-arm64-{idx}".encode()),
+                    (0x0100000C, 2, f"k-arm64e-{idx}".encode()),
+                ])
+                blobs[name] = b
+                pins.append({"name": name, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()})
+
+            detach_calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:2] == ["hdiutil", "attach"]:
+                    mnt = Path(cmd[cmd.index("-mountpoint") + 1])
+                    sys_dir = mnt / "usr/lib/system"
+                    sys_dir.mkdir(parents=True, exist_ok=True)
+                    for n, data in blobs.items():
+                        (sys_dir / n).write_bytes(data)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd[:2] == ["hdiutil", "detach"]:
+                    detach_calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with patch.object(self.mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)), \
+                 patch.object(subprocess, "run", side_effect=fake_run):
+                meta = self.mod.extract_sim_libsystem_from_os_dmg(fake_dmg, out_dir, check_pins=True)
+                self.assertEqual(len(meta["files"]), 3)
+                self.assertEqual(len(detach_calls), 1)
+                for n, data in blobs.items():
+                    self.assertEqual((out_dir / n).read_bytes(), data)
+                    self.assertEqual((out_dir / n).stat().st_mode & 0o777, 0o755)
+
+            # Corrupt one source blob -> extraction fails, detaches cleanly, and does NOT clobber out_dir
+            detach_calls.clear()
+            bad_blobs = dict(blobs)
+            bad_blobs["libsystem_pthread.dylib"] = self._make_fat_macho([(0x0100000C, 2, b"thin-only")])
+            blobs.update(bad_blobs)
+            with patch.object(self.mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)), \
+                 patch.object(subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(ValueError):
+                    self.mod.extract_sim_libsystem_from_os_dmg(fake_dmg, out_dir, check_pins=True)
+                self.assertEqual(len(detach_calls), 1)
+                self.assertEqual(list(out_dir.glob(".*.tmp.*")), [])
+                # Existing valid file in out_dir remains untouched
+                self.assertEqual(
+                    hashlib.sha256((out_dir / "libsystem_pthread.dylib").read_bytes()).hexdigest(),
+                    pins[2]["sha256"],
+                )
+
+    def test_merge_gpu_addon_preserves_sim_libsystem_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, rebuilt, result = (root / x for x in ("old", "built", "new"))
+            metadata = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+            sim_entries = [
+                ("lib/system/libsystem_kernel.dylib", 0o755, b"K"),
+                ("lib/system/libsystem_platform.dylib", 0o755, b"P"),
+                ("lib/system/libsystem_pthread.dylib", 0o755, b"T"),
+            ]
+            make_synthetic_addon(original, [(metadata, 0o644, b'{"component":"old"}'), *sim_entries])
+            make_synthetic_addon(rebuilt, [(metadata, 0o644, b'{"component":"new"}')])
+            self.assertTrue(self.mod.validate_gpu_addon(original)["has_sim_libsystem"])
+            self.assertFalse(self.mod.validate_gpu_addon(rebuilt)["has_sim_libsystem"])
+            self.mod.merge_gpu_addon(original, rebuilt, result)
+            meta = self.mod.validate_gpu_addon(result)
+            self.assertTrue(meta["has_sim_libsystem"])
+            for name, _, _ in sim_entries:
+                self.assertIn(name, meta["entries"])
+
+    def test_codesign_fat_arm64_cdhashes_extracts_both_slices(self) -> None:
+        seen_arches: list[str] = []
+
+        def fake_cdhash(path: Path, arch: str | None = None) -> str:
+            seen_arches.append(arch or "")
+            return {
+                "arm64": "cc7d81eec51ed5cbc149054d2d6abbde8110a8ee",
+                "arm64e": "b00f23055134d34594fb7b04d4a00a1fd2a7298c",
+            }[arch]
+
+        with patch.object(self.mod, "_codesign_cdhash", side_effect=fake_cdhash):
+            got = self.mod._codesign_fat_arm64_cdhashes(Path("/tmp/fake.dylib"))
+        self.assertEqual(seen_arches, ["arm64", "arm64e"])
+        self.assertEqual(
+            got,
+            [
+                "cc7d81eec51ed5cbc149054d2d6abbde8110a8ee",
+                "b00f23055134d34594fb7b04d4a00a1fd2a7298c",
+            ],
+        )
+
+    def test_pinned_sim_libsystem_constants_well_formed(self) -> None:
+        self.assertEqual(len(self.mod.PINNED_SIM_LIBSYSTEM), 3)
+        for spec in self.mod.PINNED_SIM_LIBSYSTEM:
+            self.assertTrue(str(spec["name"]).startswith("libsystem_"))
+            self.assertGreater(int(spec["size"]), 100_000)
+            self.assertRegex(str(spec["sha256"]), r"^[0-9a-f]{64}$")
+
+    def test_cmd_extract_sim_dylibs_rejects_symlink_file_and_surfaces_hdiutil_stderr(self) -> None:
+        import hashlib
+
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+            plain_file = root / "not-a-dir"
+            plain_file.write_bytes(b"file")
+            fake_dmg = root / "os.dmg"
+            fake_dmg.write_bytes(b"DMG")
+
+            # 1. Symlink --out MUST be rejected before any DMG mount (even when target is a valid dir)
+            with self.assertRaises(SystemExit) as cm:
+                mod.cmd_extract_sim_dylibs(SimpleNamespace(out=link_dir, os_dmg=fake_dmg, force=False))
+            self.assertIn("symlinked", str(cm.exception))
+
+            # 2. Existing non-directory file --out MUST be rejected upfront without mounting DMG
+            with self.assertRaises(SystemExit) as cm:
+                mod.cmd_extract_sim_dylibs(SimpleNamespace(out=plain_file, os_dmg=fake_dmg, force=False))
+            self.assertIn("not a directory", str(cm.exception))
+
+            # 3. hdiutil CalledProcessError stderr MUST be surfaced in SystemExit message
+            def fail_hdiutil(cmd, **_kwargs):
+                raise subprocess.CalledProcessError(1, cmd, output="", stderr="hdiutil: attach failed - image not recognized\n")
+
+            with patch.object(mod.subprocess, "run", side_effect=fail_hdiutil):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_extract_sim_dylibs(SimpleNamespace(out=root / "fresh", os_dmg=fake_dmg, force=False))
+            self.assertIn("image not recognized", str(cm.exception))
+
+            # 4. Reuse when already valid (zero hdiutil calls), re-extract when --force=True
+            pins = []
+            blobs = {}
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                b = self._make_fat_macho([(0x0100000C, 0, f"r64-{idx}".encode()), (0x0100000C, 2, f"r64e-{idx}".encode())])
+                blobs[name] = b
+                (real_dir / name).write_bytes(b)
+                pins.append({"name": name, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()})
+
+            hdiutil_calls: list[list[str]] = []
+
+            def ok_hdiutil(cmd, **_kwargs):
+                hdiutil_calls.append(cmd)
+                if cmd[:2] == ["hdiutil", "attach"]:
+                    mnt = Path(cmd[cmd.index("-mountpoint") + 1])
+                    sys_dir = mnt / "usr/lib/system"
+                    sys_dir.mkdir(parents=True, exist_ok=True)
+                    for n, data in blobs.items():
+                        (sys_dir / n).write_bytes(data)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)), \
+                 patch.object(mod.subprocess, "run", side_effect=ok_hdiutil), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(mod.cmd_extract_sim_dylibs(SimpleNamespace(out=real_dir, os_dmg=fake_dmg, force=False)), 0)
+                self.assertEqual(hdiutil_calls, [])
+                self.assertIn("REUSE:", out.getvalue())
+                self.assertEqual(mod.cmd_extract_sim_dylibs(SimpleNamespace(out=real_dir, os_dmg=fake_dmg, force=True)), 0)
+                self.assertEqual(len(hdiutil_calls), 2)
+
+    def test_cmd_build_gpu_and_trust_sim_dylibs_stages_only_pinned_and_rejects_symlink(self) -> None:
+        import hashlib
+        import json
+
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unixnu = root / "UniXNU"
+            plugin = unixnu / "build/adreno-metal-plugin-macos27"
+            (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS").mkdir(parents=True)
+            (plugin / "NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal").write_bytes(b"\xcf\xfa\xed\xfe")
+            (plugin / "trust.json").write_text(json.dumps({"cdhash": "11" * 20, "turnip_cdhash": "22" * 20}))
+            (unixnu / mod.RUNTIME_REL).mkdir(parents=True)
+            (root / "repo/board/opd2515/configs").mkdir(parents=True)
+            (root / "repo/board/opd2515/configs/NativeAdrenoMetal.primelist").write_text("")
+            (root / "repo/board/opd2515/configs/opd2515-boot-shims.bin").write_bytes(b"shims")
+            (root / "repo/board/opd2515/tools").mkdir(parents=True)
+            (root / "repo/board/opd2515/tools/bluetool_shim.c").write_text("int main(void){return 0;}\n")
+
+            sim_dir = root / "sim-src"
+            sim_dir.mkdir()
+            pins = []
+            for idx, name in enumerate(("libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib")):
+                b = self._make_fat_macho([(0x0100000C, 0, f"s64-{idx}".encode()), (0x0100000C, 2, f"s64e-{idx}".encode())])
+                (sim_dir / name).write_bytes(b)
+                pins.append({"name": name, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()})
+            # Extra clutter that MUST NOT be packed into lib/system/
+            (sim_dir / ".DS_Store").write_bytes(b"finder-junk")
+            (sim_dir / "extra_unpinned.dylib").write_bytes(b"\xcf\xfa\xed\xfeUNPINNED")
+            sim_link = root / "sim-link"
+            sim_link.symlink_to(sim_dir)
+
+            staged_snapshots: list[set[str]] = []
+            appended: list[str] = []
+
+            def run(cmd, **_kwargs):
+                tool = Path(cmd[1]).name if len(cmd) > 1 and str(cmd[1]).endswith(".py") else Path(cmd[0]).name
+                if tool == "make-gpu-addon.py":
+                    Path(cmd[-1]).write_bytes(b"base")
+                elif tool == "addon-add-dir.py":
+                    if "lib/system" in cmd:
+                        src_arg = Path(cmd[cmd.index("lib/system") + 1])
+                        staged_snapshots.append({p.name for p in src_arg.iterdir()})
+                    Path(cmd[3]).write_bytes(b"addon")
+                elif tool == "make-macos-autologin-addon.py":
+                    Path(cmd[3]).write_bytes(b"addon")
+                elif tool == "bundle-ipsw-trust.py":
+                    make_synthetic_trust_bundle(Path(cmd[2]), [[b"\x01" * 20]])
+                elif tool == "trust-append-module.py":
+                    appended.extend(cmd[4:])
+                    make_synthetic_trust_bundle(Path(cmd[3]), [[b"\x01" * 20], [bytes.fromhex(h) for h in cmd[4:]]])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def fake_cdhash(path: Path, arch: str | None = None) -> str:
+                if arch == "arm64":
+                    return f"a{hashlib.sha1(path.name.encode()).hexdigest()[:39]}"
+                if arch == "arm64e":
+                    return f"b{hashlib.sha1(path.name.encode()).hexdigest()[:39]}"
+                return "33" * 20
+
+            common_patches = (
+                patch.object(mod, "ROOT", root / "repo"),
+                patch.object(mod, "PINNED_SIM_LIBSYSTEM", tuple(pins)),
+                patch.object(mod.subprocess, "run", side_effect=run),
+                patch.object(mod.subprocess, "check_output", return_value="/sdk\n"),
+                patch.object(mod, "_codesign_cdhash", side_effect=fake_cdhash),
+                patch.object(mod, "_fetch_ipsw_trustcaches", return_value=[]),
+                patch.object(mod, "_extract_addon_macho_cdhashes", return_value={}),
+                patch.object(mod, "validate_gpu_addon", return_value={"bytes": 5, "entry_count": 4}),
+                patch.object(mod, "ensure_root_policies", return_value={"trusted_key_sha256": "0" * 64}),
+            )
+
+            # 1. Symlink --sim-dylibs-dir MUST be rejected even though target is valid
+            bad_args = SimpleNamespace(
+                unixnu=unixnu, build_plugin=False, force=False, user="macos:macos", ipsw="unused.ipsw",
+                extra_cdhash=[], camera_cdhash=[], forget_camera_cdhash=[], with_nativemetal=False,
+                sim_dylibs_dir=sim_link,
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+                 common_patches[4], common_patches[5], common_patches[6], common_patches[7], common_patches[8]:
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_build_gpu_and_trust(bad_args)
+            self.assertIn("not a real directory", str(cm.exception))
+
+            # 2. Real dir with .DS_Store + extra_unpinned.dylib packs ONLY the 3 pinned files and trusts both slices
+            good_args = SimpleNamespace(
+                unixnu=unixnu, build_plugin=False, force=False, user="macos:macos", ipsw="unused.ipsw",
+                extra_cdhash=[], camera_cdhash=[], forget_camera_cdhash=[], with_nativemetal=False,
+                sim_dylibs_dir=sim_dir,
+            )
+            with common_patches[0], common_patches[1], common_patches[2], common_patches[3], \
+                 common_patches[4], common_patches[5], common_patches[6], common_patches[7], common_patches[8], \
+                 patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(mod.cmd_build_gpu_and_trust(good_args), 0)
+
+            self.assertEqual(
+                staged_snapshots,
+                [{"libsystem_kernel.dylib", "libsystem_platform.dylib", "libsystem_pthread.dylib"}],
+            )
+            for spec in pins:
+                name = str(spec["name"])
+                self.assertIn(f"a{hashlib.sha1(name.encode()).hexdigest()[:39]}", appended)
+                self.assertIn(f"b{hashlib.sha1(name.encode()).hexdigest()[:39]}", appended)
+
+    def test_extract_addon_fat_arm64_cdhashes_covers_preserved_universal_dylibs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            addon = td_p / "gpu.bin"
+            fat32 = self._make_fat_macho([(0x0100000C, 0, b"A64"), (0x0100000C, 2, b"A64E")])
+            fat64 = self._make_fat_macho([(0x0100000C, 0, b"B64"), (0x0100000C, 2, b"B64E")], is_64=True)
+            thin = b"\xcf\xfa\xed\xfeTHIN"
+            make_synthetic_addon(
+                addon,
+                [
+                    ("lib/system/libsystem_kernel.dylib", 0o755, fat32),
+                    ("lib/system/libsystem_platform.dylib", 0o755, fat64),
+                    ("sbin/BlueTool", 0o755, thin),
+                ],
+            )
+            calls: list[tuple[bytes, str | None]] = []
+
+            def fake_cd(p: Path, arch: str | None = None) -> str:
+                body = p.read_bytes()
+                calls.append((body[:4], arch))
+                tag = "1" if body == fat32 else "2"
+                return (f"{tag}a" if arch == "arm64" else f"{tag}e") * 20
+
+            with patch.object(self.mod, "_codesign_cdhash", side_effect=fake_cd):
+                got = self.mod._extract_addon_fat_arm64_cdhashes(addon, td_p)
+            self.assertEqual(got, ["1a" * 20, "1e" * 20, "2a" * 20, "2e" * 20])
+            self.assertEqual(len(calls), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

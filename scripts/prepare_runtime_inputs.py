@@ -111,6 +111,28 @@ PINNED_IPSW_TRUSTCACHES = (
     ("Cryptex1,SystemOS", "28053cd170ead6c723f1d9e27ea8a0a5f94af91f19b961319751cfd8aa7b3eb3"),
     ("Cryptex1,AppOS", "1db4326f40b9e7a81d58da167bfc448a2f22479854beab0132ee18dd2e004c58"),
 )
+# Pinned macOS 27.3 (26C5035r) Apple-signed universal (x86_64/arm64/arm64e/arm64e.x1)
+# libsystem dylibs from the official OS DMG (/usr/lib/system/). SystemOS Cryptex only
+# ships thin arm64e slices, so iOS Simulator arm64 processes require these universal
+# dylibs under /private/var/ngpu/lib/system/ (bindfs-unioned onto /usr/lib).
+PINNED_SIM_LIBSYSTEM: tuple[dict[str, object], ...] = (
+    {
+        "name": "libsystem_kernel.dylib",
+        "size": 1856768,
+        "sha256": "d6d2d014175f479723ca1cf65c7aa4f93456d0c1142096ec6779c6c6efa005e1",
+    },
+    {
+        "name": "libsystem_platform.dylib",
+        "size": 694272,
+        "sha256": "9bdecfcda1e1d01c4c11d9ac3e13a4efb779a0d3115315ab52492aeec6dbe6e3",
+    },
+    {
+        "name": "libsystem_pthread.dylib",
+        "size": 689888,
+        "sha256": "62753609695e6809d11d7777604506382e75ad587e303c0b42245163769724d3",
+    },
+)
+DEFAULT_SIM_LIBSYSTEM_DIR = ROOT / ".shngroot-cache/26C5035r/sim-libsystem"
 GIB = 1024**3
 PAGE = 4096
 VROOT_HEADER_BYTES = 160
@@ -262,6 +284,7 @@ def validate_gpu_addon(path: Path) -> dict:
     has_metal = any(e.endswith("NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal") for e in entries)
     has_bluetool = "sbin/BlueTool" in entries
     has_boot_shim = "bootshim/apfs_boot_util" in entries
+    has_sim_libsystem = all(f"lib/system/{spec['name']}" in entries for spec in PINNED_SIM_LIBSYSTEM)
     return {
         "path": str(path),
         "bytes": path.stat().st_size,
@@ -270,6 +293,7 @@ def validate_gpu_addon(path: Path) -> dict:
         "has_native_adreno_metal": has_metal,
         "has_bluetool": has_bluetool,
         "has_boot_shim": has_boot_shim,
+        "has_sim_libsystem": has_sim_libsystem,
         "entries": entries,
     }
 
@@ -872,29 +896,299 @@ def cmd_import_from_esp(args: argparse.Namespace) -> int:
     return 0
 
 
+_CPU_TYPE_X86_64 = 0x01000007
+_CPU_TYPE_ARM64 = 0x0100000C
+_CPU_SUBTYPE_MASK = 0x00FFFFFF
+_CPU_SUBTYPE_ARM64_ALL = 0
+_CPU_SUBTYPE_ARM64E = 2
+
+
+def parse_macho_fat_slices(data: bytes) -> list[tuple[int, int, int, int]]:
+    """Parse a Mach-O universal (FAT) binary header.
+
+    Returns a list of ``(cputype, cpusubtype, offset, size)`` tuples and raises
+    ``ValueError`` on thin Mach-O files, truncated headers, or out-of-bounds slices.
+    """
+    if len(data) < 8:
+        raise ValueError(f"Mach-O FAT buffer too small ({len(data)} B)")
+    magic = data[:4]
+    if magic == b"\xca\xfe\xba\xbe":
+        endian, is_64 = ">", False
+    elif magic == b"\xbe\xba\xfe\xca":
+        endian, is_64 = "<", False
+    elif magic == b"\xca\xfe\xba\xbf":
+        endian, is_64 = ">", True
+    elif magic == b"\xbf\xba\xfe\xca":
+        endian, is_64 = "<", True
+    else:
+        raise ValueError(f"Not a Mach-O universal (FAT) binary (magic={magic.hex()})")
+
+    nfat = struct.unpack_from(f"{endian}I", data, 4)[0]
+    if not (1 <= nfat <= 32):
+        raise ValueError(f"Invalid Mach-O FAT slice count: {nfat}")
+
+    entry_size = 32 if is_64 else 20
+    header_end = 8 + nfat * entry_size
+    if len(data) < header_end:
+        raise ValueError(f"Truncated Mach-O FAT header ({len(data)} < {header_end})")
+
+    slices: list[tuple[int, int, int, int]] = []
+    for i in range(nfat):
+        at = 8 + i * entry_size
+        if is_64:
+            cputype, cpusubtype, offset, size, _align, _res = struct.unpack_from(f"{endian}IIQQII", data, at)
+        else:
+            cputype, cpusubtype, offset, size, _align = struct.unpack_from(f"{endian}IIIII", data, at)
+        if offset < header_end or size == 0 or offset + size > len(data):
+            raise ValueError(f"Mach-O FAT slice[{i}] out of bounds (offset={offset}, size={size}, total={len(data)})")
+        slices.append((cputype, cpusubtype, offset, size))
+    return slices
+
+
+def fat_slice_names(data: bytes) -> set[str]:
+    """Return canonical architecture names present in a Mach-O FAT binary."""
+    names: set[str] = set()
+    for cputype, cpusubtype, _, _ in parse_macho_fat_slices(data):
+        sub = cpusubtype & _CPU_SUBTYPE_MASK
+        if cputype == _CPU_TYPE_ARM64:
+            if sub == _CPU_SUBTYPE_ARM64_ALL:
+                names.add("arm64")
+            elif sub == _CPU_SUBTYPE_ARM64E:
+                names.add("arm64e")
+            else:
+                names.add(f"arm64_sub{sub}")
+        elif cputype == _CPU_TYPE_X86_64:
+            names.add("x86_64")
+        else:
+            names.add(f"cpu_0x{cputype:x}_sub{sub}")
+    return names
+
+
+def validate_sim_libsystem_dir(directory: Path, check_pins: bool = True) -> dict:
+    """Validate universal Apple-signed libsystem_{kernel,platform,pthread}.dylib files.
+
+    Rejects symlinks, missing files, thin (arm64e-only) binaries, and size/SHA-256
+    mismatches against ``PINNED_SIM_LIBSYSTEM`` (when ``check_pins=True``).
+    """
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"Simulator libsystem directory is not a real directory: {directory}")
+
+    files_meta: dict[str, dict] = {}
+    for spec in PINNED_SIM_LIBSYSTEM:
+        name = str(spec["name"])
+        expected_size = int(spec["size"])
+        expected_sha = str(spec["sha256"])
+        p = directory / name
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"Missing or symlinked simulator dylib: {p}")
+        data = p.read_bytes()
+        arches = fat_slice_names(data)
+        if not {"arm64", "arm64e"}.issubset(arches):
+            raise ValueError(f"{p.name}: missing required universal slices arm64+arm64e (found {sorted(arches)})")
+        digest = hashlib.sha256(data).hexdigest()
+        if check_pins:
+            if len(data) != expected_size or digest != expected_sha:
+                raise ValueError(
+                    f"{p.name}: pin mismatch (got size={len(data)} sha256={digest}, "
+                    f"expected size={expected_size} sha256={expected_sha})"
+                )
+        files_meta[name] = {
+            "path": str(p),
+            "size": len(data),
+            "sha256": digest,
+            "arches": sorted(arches),
+        }
+    return {"dir": str(directory), "files": files_meta}
+
+
+def _resolve_os_dmg(explicit: Path | None) -> Path:
+    if explicit is not None:
+        os_dmg = explicit.expanduser().resolve()
+        if not os_dmg.is_file():
+            raise SystemExit(f"ERROR: OS DMG not found: {os_dmg}")
+        return os_dmg
+    default_cache = ROOT / ".shngroot-cache/26C5035r"
+    cands = sorted(default_cache.glob("*.dmg")) if default_cache.is_dir() else []
+    if cands:
+        cands.sort(key=lambda p: p.stat().st_size, reverse=True)
+        return cands[0].resolve()
+    raise SystemExit(
+        "ERROR: No decrypted OS DMG found under .shngroot-cache/26C5035r/.\n"
+        "  Run `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img` first,\n"
+        "  or pass `--os-dmg /path/to/141-22233-021.dmg` explicitly."
+    )
+
+
+def _abspath_no_deref(path: Path) -> Path:
+    """Expand `~` and normalize to an absolute path without resolving leaf symlinks."""
+    return Path(os.path.abspath(str(path.expanduser())))
+
+
+def _stage_verified_sim_libsystem(
+    source_dir: Path,
+    stage_dir: Path,
+    check_pins: bool = True,
+) -> dict:
+    """Validate and copy ONLY the 3 pinned universal libsystem dylibs into ``stage_dir``.
+
+    Reads each file once, validates Mach-O FAT slices and exact (size, sha256) pins,
+    and writes the verified bytes into ``stage_dir`` (mode 0755), preventing both
+    unfiltered directory packing (e.g. ``.DS_Store`` or extra binaries) and TOCTOU
+    between validation and subsequent packing/codesign steps.
+    """
+    raw_dir = _abspath_no_deref(source_dir)
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        raise ValueError(f"Simulator libsystem directory is not a real directory: {raw_dir}")
+
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict] = {}
+    for spec in PINNED_SIM_LIBSYSTEM:
+        name = str(spec["name"])
+        expected_size = int(spec["size"])
+        expected_sha = str(spec["sha256"])
+        p = raw_dir / name
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"Missing or symlinked simulator dylib: {p}")
+        data = p.read_bytes()
+        arches = fat_slice_names(data)
+        if not {"arm64", "arm64e"}.issubset(arches):
+            raise ValueError(f"{p.name}: missing required universal slices arm64+arm64e (found {sorted(arches)})")
+        digest = hashlib.sha256(data).hexdigest()
+        if check_pins:
+            if len(data) != expected_size or digest != expected_sha:
+                raise ValueError(
+                    f"{p.name}: pin mismatch (got size={len(data)} sha256={digest}, "
+                    f"expected size={expected_size} sha256={expected_sha})"
+                )
+        dst = stage_dir / name
+        dst.write_bytes(data)
+        os.chmod(dst, 0o755)
+        files_meta[name] = {
+            "path": str(dst),
+            "size": len(data),
+            "sha256": digest,
+            "arches": sorted(arches),
+        }
+    return {"dir": str(stage_dir), "files": files_meta}
+
+
+def extract_sim_libsystem_from_os_dmg(
+    os_dmg: Path,
+    out_dir: Path,
+    check_pins: bool = True,
+) -> dict:
+    """Mount an official macOS 27.3 OS DMG read-only and extract universal libsystem dylibs.
+
+    Uses ``shutil.copyfile`` + ``os.chmod(0o755)`` (never ``cp -p`` / ``chflags``) so APFS
+    restricted/compressed flags on the OS volume never fail extraction. Validates every
+    file in a temporary staging directory before atomically moving them into ``out_dir``.
+    """
+    if not os_dmg.is_file():
+        raise ValueError(f"OS DMG not found: {os_dmg}")
+    out_abs = _abspath_no_deref(out_dir)
+    if out_abs.is_symlink():
+        raise ValueError(f"Refusing to write into symlinked output directory: {out_abs}")
+    if out_abs.exists() and not out_abs.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_abs}")
+    for spec in PINNED_SIM_LIBSYSTEM:
+        dst_check = out_abs / str(spec["name"])
+        if dst_check.is_dir() and not dst_check.is_symlink():
+            raise ValueError(f"Refusing to replace directory at target path: {dst_check}")
+
+    with tempfile.TemporaryDirectory(prefix="opd-sim-libsystem-") as td:
+        td_p = Path(td)
+        mnt = td_p / "mnt"
+        stage = td_p / "stage"
+        mnt.mkdir()
+        stage.mkdir()
+
+        attached = False
+        try:
+            subprocess.run(
+                ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mnt), str(os_dmg)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            attached = True
+            src_sys = mnt / "usr/lib/system"
+            for spec in PINNED_SIM_LIBSYSTEM:
+                name = str(spec["name"])
+                src = src_sys / name
+                if src.is_symlink() or not src.is_file():
+                    raise ValueError(f"OS DMG missing expected file: {src}")
+                dst = stage / name
+                shutil.copyfile(src, dst)
+                os.chmod(dst, 0o755)
+        finally:
+            if attached:
+                det = subprocess.run(["hdiutil", "detach", str(mnt)], capture_output=True, text=True)
+                if det.returncode != 0:
+                    subprocess.run(["hdiutil", "detach", "-force", str(mnt)], capture_output=True, text=True)
+
+        validate_sim_libsystem_dir(stage, check_pins=check_pins)
+
+        out_abs.mkdir(parents=True, exist_ok=True)
+        tmp_written: list[tuple[Path, Path]] = []
+        try:
+            for spec in PINNED_SIM_LIBSYSTEM:
+                name = str(spec["name"])
+                dst = out_abs / name
+                tmp = out_abs / f".{name}.tmp.{os.getpid()}"
+                shutil.copyfile(stage / name, tmp)
+                os.chmod(tmp, 0o755)
+                tmp_written.append((tmp, dst))
+            for tmp, dst in tmp_written:
+                os.replace(tmp, dst)
+        except Exception:
+            for tmp, _ in tmp_written:
+                tmp.unlink(missing_ok=True)
+            raise
+
+    return validate_sim_libsystem_dir(out_abs, check_pins=check_pins)
+
+
+def cmd_extract_sim_dylibs(args: argparse.Namespace) -> int:
+    out_dir = _abspath_no_deref(args.out)
+    if out_dir.is_symlink():
+        raise SystemExit(f"ERROR: Refusing to use symlinked output directory: {out_dir}")
+    if out_dir.exists() and not out_dir.is_dir():
+        raise SystemExit(f"ERROR: Output path exists and is not a directory: {out_dir}")
+    if not args.force and out_dir.is_dir():
+        try:
+            meta = validate_sim_libsystem_dir(out_dir, check_pins=True)
+            print(f"REUSE: Verified universal simulator libsystem dylibs already present at {out_dir}")
+            for name, info in meta["files"].items():
+                print(f"  {name}: {info['size']:,} B sha256={info['sha256'][:16]}... arches={','.join(info['arches'])}")
+            return 0
+        except ValueError:
+            pass
+
+    os_dmg = _resolve_os_dmg(args.os_dmg)
+    print(f"==> Extracting Apple-signed universal libsystem dylibs from {os_dmg.name} -> {out_dir}...")
+    try:
+        meta = extract_sim_libsystem_from_os_dmg(os_dmg, out_dir, check_pins=True)
+    except subprocess.CalledProcessError as err:
+        detail = (err.stderr or err.stdout or "").strip()
+        msg = f"{err} ({detail})" if detail else str(err)
+        raise SystemExit(f"ERROR: extract-sim-dylibs failed: {msg}") from None
+    except ValueError as err:
+        raise SystemExit(f"ERROR: extract-sim-dylibs failed: {err}") from None
+
+    print(f"SUCCESS: Verified 3 universal simulator libsystem dylibs at {out_dir}")
+    for name, info in meta["files"].items():
+        print(f"  {name}: {info['size']:,} B sha256={info['sha256'][:16]}... arches={','.join(info['arches'])}")
+    print(f"\nNext step: pass `--sim-dylibs-dir {out_dir}` to `prepare_runtime_inputs.py build-gpu-and-trust`.")
+    return 0
+
+
 def cmd_build_data_seed(args: argparse.Namespace) -> int:
     unixnu_dir = args.unixnu.resolve()
     runtime_dir = unixnu_dir / RUNTIME_REL
     runtime_dir.mkdir(parents=True, exist_ok=True)
     local_toml = unixnu_dir / "unixnu.local.toml"
 
-    os_dmg = args.os_dmg
-    if os_dmg is None:
-        default_cache = ROOT / ".shngroot-cache/26C5035r"
-        cands = sorted(default_cache.glob("*.dmg")) if default_cache.is_dir() else []
-        # Prefer the ~13.5 GiB OS DMG (largest .dmg in cache dir)
-        if cands:
-            cands.sort(key=lambda p: p.stat().st_size, reverse=True)
-            os_dmg = cands[0]
-        else:
-            raise SystemExit(
-                "ERROR: No decrypted OS DMG found under .shngroot-cache/26C5035r/.\n"
-                "  Run `python3 scripts/build_shngroot.py --out ./shngroot-opd2515-26C5035r.img` first,\n"
-                "  or pass `--os-dmg /path/to/141-22233-021.dmg` explicitly."
-            )
-    os_dmg = os_dmg.expanduser().resolve()
-    if not os_dmg.exists():
-        raise SystemExit(f"ERROR: OS DMG not found: {os_dmg}")
+    os_dmg = _resolve_os_dmg(args.os_dmg)
 
     base_2g = runtime_dir / "data-ram2g.dbr"
     if args.force and base_2g.exists():
@@ -950,19 +1244,35 @@ def _cdhash_from_codesign_output(text: str, what: object) -> str:
     return m.group(1)
 
 
-def _codesign_cdhash(path: Path) -> str:
-    res = subprocess.run(
-        ["codesign", "--display", "--verbose=4", str(path)],
-        capture_output=True, text=True, check=True,
-    )
+def _codesign_cdhash(path: Path, arch: str | None = None) -> str:
+    cmd = ["codesign", "--display", "--verbose=4"]
+    if arch:
+        cmd.extend(["--arch", arch])
+    cmd.append(str(path))
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return _cdhash_from_codesign_output(res.stderr, path)
 
 
+def _codesign_fat_arm64_cdhashes(path: Path) -> list[str]:
+    """Return unique arm64 + arm64e CDHashes for a universal Mach-O binary."""
+    hashes: list[str] = []
+    for arch in ("arm64", "arm64e"):
+        h = _codesign_cdhash(path, arch=arch)
+        if h not in hashes:
+            hashes.append(h)
+    return hashes
+
+
+_FAT_MAGICS = (
+    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+    b"\xca\xfe\xba\xbf",  # FAT_MAGIC_64
+    b"\xbf\xba\xfe\xca",  # FAT_CIGAM_64
+)
 _MACHO_MAGICS = (
     b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64
     b"\xfe\xed\xfa\xcf",  # MH_CIGAM_64
-    b"\xca\xfe\xba\xbe",  # FAT_MAGIC
-    b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+    *_FAT_MAGICS,
 )
 
 
@@ -982,6 +1292,26 @@ def _extract_addon_macho_cdhashes(addon_path: Path, work_dir: Path) -> dict[str,
             tmp_bin.write_bytes(body)
             out[name] = _codesign_cdhash(tmp_bin)
     return out
+
+
+def _extract_addon_fat_arm64_cdhashes(addon_path: Path, work_dir: Path) -> list[str]:
+    """Return arm64 + arm64e slice CDHashes for universal FAT Mach-O binaries in an addon."""
+    hashes: list[str] = []
+    stage = work_dir / "addon-fat-cdhash"
+    stage.mkdir(parents=True, exist_ok=True)
+    for idx, (_, _, body) in enumerate(_addon_records(addon_path)):
+        if len(body) >= 8 and body[:4] in _FAT_MAGICS:
+            try:
+                arches = fat_slice_names(body)
+            except ValueError:
+                continue
+            if {"arm64", "arm64e"}.issubset(arches):
+                tmp_bin = stage / f"fat_{idx}"
+                tmp_bin.write_bytes(body)
+                for h in _codesign_fat_arm64_cdhashes(tmp_bin):
+                    if h not in hashes:
+                        hashes.append(h)
+    return hashes
 
 
 GPU_METADATA = "GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
@@ -1216,8 +1546,9 @@ def prepare_ota_gpu(unixnu: Path, board: Path, destination: Path, camera: Path |
         addon = merged
         if gpu_component(addon) != revision:
             raise RuntimeError("Packed GPU revision mismatch")
-    # Register the actual packed binaries, including preserved boot shims.
+    # Register the actual packed binaries, including preserved boot shims and universal sim dylibs.
     hashes.update(_extract_addon_macho_cdhashes(addon, destination).values())
+    hashes.update(_extract_addon_fat_arm64_cdhashes(addon, destination))
     if hashes:
         combined = destination / trust.name
         subprocess.run([sys.executable, str(unixnu / "scripts/trust-append-module.py"),
@@ -1453,6 +1784,25 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
             subprocess.run(music_add_args, check=True)
             with_bt_addon = with_music_addon
 
+        sim_stage: Path | None = None
+        if getattr(args, "sim_dylibs_dir", None) is not None:
+            sim_stage = td_p / "sim-libsystem-stage"
+            try:
+                _stage_verified_sim_libsystem(args.sim_dylibs_dir, sim_stage, check_pins=True)
+            except ValueError as err:
+                raise SystemExit(f"ERROR: Invalid --sim-dylibs-dir: {err}") from None
+            print(f"==> [3c/5] Packing verified universal simulator libsystem dylibs from {args.sim_dylibs_dir}...")
+            with_sim_addon = td_p / "gpu-with-sim-libsystem.bin"
+            subprocess.run(
+                [
+                    sys.executable, str(unixnu_dir / "scripts/addon-add-dir.py"),
+                    str(with_bt_addon), str(with_sim_addon),
+                    "lib/system", str(sim_stage),
+                ],
+                check=True,
+            )
+            with_bt_addon = with_sim_addon
+
         # 4. Add AutoLogin daemon for user:password
         print(f"==> [4/5] Adding AutoLogin addon for user '{args.user.split(':', 1)[0]}'...")
         final_addon_tmp = td_p / "opd2515-gpu-addon.bin"
@@ -1493,6 +1843,9 @@ def cmd_build_gpu_and_trust(args: argparse.Namespace) -> int:
         addon_macho_hashes = _extract_addon_macho_cdhashes(final_addon_tmp, td_p)
         for entry_name, entry_hash in addon_macho_hashes.items():
             cdhashes.append(entry_hash)
+        if sim_stage is not None:
+            for spec in PINNED_SIM_LIBSYSTEM:
+                cdhashes.extend(_codesign_fat_arm64_cdhashes(sim_stage / str(spec["name"])))
 
         # OPDCamera.systemextension: the CDHash of releases/companion/OPDCamera-kit.tar.zst, those of --camera-cdhash, and
         # those earlier builds trusted (CAMERA_TRUST_RECORD).
@@ -1798,6 +2151,24 @@ def main() -> int:
     ota.add_argument("--board", required=True, type=Path)
     ota.add_argument("--camera-kit", type=Path)
 
+    p_sim = sub.add_parser(
+        "extract-sim-dylibs",
+        help="Extract & verify Apple-signed universal libsystem dylibs from local OS DMG for iOS Simulator",
+    )
+    p_sim.add_argument(
+        "--os-dmg",
+        type=Path,
+        default=None,
+        help="Decrypted macOS 27.3 OS DMG (default: auto-find in .shngroot-cache/26C5035r/)",
+    )
+    p_sim.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_SIM_LIBSYSTEM_DIR,
+        help=f"Output directory for verified universal dylibs (default: {DEFAULT_SIM_LIBSYSTEM_DIR})",
+    )
+    p_sim.add_argument("--force", action="store_true", help="Re-extract even if verified files already exist")
+
     p_gpu = sub.add_parser("build-gpu-and-trust", help="Assemble opd2515-gpu-addon.bin + opd2515-owner-trust-gpu.bundle")
     p_gpu.add_argument("--ipsw", default=DEFAULT_IPSW_URL, help="Local path or Apple CDN HTTPS URL to 26C5035r IPSW")
     p_gpu.add_argument("--build-plugin", action="store_true", help="Build Turnip + NativeAdrenoMetal plugin first if missing")
@@ -1811,6 +2182,12 @@ def main() -> int:
     p_gpu.add_argument("--force", action="store_true", help="Rebuild Turnip even if dylib exists")
     p_gpu.add_argument("--with-nativemetal", action="store_true",
                        help="Also put the optional NativeMetal driver beside the default one (see scripts/nativemetal.py)")
+    p_gpu.add_argument(
+        "--sim-dylibs-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of verified universal libsystem_{kernel,platform,pthread}.dylib (from `extract-sim-dylibs`) to pack into lib/system/ for iOS Simulator",
+    )
 
     p_cam = sub.add_parser("check-camera", help="Read-only: is an OPDCamera build's CDHash in the owner trust bundle?")
     p_cam.add_argument("--trust", type=Path, help="Trust bundle (default: runtime/opd2515-owner-trust-gpu.bundle)")
@@ -1849,6 +2226,8 @@ def main() -> int:
         return cmd_import_from_esp(args)
     if args.cmd == "build-data-seed":
         return cmd_build_data_seed(args)
+    if args.cmd == "extract-sim-dylibs":
+        return cmd_extract_sim_dylibs(args)
     if args.cmd == "build-gpu-and-trust":
         return cmd_build_gpu_and_trust(args)
     if args.cmd == "build-root-policies":
