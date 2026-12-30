@@ -465,14 +465,47 @@ static inline bool isRingBufferFrameWhole(const uint8_t *slotBase,
 // Shared ring geometry (Phase 3 DMA + Phase 4 IOUserClient clientMemoryForType(0)).
 // Layout in the single IOBufferMemoryDescriptor:
 //   [0x0000000 .. 0x0001000) : Opd2515CamShmHeader (4 KiB metadata page)
-//   [0x0001000 .. 0x4001000) : 4 x 16 MiB RAW10 DMA slots mapped contiguously at IOVA 0x10000000..0x14000000
+//   [0x0001000 .. 0x4001000) : 64 MiB DMA ring mapped contiguously at IOVA 0x10000000..0x14000000.
+//     - kCamModeBinned (mode=0): 4 x 4 MiB slots (0/4/8/12 MiB) — 100% ABI-compatible with legacy pre-#388
+//       OPDCamera.systemextension clients that hardcode 4 MiB slot stride AND dynamic #388+ clients.
+//     - kCamModeFull   (mode=1): 4 x 16 MiB slots (0/16/32/48 MiB) for unbinned 13MP/8MP streaming.
 constexpr uint32_t kCamShmMagic         = 0x43414d31u; // "CAM1"
 constexpr uint32_t kCamShmVersion       = 1u;
 constexpr uint32_t kCamShmHeaderBytes   = 0x1000u;     // 4 KiB
-constexpr uint32_t kCamSlotBytes        = 0x1000000u;  // 16 MiB per slot (covers 4160x3120 RAW10 = 16,224,000 B)
-constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytes; // 64 MiB (32 L3 tables)
+constexpr uint32_t kCamSlotBytesBinned  = 0x400000u;   // 4 MiB per slot (covers 2104x1560 RAW10 + 64 KiB guard)
+constexpr uint32_t kCamSlotBytesFull    = 0x1000000u;  // 16 MiB per slot (covers 4160x3120 RAW10 = 16,224,000 B)
+constexpr uint32_t kCamSlotBytes        = kCamSlotBytesFull;
+constexpr uint32_t kCamRingDmaBytes     = kCamRingSlots * kCamSlotBytesFull;   // 64 MiB (32 L3 tables)
 constexpr uint32_t kCamShmTotalBytes    = kCamShmHeaderBytes + kCamRingDmaBytes;
+constexpr uint32_t kCamShmMinTotalBytes = kCamShmHeaderBytes + kCamRingSlots * kCamSlotBytesBinned; // 16 MiB + 4 KiB
 constexpr uint8_t  kCamBufFillByte      = 0xa5u;
+
+static inline uint32_t activeSlotBytesForMode(bool fullRes) {
+    return fullRes ? kCamSlotBytesFull : kCamSlotBytesBinned;
+}
+
+static inline uint32_t sanitizeSlotBytes(uint32_t slotBytes) {
+    return (slotBytes == kCamSlotBytesFull) ? kCamSlotBytesFull : kCamSlotBytesBinned;
+}
+
+static inline uint64_t slotByteOffset(uint32_t slot, uint32_t slotBytes) {
+    return static_cast<uint64_t>(kCamShmHeaderBytes) +
+           static_cast<uint64_t>(slot % kCamRingSlots) * static_cast<uint64_t>(sanitizeSlotBytes(slotBytes));
+}
+
+static inline uint32_t slotDmaIova(uint32_t slot, uint32_t slotBytes) {
+    return kCamIovaBase + (slot % kCamRingSlots) * sanitizeSlotBytes(slotBytes);
+}
+
+static inline uint32_t resolveClientSlotBytes(uint32_t headerSlotBytes, uint64_t shmSize) {
+    if (headerSlotBytes >= kCamSlotBytesBinned &&
+        (headerSlotBytes & 0xfffu) == 0u &&
+        static_cast<uint64_t>(kCamShmHeaderBytes) +
+            static_cast<uint64_t>(kCamRingSlots) * static_cast<uint64_t>(headerSlotBytes) <= shmSize) {
+        return headerSlotBytes;
+    }
+    return kCamSlotBytesBinned;
+}
 
 // IOUserClient externalMethod selectors (Phase 4 CMIOExtension <-> Opd2515CameraUserClient).
 enum CamUcSelector : uint32_t {
@@ -493,7 +526,7 @@ struct Opd2515CamShmHeader {
     uint32_t stride;        // RAW10 16-byte aligned row stride (2048/4080 or 2640/5200)
     uint32_t blackLevel;    // 65 (SC820CS) or 64 (SC1320CS)
     uint32_t slotCount;     // kCamRingSlots (4)
-    uint32_t slotBytes;     // kCamSlotBytes (0x1000000)
+    uint32_t slotBytes;     // active slot stride: 0x400000 (binned) or 0x1000000 (full-res)
     uint32_t dataOffset;    // kCamShmHeaderBytes (0x1000)
     uint32_t latestSlot;    // index [0..3] of newest complete frame
     uint64_t frameSeq;      // monotonically increasing frame sequence number

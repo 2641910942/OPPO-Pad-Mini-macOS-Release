@@ -350,6 +350,7 @@ struct StreamState {
     uint32_t  width;
     uint32_t  height;
     uint32_t  stride;
+    uint32_t  slotBytes;
     uint32_t  vts;
     uint32_t  blackLevel;
     uint32_t  expLines;
@@ -837,7 +838,6 @@ __attribute__((noinline))
 void updateShmHeaderLocked() {
     if (!gC.shmBase) return;
     Opd2515CamShmHeader *h = reinterpret_cast<Opd2515CamShmHeader *>(gC.shmBase);
-    h->magic          = kCamShmMagic;
     h->version        = kCamShmVersion;
     h->activeCam      = gC.st.active ? static_cast<uint32_t>(gC.st.cam) : 0xffffffffu;
     h->streaming      = gC.st.active ? 1u : 0u;
@@ -846,7 +846,7 @@ void updateShmHeaderLocked() {
     h->stride         = gC.st.stride;
     h->blackLevel     = gC.st.blackLevel;
     h->slotCount      = kCamRingSlots;
-    h->slotBytes      = kCamSlotBytes;
+    __atomic_store_n(&h->slotBytes, sanitizeSlotBytes(gC.st.slotBytes), __ATOMIC_RELEASE);
     h->dataOffset     = kCamShmHeaderBytes;
     h->latestSlot     = gC.st.latestSlot;
     h->frameSeq       = gC.st.frameSeq;
@@ -857,6 +857,7 @@ void updateShmHeaderLocked() {
     h->smmuFsr        = gC.st.smmuLastFsr;
     h->expLines       = gC.st.expLines;
     h->gainQ10        = gC.st.gainQ10;
+    __atomic_store_n(&h->magic, kCamShmMagic, __ATOMIC_RELEASE);
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
@@ -1129,7 +1130,7 @@ void camPhyOffLocked() {
 }
 
 static inline void wmSetSlotAddrLocked(uint32_t slot) {
-    const uint32_t iova = kCamIovaBase + (slot % kCamRingSlots) * kCamSlotBytes;
+    const uint32_t iova = slotDmaIova(slot, gC.st.slotBytes);
     mmioWr32(gC.tfe0.va, kVfeWm23 + 0x04u, iova >> 8);
 }
 
@@ -1415,7 +1416,7 @@ bool pollCsidOnceLocked() {
 __attribute__((noinline))
 void markSlotSentinelLocked(uint32_t slot, uint32_t frameBytes) {
     if (!gC.shmBase || slot >= kCamRingSlots || frameBytes < 128u) return;
-    uint8_t *p = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(slot) * kCamSlotBytes;
+    uint8_t *p = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, gC.st.slotBytes));
     memset(p, kCamBufFillByte, 64u);
     memset(p + (frameBytes - 64u), kCamBufFillByte, 64u);
     cacheCleanInv(p, 64u);
@@ -1425,7 +1426,7 @@ void markSlotSentinelLocked(uint32_t slot, uint32_t frameBytes) {
 __attribute__((noinline))
 bool isSlotWholeLocked(uint32_t slot, uint32_t frameBytes) {
     if (!gC.shmBase || slot >= kCamRingSlots || frameBytes < 128u) return false;
-    uint8_t *p = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(slot) * kCamSlotBytes;
+    uint8_t *p = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, gC.st.slotBytes));
     cacheCleanInv(p, 64u);
     cacheCleanInv(p + (frameBytes - 64u), 64u);
     return isRingBufferFrameWhole(p, frameBytes, kCamBufFillByte);
@@ -1492,7 +1493,7 @@ void streamWorkerThread(void *, wait_result_t) {
         }
         if (gC.st.patternMode) {
             const uint32_t slot = static_cast<uint32_t>(gC.st.frameSeq % kCamRingSlots);
-            uint8_t *dst = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(slot) * kCamSlotBytes;
+            uint8_t *dst = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, gC.st.slotBytes));
             generatePatternFrame(dst, gC.st.width, gC.st.height, gC.st.stride, gC.st.frameSeq + 1u);
             gC.st.latestSlot  = slot;
             gC.st.frameSeq++;
@@ -1574,7 +1575,7 @@ void streamWorkerThread(void *, wait_result_t) {
 
         // Snapshot frame metadata and release gC.lock BEFORE the 2.5-4.1 MiB cache invalidate
         // so wait_frame / cam status / stop never stall on cache maintenance!
-        uint8_t *slotPtr    = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(doneSlot) * kCamSlotBytes;
+        uint8_t *slotPtr    = gC.shmBase + static_cast<size_t>(slotByteOffset(doneSlot, gC.st.slotBytes));
         const uint32_t w    = gC.st.width;
         const uint32_t h    = gC.st.height;
         const uint32_t strd = gC.st.stride;
@@ -1680,6 +1681,7 @@ bool startStreamLocked(CamId cam, bool fullRes = false) {
     gC.st.height      = isFront ? (fullRes ? kFrontFullH : kFrontBinH)
                                 : (fullRes ? kRearFullH  : kRearBinH);
     gC.st.stride      = raw10Stride16(gC.st.width);
+    gC.st.slotBytes   = activeSlotBytesForMode(fullRes);
     const uint32_t defaultVts = isFront
         ? (fullRes ? kFrontDefaultVts : kFrontBinVts30)
         : (fullRes ? kRearDefaultVts  : kRearBinVts30);
@@ -1694,9 +1696,10 @@ bool startStreamLocked(CamId cam, bool fullRes = false) {
 
     // Fill active frame extent (+64 KiB guard) with 0xa5 sentinel
     const uint32_t frameBytes = gC.st.stride * gC.st.height;
-    const uint32_t stampBytes = (frameBytes + 0x10000u <= kCamSlotBytes) ? (frameBytes + 0x10000u) : kCamSlotBytes;
+    const uint32_t slotBytes  = gC.st.slotBytes;
+    const uint32_t stampBytes = (frameBytes + 0x10000u <= slotBytes) ? (frameBytes + 0x10000u) : slotBytes;
     for (uint32_t s = 0u; s < kCamRingSlots; ++s) {
-        uint8_t *p = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(s) * kCamSlotBytes;
+        uint8_t *p = gC.shmBase + static_cast<size_t>(slotByteOffset(s, slotBytes));
         memset(p, kCamBufFillByte, stampBytes);
         cacheCleanInv(p, stampBytes);
     }
@@ -1915,10 +1918,11 @@ void grabFramesUnlocked(CamId cam, uint32_t wantFrames, bool fullRes = false) {
     const uint32_t fsr    = smmuReadFsrLocked();
     const uint32_t bank   = gC.st.smmuBank;
     const uint32_t smr    = gC.st.smmuSmr;
-    const uint8_t *frame  = gC.shmBase + kCamShmHeaderBytes + static_cast<size_t>(slot) * kCamSlotBytes;
+    const uint32_t slotBytes = sanitizeSlotBytes(gC.st.slotBytes);
+    const uint8_t *frame     = gC.shmBase + static_cast<size_t>(slotByteOffset(slot, slotBytes));
 
     const uint32_t expectedBytes = stride * h;
-    uint32_t extent = (expectedBytes + 0x10000u <= kCamSlotBytes) ? (expectedBytes + 0x10000u) : kCamSlotBytes;
+    uint32_t extent = (expectedBytes + 0x10000u <= slotBytes) ? (expectedBytes + 0x10000u) : slotBytes;
     while (extent > 0u && frame[extent - 1u] == kCamBufFillByte) extent--;
     measureRaw10Frame(frame, w, h, stride, bl, 4u, &gBayStats);
 
@@ -2286,7 +2290,7 @@ extern "C" int opd2515_camera_uc_start(uint32_t cam_id, uint32_t mode, uint64_t 
             out[0] = gC.st.width;
             out[1] = gC.st.height;
             out[2] = gC.st.stride;
-            out[3] = kCamSlotBytes;
+            out[3] = gC.st.slotBytes;
         }
     }
     IOLockUnlock(gC.lock);

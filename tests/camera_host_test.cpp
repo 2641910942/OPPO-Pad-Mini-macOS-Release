@@ -202,9 +202,46 @@ static void testAeRingAndRotation() {
 
     // SHM layout, SMMU L3 PTE, RAW10 stats & E3 sensor tables
     EXPECT_TRUE(sizeof(Opd2515CamShmHeader) <= kCamShmHeaderBytes);
-    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearBinW, kRearBinH) <= kCamSlotBytes);
-    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearFullW, kRearFullH) <= kCamSlotBytes);
-    EXPECT_TRUE(raw10SlotBytesPageAligned(kFrontFullW, kFrontFullH) <= kCamSlotBytes);
+    // Regression guard for #388 binned SHM ABI break (pre-#388 OPDCamera.systemextension hardcodes 4 MiB stride):
+    // Binned mode MUST use 4 MiB slots (0/4/8/12 MiB) so legacy clients align 4/4 slots (zero black-frame strobe),
+    // while Full-Res mode uses 16 MiB slots (0/16/32/48 MiB) within the same 64 MiB SMMU window.
+    EXPECT_EQ(kCamSlotBytesBinned, 0x400000u);
+    EXPECT_EQ(kCamSlotBytesFull,   0x1000000u);
+    EXPECT_EQ(kCamShmMinTotalBytes, kCamShmHeaderBytes + 4u * 0x400000u);
+    EXPECT_EQ(activeSlotBytesForMode(false), kCamSlotBytesBinned);
+    EXPECT_EQ(activeSlotBytesForMode(true),  kCamSlotBytesFull);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kFrontBinW, kFrontBinH) + 0x10000u <= kCamSlotBytesBinned);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearBinW, kRearBinH)   + 0x10000u <= kCamSlotBytesBinned);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kRearFullW, kRearFullH) + 0x10000u <= kCamSlotBytesFull);
+    EXPECT_TRUE(raw10SlotBytesPageAligned(kFrontFullW, kFrontFullH) + 0x10000u <= kCamSlotBytesFull);
+    for (uint32_t s = 0u; s < kCamRingSlots; ++s) {
+        EXPECT_EQ(slotByteOffset(s, kCamSlotBytesBinned),
+                  static_cast<uint64_t>(kCamShmHeaderBytes) + static_cast<uint64_t>(s) * 0x400000ULL);
+        EXPECT_EQ(slotDmaIova(s, kCamSlotBytesBinned), kCamIovaBase + s * 0x400000u);
+        EXPECT_EQ(slotByteOffset(s, kCamSlotBytesFull),
+                  static_cast<uint64_t>(kCamShmHeaderBytes) + static_cast<uint64_t>(s) * 0x1000000ULL);
+        EXPECT_EQ(slotDmaIova(s, kCamSlotBytesFull), kCamIovaBase + s * 0x1000000u);
+    }
+    // Client slotBytes resolution & sanitization across new 64 MiB / legacy 16 MiB kernels + corrupt/edge inputs
+    EXPECT_EQ(sanitizeSlotBytes(0u),                  kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(0x1000u),             kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(0x800000u),           kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(0xffffffffu),         kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(kCamSlotBytesBinned), kCamSlotBytesBinned);
+    EXPECT_EQ(sanitizeSlotBytes(kCamSlotBytesFull),   kCamSlotBytesFull);
+    EXPECT_EQ(slotByteOffset(kCamRingSlots + 1u, 0x800000u),
+              static_cast<uint64_t>(kCamShmHeaderBytes) + 0x400000ULL); // wrap + corrupt stride sanitized
+    EXPECT_EQ(slotDmaIova(kCamRingSlots + 2u, 0u), kCamIovaBase + 2u * 0x400000u);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesBinned, kCamShmTotalBytes),    kCamSlotBytesBinned);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesFull,   kCamShmTotalBytes),    kCamSlotBytesFull);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesBinned, kCamShmMinTotalBytes), kCamSlotBytesBinned);
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesFull,   kCamShmMinTotalBytes), kCamSlotBytesBinned); // out-of-bounds clamped
+    EXPECT_EQ(resolveClientSlotBytes(0u,                  kCamShmTotalBytes),    kCamSlotBytesBinned);
+    EXPECT_EQ(resolveClientSlotBytes(0x3ff000u,           kCamShmTotalBytes),    kCamSlotBytesBinned); // page-aligned but < 4 MiB
+    EXPECT_EQ(resolveClientSlotBytes(0x400001u,           kCamShmTotalBytes),    kCamSlotBytesBinned); // unaligned rejected
+    EXPECT_EQ(resolveClientSlotBytes(0x40000000u,         kCamShmTotalBytes),    kCamSlotBytesBinned); // 32-bit overflow boundary
+    EXPECT_EQ(resolveClientSlotBytes(0xfffff000u,         kCamShmTotalBytes),    kCamSlotBytesBinned); // near UINT32_MAX
+    EXPECT_EQ(resolveClientSlotBytes(kCamSlotBytesBinned, 0u),                   kCamSlotBytesBinned); // zero shmSize fallback
     EXPECT_EQ(raw10Stride16(kRearFullW), 5200u);
     EXPECT_EQ(raw10Stride16(kFrontFullW), 4080u);
     const uint64_t pte = buildSmmuL3Pte(0x88123456ULL);

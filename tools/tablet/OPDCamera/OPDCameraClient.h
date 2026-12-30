@@ -53,7 +53,10 @@ public:
         mach_vm_address_t addr = 0;
         mach_vm_size_t    size = 0;
         kr = IOConnectMapMemory64(conn_, 0, mach_task_self(), &addr, &size, kIOMapAnywhere);
-        if (kr != KERN_SUCCESS || addr == 0 || size < kCamShmTotalBytes) {
+        if (kr != KERN_SUCCESS || addr == 0 || size < kCamShmMinTotalBytes) {
+            if (kr == KERN_SUCCESS && addr != 0) {
+                (void)IOConnectUnmapMemory64(conn_, 0, mach_task_self(), addr);
+            }
             IOServiceClose(conn_);
             conn_ = IO_OBJECT_NULL;
             return false;
@@ -77,6 +80,7 @@ public:
     }
 
     bool isOpen() const { return conn_ != IO_OBJECT_NULL && shmBase_ != nullptr; }
+    bool supportsFullRes() const { return isOpen() && shmSize_ >= kCamShmTotalBytes; }
 
     bool getCaps(uint64_t out[4]) {
         if (!open()) return false;
@@ -134,11 +138,18 @@ public:
         return shmBase_ ? reinterpret_cast<const Opd2515CamShmHeader *>(shmBase_) : nullptr;
     }
 
-    const uint8_t *slotData(uint32_t slotIdx) const {
+    const uint8_t *slotData(uint32_t slotIdx, uint32_t expectedSlotBytes = 0u) const {
         if (!shmBase_ || slotIdx >= kCamRingSlots) return nullptr;
         const Opd2515CamShmHeader *h = header();
-        const size_t slotBytes = (h && h->magic == kCamShmMagic && h->slotBytes >= 0x400000u)
-            ? static_cast<size_t>(h->slotBytes) : static_cast<size_t>(kCamSlotBytes);
+        uint32_t hdrSlotBytes = 0u;
+        if (h && __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE) == kCamShmMagic) {
+            hdrSlotBytes = __atomic_load_n(&h->slotBytes, __ATOMIC_ACQUIRE);
+        }
+        const uint32_t resolved = resolveClientSlotBytes(hdrSlotBytes, shmSize_);
+        if (expectedSlotBytes != 0u && resolved != expectedSlotBytes) {
+            return nullptr;
+        }
+        const size_t slotBytes = static_cast<size_t>(resolved);
         const size_t off = kCamShmHeaderBytes + static_cast<size_t>(slotIdx) * slotBytes;
         if (off + slotBytes > shmSize_) return nullptr;
         return shmBase_ + off;
