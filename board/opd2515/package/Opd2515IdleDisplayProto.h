@@ -149,14 +149,29 @@ inline Session classify(const Console &c, uint32_t originalUid, uint32_t origina
     return Session::Transition;
 }
 
-enum class State { DISABLED, MONITORING, LOCK_PENDING, OFF_PENDING, SCREEN_OFF, WAKING, BLOCKED };
+enum class State { DISABLED, MONITORING, LOCK_PENDING, OFF_PENDING, SCREEN_OFF, WAKING, BLOCKED, GRACE_LOCK_PENDING };
 enum class Action { None, WouldOff, Lock, Submit };
+enum class LockReason { None, PreOff, GraceExpired };
+
+constexpr uint64_t kGraceImmediate = 0;
+constexpr uint64_t kGraceNever = 0x7fffffffULL; // INT32_MAX ("Never" / screenLock off)
+constexpr uint64_t kGraceUnknown = UINT64_MAX;  // fail-closed -> immediate lock
+
+inline uint64_t effectiveGraceSec(uint64_t raw, uint64_t continuousMs) {
+    if (raw == kGraceUnknown || raw > kGraceNever) return kGraceImmediate;
+    if (raw == kGraceNever) return kGraceNever;
+    if (raw > 0 && !continuousMs) return kGraceImmediate; // broken clock fails closed
+    return raw;
+}
+
 struct Sample {
     Hardware hw;
     Supply supply;
     uint64_t timeout, hidIdle, nowMs;
     Session session;
     bool clear, uiClaimed;
+    uint64_t graceSec = kGraceImmediate;
+    uint64_t continuousMs = 0;
 
     uint64_t idleSeconds() const {
         const uint64_t idle = hidIdle < hw.wakeAge ? hidIdle : hw.wakeAge;
@@ -179,8 +194,46 @@ inline PollInterval nextPoll(bool confirming, const Sample &s) {
     return {ms, ms / 10};
 }
 
+inline PollInterval clampPollForGrace(PollInterval base, uint64_t remainingMs, bool sessionResolved = true) {
+    if (remainingMs == UINT64_MAX || base.delayMs <= 200u) return base;
+    if (remainingMs == 0 && !sessionResolved) {
+        // Avoid spinning at 200 ms if session classification is transiently unavailable while dark.
+        const uint32_t backoff = 2000u;
+        return base.delayMs <= backoff ? base : PollInterval{backoff, 200u};
+    }
+    if (remainingMs >= base.delayMs) return base;
+    const uint32_t ms = remainingMs < 200 ? 200u : static_cast<uint32_t>(remainingMs);
+    const uint32_t leeway = ms / 10u < 10u ? 10u : ms / 10u;
+    return {ms, leeway};
+}
+
 constexpr uint64_t kIntentMs = 2000;
 constexpr uint64_t kLockMs = 8000;
+constexpr uint64_t kGraceSettleMs = 2000; // exceeds 500 ms kernel TTL + 500 ms sample staleness
+
+struct LockIntentValidation {
+    Hardware hw;
+    uint64_t intentSeq, intentModeToken, intentEpoch, intentActivity;
+    uint64_t nowMs, hidIdleSec;
+    bool graceExpired, hidIdleValid, sessionReady;
+};
+
+// Pure single-source validation shared by OPDTouchControl (OPDIdleLockIsCurrent) and Gate C.
+inline bool validateIdleLockIntent(const LockIntentValidation &v) {
+    if (!v.intentSeq || v.nowMs < v.intentSeq || v.nowMs - v.intentSeq >= kIntentMs) return false;
+    if (!v.sessionReady) return false;
+    if (v.hw.mode() != 2 || v.hw.modeToken != v.intentModeToken) return false;
+    if (v.graceExpired) {
+        // Grace-period expiry can fire while the panel is still dark or on the immediate
+        // wake edge (where wake input resets HID idle and advances epoch by 1).
+        const bool nextEpoch = (v.intentEpoch < UINT64_MAX) && (v.hw.epoch == v.intentEpoch + 1);
+        return v.hw.epoch == v.intentEpoch || nextEpoch;
+    }
+    return guardHardware(v.hw) == Reject::None &&
+           v.hw.epoch == v.intentEpoch &&
+           v.hw.activity == v.intentActivity &&
+           v.hidIdleValid && v.hidIdleSec >= kIntentMs / 1000;
+}
 
 struct Policy {
     State state = State::DISABLED;
@@ -191,19 +244,174 @@ struct Policy {
     uint64_t attemptedMs = 0;
     uint64_t observedToken = 0;
 
+    // Grace-period state for unlocked idle screen-off (0 < graceSec < kGraceNever).
+    bool graceArmed = false;
+    uint64_t graceOffMs = 0;        // continuousMs when unlocked idle Submit was issued
+    uint64_t graceSubmitMs = 0;     // nowMs when unlocked idle Submit was issued (survives stop())
+    uint64_t graceSubmitEpoch = 0;  // hw.epoch at Submit; panel-off = +1, wake = +2
+    uint64_t graceModeToken = 0;    // hw.modeToken at Submit
+    uint64_t graceLockMs = 0;       // nowMs when GraceExpired Action::Lock was issued
+    uint64_t graceWakeWaitMs = 0;   // nowMs when wake observed transient Unknown/Transition session
+    bool graceDarkLockAttempted = false; // dark-screen expiry timed out; suppress dark storm, keep wake lock
+    bool graceLockWasDark = false;       // active GRACE_LOCK_PENDING started while screenOff
+    LockReason lockReason = LockReason::None;
+    bool lastGraceLockSucceeded = false;
+
+    void clearGrace() {
+        graceArmed = false;
+        graceOffMs = 0;
+        graceSubmitMs = 0;
+        graceSubmitEpoch = 0;
+        graceModeToken = 0;
+        graceLockMs = 0;
+        graceWakeWaitMs = 0;
+        graceDarkLockAttempted = false;
+        graceLockWasDark = false;
+    }
+
     bool confirming() const {
-        return state == State::LOCK_PENDING || state == State::OFF_PENDING;
+        return state == State::LOCK_PENDING || state == State::OFF_PENDING ||
+               state == State::GRACE_LOCK_PENDING;
+    }
+
+    bool graceExpired(const Sample &s) const {
+        const uint64_t eff = effectiveGraceSec(s.graceSec, s.continuousMs);
+        if (eff == kGraceNever) return false;
+        if (eff == kGraceImmediate) return true;
+        if (!s.continuousMs || s.continuousMs < graceOffMs) return true; // fail-closed on clock anomaly
+        return (s.continuousMs - graceOffMs) >= eff * 1000ULL;
+    }
+
+    uint64_t graceRemainingMs(const Sample &s) const {
+        if (!graceArmed) return UINT64_MAX;
+        const uint64_t eff = effectiveGraceSec(s.graceSec, s.continuousMs);
+        if (eff == kGraceNever) return UINT64_MAX;
+        if (eff == kGraceImmediate || !s.continuousMs || s.continuousMs < graceOffMs) return 0;
+        const uint64_t elapsed = s.continuousMs - graceOffMs;
+        const uint64_t limit = eff * 1000ULL;
+        return elapsed >= limit ? 0 : limit - elapsed;
     }
 
     Action stop(State next) {
         state = next;
         pending = {};
+        graceLockWasDark = false;
         return Action::None;
+    }
+
+    Action resetAll(State next) {
+        clearGrace();
+        lockReason = LockReason::None;
+        lastGraceLockSucceeded = false;
+        return stop(next);
+    }
+
+    // Roll back an unlocked idle Submit that the kernel rejected synchronously.
+    void cancelSubmit() {
+        clearGrace();
+        lockReason = LockReason::None;
+        pending = {};
     }
 
     Action step(const Sample &s) {
         const Hardware &h = s.hw;
-        if (!h.mode()) return stop(State::DISABLED);
+        lastGraceLockSucceeded = false;
+        if (!h.mode()) return resetAll(State::DISABLED);
+
+        // Wait for an expired-grace lock to complete (at most one lock per off-cycle).
+        // Only Session::Locked is positive lock evidence; Session::Transition / Unknown must
+        // keep waiting so gIntent is not cancelled before OPDTouchControl claims it.
+        if (state == State::GRACE_LOCK_PENDING) {
+            if (h.mode() != 2 || h.modeToken != graceModeToken) return resetAll(State::BLOCKED);
+            if (s.session == Session::Locked) {
+                clearGrace();
+                lockReason = LockReason::None;
+                lastGraceLockSucceeded = true;
+                return stop(h.screenOff ? State::SCREEN_OFF : State::WAKING);
+            }
+            if (s.session == Session::Other) {
+                return resetAll(h.screenOff ? State::SCREEN_OFF : State::BLOCKED);
+            }
+            const uint64_t elapsed = s.nowMs >= graceLockMs ? s.nowMs - graceLockMs : kLockMs;
+            if (elapsed >= kLockMs || (!s.uiClaimed && elapsed >= kIntentMs)) {
+                if (graceLockWasDark) {
+                    // Suppress further dark-screen retries (zero dark storm / spin), but preserve
+                    // graceArmed so waking the panel still gets one wake-time lock (never fail open).
+                    graceDarkLockAttempted = true;
+                    lockReason = LockReason::None;
+                    return stop(h.screenOff ? State::SCREEN_OFF : State::WAKING);
+                }
+                return resetAll(h.screenOff ? State::SCREEN_OFF : State::BLOCKED);
+            }
+            return Action::None;
+        }
+
+        // Monitor an active unlocked idle screen-off grace window across awake and deep sleep.
+        if (graceArmed) {
+            if (h.mode() != 2 || h.modeToken != graceModeToken) {
+                clearGrace();
+                lockReason = LockReason::None;
+            } else if (h.screenOff) {
+                graceWakeWaitMs = 0;
+                if (s.session == Session::Locked || s.session == Session::Other) {
+                    clearGrace();
+                    lockReason = LockReason::None;
+                    observedToken = 0;
+                    return stop(State::SCREEN_OFF);
+                }
+                if (!graceDarkLockAttempted && s.session == Session::Desktop && graceExpired(s)) {
+                    graceLockMs = s.nowMs;
+                    pending = {h.epoch, h.activity, h.modeToken, s.nowMs, 0, 0, 1};
+                    lockReason = LockReason::GraceExpired;
+                    graceLockWasDark = true;
+                    state = State::GRACE_LOCK_PENDING;
+                    return Action::Lock;
+                }
+                observedToken = 0;
+                return stop(State::SCREEN_OFF);
+            } else if (graceSubmitEpoch <= UINT64_MAX - 2 && h.epoch >= graceSubmitEpoch + 2) {
+                // Completed off->on cycle (+1 panel off, +2 panel on), including after deep sleep.
+                if (s.session == Session::Locked || s.session == Session::Other) {
+                    clearGrace();
+                    lockReason = LockReason::None;
+                    return stop(State::WAKING);
+                }
+                if (s.session == Session::Unknown || s.session == Session::Transition) {
+                    // Fail closed on transient wake handoff: wait for console session to settle.
+                    if (!graceWakeWaitMs) graceWakeWaitMs = s.nowMs;
+                    const uint64_t waited = s.nowMs >= graceWakeWaitMs ? s.nowMs - graceWakeWaitMs : kLockMs;
+                    if (waited < kLockMs) {
+                        state = State::WAKING;
+                        pending = {};
+                        return Action::None;
+                    }
+                    return resetAll(State::BLOCKED);
+                }
+                graceWakeWaitMs = 0;
+                if (s.session == Session::Desktop && graceExpired(s)) {
+                    graceLockMs = s.nowMs;
+                    pending = {h.epoch, h.activity, h.modeToken, s.nowMs, 0, 0, 1};
+                    lockReason = LockReason::GraceExpired;
+                    graceLockWasDark = false;
+                    state = State::GRACE_LOCK_PENDING;
+                    return Action::Lock;
+                }
+                clearGrace();
+                lockReason = LockReason::None;
+                return stop(State::WAKING);
+            } else {
+                // Either panel has not started turning off (epoch == submitEpoch) or we observed
+                // a lockless torn read during panel sleep-in (epoch == submitEpoch + 1, !screenOff).
+                // Keep graceArmed across the full settle window (independent of pending.ttlMs / stop()).
+                if (graceSubmitMs && s.nowMs >= graceSubmitMs &&
+                    s.nowMs - graceSubmitMs < kGraceSettleMs) {
+                    return Action::None;
+                }
+                clearGrace();
+                lockReason = LockReason::None;
+            }
+        }
+
         if (h.screenOff) {
             observedToken = 0;
             return stop(State::SCREEN_OFF);
@@ -262,15 +470,56 @@ struct Policy {
             if (pending.issuedMs && s.nowMs - pending.issuedMs < pending.ttlMs)
                 return Action::None;
             pending = {h.epoch, h.activity, h.modeToken, s.nowMs, s.nowMs, 500, 1};
+            lockReason = LockReason::None;
+            state = State::BLOCKED;
+            return Action::Submit;
+        }
+        const uint64_t effGrace = effectiveGraceSec(s.graceSec, s.continuousMs);
+        if (effGrace > kGraceImmediate) {
+            if (pending.issuedMs && s.nowMs >= pending.issuedMs &&
+                s.nowMs - pending.issuedMs < pending.ttlMs) {
+                return Action::None;
+            }
+            pending = {h.epoch, h.activity, h.modeToken, s.nowMs, s.nowMs, 500, 1};
+            clearGrace();
+            if (effGrace < kGraceNever) {
+                graceArmed = true;
+                graceOffMs = s.continuousMs;
+                graceSubmitMs = s.nowMs;
+                graceSubmitEpoch = h.epoch;
+                graceModeToken = h.modeToken;
+            }
+            lockReason = LockReason::None;
             state = State::BLOCKED;
             return Action::Submit;
         }
         if (attemptedMs && s.nowMs - attemptedMs < 60000) return stop(State::BLOCKED);
         attemptedMs = s.nowMs;
         pending = {h.epoch, h.activity, h.modeToken, s.nowMs, 0, 0, 1};
+        lockReason = LockReason::PreOff;
         state = State::LOCK_PENDING;
         return Action::Lock;
     }
 };
+
+// Pure single-source poll interval selector covering confirming, dark grace deadline,
+// dark unresolved-session backoff, wake-handoff wait, and unlocked Submit settle window.
+inline PollInterval nextPollForPolicy(const Policy &p, const Sample &s) {
+    const PollInterval base = nextPoll(p.confirming(), s);
+    if (p.confirming() || !p.graceArmed) return base;
+    if (s.hw.screenOff) {
+        if (p.graceDarkLockAttempted) return base; // dark retry suppressed; keep 30 s dark poll
+        return clampPollForGrace(base, p.graceRemainingMs(s), s.session == Session::Desktop);
+    }
+    if (p.graceWakeWaitMs != 0 || p.graceDarkLockAttempted) return {200u, 10u};
+    // Unlocked Submit settle window (!screenOff): clamp so an interrupted/rejected Submit
+    // always disarms promptly at kGraceSettleMs instead of lingering for 15-60 s.
+    uint64_t settleRem = 0;
+    if (p.graceSubmitMs && s.nowMs >= p.graceSubmitMs &&
+        s.nowMs - p.graceSubmitMs < kGraceSettleMs) {
+        settleRem = kGraceSettleMs - (s.nowMs - p.graceSubmitMs);
+    }
+    return clampPollForGrace(base, settleRem, true);
+}
 
 } // namespace opd_idle

@@ -53,6 +53,24 @@ uint64_t readTimeout(Supply &supply) {
     return timeoutSec(supply, setting(prefs, @"Battery Power"), setting(prefs, @"AC Power"));
 }
 
+// Read AppleKeyStore Lock Screen grace period in seconds via MobileKeyBag.
+// Fails closed (kGraceUnknown -> immediate lock) if unavailable or malformed.
+uint64_t readGracePeriodSec() {
+    static auto getGrace = reinterpret_cast<CFDictionaryRef (*)(CFDictionaryRef)>([]() -> void * {
+        void *handle = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
+                              RTLD_LAZY | RTLD_LOCAL);
+        return handle ? dlsym(handle, "MKBDeviceGetGracePeriod") : nullptr;
+    }());
+    if (!getGrace) return kGraceUnknown;
+    NSDictionary *dict = CFBridgingRelease(getGrace(nullptr));
+    if (![dict isKindOfClass:NSDictionary.class]) return kGraceUnknown;
+    id value = dict[@"GracePeriod"];
+    if (!integer(value)) return kGraceUnknown;
+    const long long sec = [value longLongValue];
+    if (sec < 0 || static_cast<uint64_t>(sec) > kGraceNever) return kGraceUnknown;
+    return static_cast<uint64_t>(sec);
+}
+
 id property(io_registry_entry_t entry, CFStringRef key) {
     return CFBridgingRelease(IORegistryEntryCreateCFProperty(entry, key, nullptr, 0));
 }
@@ -198,6 +216,7 @@ struct Intent {
     Owner owner;
     Request request;
     Identity claimant;
+    bool graceExpired;
 };
 // No PM calls, sleeps, or authentication operations under this mutex.
 std::mutex gIntentLock;
@@ -280,16 +299,24 @@ struct Monitor {
         const int mode = restoreMode() ? readMode() : -1;
         if (mode <= 0) {
             if (policy.confirming()) publish({});
-            policy.stop(State::DISABLED);
+            policy.resetAll(State::DISABLED);
             if (mode < 0) return {5000, 500};
             return nextPoll(false, s);
         }
         const bool pending = policy.confirming();
+        const bool trackingGrace = policy.graceArmed;
         if (!pending) job = {};
         s.nowMs = uptimeMs();
-        if (!readHardware(s.hw) || s.hw.mode() != static_cast<unsigned>(mode)) {
+        const bool hwOk = readHardware(s.hw);
+        if (!hwOk || s.hw.mode() != static_cast<unsigned>(mode)) {
             if (pending) publish({});
-            policy.stop(State::BLOCKED);
+            if (!hwOk) {
+                // Transient sysctl read failure (e.g. overlapping EBUSY): preserve graceArmed
+                // so an unconfirmed grace-expired lock or settling Submit recovers on retry.
+                policy.stop(State::BLOCKED);
+            } else {
+                policy.resetAll(State::BLOCKED);
+            }
             report("status unavailable", s);
             return {2000, 200};
         }
@@ -297,18 +324,21 @@ struct Monitor {
         bool curtainLocked = false;
         bool curtainShouldAutoOff = false;
         uint64_t curtainLeftSec = UINT64_MAX;
-        if (!s.hw.screenOff) {
-            s.timeout = readTimeout(s.supply);
-            s.clear = readIdle(s.hidIdle);
-            if (s.clear && s.timeout && s.timeout != UINT64_MAX && s.idleSeconds() >= s.timeout &&
-                guardHardware(s.hw) == Reject::None) {
-                s.clear = readAssertions(job);
+        if (!s.hw.screenOff || trackingGrace || pending) {
+            s.graceSec = readGracePeriodSec();
+            if (!s.hw.screenOff) {
+                s.timeout = readTimeout(s.supply);
+                s.clear = readIdle(s.hidIdle);
+                if (s.clear && s.timeout && s.timeout != UINT64_MAX && s.idleSeconds() >= s.timeout &&
+                    guardHardware(s.hw) == Reject::None) {
+                    s.clear = readAssertions(job);
+                }
             }
-            s.session = readConsole(pending ? owner : Owner{}, current);
-            // Plan B Hot Curtain Lock: evaluate via shared OPDCurtainPolicy (same-source Gate C).
-            // Never match unknown console (current.uid == 0).
+            s.session = readConsole((pending || trackingGrace) ? owner : Owner{}, current);
+            // Plan B Hot Curtain Lock: evaluate via shared OPDCurtainPolicy (same-source Gate C),
+            // including dark-screen GRACE_LOCK_PENDING confirmation. Never match unknown console.
             if (current.uid != 0u) {
-                const bool hwClear = s.clear && (guardHardware(s.hw) == Reject::None);
+                const bool hwClear = !s.hw.screenOff && s.clear && (guardHardware(s.hw) == Reject::None);
                 evaluateCurtainForIdle(current.uid, s.hw.screenOff, hwClear,
                                        s.hw.wakeAge, s.hidIdle, s.hw.inputAge,
                                        curtainLocked, curtainShouldAutoOff, curtainLeftSec);
@@ -329,22 +359,27 @@ struct Monitor {
             curtainShouldAutoOff = false;
         }
         s.nowMs = now;
-
+        s.continuousMs = continuousMs();
         const Action action = policy.step(s);
         if (pending && !policy.confirming()) publish({});
         if (action == Action::WouldOff) {
             os_log(OS_LOG_DEFAULT, "[idle] WOULD_OFF epoch=%llu idle=%llu wake=%llu timeout=%llu supply=%d",
                    s.hw.epoch, s.hidIdle, s.hw.wakeAge, s.timeout, static_cast<int>(s.supply));
         } else if (action == Action::Lock) {
-            owner = current;
-            publish({owner, policy.pending, {}});
+            const bool graceExp = (policy.lockReason == LockReason::GraceExpired);
+            if (!graceExp || !owner.uid) owner = current;
+            publish({owner, policy.pending, {}, graceExp});
             notify_post(kNotification);
         } else if (action == Action::Submit) {
+            if (policy.graceArmed) owner = current;
             if (sysctlbyname("kern.opd2515.idle_display_request", nullptr, nullptr,
-                             &policy.pending, sizeof(policy.pending)))
+                             &policy.pending, sizeof(policy.pending))) {
+                policy.cancelSubmit();
                 report("kernel rejected request", s);
-            else os_log(OS_LOG_DEFAULT, "[idle] enqueued seq=%llu epoch=%llu",
-                        policy.pending.seq, policy.pending.epoch);
+            } else {
+                os_log(OS_LOG_DEFAULT, "[idle] enqueued seq=%llu epoch=%llu graceArmed=%d",
+                       policy.pending.seq, policy.pending.epoch, policy.graceArmed ? 1 : 0);
+            }
         } else if (curtainLocked && curtainShouldAutoOff && s.clear &&
                    s.session == Session::Locked && mode == 2 &&
                    !s.hw.screenOff && guardHardware(s.hw) == Reject::None) {
@@ -363,11 +398,15 @@ struct Monitor {
                 }
             }
         } else if (pending && !policy.confirming()) {
-            report("lock not confirmed or policy changed, cancelled", s);
+            if (policy.lastGraceLockSucceeded) {
+                os_log(OS_LOG_DEFAULT, "[idle] grace-expired lock confirmed epoch=%llu", s.hw.epoch);
+            } else {
+                report("lock not confirmed or policy changed, cancelled", s);
+            }
         } else if (!s.hw.screenOff && (!s.clear || s.timeout == UINT64_MAX)) {
             report("display assertion or unavailable sample", s);
         }
-        PollInterval iv = nextPoll(policy.confirming(), s);
+        PollInterval iv = nextPollForPolicy(policy, s);
         // Schedule accurate ~12s curtain auto-screen-off while lit:
         // - If hw is clear, wake cleanly right at the 12s deadline.
         // - If transiently blocked by Camera (3s face scan) or Input, re-check in 2s instead of 60s.
@@ -436,6 +475,8 @@ void startIdleDisplayMonitor() {
         if (store && SCDynamicStoreSetNotificationKeys(store, (__bridge CFArrayRef)keys, nullptr))
             SCDynamicStoreSetDispatchQueue(store, gQueue);
     });
+    // Hardware panel off/on transitions wake this monitor immediately via
+    // opd-unlockd's single startScreenWaitBridge() -> kickIdleDisplayMonitor().
 }
 
 void kickIdleDisplayMonitor() {
@@ -479,11 +520,13 @@ std::string claimIdleLock(uid_t uid, pid_t pid, uint32_t audit, const std::strin
     Identity ui = process(pid, uid, kUI);
     std::lock_guard<std::mutex> guard(gIntentLock);
     const auto &r = gIntent.request;
+    const uint64_t now = uptimeMs();
     if (!ui.birth || uid != gIntent.owner.uid || audit != gIntent.owner.audit ||
-        gIntent.claimant.pid || !r.seq || uptimeMs() - r.seq >= kIntentMs) return denied;
+        gIntent.claimant.pid || !r.seq || now < r.seq || now - r.seq >= kIntentMs) return denied;
     gIntent.claimant = ui;
     return "{\"ok\":true,\"audit\":" + std::to_string(audit) +
            ",\"epoch\":" + std::to_string(r.epoch) + ",\"seq\":" + std::to_string(r.seq) +
            ",\"activity\":" + std::to_string(r.activity) + ",\"modeToken\":" +
-           std::to_string(r.modeToken) + "}";
+           std::to_string(r.modeToken) + ",\"graceExpired\":" +
+           (gIntent.graceExpired ? "true" : "false") + "}";
 }

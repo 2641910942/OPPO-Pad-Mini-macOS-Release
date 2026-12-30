@@ -41,17 +41,27 @@ BOOL OPDIdleLockIsCurrent(NSDictionary *intent) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     Hardware hw{};
     uint64_t idle = 0;
-    const uint64_t issued = [intent[@"seq"] unsignedLongLongValue];
-    return issued && [session[@"kCGSSessionAuditIDKey"] isEqual:intent[@"audit"]] &&
-           [session[@"kCGSSessionOnConsoleKey"] boolValue] &&
-           [session[@"kCGSessionLoginDoneKey"] boolValue] &&
-           ![session[@"CGSSessionScreenIsLocked"] boolValue] &&
-           readHardware(hw) && hw.mode() == 2 && guardHardware(hw) == Reject::None &&
-           hw.modeToken == [intent[@"modeToken"] unsignedLongLongValue] &&
-           hw.epoch == [intent[@"epoch"] unsignedLongLongValue] &&
-           hw.activity == [intent[@"activity"] unsignedLongLongValue] &&
-           readIdle(idle) && idle >= kIntentMs / 1000 && // also catch fresh USB HID input
-           uptimeMs() - issued < kIntentMs;
+    const bool sessionReady =
+        [session[@"kCGSSessionAuditIDKey"] isEqual:intent[@"audit"]] &&
+        [session[@"kCGSSessionOnConsoleKey"] boolValue] &&
+        [session[@"kCGSessionLoginDoneKey"] boolValue] &&
+        ![session[@"CGSSessionScreenIsLocked"] boolValue];
+    if (!sessionReady || !readHardware(hw)) return NO;
+    const bool graceExpired = [intent[@"graceExpired"] boolValue];
+    const bool idleOk = graceExpired ? true : readIdle(idle);
+    const LockIntentValidation v{
+        hw,
+        [intent[@"seq"] unsignedLongLongValue],
+        [intent[@"modeToken"] unsignedLongLongValue],
+        [intent[@"epoch"] unsignedLongLongValue],
+        [intent[@"activity"] unsignedLongLongValue],
+        uptimeMs(),
+        idle,
+        graceExpired,
+        idleOk,
+        sessionReady,
+    };
+    return validateIdleLockIntent(v) ? YES : NO;
 }
 
 @interface OPDLockScreenSpaceController ()

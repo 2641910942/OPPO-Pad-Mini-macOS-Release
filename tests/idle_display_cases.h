@@ -394,7 +394,662 @@ inline int run() {
     check(49, readStatus(EBUSY, EBUSY, false, 2), "persistent busy stops after one retry");
     check(50, readStatus(EIO, 0, false, 1), "no retry on other errors");
     check(51, readStatus(EBUSY, 0, true, 2), "reject unterminated retry without publishing it");
-    printf("idle_display_host_test: %d/51 passed\n", 51 - failures);
+
+    // 52..75: Lock Screen grace period integration (immediate, timed, never, deep sleep,
+    // fail-closed, torn-read/settle window, transient session/readHardware recovery, rollback,
+    // dark-timeout wake fallback, poll clamp / nextPollForPolicy, timeouts, intent validation).
+    // 52: Unknown / out-of-range / broken clock fails closed to immediate lock.
+    {
+        bool failClosed = true;
+        for (uint64_t badGrace : {kGraceUnknown, kGraceNever + 1, UINT64_MAX - 1}) {
+            Policy p;
+            Sample g = sample(Supply::Battery, 300);
+            g.graceSec = badGrace;
+            g.continuousMs = 500000;
+            failClosed &= (p.step(g) == Action::Lock && p.lockReason == LockReason::PreOff && !p.graceArmed);
+        }
+        Policy zeroClock;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 0; // broken continuous clock must fail closed
+        failClosed &= (zeroClock.step(g) == Action::Lock && zeroClock.lockReason == LockReason::PreOff);
+        check(52, failClosed, "unknown/overflow grace or zero continuous clock fails closed to immediate lock");
+    }
+
+    // 53: GracePeriod = Never (INT32_MAX) turns screen off without locking and wakes unlocked even hours later.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = kGraceNever;
+        g.continuousMs = 500000;
+        bool ok = (p.step(g) == Action::Submit && !p.graceArmed &&
+                   validate(g.hw, p.pending, g.nowMs) == Reject::None);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 1000;
+        g.continuousMs += 36000000ULL; // 10 hours later
+        ok &= (p.step(g) == Action::None && p.state == State::SCREEN_OFF);
+        g.hw.screenOff = false;
+        ++g.hw.epoch;
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        ok &= (p.step(g) == Action::None && p.state == State::WAKING);
+        check(53, ok, "grace=Never submits screen-off without locking and never locks on wake");
+    }
+
+    // 54: Timed grace (300 s) turns screen off without pre-locking and wakes password-free within 300 s.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed &&
+                   validate(g.hw, p.pending, g.nowMs) == Reject::None);
+        // Duplicate poll during live 500 ms submit window does not re-submit or lock.
+        g.nowMs += 100;
+        g.continuousMs += 100;
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        // Panel turns off.
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 400;
+        g.continuousMs += 400;
+        ok &= (p.step(g) == Action::None && p.state == State::SCREEN_OFF && p.graceArmed);
+        // 299 s elapsed (1 s remaining): still unlocked, poll tightens to 1000 ms.
+        g.nowMs += 298500;
+        g.continuousMs += 298500;
+        ok &= (p.step(g) == Action::None && p.state == State::SCREEN_OFF && p.graceRemainingMs(g) == 1000);
+        const PollInterval clamped = clampPollForGrace(nextPoll(false, g), p.graceRemainingMs(g));
+        ok &= (clamped.delayMs == 1000 && clamped.leewayMs == 100);
+        // User wakes at 299 s -> password-free wake, grace disarmed.
+        g.hw.screenOff = false;
+        ++g.hw.epoch;
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        ok &= (p.step(g) == Action::None && p.state == State::WAKING && !p.graceArmed);
+        check(54, ok, "timed grace (300s) skips pre-lock, clamps dark poll, and wakes unlocked before expiry");
+    }
+
+    // 55: Timed grace expires while screen stays off (awake/AC) -> locks while dark, clears grace on Locked.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired &&
+               p.state == State::GRACE_LOCK_PENDING && p.confirming());
+        // UI claims and session transitions to Locked -> grace clears cleanly.
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        g.uiClaimed = true;
+        g.session = Session::Locked;
+        ok &= (p.step(g) == Action::None && p.state == State::SCREEN_OFF && !p.graceArmed);
+        // Waking now stays locked without issuing any second lock.
+        g.hw.screenOff = false;
+        ++g.hw.epoch;
+        g.hw.wakeAge = 0;
+        ok &= (p.step(g) == Action::None && p.state == State::WAKING && !p.graceArmed);
+        check(55, ok, "timed grace expiring while dark locks immediately and clears on Locked");
+    }
+
+    // 56: Deep sleep blind-poll: panel went off & deep-slept 6 min without any dark poll, then woke -> locks once, never loops on unlock.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        // Next poll occurs AFTER deep sleep wake: screenOff=false, epoch=+2, uptime barely moved (+10s), continuousMs moved +360s!
+        g.hw.screenOff = false;
+        g.hw.epoch += 2;
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        g.nowMs += 10000;
+        g.continuousMs += 360000;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired &&
+               p.state == State::GRACE_LOCK_PENDING);
+        // UI locks -> user unlocks back to Desktop on the SAME epoch -> MUST NOT re-lock!
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        g.uiClaimed = true;
+        g.session = Session::Locked;
+        ok &= (p.step(g) == Action::None && !p.graceArmed);
+        g.nowMs += 3000;
+        g.continuousMs += 3000;
+        g.uiClaimed = false;
+        g.session = Session::Desktop;
+        ok &= (p.step(g) == Action::None && p.state == State::MONITORING && !p.graceArmed);
+        check(56, ok, "deep sleep past grace locks immediately on wake (continuous clock) and never re-locks after unlock");
+    }
+
+    // 57: Deep sleep blind-poll WITHIN grace period (<300 s) -> password-free wake.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = false;
+        g.hw.epoch += 2;
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        g.nowMs += 10000;
+        g.continuousMs += 120000; // 2 min < 5 min
+        ok &= (p.step(g) == Action::None && p.state == State::WAKING && !p.graceArmed);
+        check(57, ok, "deep sleep wake within grace period stays unlocked without dark poll");
+    }
+
+    // 58: Rejected/expired unlocked Submit (epoch unchanged past kGraceSettleMs) clears graceArmed.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        // Submit expired without panel turning off; user touched screen (hidIdle=0) after settle window.
+        g.nowMs += kGraceSettleMs;
+        g.continuousMs += kGraceSettleMs;
+        g.hidIdle = 0;
+        ok &= (p.step(g) == Action::None && !p.graceArmed && p.state == State::MONITORING);
+        check(58, ok, "rejected/expired unlocked Submit clears graceArmed without spurious lock");
+    }
+
+    // 59: Live tightening of grace period (300 s -> 0 s or unknown) while screen is dark locks immediately.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 5000;
+        g.continuousMs += 5000;
+        ok &= (p.step(g) == Action::None && p.state == State::SCREEN_OFF);
+        g.graceSec = kGraceImmediate;
+        g.nowMs += 1000;
+        g.continuousMs += 1000;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired);
+        check(59, ok, "tightening grace period to immediate while screen is off locks at once");
+    }
+
+    // 60: Backward or zero continuous clock anomaly while dark fails closed and locks.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 1000;
+        g.continuousMs = 999000; // went backward
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired);
+        check(60, ok, "backward continuous clock during dark grace fails closed");
+    }
+
+    // 61: Unclaimed dark grace-expired lock times out after kIntentMs without dark retry storm,
+    // stays quiet at 30 s dark poll, and still enforces one wake-time lock on subsequent wake.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.state == State::GRACE_LOCK_PENDING);
+        g.nowMs += kIntentMs;
+        g.continuousMs += kIntentMs;
+        g.uiClaimed = false;
+        ok &= (p.step(g) == Action::None && !p.confirming() && p.graceArmed &&
+               p.graceDarkLockAttempted && p.state == State::SCREEN_OFF);
+        ok &= (p.step(g) == Action::None); // no dark retry storm
+        const PollInterval darkPoll = nextPollForPolicy(p, g);
+        ok &= (darkPoll.delayMs == 30000 && darkPoll.leewayMs == 2000); // zero dark spin
+        // Hours later, waking the panel MUST still issue one wake-time lock (never fail open).
+        g.hw.screenOff = false;
+        ++g.hw.epoch; // submitEpoch + 2
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        g.nowMs += 60000;
+        g.continuousMs += 3600000;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired &&
+               p.state == State::GRACE_LOCK_PENDING);
+        g.uiClaimed = true;
+        g.session = Session::Locked;
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        ok &= (p.step(g) == Action::None && !p.graceArmed && p.lastGraceLockSucceeded &&
+               p.state == State::WAKING);
+        check(61, ok, "unclaimed dark grace lock avoids dark storm and still locks on wake");
+    }
+
+    // 62: Torn panel-off read (!screenOff && epoch == submitEpoch + 1) MUST NOT disarm graceArmed.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        // Simulate kernel incrementing gScreenEpoch before gScreenOff = 1 within 500 ms submit window.
+        g.nowMs += 50;
+        g.continuousMs += 50;
+        ++g.hw.epoch; // submitEpoch + 1, still !screenOff
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        // Panel finishes turning off and stays dark past grace -> MUST still lock!
+        g.hw.screenOff = true;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired);
+        check(62, ok, "torn panel-off read (epoch+1, !screenOff) preserves graceArmed");
+    }
+
+    // 63: Session::Transition & Session::Unknown MUST NOT fail open in GRACE_LOCK_PENDING, dark, or wake.
+    {
+        // 63a: GRACE_LOCK_PENDING stays pending across Transition/Unknown until Locked, then sets lastGraceLockSucceeded.
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        // Transient Transition/Unknown while dark MUST NOT clear graceArmed.
+        g.nowMs += 10000;
+        g.continuousMs += 10000;
+        g.session = Session::Transition;
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        g.session = Session::Unknown;
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        // Grace expires while Desktop -> enters GRACE_LOCK_PENDING.
+        g.session = Session::Desktop;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.state == State::GRACE_LOCK_PENDING);
+        // Transition/Unknown during GRACE_LOCK_PENDING MUST keep confirming (do NOT cancel gIntent!).
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        g.uiClaimed = true;
+        g.session = Session::Transition;
+        ok &= (p.step(g) == Action::None && p.state == State::GRACE_LOCK_PENDING && p.confirming());
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        g.session = Session::Unknown;
+        ok &= (p.step(g) == Action::None && p.state == State::GRACE_LOCK_PENDING && p.confirming());
+        // Only Session::Locked completes GRACE_LOCK_PENDING and marks lastGraceLockSucceeded.
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        g.session = Session::Locked;
+        ok &= (p.step(g) == Action::None && !p.confirming() && !p.graceArmed && p.lastGraceLockSucceeded);
+
+        // 63b: Deep-sleep wake with transient Transition/Unknown MUST wait and then lock once Desktop resolves.
+        Policy w;
+        Sample wg = sample(Supply::Battery, 300);
+        wg.graceSec = 300;
+        wg.continuousMs = 1000000;
+        ok &= (w.step(wg) == Action::Submit && w.graceArmed);
+        wg.hw.screenOff = false;
+        wg.hw.epoch += 2;
+        wg.hw.wakeAge = 0;
+        wg.hidIdle = 0;
+        wg.nowMs += 10000;
+        wg.continuousMs += 360000; // expired during deep sleep
+        wg.session = Session::Unknown;
+        ok &= (w.step(wg) == Action::None && w.graceArmed && w.graceWakeWaitMs != 0);
+        wg.nowMs += 200;
+        wg.continuousMs += 200;
+        wg.session = Session::Transition;
+        ok &= (w.step(wg) == Action::None && w.graceArmed);
+        wg.nowMs += 200;
+        wg.continuousMs += 200;
+        wg.session = Session::Desktop;
+        ok &= (w.step(wg) == Action::Lock && w.lockReason == LockReason::GraceExpired &&
+               w.state == State::GRACE_LOCK_PENDING);
+        check(63, ok, "Transition/Unknown never fail open in dark, wake, or GRACE_LOCK_PENDING");
+    }
+
+    // 64: Session::Other while dark clears grace; dark expired + Unknown backs off poll (no 5 Hz spin).
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        g.session = Session::Unknown;
+        ok &= (p.step(g) == Action::None && p.graceArmed && p.graceRemainingMs(g) == 0);
+        const PollInterval backedOff = clampPollForGrace(nextPoll(false, g), p.graceRemainingMs(g), false);
+        ok &= (backedOff.delayMs == 2000 && backedOff.leewayMs == 200);
+        g.session = Session::Other;
+        ok &= (p.step(g) == Action::None && !p.graceArmed && p.state == State::SCREEN_OFF);
+        check(64, ok, "Session::Other clears dark grace and dark Unknown backs off to 2s");
+    }
+
+    // 65: cancelSubmit() and resetAll() roll back graceArmed cleanly; mode disable/token change clears grace.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        p.cancelSubmit();
+        ok &= (!p.graceArmed && p.pending.issuedMs == 0 && p.lockReason == LockReason::None);
+        ok &= (p.step(g) == Action::Submit && p.graceArmed);
+        p.resetAll(State::DISABLED);
+        ok &= (!p.graceArmed && p.state == State::DISABLED && p.lockReason == LockReason::None);
+        // Mode token change while GRACE_LOCK_PENDING clears grace.
+        ok &= (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.state == State::GRACE_LOCK_PENDING);
+        g.hw.modeToken += 4;
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        ok &= (p.step(g) == Action::None && !p.graceArmed && p.state == State::BLOCKED && !p.lastGraceLockSucceeded);
+        check(65, ok, "cancelSubmit/resetAll/modeToken change roll back grace cleanly");
+    }
+
+    // 66: clampPollForGrace boundary cases (0, <200, mid, >=base, UINT64_MAX).
+    {
+        const PollInterval base{30000, 2000};
+        const auto cInf = clampPollForGrace(base, UINT64_MAX, true);
+        const auto cBig = clampPollForGrace(base, 45000, true);
+        const auto cZeroResolved = clampPollForGrace(base, 0, true);
+        const auto cZeroUnresolved = clampPollForGrace(base, 0, false);
+        const auto cTiny = clampPollForGrace(base, 50, true);
+        const auto cMid = clampPollForGrace(base, 5000, true);
+        const bool ok = (cInf.delayMs == 30000 && cBig.delayMs == 30000 &&
+                         cZeroResolved.delayMs == 200 && cZeroResolved.leewayMs == 20 &&
+                         cZeroUnresolved.delayMs == 2000 && cZeroUnresolved.leewayMs == 200 &&
+                         cTiny.delayMs == 200 && cTiny.leewayMs == 20 &&
+                         cMid.delayMs == 5000 && cMid.leewayMs == 500);
+        check(66, ok, "clampPollForGrace boundary cases");
+    }
+
+    // 67..69: Single-source validateIdleLockIntent (pre-off vs grace-expired acceptance and rejections).
+    {
+        Hardware h = hw;
+        h.screenOff = false;
+        LockIntentValidation pre{h, 10000, h.modeToken, h.epoch, h.activity, 10500, 5, false, true, true};
+        bool ok67 = validateIdleLockIntent(pre);
+        // Pre-off rejects screenOff, low idle, epoch mismatch, activity mismatch, expired/future seq.
+        {
+            auto x = pre; x.hw.screenOff = true; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.hidIdleSec = 1; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.hidIdleValid = false; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.hw.epoch += 1; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.hw.activity += 1; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.nowMs = x.intentSeq + kIntentMs; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.nowMs = x.intentSeq - 1; ok67 &= !validateIdleLockIntent(x);
+            x = pre; x.sessionReady = false; ok67 &= !validateIdleLockIntent(x);
+        }
+        check(67, ok67, "validateIdleLockIntent strict pre-off checks");
+
+        // Grace-expired accepts still-dark (screenOff=true, epoch) and immediate wake edge (epoch+1, idle=0).
+        Hardware dark = hw;
+        dark.screenOff = true;
+        dark.epoch = 8;
+        LockIntentValidation ge{dark, 20000, dark.modeToken, 8, dark.activity, 20500, 0, true, false, true};
+        bool ok68 = validateIdleLockIntent(ge);
+        ge.hw.screenOff = false;
+        ge.hw.epoch = 9; // woke up right as grace-expired lock fired
+        ge.hw.activity += 1;
+        ok68 &= validateIdleLockIntent(ge);
+        check(68, ok68, "validateIdleLockIntent accepts grace-expired dark and +1 wake edge");
+
+        // Grace-expired rejects epoch-1, epoch+2, UINT64_MAX wrap, wrong mode/modeToken, expired seq.
+        bool ok69 = true;
+        {
+            auto x = ge; x.hw.epoch = 7; ok69 &= !validateIdleLockIntent(x);
+            x = ge; x.hw.epoch = 10; ok69 &= !validateIdleLockIntent(x);
+            x = ge; x.intentEpoch = UINT64_MAX; x.hw.epoch = 0; ok69 &= !validateIdleLockIntent(x);
+            x = ge; x.hw.modeToken = 5; ok69 &= !validateIdleLockIntent(x); // mode 1
+            x = ge; x.hw.modeToken = dark.modeToken + 4; ok69 &= !validateIdleLockIntent(x);
+            x = ge; x.nowMs = x.intentSeq + kIntentMs; ok69 &= !validateIdleLockIntent(x);
+        }
+        check(69, ok69, "validateIdleLockIntent rejects stale/out-of-window grace-expired intents");
+    }
+
+    // 70: Settle window survives sample latency past pending.ttlMs (505 ms), torn epoch+1 (600 ms),
+    // and transient stop(BLOCKED) without disarming graceArmed or re-submitting.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        // Stale sample taken at +485 ms finishes poll I/O at +505 ms (past 500 ms kernel TTL).
+        g.nowMs += 505;
+        g.continuousMs += 505;
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        // Transient readHardware failure calls stop(BLOCKED) (zeroing pending) while still settling.
+        p.stop(State::BLOCKED);
+        ok &= (p.graceArmed && p.pending.issuedMs == 0);
+        // Torn read (epoch == submitEpoch + 1, !screenOff) at +600 ms still preserves graceArmed.
+        g.nowMs += 95;
+        g.continuousMs += 95;
+        ++g.hw.epoch;
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        // Panel finishes turning off and stays dark past grace -> locks cleanly!
+        g.hw.screenOff = true;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired);
+        check(70, ok, "grace settle window survives >500ms sample latency, stop(), and torn epoch+1");
+    }
+
+    // 71: Transient !readHardware (stop(BLOCKED)) during GRACE_LOCK_PENDING preserves graceArmed:
+    // retries lock if still Desktop, or clears cleanly without duplicate lock if already Locked.
+    {
+        // 71a: Still Desktop after readHardware recovers -> retries Action::Lock (never fails open).
+        Policy p1;
+        Sample g1 = sample(Supply::Battery, 300);
+        g1.graceSec = 300;
+        g1.continuousMs = 1000000;
+        bool ok = (p1.step(g1) == Action::Submit && p1.graceArmed);
+        g1.hw.screenOff = true;
+        ++g1.hw.epoch;
+        g1.nowMs += 300000;
+        g1.continuousMs += 300000;
+        ok &= (p1.step(g1) == Action::Lock && p1.state == State::GRACE_LOCK_PENDING);
+        p1.stop(State::BLOCKED); // transient !readHardware
+        g1.nowMs += 2000;
+        g1.continuousMs += 2000;
+        ok &= (p1.graceArmed && p1.step(g1) == Action::Lock && p1.state == State::GRACE_LOCK_PENDING);
+
+        // 71b: Already Locked when readHardware recovers -> disarms cleanly with zero duplicate lock.
+        Policy p2;
+        Sample g2 = sample(Supply::Battery, 300);
+        g2.graceSec = 300;
+        g2.continuousMs = 1000000;
+        ok &= (p2.step(g2) == Action::Submit && p2.graceArmed);
+        g2.hw.screenOff = true;
+        ++g2.hw.epoch;
+        g2.nowMs += 300000;
+        g2.continuousMs += 300000;
+        ok &= (p2.step(g2) == Action::Lock && p2.state == State::GRACE_LOCK_PENDING);
+        p2.stop(State::BLOCKED);
+        g2.nowMs += 2000;
+        g2.continuousMs += 2000;
+        g2.session = Session::Locked;
+        ok &= (p2.step(g2) == Action::None && !p2.graceArmed && p2.state == State::SCREEN_OFF);
+        check(71, ok, "transient readHardware failure in GRACE_LOCK_PENDING retries if Desktop, clears if Locked");
+    }
+
+    // 72: Claimed dark GRACE_LOCK_PENDING waits past kIntentMs (2 s), aborts dark wait at kLockMs (8 s)
+    // without dark storm, preserves wake-time lock, and disarms cleanly if the wake lock itself times out.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.state == State::GRACE_LOCK_PENDING);
+        g.uiClaimed = true;
+        g.nowMs += kIntentMs + 1000; // 3 s > kIntentMs, still < kLockMs -> keep waiting
+        g.continuousMs += kIntentMs + 1000;
+        ok &= (p.step(g) == Action::None && p.state == State::GRACE_LOCK_PENDING && p.confirming());
+        g.nowMs += (kLockMs - kIntentMs - 1000); // reaches exact kLockMs (8 s) -> end dark wait, keep wake fallback
+        g.continuousMs += (kLockMs - kIntentMs - 1000);
+        ok &= (p.step(g) == Action::None && !p.confirming() && p.graceArmed &&
+               p.graceDarkLockAttempted && !p.lastGraceLockSucceeded && p.state == State::SCREEN_OFF);
+        ok &= (p.step(g) == Action::None); // no dark retry storm
+        // Late Session::Locked while still dark disarms cleanly.
+        Policy pLate = p;
+        Sample gLate = g;
+        gLate.session = Session::Locked;
+        ok &= (pLate.step(gLate) == Action::None && !pLate.graceArmed && pLate.state == State::SCREEN_OFF);
+        // Waking still gets one wake-time lock; if that wake-time lock also times out, disarm with zero wake storm.
+        g.hw.screenOff = false;
+        ++g.hw.epoch;
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        g.uiClaimed = false;
+        g.nowMs += 10000;
+        g.continuousMs += 10000;
+        ok &= (p.step(g) == Action::Lock && p.state == State::GRACE_LOCK_PENDING);
+        g.nowMs += kIntentMs;
+        g.continuousMs += kIntentMs;
+        ok &= (p.step(g) == Action::None && !p.confirming() && !p.graceArmed && p.state == State::BLOCKED);
+        ok &= (p.step(g) == Action::None); // no wake retry storm
+        check(72, ok, "claimed dark GRACE_LOCK_PENDING holds to kLockMs, recovers on wake, and disarms if wake lock times out");
+    }
+
+    // 73: Persistent Unknown/Transition on wake holds until kLockMs (8 s), then aborts cleanly.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = false;
+        g.hw.epoch += 2;
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        g.nowMs += 10000;
+        g.continuousMs += 360000;
+        g.session = Session::Unknown;
+        ok &= (p.step(g) == Action::None && p.graceArmed && p.state == State::WAKING && p.graceWakeWaitMs != 0);
+        g.nowMs += kLockMs - 1;
+        g.continuousMs += kLockMs - 1;
+        g.session = Session::Transition;
+        ok &= (p.step(g) == Action::None && p.graceArmed && p.state == State::WAKING);
+        g.nowMs += 1; // exact kLockMs -> abort cleanly
+        g.continuousMs += 1;
+        ok &= (p.step(g) == Action::None && !p.graceArmed && p.state == State::BLOCKED);
+        check(73, ok, "persistent wake Unknown/Transition aborts cleanly at kLockMs");
+    }
+
+    // 74: nextPollForPolicy clamps interrupted-Submit settle window (no 15-60 s stale graceArmed),
+    // preserves {200, 10} during confirming/wake-wait, and backs off unresolved dark expiry to 2 s.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 5;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        // User touches screen at +500 ms (idle=0, timeout=0) while kernel rejected Submit async.
+        g.nowMs += 500;
+        g.continuousMs += 500;
+        g.hidIdle = 0;
+        g.timeout = 0;
+        ok &= (p.step(g) == Action::None && p.graceArmed);
+        const PollInterval settlePoll = nextPollForPolicy(p, g);
+        ok &= (settlePoll.delayMs == 1500 && settlePoll.leewayMs == 150);
+        // Advance past kGraceSettleMs -> graceArmed disarms cleanly instead of lingering 60 s.
+        g.nowMs += 1500;
+        g.continuousMs += 1500;
+        ok &= (p.step(g) == Action::None && !p.graceArmed && p.state == State::MONITORING);
+        const PollInterval idlePoll = nextPollForPolicy(p, g);
+        ok &= (idlePoll.delayMs == 60000 && idlePoll.leewayMs == 5000);
+
+        // Confirming (GRACE_LOCK_PENDING while dark) keeps exact {200, 10} leeway.
+        Policy c;
+        Sample cg = sample(Supply::Battery, 300);
+        cg.graceSec = 300;
+        cg.continuousMs = 1000000;
+        ok &= (c.step(cg) == Action::Submit);
+        cg.hw.screenOff = true;
+        ++cg.hw.epoch;
+        cg.nowMs += 300000;
+        cg.continuousMs += 300000;
+        ok &= (c.step(cg) == Action::Lock && c.state == State::GRACE_LOCK_PENDING);
+        const PollInterval confPoll = nextPollForPolicy(c, cg);
+        ok &= (confPoll.delayMs == 200 && confPoll.leewayMs == 10);
+
+        // Wake-wait (Unknown on wake) uses {200, 10}.
+        Policy w;
+        Sample wg = sample(Supply::Battery, 300);
+        wg.graceSec = 300;
+        wg.continuousMs = 1000000;
+        ok &= (w.step(wg) == Action::Submit);
+        wg.hw.screenOff = false;
+        wg.hw.epoch += 2;
+        wg.hw.wakeAge = 0;
+        wg.hidIdle = 0;
+        wg.nowMs += 10000;
+        wg.continuousMs += 360000;
+        wg.session = Session::Unknown;
+        ok &= (w.step(wg) == Action::None && w.graceWakeWaitMs != 0);
+        const PollInterval wakePoll = nextPollForPolicy(w, wg);
+        ok &= (wakePoll.delayMs == 200 && wakePoll.leewayMs == 10);
+        check(74, ok, "nextPollForPolicy clamps settle window and preserves confirming/wake-wait intervals");
+    }
+
+    // 75: Dark-to-wake-edge GRACE_LOCK_PENDING timeout keeps graceArmed, polls at 200 ms, and
+    // issues a fresh wake-time lock; clampPollForGrace never widens a sub-200 ms base interval.
+    {
+        Policy p;
+        Sample g = sample(Supply::Battery, 300);
+        g.graceSec = 300;
+        g.continuousMs = 1000000;
+        bool ok = (p.step(g) == Action::Submit && p.graceArmed);
+        g.hw.screenOff = true;
+        ++g.hw.epoch;
+        g.nowMs += 300000;
+        g.continuousMs += 300000;
+        ok &= (p.step(g) == Action::Lock && p.state == State::GRACE_LOCK_PENDING);
+        // User wakes the panel right as the dark intent hits kIntentMs unclaimed.
+        g.hw.screenOff = false;
+        ++g.hw.epoch; // submitEpoch + 2
+        g.hw.wakeAge = 0;
+        g.hidIdle = 0;
+        g.uiClaimed = false;
+        g.nowMs += kIntentMs;
+        g.continuousMs += kIntentMs;
+        ok &= (p.step(g) == Action::None && !p.confirming() && p.graceArmed &&
+               p.graceDarkLockAttempted && p.state == State::WAKING);
+        const PollInterval edgePoll = nextPollForPolicy(p, g);
+        ok &= (edgePoll.delayMs == 200 && edgePoll.leewayMs == 10);
+        // Next 200 ms poll issues the fresh wake-time lock immediately.
+        g.nowMs += 200;
+        g.continuousMs += 200;
+        ok &= (p.step(g) == Action::Lock && p.lockReason == LockReason::GraceExpired &&
+               p.state == State::GRACE_LOCK_PENDING);
+        // Monotonicity guard in clampPollForGrace for sub-200 ms base intervals.
+        const PollInterval narrow = clampPollForGrace({100, 10}, 50, true);
+        ok &= (narrow.delayMs == 100 && narrow.leewayMs == 10);
+        check(75, ok, "dark-to-wake-edge timeout schedules 200 ms wake lock and clampPollForGrace is monotonic");
+    }
+
+    printf("idle_display_host_test: %d/75 passed\n", 75 - failures);
     return failures ? 1 : 0;
 }
 

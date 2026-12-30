@@ -9,6 +9,7 @@
 #ifdef __APPLE__
 #include <CoreFoundation/CFNumber.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -19,6 +20,19 @@ namespace opd_idle {
 constexpr const char *kNotification = "org.unixnu.opdunlock.idle-lock";
 inline uint64_t uptimeMs() {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
+}
+
+// Monotonic clock that continues advancing across system deep sleep (mach_continuous_time).
+inline uint64_t continuousMs() {
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{0, 0};
+        if (mach_timebase_info(&info) != KERN_SUCCESS || info.denom == 0) info = {0, 0};
+        return info;
+    }();
+    if (!tb.denom) return 0;
+    const __uint128_t ticks = mach_continuous_time();
+    const __uint128_t ns = (ticks * tb.numer) / tb.denom;
+    return static_cast<uint64_t>(ns / 1000000ULL);
 }
 
 inline bool readIdle(uint64_t &seconds) {
