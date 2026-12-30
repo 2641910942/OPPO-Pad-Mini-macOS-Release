@@ -1388,6 +1388,18 @@ static void testApple80211Abi() {
     assert(parseScanFrequencies(mult, sizeof(mult), kScanMultChanCountOff, kScanMultChansOff, freqs) == 2u);
     assert(freqs[0] == 2437u && freqs[1] == 5745u);
 
+    // #357: airportd mixed three named SSIDs with a wildcard on 25 and 13 channels.
+    assert(!scanBypassesAwdlGuard(3u, true, 25u));
+    assert(!scanBypassesAwdlGuard(3u, true, 13u));
+    assert(!scanBypassesAwdlGuard(1u, true, 0u)); // default channel list
+    assert(!scanBypassesAwdlGuard(1u, true, 4u));
+    assert(!scanBypassesAwdlGuard(0u, true, 4u));
+    assert(scanBypassesAwdlGuard(1u, true, 1u)); // Instant Hotspot
+    assert(scanBypassesAwdlGuard(3u, true, 3u));
+    assert(scanBypassesAwdlGuard(0u, true, 3u));
+    assert(scanBypassesAwdlGuard(1u, false, 0u));
+    assert(scanBypassesAwdlGuard(3u, false, 25u));
+
     // Multi-SSID WMI_START_SCAN + targeted connected 110ms dwell (Instant Hotspot ch 149)
     {
         uint8_t ssids[2][32] = {};

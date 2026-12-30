@@ -7173,8 +7173,8 @@ static void runQueueStep() {
         IOLockUnlock(gWifi.lock);
         if (hasScan) {
             uint64_t scanNowMs = wifiNowMs();
-            const bool targetedReq = (gWifi.activeScanReq.numSsids > 0u) ||
-                                     (gWifi.activeScanReq.numFreqs > 0u && gWifi.activeScanReq.numFreqs <= 3u);
+            const bool targetedReq = opd2515_a80211::scanBypassesAwdlGuard(
+                gWifi.activeScanReq.numSsids, gWifi.activeScanReq.wildcard, gWifi.activeScanReq.numFreqs);
             const uint64_t scanLastAwdlDataMs = __atomic_load_n(&gWifi.awdlLastDataMs, __ATOMIC_RELAXED);
             if (gWifi.awdlEnabled && gWifi.staState == OPD_STA_UP && gWifi.numAps > 0u &&
                 !targetedReq &&

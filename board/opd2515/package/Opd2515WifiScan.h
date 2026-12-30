@@ -493,6 +493,12 @@ static const uint32_t kDefaultScanFreqs[kDefaultScanFreqCount] = {
     5745u, 5765u, 5785u, 5805u, 5825u,
 };
 
+// A wildcard still requests a sweep even if airportd also supplies named SSIDs.
+// Keep directed-only and short scans eligible during AWDL transfers.
+inline bool scanBypassesAwdlGuard(uint32_t numSsids, bool wildcard, uint32_t numFreqs) {
+    return (numSsids > 0u && !wildcard) || (numFreqs > 0u && numFreqs <= 3u);
+}
+
 // A single channel sweep is not evidence that the whole band was scanned.
 // Accessed under the Wi-Fi lock. Only completed wildcard sweeps can satisfy
 // later requests. Keep the existing 20-second limit and use no heap storage.
