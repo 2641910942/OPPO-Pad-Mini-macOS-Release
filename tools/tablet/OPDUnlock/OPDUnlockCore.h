@@ -1763,4 +1763,81 @@ private:
     bool        armed_      = false;
 };
 
+// -----------------------------------------------------------------------------
+// Pinned open-source MNN face model manifest (shared between root opd-unlockd
+// and Gate C host tests; root daemon ONLY installs files matching these exact
+// filenames, byte lengths, and SHA-256 digests).
+// -----------------------------------------------------------------------------
+struct FaceModelSpec {
+    const char *filename;
+    uint64_t    expectedSize;
+    const char *expectedSha256Hex;
+};
+
+constexpr size_t kFaceModelCount = 3u;
+constexpr FaceModelSpec kFaceModelSpecs[kFaceModelCount] = {
+    {
+        "yunet.mnn",
+        126792ULL,
+        "5a8b582e9e8deaa8714e28deb5116d70e4d82163fe25ebe5647a6fb7e040f0a1",
+    },
+    {
+        "sface.mnn",
+        19325192ULL,
+        "0189095e3ec4b75bd6d091c721d3717ac89339a10a3a7f8c17d710cd453c5f8c",
+    },
+    {
+        "minifasnet.mnn",
+        902684ULL,
+        "b8ce433c374fd8eb541901b64c53bfd61907b3934d1824de7621309bd37891cf",
+    },
+};
+
+inline bool hexToSha256Bytes(const char *hex, uint8_t out[32]) {
+    if (!hex || std::strlen(hex) != 64u) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < 32u; ++i) {
+        int hi = nib(hex[2u * i]);
+        int lo = nib(hex[2u * i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+inline bool faceModelDigestMatches(const FaceModelSpec &spec,
+                                   uint64_t actualSize,
+                                   const uint8_t actualSha256[32]) {
+    if (actualSize != spec.expectedSize) return false;
+    uint8_t expected[32] = {};
+    if (!hexToSha256Bytes(spec.expectedSha256Hex, expected)) return false;
+    return constantTimeEqual(actualSha256, expected, 32u);
+}
+
+inline bool isSafeFaceModelStagingDir(const std::string &dir) {
+    if (dir.empty() || dir.size() > 512u || dir[0] != '/') return false;
+    for (char c : dir) {
+        if (c == '\0' || c == '\n' || c == '\r') return false;
+    }
+    // Reject any "." or ".." path component.
+    size_t i = 0;
+    while (i < dir.size()) {
+        while (i < dir.size() && dir[i] == '/') ++i;
+        if (i >= dir.size()) break;
+        size_t start = i;
+        while (i < dir.size() && dir[i] != '/') ++i;
+        size_t len = i - start;
+        if ((len == 1u && dir[start] == '.') ||
+            (len == 2u && dir[start] == '.' && dir[start + 1u] == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace opd_unlock

@@ -1080,6 +1080,60 @@ func testSleepdBundleSymlinkValidation() {
     expect(OPDSleepdBundleValidator.validateAppBundle(dirBinApp) == nil, "directory at opd-sleepd binary must be rejected")
 }
 
+func testUnlockKitFaceWorkerAndDirectoryEnsure() {
+    let members = OPDKitManifestRules.members(
+        for: "OPDUnlock",
+        installPath: "/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle",
+        bundleId: "org.unixnu.OPDUnlockPlugin"
+    )
+    let worker = members.first(where: { $0.name == "opd-face-worker" })
+    expect(worker != nil, "OPDUnlock kit must include opd-face-worker")
+    expect(worker?.target == "/Library/Application Support/org.unixnu.OPDFace/opd-face-worker",
+           "opd-face-worker installs into /Library/Application Support/org.unixnu.OPDFace/")
+    expect(worker?.codeID == "opd-face-worker", "opd-face-worker enforces Developer ID identifier")
+    expect(worker?.mode == 0o755, "opd-face-worker mode must be 0755")
+    expect(worker?.optional == true, "opd-face-worker must remain optional for legacy kits")
+    expect(worker?.ensureParentDir == true, "opd-face-worker must ensure org.unixnu.OPDFace parent dir")
+    expect(OPDKitOwnership.ownerFor(targetPath: worker!.target) == OPDKitOwner(uid: 0, gid: 0),
+           "opd-face-worker target must normalize to root:wheel")
+
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("opd-dir-ensure-\(UUID().uuidString)")
+    try! fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: tmp) }
+
+    // 1. Creates missing leaf dir cleanly & is idempotent on repeat
+    let leaf = tmp.appendingPathComponent("org.unixnu.OPDFace")
+    try! OPDKitDirectoryEnsure.ensureLeafDirectory(at: leaf, mode: 0o755, applyRootOwner: false)
+    var isDir: ObjCBool = false
+    expect(fm.fileExists(atPath: leaf.path, isDirectory: &isDir) && isDir.boolValue, "leaf dir created")
+    try! OPDKitDirectoryEnsure.ensureLeafDirectory(at: leaf, mode: 0o755, applyRootOwner: false)
+
+    // 2. Rejects symlink at leaf path
+    let outside = tmp.appendingPathComponent("outside")
+    try! fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    let symLeaf = tmp.appendingPathComponent("sym-leaf")
+    try! fm.createSymbolicLink(at: symLeaf, withDestinationURL: outside)
+    var threwLeaf = false
+    do {
+        try OPDKitDirectoryEnsure.ensureLeafDirectory(at: symLeaf, mode: 0o755, applyRootOwner: false)
+    } catch {
+        threwLeaf = true
+    }
+    expect(threwLeaf, "symlink leaf directory must be rejected")
+
+    // 3. Rejects symlink at parent path (O_NOFOLLOW_ANY)
+    let symParent = tmp.appendingPathComponent("sym-parent")
+    try! fm.createSymbolicLink(at: symParent, withDestinationURL: outside)
+    var threwParent = false
+    do {
+        try OPDKitDirectoryEnsure.ensureLeafDirectory(at: symParent.appendingPathComponent("child"), mode: 0o755, applyRootOwner: false)
+    } catch {
+        threwParent = true
+    }
+    expect(threwParent, "symlink parent directory must be rejected")
+}
+
 @main
 struct OtaUpdaterSwiftTestMain {
     static func main() {
@@ -1097,6 +1151,7 @@ struct OtaUpdaterSwiftTestMain {
         testKitOwnershipNormalization()
         testKitOwnerRecursiveAssignment()
         testSleepdBundleSymlinkValidation()
-        print("PASS: ota_updater_swift_test (14/14 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation 100% GREEN)")
+        testUnlockKitFaceWorkerAndDirectoryEnsure()
+        print("PASS: ota_updater_swift_test (15/15 suites: Ed25519 sig, build_info/boot_guard parse, breaking gates, SHA-256 diff planner, dual-slot toml, deferred commit/rollback, schema v2 compliant source_build & oss_only, VROOTC01 local-key compatibility, GitHub 403 rate-limit & direct release fallback, file hash memory, Git main early-adopter channel, kit ownership normalization, recursive kit-owner assignment, sleepd symlink/TOCTOU validation, OPDUnlock face-worker & leaf dir ensure 100% GREEN)")
     }
 }

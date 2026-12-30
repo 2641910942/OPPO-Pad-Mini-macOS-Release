@@ -222,6 +222,95 @@ struct FaceEnrollHostTest {
             try? pipe.fileHandleForReading.close()
         }
 
+        // 8. Face model manifest, tar safety guard, and staging SHA-256 verifier
+        do {
+            check(OPDFaceModelManifest.specs.count == 3, "manifest pins 3 open-source MNN models")
+            check(OPDFaceModelManifest.downloadURLs.first?.scheme == "https", "download URL uses HTTPS")
+            for spec in OPDFaceModelManifest.specs {
+                check(spec.expectedSha256.count == 64 && spec.expectedSize > 0, "valid pinned spec for \(spec.filename)")
+            }
+
+            // Raw tar -tzf allowlist guard
+            check(OPDFaceModelTarGuard.validateTarListing(
+                "opd2515-face-models-v1/\nopd2515-face-models-v1/yunet.mnn\nopd2515-face-models-v1/sface.mnn\nopd2515-face-models-v1/minifasnet.mnn\nopd2515-face-models-v1/LICENSE-MODELS.txt\nopd2515-face-models-v1/SHA256SUMS.txt\n"
+            ), "valid raw tar listing passes")
+            check(!OPDFaceModelTarGuard.validateTarListing("opd2515-face-models-v1/evil.sh\n"),
+                  "unlisted filename rejected in raw tar listing")
+            check(!OPDFaceModelTarGuard.validateTarListing("../yunet.mnn\n"),
+                  "dotdot rejected in raw tar listing")
+            check(!OPDFaceModelTarGuard.validateTarListing("/etc/yunet.mnn\n"),
+                  "absolute path rejected in raw tar listing")
+
+            // Verbose LC_ALL=C tar -tvzf guard (including space-in-uname bypass, hardlink, device, tar-bomb)
+            check(OPDFaceModelTarGuard.validateVerboseTarListing(
+                "drwxr-xr-x  0 root wheel      0 Dec 30 06:00 opd2515-face-models-v1/\n" +
+                "-rw-r--r--  0 root wheel 126792 Dec 30 06:00 opd2515-face-models-v1/yunet.mnn\n"
+            ), "valid verbose tar listing passes")
+            check(!OPDFaceModelTarGuard.validateVerboseTarListing(
+                "lrwxr-xr-x  0 root wheel      0 Dec 30 06:00 yunet.mnn -> /etc/passwd\n"
+            ), "symlink entry in tar rejected")
+            check(!OPDFaceModelTarGuard.validateVerboseTarListing(
+                "hrw-r--r--  0 root wheel      0 Dec 30 06:00 yunet.mnn link to /etc/passwd\n"
+            ), "hardlink entry in tar rejected")
+            check(!OPDFaceModelTarGuard.validateVerboseTarListing(
+                "crw-r--r--  0 root wheel      0 Dec 30 06:00 yunet.mnn\n"
+            ), "device node in tar rejected")
+            check(!OPDFaceModelTarGuard.validateVerboseTarListing(
+                "-rw-r--r--  0 a b wheel 4 Dec 31  1969 ../evil.mnn\n"
+            ), "space-in-uname dotdot traversal rejected")
+            check(!OPDFaceModelTarGuard.validateVerboseTarListing(
+                "-rw-r--r--  0 a b wheel 4 Dec 31  1969 /etc/yunet.mnn\n"
+            ), "space-in-uname absolute path rejected")
+            check(!OPDFaceModelTarGuard.validateVerboseTarListing(
+                "-rw-r--r--  0 root wheel 99999999 Dec 30 06:00 opd2515-face-models-v1/sface.mnn\n"
+            ), "uncompressed gzip-bomb size rejected")
+
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("opd-face-verify-\(UUID().uuidString)")
+            let nested = tmp.appendingPathComponent("opd2515-face-models-v1")
+            try! fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmp) }
+
+            // Independent NIST FIPS 180-4 SHA-256 test vector: SHA256("abc")
+            let nistFile = nested.appendingPathComponent("a.mnn")
+            let nistPayload = Data("abc".utf8)
+            let payloadB = Data("sface-vector-123".utf8)
+            let fileB = nested.appendingPathComponent("b.mnn")
+            try! nistPayload.write(to: nistFile)
+            try! payloadB.write(to: fileB)
+            let nistExpected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            check((try? OPDFaceModelStagingVerifier.sha256Hex(fileURL: nistFile)) == nistExpected,
+                  "NIST FIPS 180-4 SHA-256('abc') vector matches")
+            let shaB = try! OPDFaceModelStagingVerifier.sha256Hex(fileURL: fileB)
+            let testSpecs = [
+                OPDFaceModelSpec(filename: "a.mnn", expectedSize: 3, expectedSha256: nistExpected, upstreamName: "A", license: "MIT"),
+                OPDFaceModelSpec(filename: "b.mnn", expectedSize: UInt64(payloadB.count), expectedSha256: shaB, upstreamName: "B", license: "Apache-2.0"),
+            ]
+
+            // Nested directory resolves and verifies (resolving /var -> /private/var symlink cleanly)
+            let resolvedNested = nested.resolvingSymlinksInPath().standardizedFileURL
+            check(OPDFaceModelStagingVerifier.resolveAndVerifyDirectory(at: tmp, specs: testSpecs) == .success(resolvedNested),
+                  "nested model directory resolves and verifies")
+
+            // Tampered 1 byte -> hashMismatch
+            var tampered = payloadB
+            tampered[0] ^= 0xFF
+            try! tampered.write(to: fileB)
+            check(OPDFaceModelStagingVerifier.resolveAndVerifyDirectory(at: tmp, specs: testSpecs) == .failure(.hashMismatch(filename: "b.mnn")),
+                  "1-byte tamper triggers hashMismatch")
+
+            // Wrong size -> sizeMismatch
+            try! Data("short".utf8).write(to: fileB)
+            check(OPDFaceModelStagingVerifier.resolveAndVerifyDirectory(at: tmp, specs: testSpecs) == .failure(.sizeMismatch(filename: "b.mnn", expected: UInt64(payloadB.count), actual: 5)),
+                  "wrong size triggers sizeMismatch")
+
+            // Symlink -> symlinkRejected
+            try! fm.removeItem(at: fileB)
+            try! fm.createSymbolicLink(at: fileB, withDestinationURL: nistFile)
+            check(OPDFaceModelStagingVerifier.resolveAndVerifyDirectory(at: tmp, specs: testSpecs) == .failure(.symlinkRejected("b.mnn")),
+                  "symlink triggers symlinkRejected")
+        }
+
         print("face_enroll_host_test: PASS=\(gPass) FAIL=\(gFail)")
         exit(gFail == 0 ? 0 : 1)
     }

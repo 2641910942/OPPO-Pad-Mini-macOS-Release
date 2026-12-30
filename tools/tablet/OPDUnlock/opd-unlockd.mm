@@ -689,7 +689,11 @@ std::string buildStatusJson() {
     resp += ",\"faceRequireLiveness\":" + jsonBool(!faceEnrolled || faceEnv.requireLiveness);
     resp += ",\"faceTemplateCount\":" + std::to_string(faceEnrolled ? faceEnv.templateCount : 0u);
     resp += ",\"faceRamArmed\":" + jsonBool(faceRamArmed);
-    resp += ",\"faceAssetsReady\":" + jsonBool(faceAssetsReady(faceEnrolled ? faceEnv.requireLiveness : true));
+    const bool workerOk = faceWorkerReady();
+    const bool modelsOk = faceModelsReady(faceEnrolled ? faceEnv.requireLiveness : true);
+    resp += ",\"faceWorkerReady\":" + jsonBool(workerOk);
+    resp += ",\"faceModelsReady\":" + jsonBool(modelsOk);
+    resp += ",\"faceAssetsReady\":" + jsonBool(workerOk && modelsOk);
     resp += ",\"faceConsecutiveFails\":" + std::to_string(gFaceRamSession.consecutiveFails());
     resp += ",\"defaultMode\":\"" + json_detail::escape(vaultOk ? env.defaultMode : "pin") + "\"";
     resp += ",\"handedness\":\"" + json_detail::escape(vaultOk ? env.handedness : "center") + "\"";
@@ -1195,6 +1199,28 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             if (const char *error = setIdleDisplayMode(mode)) return errJson(error);
             return "{\"ok\":true" + idleDisplayFields() + "}";
         }
+    }
+    if (cmd == "install_face_models") {
+        if (!peer.may.root && !peer.may.controlCentre) {
+            return errJson("unauthorized");
+        }
+        std::string srcDir;
+        if (!json_detail::findJsonString(req, "dir", srcDir) || srcDir.empty()) {
+            return errJson("bad_request", "missing staging dir");
+        }
+        static std::mutex gFaceInstallMutex;
+        std::lock_guard<std::mutex> installLock(gFaceInstallMutex);
+        std::string errCode;
+        std::string errDetail;
+        if (!installFaceModelsFromDir(srcDir, errCode, errDetail)) {
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] install_face_models failed: %{public}s (%{public}s) pid=%d",
+                   errCode.c_str(), errDetail.c_str(), peer.pid);
+            return errJson(errCode, errDetail);
+        }
+        os_log(OS_LOG_DEFAULT, "[opd-unlockd] install_face_models PASS (3 MNN models verified, pid=%d)", peer.pid);
+        std::lock_guard<std::mutex> stLock(gStateMutex);
+        return buildStatusJson();
     }
     std::lock_guard<std::mutex> lock(gStateMutex);
     const int64_t now = static_cast<int64_t>(std::time(nullptr));

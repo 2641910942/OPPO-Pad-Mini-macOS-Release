@@ -2148,3 +2148,107 @@ public enum OPDSleepdBundleValidator {
         return ValidatedPaths(binary: binary, installer: installer)
     }
 }
+
+/// Declarative companion kit member mapping shared between `opd-updater` and Gate C host tests.
+public struct OPDKitMemberSpec: Equatable, Sendable {
+    public let name: String
+    public let target: String
+    public let codeID: String?
+    public let mode: mode_t?
+    public let optional: Bool
+    public let ensureParentDir: Bool
+
+    public init(_ target: String,
+                codeID: String? = nil,
+                mode: mode_t? = nil,
+                name: String? = nil,
+                optional: Bool = false,
+                ensureParentDir: Bool = false) {
+        self.target = target
+        self.name = name ?? URL(fileURLWithPath: target).lastPathComponent
+        self.codeID = codeID
+        self.mode = mode
+        self.optional = optional
+        self.ensureParentDir = ensureParentDir
+    }
+}
+
+public enum OPDKitManifestRules {
+    public static let unlockSupportDir = "/Library/Application Support/org.unixnu.OPDUnlock"
+    public static let faceSupportDir = "/Library/Application Support/org.unixnu.OPDFace"
+
+    public static func members(for id: String, installPath: String, bundleId: String) -> [OPDKitMemberSpec] {
+        switch id {
+        case "OPDUnlock":
+            return [
+                OPDKitMemberSpec("/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle", codeID: "org.unixnu.OPDUnlockPlugin"),
+                OPDKitMemberSpec("\(unlockSupportDir)/opd-unlockd", codeID: "opd-unlockd", mode: 0o700),
+                OPDKitMemberSpec("/usr/local/bin/opd-unlock-ctl", codeID: "opd-unlock-ctl", mode: 0o755),
+                OPDKitMemberSpec("\(unlockSupportDir)/restore_authdb.sh", mode: 0o700),
+                OPDKitMemberSpec("/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist", mode: 0o644),
+                OPDKitMemberSpec("\(faceSupportDir)/opd-face-worker",
+                                 codeID: "opd-face-worker",
+                                 mode: 0o755,
+                                 optional: true,
+                                 ensureParentDir: true),
+            ]
+        case "OPDPenBridge":
+            return [
+                OPDKitMemberSpec("/Applications/OPDPenBridge.app", codeID: "org.unixnu.opd-pen-bridge"),
+                OPDKitMemberSpec("~/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist", mode: 0o644),
+            ]
+        case "OPDCamera":
+            return [
+                OPDKitMemberSpec("~/Library/OPDCamera/OPDCamera.systemextension", codeID: "org.unixnu.opd-camera"),
+                OPDKitMemberSpec("~/Library/LaunchAgents/org.unixnu.opd-camera.plist",
+                                 mode: 0o644,
+                                 name: "org.unixnu.opd-camera.user.plist"),
+            ]
+        case "opd-hw-check":
+            return [OPDKitMemberSpec("~/bin/opd-hw-check", codeID: "opd-hw-check", mode: 0o755)]
+        default:
+            return [OPDKitMemberSpec(installPath, codeID: bundleId)]
+        }
+    }
+}
+
+/// Symlink-safe creation of a single leaf directory (e.g. `/Library/Application Support/org.unixnu.OPDFace`)
+/// inside an already-existing non-symlink parent directory before atomic `renameatx_np`.
+public enum OPDKitDirectoryEnsure {
+    public static func ensureLeafDirectory(at dirURL: URL, mode: mode_t = 0o755, applyRootOwner: Bool = false) throws {
+        let std = dirURL.standardizedFileURL
+        let leaf = std.lastPathComponent
+        guard !leaf.isEmpty, leaf != ".", leaf != "..", !leaf.contains("/") else {
+            throw POSIXError(.EINVAL)
+        }
+        let parentPath = std.deletingLastPathComponent().path
+        let normalizedParent: String
+        if parentPath == "/var" || parentPath == "/tmp" || parentPath.hasPrefix("/var/") || parentPath.hasPrefix("/tmp/") {
+            normalizedParent = "/private" + parentPath
+        } else {
+            normalizedParent = parentPath
+        }
+        let parentFd = open(normalizedParent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard parentFd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+        }
+        defer { close(parentFd) }
+
+        if mkdirat(parentFd, leaf, mode) != 0 && errno != EEXIST {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let leafFd = openat(parentFd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard leafFd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOTDIR)
+        }
+        defer { close(leafFd) }
+        if applyRootOwner && geteuid() == 0 {
+            guard fchown(leafFd, 0, 0) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+            }
+        }
+        guard fchmod(leafFd, mode) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM)
+        }
+    }
+}

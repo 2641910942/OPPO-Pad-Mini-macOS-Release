@@ -1997,47 +1997,8 @@ public final class OPDUpdaterEngine {
         }
     }
 
-    private struct KitFile {
-        let name: String
-        let target: String
-        let codeID: String?
-        let mode: mode_t?
-
-        init(_ target: String, codeID: String? = nil, mode: mode_t? = nil, name: String? = nil) {
-            self.target = target
-            self.name = name ?? URL(fileURLWithPath: target).lastPathComponent
-            self.codeID = codeID
-            self.mode = mode
-        }
-    }
-
-    private static func kitFiles(_ app: OPDOtaCompanion) -> [KitFile] {
-        let unlock = "/Library/Application Support/org.unixnu.OPDUnlock"
-        switch app.id {
-        case "OPDUnlock":
-            return [
-                KitFile("/Library/Security/SecurityAgentPlugins/OPDUnlockPlugin.bundle", codeID: "org.unixnu.OPDUnlockPlugin"),
-                KitFile("\(unlock)/opd-unlockd", codeID: "opd-unlockd", mode: 0o700),
-                KitFile("/usr/local/bin/opd-unlock-ctl", codeID: "opd-unlock-ctl", mode: 0o755),
-                KitFile("\(unlock)/restore_authdb.sh", mode: 0o700),
-                KitFile("/Library/LaunchDaemons/org.unixnu.opd-unlockd.plist", mode: 0o644),
-            ]
-        case "OPDPenBridge":
-            return [
-                KitFile("/Applications/OPDPenBridge.app", codeID: "org.unixnu.opd-pen-bridge"),
-                KitFile("~/Library/LaunchAgents/org.unixnu.opd-pen-bridge.plist", mode: 0o644),
-            ]
-        case "OPDCamera":
-            return [
-                KitFile("~/Library/OPDCamera/OPDCamera.systemextension", codeID: "org.unixnu.opd-camera"),
-                KitFile("~/Library/LaunchAgents/org.unixnu.opd-camera.plist", mode: 0o644,
-                        name: "org.unixnu.opd-camera.user.plist"),
-            ]
-        case "opd-hw-check":
-            return [KitFile("~/bin/opd-hw-check", codeID: "opd-hw-check", mode: 0o755)]
-        default:
-            return [KitFile(app.installPath, codeID: app.bundleId)]
-        }
+    private static func kitFiles(_ app: OPDOtaCompanion) -> [OPDKitMemberSpec] {
+        OPDKitManifestRules.members(for: app.id, installPath: app.installPath, bundleId: app.bundleId)
     }
 
     private static func kitDestination(_ path: String) -> URL {
@@ -2080,7 +2041,7 @@ public final class OPDUpdaterEngine {
         var stagedSleepdDir: URL? = nil
         var stagedSleepd: (installer: URL, binary: URL)? = nil
         defer { if let dir = stagedSleepdDir { try? fm.removeItem(at: dir) } }
-        var files: [(source: URL, target: URL)] = []
+        var files: [(source: URL, target: URL, ensureParentDir: Bool)] = []
         for app in companions {
             let archive = dir.appendingPathComponent(app.assetName)
             let sha = try OPDOtaCrypto.sha256Hex(fileURL: archive)
@@ -2101,7 +2062,13 @@ public final class OPDUpdaterEngine {
             for member in members {
                 let source = stage.appendingPathComponent(member.name)
                 let target = kitDestination(member.target)
-                guard fm.fileExists(atPath: source.path),
+                var lst = stat()
+                let entryExists = (lstat(source.path, &lst) == 0)
+                if member.optional && !entryExists {
+                    continue
+                }
+                guard entryExists,
+                      fm.fileExists(atPath: source.path),
                       try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                     throw OPDUpdaterSysError.invalidPackage("Missing or linked kit member: \(member.name)")
                 }
@@ -2122,7 +2089,7 @@ public final class OPDUpdaterEngine {
                         try OPDKitOwnerAssignment.apply(source, uid: owner.uid, gid: owner.gid)
                     }
                 }
-                files.append((source, target))
+                files.append((source, target, member.ensureParentDir))
             }
             // Stage the installed daemon and its Python helpers in the same transaction.
             let helperDir = URL(fileURLWithPath: "/Library/Application Support/org.unixnu.OPDUpdater")
@@ -2135,7 +2102,7 @@ public final class OPDUpdaterEngine {
                     if let owner = OPDKitOwnership.ownerFor(targetPath: helperDir.path) {
                         try OPDKitOwnerAssignment.apply(copy, uid: owner.uid, gid: owner.gid)
                     }
-                    files.append((copy, helperDir.appendingPathComponent(bundled.lastPathComponent)))
+                    files.append((copy, helperDir.appendingPathComponent(bundled.lastPathComponent), false))
                 }
                 try stageHelper(contents.appendingPathComponent("Helpers/opd-updater"))
                 for scriptName in [
@@ -2191,7 +2158,18 @@ public final class OPDUpdaterEngine {
             throw OPDUpdaterSysError.invalidPackage("Duplicate companion target")
         }
         do {
-            for (source, target) in files {
+            for (source, target, ensureParentDir) in files {
+                if ensureParentDir {
+                    do {
+                        try OPDKitDirectoryEnsure.ensureLeafDirectory(
+                            at: target.deletingLastPathComponent(),
+                            mode: 0o755,
+                            applyRootOwner: true
+                        )
+                    } catch {
+                        throw OPDUpdaterSysError.invalidPackage("Cannot prepare parent for \(target.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
                 // Pin the parent through rollback, including in the user's writable home.
                 let parent = target.deletingLastPathComponent().path
                 // Darwin aliases /var and /tmp to their /private counterparts.

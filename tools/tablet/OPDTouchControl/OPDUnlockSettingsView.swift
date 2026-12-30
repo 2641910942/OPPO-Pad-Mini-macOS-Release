@@ -8,6 +8,7 @@ import Combine
 import Darwin
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let kUnlockBlue = Color(red: 0.04, green: 0.52, blue: 1.0)
 private let kUnlockGlassTint = Color.black.opacity(0.18)
@@ -503,7 +504,14 @@ final class OPDUnlockSettingsStore: ObservableObject {
     @Published var faceRequireLiveness: Bool = true
     @Published var faceTemplateCount: Int = 0
     @Published var faceRamArmed: Bool = false
+    @Published var faceWorkerReady: Bool = false
+    @Published var faceModelsReady: Bool = false
     @Published var faceAssetsReady: Bool = false
+    @Published var faceModelsBusy: Bool = false
+    @Published var faceModelsCanCancel: Bool = false
+    @Published var faceModelsProgress: Double = 0
+    @Published var faceModelsStatusText: String = ""
+    @Published var faceModelsError: String = ""
     @Published var preferNativeAquaLockScreen: Bool = OPDUnlockDaemonClient.preferNativeAquaLockScreen
     @Published var preferHotCurtainLock: Bool = OPDUnlockDaemonClient.preferHotCurtainLock
     @Published var feedbackText: String = ""
@@ -564,7 +572,378 @@ final class OPDUnlockSettingsStore: ObservableObject {
         faceRequireLiveness = (resp["faceRequireLiveness"] as? Bool) ?? true
         faceTemplateCount = (resp["faceTemplateCount"] as? Int) ?? 0
         faceRamArmed = (resp["faceRamArmed"] as? Bool) ?? false
-        faceAssetsReady = (resp["faceAssetsReady"] as? Bool) ?? false
+        let assetsReady = (resp["faceAssetsReady"] as? Bool) ?? false
+        faceAssetsReady = assetsReady
+        faceWorkerReady = (resp["faceWorkerReady"] as? Bool) ?? assetsReady
+        faceModelsReady = (resp["faceModelsReady"] as? Bool) ?? assetsReady
+    }
+
+    private var activeModelDownloadTask: URLSessionDownloadTask?
+    private var activeModelSession: URLSession?
+    private var activeModelDownloadDelegate: FaceModelDownloadDelegate?
+    private var faceModelOpGen: UInt64 = 0
+
+    private final class FaceModelDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let onProgress: @Sendable (Double) -> Void
+        let onComplete: @Sendable (Result<URL, Error>) -> Void
+        private let stateLock = NSLock()
+        private var finished = false
+
+        init(onProgress: @escaping @Sendable (Double) -> Void,
+             onComplete: @escaping @Sendable (Result<URL, Error>) -> Void) {
+            self.onProgress = onProgress
+            self.onComplete = onComplete
+        }
+
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64,
+                        totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite: Int64) {
+            if UInt64(max(0, totalBytesWritten)) > OPDFaceModelManifest.maxArchiveBytes {
+                downloadTask.cancel()
+                finish(.failure(NSError(domain: "OPDFaceModels", code: 413,
+                                        userInfo: [NSLocalizedDescriptionKey: "archive_too_large"])))
+                return
+            }
+            if totalBytesExpectedToWrite > 0 {
+                let frac = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0.0), 1.0)
+                onProgress(frac)
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                finish(.failure(NSError(domain: "OPDFaceModels", code: http.statusCode,
+                                        userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])))
+                return
+            }
+            let tmpCopy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("opd-face-dl-\(UUID().uuidString).tar.gz")
+            do {
+                try FileManager.default.moveItem(at: location, to: tmpCopy)
+                finish(.success(tmpCopy))
+            } catch {
+                finish(.failure(error))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                finish(.failure(error))
+            }
+        }
+
+        private func finish(_ result: Result<URL, Error>) {
+            stateLock.lock()
+            let alreadyDone = finished
+            finished = true
+            stateLock.unlock()
+            guard !alreadyDone else { return }
+            onComplete(result)
+        }
+    }
+
+    func cancelFaceModelDownload() {
+        guard faceModelsCanCancel else { return }
+        faceModelOpGen &+= 1
+        activeModelDownloadTask?.cancel()
+        activeModelDownloadTask = nil
+        activeModelSession?.invalidateAndCancel()
+        activeModelSession = nil
+        activeModelDownloadDelegate = nil
+        faceModelsBusy = false
+        faceModelsCanCancel = false
+        faceModelsProgress = 0
+        faceModelsStatusText = ""
+    }
+
+    func downloadAndInstallFaceModels() {
+        guard !faceModelsBusy else { return }
+        guard let url = OPDFaceModelManifest.downloadURLs.first else { return }
+        faceModelOpGen &+= 1
+        let myGen = faceModelOpGen
+        faceModelsBusy = true
+        faceModelsCanCancel = true
+        faceModelsProgress = 0
+        faceModelsError = ""
+        faceModelsStatusText = OPDL10n.s(en: "Downloading open-source face models…", zh: "正在下载开源面容模型…")
+
+        let delegate = FaceModelDownloadDelegate(
+            onProgress: { [weak self] frac in
+                Task { @MainActor [weak self] in
+                    guard let self, self.faceModelOpGen == myGen, self.faceModelsBusy else { return }
+                    self.faceModelsProgress = frac
+                    let pct = Int((frac * 100.0).rounded())
+                    self.faceModelsStatusText = OPDL10n.s(
+                        en: "Downloading face models (\(pct)%)…",
+                        zh: "正在下载面容模型（\(pct)%）…"
+                    )
+                }
+            },
+            onComplete: { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        if case .success(let archiveURL) = result {
+                            try? FileManager.default.removeItem(at: archiveURL)
+                        }
+                        return
+                    }
+                    guard self.faceModelOpGen == myGen else {
+                        if case .success(let archiveURL) = result {
+                            try? FileManager.default.removeItem(at: archiveURL)
+                        }
+                        return
+                    }
+                    self.activeModelDownloadTask = nil
+                    self.activeModelSession?.finishTasksAndInvalidate()
+                    self.activeModelSession = nil
+                    self.activeModelDownloadDelegate = nil
+                    self.faceModelsCanCancel = false
+                    switch result {
+                    case .success(let archiveURL):
+                        self.installFaceModelsFromLocalURL(archiveURL, removeSourceAfter: true, expectedGen: myGen)
+                    case .failure(let err):
+                        let nsErr = err as NSError
+                        self.faceModelsBusy = false
+                        self.faceModelsProgress = 0
+                        self.faceModelsStatusText = ""
+                        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                            return
+                        }
+                        self.faceModelsError = OPDL10n.s(
+                            en: "Download failed (\(err.localizedDescription)). You can also import \(OPDFaceModelManifest.archiveAssetName) locally.",
+                            zh: "下载失败（\(err.localizedDescription)）。也可以先在浏览器下载 \(OPDFaceModelManifest.archiveAssetName) 后点击「本地导入」。"
+                        )
+                    }
+                }
+            }
+        )
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 300
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let task = session.downloadTask(with: url)
+        activeModelDownloadDelegate = delegate
+        activeModelSession = session
+        activeModelDownloadTask = task
+        task.resume()
+    }
+
+    func pickAndImportFaceModels() {
+        guard !faceModelsBusy else { return }
+        let panel = NSOpenPanel()
+        panel.title = OPDL10n.s(
+            en: "Select Face Models Archive or Folder",
+            zh: "选择面容模型包（.tar.gz）或模型目录"
+        )
+        panel.message = OPDL10n.s(
+            en: "Choose \(OPDFaceModelManifest.archiveAssetName) or a folder containing yunet.mnn, sface.mnn, and minifasnet.mnn.",
+            zh: "请选择 \(OPDFaceModelManifest.archiveAssetName) 压缩包，或包含 yunet.mnn / sface.mnn / minifasnet.mnn 的目录。"
+        )
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.gzip, .folder, .data]
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+        faceModelOpGen &+= 1
+        let myGen = faceModelOpGen
+        faceModelsBusy = true
+        faceModelsCanCancel = false
+        faceModelsProgress = 1.0
+        faceModelsError = ""
+        installFaceModelsFromLocalURL(picked, removeSourceAfter: false, expectedGen: myGen)
+    }
+
+    nonisolated private static func readBoundedOutput(_ pipe: Pipe, maxBytes: Int) -> String? {
+        let fh = pipe.fileHandleForReading
+        var out = Data()
+        while out.count <= maxBytes {
+            guard let chunk = try? fh.read(upToCount: 8192), !chunk.isEmpty else {
+                break
+            }
+            out.append(chunk)
+        }
+        if out.count > maxBytes {
+            return nil
+        }
+        return String(data: out, encoding: .utf8)
+    }
+
+    private func installFaceModelsFromLocalURL(_ url: URL, removeSourceAfter: Bool, expectedGen: UInt64) {
+        faceModelsStatusText = OPDL10n.s(en: "Verifying SHA-256 & installing models…", zh: "正在校验 SHA-256 并安装模型…")
+        Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var scratchDirs: [URL] = []
+            defer {
+                for dir in scratchDirs { try? fm.removeItem(at: dir) }
+                if removeSourceAfter { try? fm.removeItem(at: url) }
+            }
+
+            func finishFailure(_ msg: String) async {
+                await MainActor.run {
+                    guard self.faceModelOpGen == expectedGen else { return }
+                    self.faceModelsBusy = false
+                    self.faceModelsCanCancel = false
+                    self.faceModelsProgress = 0
+                    self.faceModelsStatusText = ""
+                    self.faceModelsError = msg
+                }
+            }
+
+            let stageRoot: URL
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                await finishFailure(OPDL10n.s(en: "Selected file does not exist.", zh: "所选文件不存在。"))
+                return
+            }
+
+            if isDir.boolValue {
+                stageRoot = url
+            } else {
+                let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if sz <= 0 || UInt64(sz) > OPDFaceModelManifest.maxArchiveBytes {
+                    await finishFailure(OPDL10n.s(en: "Archive size out of expected bounds.", zh: "压缩包大小异常。"))
+                    return
+                }
+                func runTarInspect(_ flags: String) -> String? {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                    proc.arguments = [flags, url.path]
+                    var env = ProcessInfo.processInfo.environment
+                    env["LC_ALL"] = "C"
+                    proc.environment = env
+                    let pipe = Pipe()
+                    proc.standardOutput = pipe
+                    proc.standardError = FileHandle.nullDevice
+                    do {
+                        try proc.run()
+                    } catch {
+                        return nil
+                    }
+                    let text = Self.readBoundedOutput(pipe, maxBytes: OPDFaceModelTarGuard.maxListingBytes)
+                    try? pipe.fileHandleForReading.close()
+                    if text == nil {
+                        proc.terminate()
+                    }
+                    proc.waitUntilExit()
+                    guard proc.terminationStatus == 0 else { return nil }
+                    return text
+                }
+                guard let rawList = runTarInspect("-tzf"),
+                      OPDFaceModelTarGuard.validateTarListing(rawList),
+                      let verboseList = runTarInspect("-tvzf"),
+                      OPDFaceModelTarGuard.validateVerboseTarListing(verboseList) else {
+                    await finishFailure(OPDL10n.s(en: "Invalid or unsafe model archive.", zh: "模型压缩包格式无效或不安全。"))
+                    return
+                }
+
+                let tmp = fm.temporaryDirectory.appendingPathComponent("opd-face-stage-\(UUID().uuidString)")
+                do {
+                    try fm.createDirectory(at: tmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                } catch {
+                    await finishFailure(error.localizedDescription)
+                    return
+                }
+                scratchDirs.append(tmp)
+                let extractProc = Process()
+                extractProc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                extractProc.arguments = ["-xzf", url.path, "-C", tmp.path, "--no-same-owner", "--no-same-permissions"]
+                extractProc.standardOutput = FileHandle.nullDevice
+                extractProc.standardError = FileHandle.nullDevice
+                do {
+                    try extractProc.run()
+                    extractProc.waitUntilExit()
+                    guard extractProc.terminationStatus == 0 else {
+                        await finishFailure(OPDL10n.s(en: "Failed to extract archive.", zh: "解压模型包失败。"))
+                        return
+                    }
+                } catch {
+                    await finishFailure(error.localizedDescription)
+                    return
+                }
+                stageRoot = tmp
+            }
+
+            let verifyResult = OPDFaceModelStagingVerifier.resolveAndVerifyDirectory(at: stageRoot)
+            let verifiedDir: URL
+            switch verifyResult {
+            case .success(let dir):
+                verifiedDir = dir
+            case .failure(let err):
+                let msg: String
+                switch err {
+                case .missingFile(let f):
+                    msg = OPDL10n.s(en: "Missing model file: \(f)", zh: "缺少模型文件：\(f)")
+                case .symlinkRejected(let f):
+                    msg = OPDL10n.s(en: "Unsafe symlink rejected: \(f)", zh: "拒绝非法符号链接：\(f)")
+                case .sizeMismatch(let f, _, _):
+                    msg = OPDL10n.s(en: "Model file size mismatch: \(f)", zh: "模型文件大小不匹配：\(f)")
+                case .hashMismatch(let f):
+                    msg = OPDL10n.s(en: "SHA-256 verification failed: \(f)", zh: "模型 SHA-256 校验失败：\(f)")
+                case .unreadable(let f):
+                    msg = OPDL10n.s(en: "Cannot read model file: \(f)", zh: "无法读取模型文件：\(f)")
+                }
+                await finishFailure(msg)
+                return
+            }
+
+            // For local folder imports (e.g. ~/Downloads, ~/Desktop), stage the 3 verified
+            // files into a non-TCC 0700 temp directory so root opd-unlockd never hits EPERM
+            // or symlink ELOOP on user-picked paths.
+            let daemonStageDir: URL
+            if isDir.boolValue {
+                let copyStage = fm.temporaryDirectory.appendingPathComponent("opd-face-import-\(UUID().uuidString)")
+                do {
+                    try fm.createDirectory(at: copyStage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    scratchDirs.append(copyStage)
+                    for spec in OPDFaceModelManifest.specs {
+                        let src = verifiedDir.appendingPathComponent(spec.filename)
+                        let dst = copyStage.appendingPathComponent(spec.filename)
+                        try fm.copyItem(at: src, to: dst)
+                    }
+                } catch {
+                    await finishFailure(OPDL10n.s(
+                        en: "Failed to stage local models: \(error.localizedDescription)",
+                        zh: "暂存本地模型失败：\(error.localizedDescription)"
+                    ))
+                    return
+                }
+                daemonStageDir = copyStage
+            } else {
+                daemonStageDir = verifiedDir
+            }
+
+            // Root opd-unlockd independently re-verifies exact sizes + pinned SHA-256s via O_NOFOLLOW.
+            let resp = OPDUnlockDaemonClient.send([
+                "cmd": "install_face_models",
+                "dir": daemonStageDir.path,
+            ], timeoutSec: 30)
+
+            await MainActor.run {
+                guard self.faceModelOpGen == expectedGen else { return }
+                self.faceModelsBusy = false
+                self.faceModelsCanCancel = false
+                self.faceModelsProgress = 0
+                self.faceModelsStatusText = ""
+                if (resp?["ok"] as? Bool) == true {
+                    self.apply(resp)
+                    self.faceModelsError = ""
+                    self.feedbackIsError = false
+                    self.feedbackText = OPDL10n.s(
+                        en: "Face models verified and installed. You can now set up Face Unlock.",
+                        zh: "面容模型已校验并安装完成，现在可以设置面容解锁了。"
+                    )
+                } else {
+                    self.faceModelsError = OPDL10n.s(
+                        en: "Install failed: \(Self.formatDaemonError(resp))",
+                        zh: "安装失败：\(Self.formatDaemonError(resp))"
+                    )
+                }
+            }
+        }
     }
 
     func updateFacePrefs(enabled: Bool? = nil,
@@ -1263,14 +1642,79 @@ struct OPDUnlockControlCard: View {
                             }
                         }
 
+                        if !unlockStore.faceAssetsReady {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if !unlockStore.faceWorkerReady {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.orange)
+                                        Text(OPDL10n.s(
+                                            en: "Face inference engine (opd-face-worker) is not installed yet. Update OPDUnlock via System Update first.",
+                                            zh: "尚未安装面容推理引擎（opd-face-worker），请先在「系统更新」中更新 OPDUnlock 随行套件。"
+                                        ))
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.86))
+                                    }
+                                } else if !unlockStore.faceModelsReady {
+                                    Text(OPDL10n.s(
+                                        en: "Local 2D Face Unlock requires open-source MNN models (~18 MB, 100% offline inference, SHA-256 verified).",
+                                        zh: "本地 2D 面容解锁需要开源 MNN 模型（约 18 MB，100% 本地离线推理，安装前自动校验 SHA-256）。"
+                                    ))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.78))
+
+                                    if unlockStore.faceModelsBusy {
+                                        HStack(spacing: 8) {
+                                            ProgressView(value: unlockStore.faceModelsProgress > 0 ? unlockStore.faceModelsProgress : 0.05)
+                                                .progressViewStyle(.linear)
+                                                .tint(kUnlockBlue)
+                                            if unlockStore.faceModelsCanCancel {
+                                                Button(OPDL10n.s(en: "Cancel", zh: "取消")) {
+                                                    unlockStore.cancelFaceModelDownload()
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.mini)
+                                            }
+                                        }
+                                        if !unlockStore.faceModelsStatusText.isEmpty {
+                                            Text(unlockStore.faceModelsStatusText)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.white.opacity(0.74))
+                                        }
+                                    } else {
+                                        HStack(spacing: 6) {
+                                            actionPill(icon: "arrow.down.circle.fill",
+                                                       label: OPDL10n.s(en: "Download Models (~18 MB)", zh: "一键下载面容模型（约 18 MB）")) {
+                                                unlockStore.downloadAndInstallFaceModels()
+                                            }
+                                            actionPill(icon: "folder",
+                                                       label: OPDL10n.s(en: "Import Local", zh: "本地导入")) {
+                                                unlockStore.pickAndImportFaceModels()
+                                            }
+                                        }
+                                    }
+                                    if !unlockStore.faceModelsError.isEmpty {
+                                        Text(unlockStore.faceModelsError)
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.06)))
+                        }
+
                         HStack(spacing: 6) {
-                            actionPill(icon: "faceid",
-                                       label: unlockStore.faceEnrolled
-                                           ? OPDL10n.s(en: "Re-enroll Face", zh: "重新录入面容")
-                                           : OPDL10n.s(en: "Set Up Face Unlock", zh: "设置面容解锁")) {
-                                onDismissPanel()
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                    OPDFaceEnrollWindowController.shared.present(unlockStore: unlockStore)
+                            if unlockStore.faceAssetsReady {
+                                actionPill(icon: "faceid",
+                                           label: unlockStore.faceEnrolled
+                                               ? OPDL10n.s(en: "Re-enroll Face", zh: "重新录入面容")
+                                               : OPDL10n.s(en: "Set Up Face Unlock", zh: "设置面容解锁")) {
+                                    onDismissPanel()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                        OPDFaceEnrollWindowController.shared.present(unlockStore: unlockStore)
+                                    }
                                 }
                             }
                             if unlockStore.authdbEnabled {

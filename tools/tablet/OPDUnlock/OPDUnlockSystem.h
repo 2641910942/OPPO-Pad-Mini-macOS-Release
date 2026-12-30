@@ -9,6 +9,7 @@
 
 #pragma once
 
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <OpenDirectory/OpenDirectory.h>
 #import <IOKit/IOKitLib.h>
@@ -156,15 +157,231 @@ inline bool deleteFaceVault() {
     return (unlink(kFaceVaultPath) == 0 || errno == ENOENT);
 }
 
-inline bool faceAssetsReady(bool requireLiveness = true) {
-    if (access(kFaceWorkerPath, X_OK) != 0) return false;
-    std::string yunet = std::string(kFaceModelsDir) + "/yunet.mnn";
-    std::string sface = std::string(kFaceModelsDir) + "/sface.mnn";
-    if (access(yunet.c_str(), R_OK) != 0 || access(sface.c_str(), R_OK) != 0) return false;
-    if (requireLiveness) {
-        std::string live = std::string(kFaceModelsDir) + "/minifasnet.mnn";
-        if (access(live.c_str(), R_OK) != 0) return false;
+inline bool faceWorkerReady() {
+    return access(kFaceWorkerPath, X_OK) == 0;
+}
+
+inline bool faceModelsReady(bool requireLiveness = true) {
+    struct stat st = {};
+    for (size_t i = 0; i < opd_unlock::kFaceModelCount; ++i) {
+        const auto &spec = opd_unlock::kFaceModelSpecs[i];
+        if (!requireLiveness && std::strcmp(spec.filename, "minifasnet.mnn") == 0) {
+            continue;
+        }
+        std::string p = std::string(kFaceModelsDir) + "/" + spec.filename;
+        if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            static_cast<uint64_t>(st.st_size) != spec.expectedSize) {
+            return false;
+        }
     }
+    return true;
+}
+
+inline bool faceAssetsReady(bool requireLiveness = true) {
+    return faceWorkerReady() && faceModelsReady(requireLiveness);
+}
+
+// Symlink-safe, single-pass SHA-256-verified installation of the 3 pinned open-source
+// MNN face models into /Library/Application Support/org.unixnu.OPDFace/models/.
+// Never trusts caller-supplied hashes or filenames; rolls back all staged temp files on any error.
+inline bool installFaceModelsFromDir(const std::string &srcDir,
+                                     std::string &errCode,
+                                     std::string &errDetail) {
+    errCode.clear();
+    errDetail.clear();
+    if (!opd_unlock::isSafeFaceModelStagingDir(srcDir)) {
+        errCode = "invalid_staging_dir";
+        errDetail = "staging dir path rejected";
+        return false;
+    }
+
+    int srcDirFd = open(srcDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (srcDirFd < 0) {
+        errCode = "staging_dir_unavailable";
+        errDetail = std::string("open staging dir failed: ") + std::strerror(errno);
+        return false;
+    }
+
+    // Safely open/create /Library/Application Support/org.unixnu.OPDFace/models with O_NOFOLLOW.
+    int appSupFd = open("/Library/Application Support", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (appSupFd < 0) {
+        close(srcDirFd);
+        errCode = "dest_parent_unavailable";
+        errDetail = std::string("open /Library/Application Support failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (mkdirat(appSupFd, "org.unixnu.OPDFace", 0755) != 0 && errno != EEXIST) {
+        int e = errno;
+        close(appSupFd);
+        close(srcDirFd);
+        errCode = "dest_mkdir_failed";
+        errDetail = std::string("mkdir org.unixnu.OPDFace failed: ") + std::strerror(e);
+        return false;
+    }
+    int faceDirFd = openat(appSupFd, "org.unixnu.OPDFace", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(appSupFd);
+    if (faceDirFd < 0) {
+        close(srcDirFd);
+        errCode = "dest_dir_invalid";
+        errDetail = std::string("open org.unixnu.OPDFace failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (geteuid() == 0) {
+        (void)fchown(faceDirFd, 0, 0);
+    }
+    (void)fchmod(faceDirFd, 0755);
+
+    if (mkdirat(faceDirFd, "models", 0755) != 0 && errno != EEXIST) {
+        int e = errno;
+        close(faceDirFd);
+        close(srcDirFd);
+        errCode = "dest_mkdir_failed";
+        errDetail = std::string("mkdir models failed: ") + std::strerror(e);
+        return false;
+    }
+    int modelsDirFd = openat(faceDirFd, "models", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(faceDirFd);
+    if (modelsDirFd < 0) {
+        close(srcDirFd);
+        errCode = "dest_dir_invalid";
+        errDetail = std::string("open models dir failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (geteuid() == 0) {
+        (void)fchown(modelsDirFd, 0, 0);
+    }
+    (void)fchmod(modelsDirFd, 0755);
+
+    uint8_t nonceBytes[8] = {};
+    if (!randomBytes(nonceBytes, sizeof(nonceBytes))) {
+        close(modelsDirFd);
+        close(srcDirFd);
+        errCode = "rng_failed";
+        errDetail = "failed to generate staging nonce";
+        return false;
+    }
+    char nonceHex[17] = {};
+    for (size_t i = 0; i < sizeof(nonceBytes); ++i) {
+        std::snprintf(nonceHex + i * 2u, 3u, "%02x", static_cast<unsigned>(nonceBytes[i]));
+    }
+
+    std::vector<std::string> stagedNames;
+    stagedNames.reserve(opd_unlock::kFaceModelCount);
+    auto cleanupStaged = [&]() {
+        for (const auto &tmpName : stagedNames) {
+            (void)unlinkat(modelsDirFd, tmpName.c_str(), 0);
+        }
+    };
+
+    std::vector<uint8_t> ioBuf(64u * 1024u);
+    for (size_t i = 0; i < opd_unlock::kFaceModelCount; ++i) {
+        const auto &spec = opd_unlock::kFaceModelSpecs[i];
+        int srcFd = openat(srcDirFd, spec.filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (srcFd < 0) {
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_missing";
+            errDetail = std::string("missing ") + spec.filename;
+            return false;
+        }
+        struct stat st = {};
+        if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            static_cast<uint64_t>(st.st_size) != spec.expectedSize) {
+            close(srcFd);
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_size_mismatch";
+            errDetail = std::string(spec.filename) + " size mismatch";
+            return false;
+        }
+
+        std::string tmpName = std::string(".tmp.") + spec.filename + "." + nonceHex;
+        int dstFd = openat(modelsDirFd, tmpName.c_str(),
+                           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (dstFd < 0) {
+            int e = errno;
+            close(srcFd);
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_io_error";
+            errDetail = std::string("create temp failed: ") + std::strerror(e);
+            return false;
+        }
+        stagedNames.push_back(tmpName);
+        if (geteuid() == 0) {
+            (void)fchown(dstFd, 0, 0);
+        }
+        (void)fchmod(dstFd, 0644);
+
+        CC_SHA256_CTX shaCtx;
+        CC_SHA256_Init(&shaCtx);
+        uint64_t totalWritten = 0ULL;
+        bool ioOk = true;
+        while (true) {
+            ssize_t r = read(srcFd, ioBuf.data(), ioBuf.size());
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) { ioOk = false; break; }
+            if (r == 0) break;
+            if (totalWritten + static_cast<uint64_t>(r) > spec.expectedSize) {
+                ioOk = false;
+                break;
+            }
+            CC_SHA256_Update(&shaCtx, ioBuf.data(), static_cast<CC_LONG>(r));
+            size_t off = 0;
+            while (off < static_cast<size_t>(r)) {
+                ssize_t w = write(dstFd, ioBuf.data() + off, static_cast<size_t>(r) - off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { ioOk = false; break; }
+                off += static_cast<size_t>(w);
+            }
+            if (!ioOk) break;
+            totalWritten += static_cast<uint64_t>(r);
+        }
+        close(srcFd);
+        const bool synced = ioOk && (fsync(dstFd) == 0);
+        const bool closed = (close(dstFd) == 0);
+        if (!ioOk || !synced || !closed) {
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_io_error";
+            errDetail = std::string("failed writing ") + spec.filename;
+            return false;
+        }
+
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
+        CC_SHA256_Final(digest, &shaCtx);
+        if (!opd_unlock::faceModelDigestMatches(spec, totalWritten, digest)) {
+            cleanupStaged();
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_hash_mismatch";
+            errDetail = std::string(spec.filename) + " SHA-256 verification failed";
+            return false;
+        }
+    }
+
+    // All 3 files passed exact size + pinned SHA-256 + fsync; commit atomically.
+    for (size_t i = 0; i < opd_unlock::kFaceModelCount; ++i) {
+        const auto &spec = opd_unlock::kFaceModelSpecs[i];
+        if (renameat(modelsDirFd, stagedNames[i].c_str(), modelsDirFd, spec.filename) != 0) {
+            int e = errno;
+            for (size_t j = i; j < stagedNames.size(); ++j) {
+                (void)unlinkat(modelsDirFd, stagedNames[j].c_str(), 0);
+            }
+            close(modelsDirFd);
+            close(srcDirFd);
+            errCode = "model_commit_failed";
+            errDetail = std::string("rename ") + spec.filename + " failed: " + std::strerror(e);
+            return false;
+        }
+    }
+
+    close(modelsDirFd);
+    close(srcDirFd);
     return true;
 }
 

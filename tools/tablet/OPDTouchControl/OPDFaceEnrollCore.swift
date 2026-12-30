@@ -4,6 +4,9 @@
 // Shared identically between OPDTouchControl and Gate C host Swift tests.
 
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -550,5 +553,236 @@ public struct OPDFacePipeLineReader {
                 return nil
             }
         }
+    }
+}
+
+// MARK: - Open-Source MNN Face Model Manifest & Staging Verifier (Shared with Gate C)
+
+public struct OPDFaceModelSpec: Equatable, Sendable {
+    public let filename: String
+    public let expectedSize: UInt64
+    public let expectedSha256: String
+    public let upstreamName: String
+    public let license: String
+
+    public init(filename: String,
+                expectedSize: UInt64,
+                expectedSha256: String,
+                upstreamName: String,
+                license: String) {
+        self.filename = filename
+        self.expectedSize = expectedSize
+        self.expectedSha256 = expectedSha256
+        self.upstreamName = upstreamName
+        self.license = license
+    }
+}
+
+public enum OPDFaceModelManifest {
+    public static let archiveAssetName = "opd2515-face-models-v1.tar.gz"
+    public static let maxArchiveBytes: UInt64 = 40 * 1024 * 1024
+
+    public static let downloadURLs: [URL] = [
+        URL(string: "https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases/download/v0.5.5/\(archiveAssetName)")!,
+    ]
+
+    public static let specs: [OPDFaceModelSpec] = [
+        OPDFaceModelSpec(
+            filename: "yunet.mnn",
+            expectedSize: 126_792,
+            expectedSha256: "5a8b582e9e8deaa8714e28deb5116d70e4d82163fe25ebe5647a6fb7e040f0a1",
+            upstreamName: "OpenCV Zoo YuNet (face_detection_yunet_2023mar)",
+            license: "MIT"
+        ),
+        OPDFaceModelSpec(
+            filename: "sface.mnn",
+            expectedSize: 19_325_192,
+            expectedSha256: "0189095e3ec4b75bd6d091c721d3717ac89339a10a3a7f8c17d710cd453c5f8c",
+            upstreamName: "OpenCV Zoo SFace (face_recognition_sface_2021dec)",
+            license: "Apache-2.0"
+        ),
+        OPDFaceModelSpec(
+            filename: "minifasnet.mnn",
+            expectedSize: 902_684,
+            expectedSha256: "b8ce433c374fd8eb541901b64c53bfd61907b3934d1824de7621309bd37891cf",
+            upstreamName: "Silent-Face-Anti-Spoofing MiniFASNetV2",
+            license: "Apache-2.0"
+        ),
+    ]
+}
+
+public enum OPDFaceModelTarGuard {
+    public static let maxUncompressedBytes: UInt64 = 32 * 1024 * 1024
+    public static let maxListingBytes: Int = 64 * 1024
+    private static let allowedFiles: Set<String> = [
+        "yunet.mnn",
+        "sface.mnn",
+        "minifasnet.mnn",
+        "LICENSE-MODELS.txt",
+        "SHA256SUMS.txt",
+    ]
+    private static let cLocaleMonths: Set<String> = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+
+    public static func isSafeEntry(_ rawPath: String) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("-"),
+              !trimmed.contains("\0"),
+              !trimmed.contains("\\") else {
+            return false
+        }
+        let isDir = trimmed.hasSuffix("/")
+        let parts = trimmed
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty, parts.count <= 2 else { return false }
+        for part in parts {
+            if part == ".." || part == "." {
+                if part == ".." { return false }
+            }
+        }
+        if !isDir {
+            guard let leaf = parts.last, allowedFiles.contains(String(leaf)) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Validates raw entry paths from `tar -tzf`: rejects traversal, absolute paths,
+    /// excessive nesting, and any file outside the pinned model/notice allowlist.
+    public static func validateTarListing(_ output: String) -> Bool {
+        let lines = output
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !lines.isEmpty, lines.count <= 32 else { return false }
+        return lines.allSatisfy { isSafeEntry($0) }
+    }
+
+    /// Validates `LC_ALL=C tar -tvzf` output alongside `validateTarListing`:
+    /// rejects symlinks (`l`), hardlinks (`h`), devices, and caps cumulative uncompressed size
+    /// to prevent gzip bombs (works even when tar `uname`/`gname` fields contain spaces).
+    public static func validateVerboseTarListing(_ output: String,
+                                                 maxTotalBytes: UInt64 = maxUncompressedBytes) -> Bool {
+        let lines = output
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map(String.init)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard !lines.isEmpty, lines.count <= 32 else { return false }
+        var totalBytes: UInt64 = 0
+        for line in lines {
+            guard let modeChar = line.first, modeChar == "-" || modeChar == "d" else {
+                return false
+            }
+            if line.contains(" -> ") || line.contains(" link to ") {
+                return false
+            }
+            let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            // Find C-locale month token (`Jan`..`Dec`) preceded by decimal byte size
+            // and followed by `<day> <time/year> <entryPath...>`.
+            var parsed = false
+            if tokens.count >= 6 {
+                for i in stride(from: tokens.count - 4, through: 2, by: -1) {
+                    if cLocaleMonths.contains(tokens[i]),
+                       let sizeVal = UInt64(tokens[i - 1]),
+                       Int(tokens[i + 1]) != nil {
+                        let (sum, overflow) = totalBytes.addingReportingOverflow(sizeVal)
+                        if overflow || sum > maxTotalBytes { return false }
+                        totalBytes = sum
+                        let path = tokens[(i + 3)...].joined(separator: " ")
+                        if !isSafeEntry(path) { return false }
+                        parsed = true
+                        break
+                    }
+                }
+            }
+            if !parsed { return false }
+        }
+        return true
+    }
+}
+
+public enum OPDFaceModelVerifyError: Error, Equatable {
+    case missingFile(String)
+    case symlinkRejected(String)
+    case sizeMismatch(filename: String, expected: UInt64, actual: UInt64)
+    case hashMismatch(filename: String)
+    case unreadable(String)
+}
+
+public enum OPDFaceModelStagingVerifier {
+    public static func sha256Hex(fileURL: URL) throws -> String {
+        #if canImport(CryptoKit)
+        let fh = try FileHandle(forReadingFrom: fileURL)
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try fh.read(upToCount: 256 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        #else
+        throw OPDFaceModelVerifyError.unreadable("CryptoKit unavailable")
+        #endif
+    }
+
+    public static func resolveAndVerifyDirectory(
+        at root: URL,
+        specs: [OPDFaceModelSpec] = OPDFaceModelManifest.specs
+    ) -> Result<URL, OPDFaceModelVerifyError> {
+        let fm = FileManager.default
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
+        var candidateDirs: [URL] = [resolvedRoot]
+        if let children = try? fm.contentsOfDirectory(
+            at: resolvedRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children {
+                let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if vals?.isDirectory == true && vals?.isSymbolicLink != true {
+                    candidateDirs.append(child.resolvingSymlinksInPath().standardizedFileURL)
+                }
+            }
+        }
+
+        // Prefer the directory that contains the first required model file.
+        let targetDir: URL
+        if let firstSpec = specs.first,
+           let matched = candidateDirs.first(where: { fm.fileExists(atPath: $0.appendingPathComponent(firstSpec.filename).path) }) {
+            targetDir = matched
+        } else {
+            return .failure(.missingFile(specs.first?.filename ?? "yunet.mnn"))
+        }
+
+        for spec in specs {
+            let fileURL = targetDir.appendingPathComponent(spec.filename)
+            guard fm.fileExists(atPath: fileURL.path) else {
+                return .failure(.missingFile(spec.filename))
+            }
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else {
+                return .failure(.unreadable(spec.filename))
+            }
+            if vals.isSymbolicLink == true || vals.isRegularFile != true {
+                return .failure(.symlinkRejected(spec.filename))
+            }
+            let actualSize = UInt64(max(0, vals.fileSize ?? 0))
+            if actualSize != spec.expectedSize {
+                return .failure(.sizeMismatch(filename: spec.filename, expected: spec.expectedSize, actual: actualSize))
+            }
+            guard let digest = try? sha256Hex(fileURL: fileURL) else {
+                return .failure(.unreadable(spec.filename))
+            }
+            if digest.lowercased() != spec.expectedSha256.lowercased() {
+                return .failure(.hashMismatch(filename: spec.filename))
+            }
+        }
+        return .success(targetDir)
     }
 }

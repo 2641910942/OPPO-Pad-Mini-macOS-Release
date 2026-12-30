@@ -1090,6 +1090,41 @@ static void testPeerRights() {
     ++gPassed;
 }
 
+static void testFaceModelManifestAndStagingGuard() {
+    CHECK(kFaceModelCount == 3u, "face model manifest has 3 models");
+    CHECK(std::strcmp(kFaceModelSpecs[0].filename, "yunet.mnn") == 0, "model 0 is yunet.mnn");
+    CHECK(std::strcmp(kFaceModelSpecs[1].filename, "sface.mnn") == 0, "model 1 is sface.mnn");
+    CHECK(std::strcmp(kFaceModelSpecs[2].filename, "minifasnet.mnn") == 0, "model 2 is minifasnet.mnn");
+
+    for (size_t i = 0; i < kFaceModelCount; ++i) {
+        const auto &spec = kFaceModelSpecs[i];
+        uint8_t goodDigest[32] = {};
+        CHECK(hexToSha256Bytes(spec.expectedSha256Hex, goodDigest), "pinned hex parses to 32 bytes");
+        CHECK(faceModelDigestMatches(spec, spec.expectedSize, goodDigest), "exact size + digest passes");
+        CHECK(!faceModelDigestMatches(spec, spec.expectedSize - 1ULL, goodDigest), "size off-by-1 rejected");
+        uint8_t badDigest[32] = {};
+        std::memcpy(badDigest, goodDigest, 32u);
+        badDigest[31] ^= 0x01u;
+        CHECK(!faceModelDigestMatches(spec, spec.expectedSize, badDigest), "1-bit digest flip rejected");
+    }
+
+    uint8_t tmp[32] = {};
+    CHECK(!hexToSha256Bytes("short", tmp), "short hex rejected");
+    CHECK(!hexToSha256Bytes("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", tmp),
+          "non-hex rejected");
+
+    CHECK(isSafeFaceModelStagingDir("/var/folders/ab/cd/T/opd-face-stage-123"), "valid temp dir accepted");
+    CHECK(!isSafeFaceModelStagingDir(""), "empty dir rejected");
+    CHECK(!isSafeFaceModelStagingDir("relative/path"), "relative dir rejected");
+    CHECK(!isSafeFaceModelStagingDir("/tmp/../etc"), "dotdot traversal rejected");
+    CHECK(!isSafeFaceModelStagingDir("/tmp/./stage"), "dot component rejected");
+    CHECK(!isSafeFaceModelStagingDir("/tmp/stage/.."), "trailing dotdot rejected");
+    CHECK(!isSafeFaceModelStagingDir(std::string("/tmp/a\nb")), "newline rejected");
+    CHECK(!isSafeFaceModelStagingDir(std::string(600u, 'a')), "oversized path rejected");
+
+    ++gPassed;
+}
+
 int main() {
     testCryptoHashAndPbkdf2();
     testAes256GcmVectors();
@@ -1102,12 +1137,13 @@ int main() {
     testAudioSpinGuard();
     testAuthDbBackupPlanning();
     testPeerRights();
+    testFaceModelManifestAndStagingGuard();
 
     if (gFailed > 0) {
         std::fprintf(stderr, "UNLOCK HOST TEST FAILED: %d passed, %d failed\n", gPassed, gFailed);
         return 1;
     }
-    std::printf("PASS: unlock_host_test (%d/11 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PeerRights + ASan/UBSan)\n",
+    std::printf("PASS: unlock_host_test (%d/12 suites, RFC/FIPS/NIST vectors + Vault + Lockout + DevAutoLogin + DisplayAlign + AudioSpinGuard + AuthDbBackup + PeerRights + FaceModelManifest + ASan/UBSan)\n",
                 gPassed);
     return 0;
 }
