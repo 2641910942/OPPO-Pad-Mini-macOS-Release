@@ -851,4 +851,88 @@ inline bool copySubrectWithBlackBars(volatile void *dstBase, uint64_t dstBytes,
     return true;
 }
 
+// Validate surface stride & allocation bounds for 32-bit BGRA/BGRX (bpp=4) or 64-bit RGhA (bpp=8).
+inline bool validateSurfacePixelBounds(uint32_t width, uint32_t height,
+                                       uint32_t bytesPerPixel, uint64_t stride,
+                                       uint64_t allocation, uint64_t descriptorBytes) {
+    if (width == 0u || height == 0u || width > 16384u || height > 16384u) return false;
+    if (bytesPerPixel != 4u && bytesPerPixel != 8u) return false;
+    const uint64_t minRowBytes = uint64_t(width) * uint64_t(bytesPerPixel);
+    if (stride < minRowBytes || (stride & (uint64_t(bytesPerPixel) - 1ULL)) != 0ULL) return false;
+    if (stride > UINT64_MAX / uint64_t(height)) return false;
+    const uint64_t needBytes = stride * uint64_t(height);
+    return allocation >= needBytes && descriptorBytes >= allocation;
+}
+
+// Convert a validated 64-bit RGBA half-float ('RGhA') 1:1 sub-rectangle (`sr` -> `dr`)
+// into a 32-bit BGRA scanout framebuffer (`dstW x dstH`) using the 32768-entry positive-half
+// LUT `halfLut`, filling only the surrounding letterbox / pillarbox bars with opaque black.
+inline bool convertHalfSubrectWithBlackBars(volatile void *dstBase, uint64_t dstBytes,
+                                            uint64_t dstStride, uint32_t dstW, uint32_t dstH,
+                                            const void *srcBase, uint64_t srcBytes,
+                                            uint64_t srcStride, const uint32_t sr[4],
+                                            const uint32_t dr[4], const uint8_t *halfLut) {
+    if (!dstBase || !srcBase || !halfLut) return false;
+    if ((reinterpret_cast<uintptr_t>(dstBase) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(srcBase) & 7u) != 0u) {
+        return false;
+    }
+    uint32_t needW = 0u, needH = 0u;
+    if (!validateSubrectSwap(dstW, dstH, sr, dr, &needW, &needH)) return false;
+
+    const uint64_t dstRowBytes = uint64_t(dstW) * 4ULL;
+    const uint64_t srcNeedRowBytes = uint64_t(needW) * 8ULL;
+    if (dstStride < dstRowBytes || (dstStride & 3ULL) != 0ULL) return false;
+    if (srcStride < srcNeedRowBytes || (srcStride & 7ULL) != 0ULL) return false;
+    if (dstBytes < dstRowBytes ||
+        uint64_t(dstH - 1u) > (dstBytes - dstRowBytes) / dstStride) {
+        return false;
+    }
+    if (srcBytes < srcNeedRowBytes ||
+        uint64_t(needH - 1u) > (srcBytes - srcNeedRowBytes) / srcStride) {
+        return false;
+    }
+
+    auto *dst = reinterpret_cast<volatile uint8_t *>(dstBase);
+    const auto *src = static_cast<const uint8_t *>(srcBase);
+    const uint32_t black = 0xff000000U;
+    const uint32_t topRows = dr[1];
+    const uint32_t copyW = dr[2];
+    const uint32_t copyH = dr[3];
+    const uint32_t leftCols = dr[0];
+    const uint32_t rightStart = dr[0] + copyW;
+    const uint32_t bottomStart = dr[1] + copyH;
+
+    // Top letterbox bar
+    for (uint32_t y = 0u; y < topRows; ++y) {
+        auto *out = reinterpret_cast<volatile uint32_t *>(dst + uint64_t(y) * dstStride);
+        for (uint32_t x = 0u; x < dstW; ++x) out[x] = black;
+    }
+
+    // Active band: left pillarbox bar + converted RGhA->BGRA pixels + right pillarbox bar
+    for (uint32_t y = 0u; y < copyH; ++y) {
+        auto *out = reinterpret_cast<volatile uint32_t *>(dst + uint64_t(topRows + y) * dstStride);
+        const auto *in = reinterpret_cast<const uint64_t *>(src + uint64_t(sr[1] + y) * srcStride);
+        for (uint32_t x = 0u; x < leftCols; ++x) out[x] = black;
+        for (uint32_t x = 0u; x < copyW; ++x) {
+            const uint64_t p = in[sr[0] + x];
+            const uint32_t r = static_cast<uint32_t>(p) & 0xffffu;
+            const uint32_t g = static_cast<uint32_t>(p >> 16) & 0xffffu;
+            const uint32_t b = static_cast<uint32_t>(p >> 32) & 0xffffu;
+            const uint32_t rv = (r & 0x8000u) ? 0u : halfLut[r];
+            const uint32_t gv = (g & 0x8000u) ? 0u : halfLut[g];
+            const uint32_t bv = (b & 0x8000u) ? 0u : halfLut[b];
+            out[leftCols + x] = 0xff000000u | (rv << 16) | (gv << 8) | bv;
+        }
+        for (uint32_t x = rightStart; x < dstW; ++x) out[x] = black;
+    }
+
+    // Bottom letterbox bar
+    for (uint32_t y = bottomStart; y < dstH; ++y) {
+        auto *out = reinterpret_cast<volatile uint32_t *>(dst + uint64_t(y) * dstStride);
+        for (uint32_t x = 0u; x < dstW; ++x) out[x] = black;
+    }
+    return true;
+}
+
 } // namespace opd2515_disp

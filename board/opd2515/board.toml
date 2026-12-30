@@ -198,6 +198,13 @@ text_fixups = [
   "dyld_shared_cache_arm64e.01,246c614,e00313aa2efeff9720010034603640fd,60ca40fd0820601e2d010054610a546d",
   "dyld_shared_cache_arm64e.01,246c624,613e40fd481f00b002c145fd2108621e,2020621e01d06c1e02306e1e21cc621e",
   "dyld_shared_cache_arm64e.01,246c634,0004421f,0008611e",
+  # SkyLight WS::Displays::AspectRatio::AspectRatio (26C5035r dyld_shared_cache_arm64e.01 +0x2518c74):
+  # Suppress synthetic legacy 4:3 letterbox modes (640x480, 800x600, 1024x768, 1280x960 / landscape
+  # 960x1280, 1344x1008, 1600x1200) injected onto non-4:3 displays when DisplayProductID-2515 is absent
+  # (Issue #338). Replaces `cmp x8, #4` (1f1100f1) — the sole entry of the 4:3 synthesis block — with
+  # `b +0x8c` (23000014 -> +0x2518d00 `add x20, x20, #8`). Native 2:3 scaled modes on OPD2515 and all
+  # native EDID / native-aspect modes on external DP displays remain unaffected.
+  "dyld_shared_cache_arm64e.01,2518c74,1f1100f1,23000014",
   # SkyLight ATLM cursor corner restriction (26C5035r):
   # 1. get_simplified_corner_path (+0x24c06e4..+0x24c0773, 9 chunks): build each of the 4 corner
   #    exclusion polygons from its exact CoreUI corner endpoints (pts[0], pts[1], pts[9]) scaled to

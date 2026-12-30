@@ -698,6 +698,106 @@ static void test_subrect_letterbox_swaps() {
                                      srcBuf, tightSrcBytes, kSrcStridePx * 4u, srBox, drBox));
     assert(!copySubrectWithBlackBars(dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
                                      srcBuf, tightSrcBytes - 4u, kSrcStridePx * 4u, srBox, drBox));
+
+    // 8. Surface pixel bounds validation for both 32-bit BGRA (4 Bpp) and 64-bit RGhA (8 Bpp).
+    //    Issue #338 fallback: RGhA surfaces with 4*w <= stride < 8*w MUST be rejected at validation time.
+    assert(validateSurfacePixelBounds(1680u, 1260u, 4u, 1680u * 4u, 1680ULL * 4ULL * 1260ULL, 1680ULL * 4ULL * 1260ULL));
+    assert(validateSurfacePixelBounds(1680u, 1576u, 8u, 1680u * 8u, 1680ULL * 8ULL * 1576ULL, 1680ULL * 8ULL * 1576ULL));
+    assert(!validateSurfacePixelBounds(1680u, 1576u, 8u, 1680u * 4u, 1680ULL * 8ULL * 1576ULL, 1680ULL * 8ULL * 1576ULL));
+    assert(!validateSurfacePixelBounds(1680u, 1576u, 8u, 1680u * 8u + 4u, 32ULL << 20, 32ULL << 20)); // unaligned to 8B
+    assert(!validateSurfacePixelBounds(1680u, 1576u, 4u, 1680u * 4u + 2u, 32ULL << 20, 32ULL << 20)); // unaligned to 4B
+    assert(!validateSurfacePixelBounds(1680u, 1576u, 8u, 1680u * 8u, 1680ULL * 8ULL * 1576ULL - 8ULL, 32ULL << 20));
+    assert(!validateSurfacePixelBounds(1680u, 1576u, 8u, 1680u * 8u, 1680ULL * 8ULL * 1576ULL, 1680ULL * 8ULL * 1576ULL - 8ULL));
+    assert(!validateSurfacePixelBounds(0u, 100u, 4u, 400u, 40000u, 40000u));
+    assert(!validateSurfacePixelBounds(16385u, 100u, 4u, 16385u * 4u, 1ULL << 30, 1ULL << 30));
+    assert(!validateSurfacePixelBounds(100u, 100u, 6u, 600u, 60000u, 60000u));
+
+    // 9. Pixel-exact 64-bit half-float ('RGhA') subrect conversion with black bars.
+    //    Build a 32768-entry LUT matching NativeLegacyDisplay halfTable() contract:
+    //      - 0x0000 (+0.0)   -> 0
+    //      - 0x3800 (+0.5)   -> 188 (sRGB encoded ~0.735)
+    //      - 0x3c00 (+1.0)   -> 255
+    //      - 0x4000 (+2.0)   -> 255
+    //      - 0x7c00 (+Inf)   -> 255
+    //      - 0x7e00 (NaN)    -> 0
+    //      - negative (bit15)-> 0 (clamped before LUT lookup)
+    uint8_t halfLut[32768];
+    memset(halfLut, 0, sizeof(halfLut));
+    halfLut[0x0000u] = 0u;
+    halfLut[0x3400u] = 64u;
+    halfLut[0x3800u] = 188u;
+    halfLut[0x3c00u] = 255u;
+    halfLut[0x4000u] = 255u;
+    halfLut[0x7c00u] = 255u;
+    halfLut[0x7e00u] = 0u;
+
+    alignas(8) uint64_t halfSrcBuf[kSrcH * kSrcStridePx];
+    for (uint32_t i = 0u; i < kSrcH * kSrcStridePx; ++i) halfSrcBuf[i] = 0ULL;
+    auto packHalfPx = [](uint16_t r, uint16_t g, uint16_t b, uint16_t a) -> uint64_t {
+        return uint64_t(r) | (uint64_t(g) << 16) | (uint64_t(b) << 32) | (uint64_t(a) << 48);
+    };
+    // Populate distinct test cases across active subrect srBox=(2,1,6,4)
+    for (uint32_t y = 0u; y < kSrcH; ++y) {
+        for (uint32_t x = 0u; x < kSrcStridePx; ++x) {
+            if ((x + y) % 4u == 0u) {
+                halfSrcBuf[y * kSrcStridePx + x] = packHalfPx(0x3c00u, 0x3800u, 0x3400u, 0x3c00u); // (255,188,64)
+            } else if ((x + y) % 4u == 1u) {
+                halfSrcBuf[y * kSrcStridePx + x] = packHalfPx(0xbc00u, 0x7c00u, 0x7e00u, 0x0000u); // (-1->0, +Inf->255, NaN->0)
+            } else if ((x + y) % 4u == 2u) {
+                halfSrcBuf[y * kSrcStridePx + x] = packHalfPx(0x4000u, 0x8000u, 0x3c00u, 0x3c00u); // (2.0->255, -0->0, 1.0->255)
+            } else {
+                halfSrcBuf[y * kSrcStridePx + x] = packHalfPx(0x0000u, 0x3400u, 0x3800u, 0x3c00u); // (0, 64, 188)
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < kDstH * kDstStridePx; ++i) dstBuf[i] = kPadSentinel;
+
+    assert(convertHalfSubrectWithBlackBars(
+        dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+        halfSrcBuf, sizeof(halfSrcBuf), kSrcStridePx * 8u, srBox, drBox, halfLut));
+
+    for (uint32_t y = 0u; y < kDstH; ++y) {
+        for (uint32_t x = 0u; x < kDstStridePx; ++x) {
+            const uint32_t got = dstBuf[y * kDstStridePx + x];
+            if (x >= kDstW) {
+                assert(got == kPadSentinel);
+            } else if (x >= drBox[0] && x < drBox[0] + drBox[2] &&
+                       y >= drBox[1] && y < drBox[1] + drBox[3]) {
+                const uint32_t sy = srBox[1] + (y - drBox[1]);
+                const uint32_t sx = srBox[0] + (x - drBox[0]);
+                uint32_t want = 0xff000000u;
+                if ((sx + sy) % 4u == 0u)      want = 0xff000000u | (255u << 16) | (188u << 8) | 64u;
+                else if ((sx + sy) % 4u == 1u) want = 0xff000000u | (0u << 16)   | (255u << 8) | 0u;
+                else if ((sx + sy) % 4u == 2u) want = 0xff000000u | (255u << 16) | (0u << 8)   | 255u;
+                else                           want = 0xff000000u | (0u << 16)   | (64u << 8)  | 188u;
+                assert(got == want);
+            } else {
+                assert(got == 0xff000000U);
+            }
+        }
+    }
+
+    // 10. convertHalfSubrectWithBlackBars negative/boundary guards (null, alignment, tight last-row bounds).
+    const uint64_t tightHalfSrcBytes = uint64_t(5u - 1u) * (kSrcStridePx * 8u) + uint64_t(8u) * 8u;
+    assert(convertHalfSubrectWithBlackBars(
+        dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
+        halfSrcBuf, tightHalfSrcBytes, kSrcStridePx * 8u, srBox, drBox, halfLut));
+    assert(!convertHalfSubrectWithBlackBars(
+        dstBuf, tightDstBytes - 4u, kDstStridePx * 4u, kDstW, kDstH,
+        halfSrcBuf, tightHalfSrcBytes, kSrcStridePx * 8u, srBox, drBox, halfLut));
+    assert(!convertHalfSubrectWithBlackBars(
+        dstBuf, tightDstBytes, kDstStridePx * 4u, kDstW, kDstH,
+        halfSrcBuf, tightHalfSrcBytes - 8u, kSrcStridePx * 8u, srBox, drBox, halfLut));
+    assert(!convertHalfSubrectWithBlackBars(
+        dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+        halfSrcBuf, sizeof(halfSrcBuf), kSrcStridePx * 8u, srBox, drBox, nullptr));
+    assert(!convertHalfSubrectWithBlackBars(
+        dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+        reinterpret_cast<const uint8_t *>(halfSrcBuf) + 4, sizeof(halfSrcBuf) - 4,
+        kSrcStridePx * 8u, srBox, drBox, halfLut)); // 4-byte aligned src (must be 8-byte aligned)
+    assert(!convertHalfSubrectWithBlackBars(
+        dstBuf, sizeof(dstBuf), kDstStridePx * 4u, kDstW, kDstH,
+        halfSrcBuf, sizeof(halfSrcBuf), kSrcStridePx * 8u + 4u, srBox, drBox, halfLut)); // stride not 8B-aligned
 }
 
 int main() {

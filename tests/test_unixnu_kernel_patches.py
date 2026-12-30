@@ -766,6 +766,18 @@ class UniXnuKernelPatchTests(unittest.TestCase):
         # external flat displays fall through to default 30pt)
         for off in (0x246C614, 0x246C624, 0x246C634):
             self.assertIn(("dyld_shared_cache_arm64e.01", off), parsed)
+        # SkyLight WS::Displays::AspectRatio::AspectRatio synthetic 4:3 letterbox suppression (Issue #338):
+        # +0x2518c74: `cmp x8, #4` (0xf100111f) -> `b +0x8c` (0x14000023 -> +0x2518d00 loop increment)
+        self.assertIn("dyld_shared_cache_arm64e.01,2518c74,1f1100f1,23000014", entries)
+        self.assertEqual(
+            parsed[("dyld_shared_cache_arm64e.01", 0x2518C74)],
+            (bytes.fromhex("1f1100f1"), bytes.fromhex("23000014")),
+        )
+        orig_w = int.from_bytes(parsed[("dyld_shared_cache_arm64e.01", 0x2518C74)][0], "little")
+        repl_w = int.from_bytes(parsed[("dyld_shared_cache_arm64e.01", 0x2518C74)][1], "little")
+        self.assertEqual(orig_w, 0xF100111F)  # cmp x8, #4
+        self.assertEqual(repl_w & 0xFC000000, 0x14000000)  # ARM64 unconditional B
+        self.assertEqual(0x2518C74 + ((repl_w & 0x03FFFFFF) << 2), 0x2518D00)
         # SkyLight ATLM 117px 4-corner cursor clamping (get_simplified_corner_path 9 chunks + WSCursorRestriction commit)
         for idx in range(9):
             self.assertIn(("dyld_shared_cache_arm64e.01", 0x24C06E4 + idx * 16), parsed)

@@ -1961,4 +1961,32 @@ static inline bool consumeKernelGestureActionSeq(KernelGestureActionSeqTracker &
     return true;
 }
 
+// One-time migration policy for RotationAnimation default-off:
+// Releases prior to #368 defaulted RotationAnimation to YES and persisted it on any
+// settings write. Force-off once when the migration marker is absent, while honoring
+// any explicit user toggle thereafter.
+struct RotationAnimationPrefInput {
+    bool hasMigratedDefaultOff;
+    bool hasStoredPref;
+    bool storedPref;
+};
+
+struct RotationAnimationPrefOutput {
+    bool enabled;
+    bool persistMigration;
+};
+
+static inline RotationAnimationPrefOutput resolveRotationAnimationPref(
+    const RotationAnimationPrefInput &in) {
+    RotationAnimationPrefOutput out = {};
+    if (!in.hasMigratedDefaultOff) {
+        out.enabled = false;
+        out.persistMigration = true;
+        return out;
+    }
+    out.enabled = in.hasStoredPref ? in.storedPref : false;
+    out.persistMigration = false;
+    return out;
+}
+
 } // namespace opd2515_touch

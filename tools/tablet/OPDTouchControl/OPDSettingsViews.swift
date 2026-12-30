@@ -986,8 +986,8 @@ struct OPDPowerSystemSettingsView: View {
             }
 
             Section(OPDL10n.s(en: "Menu Bar Status", zh: "菜单栏状态指示")) {
-                Toggle(OPDL10n.s(en: "Show power & temperature in menu bar", zh: "菜单栏显示精简功耗与温度"), isOn: $telemetry.showMenuBarMetrics)
-                Text(OPDL10n.s(en: "Shows simplified power and temperature in the menu bar (samples every 3 s, paused when idle/locked).", zh: "开启后按 3 秒低频采样并在息屏/锁屏时自动暂停。"))
+                Toggle(OPDL10n.s(en: "Show power & shell temperature in menu bar", zh: "菜单栏显示精简功耗与壳体温度"), isOn: $telemetry.showMenuBarMetrics)
+                Text(OPDL10n.s(en: "Shows simplified power and chassis shell temperature in the menu bar (samples every 3 s, paused when idle/locked).", zh: "开启后在菜单栏显示功耗与壳体温度，按 3 秒低频采样并在息屏/锁屏时自动暂停。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

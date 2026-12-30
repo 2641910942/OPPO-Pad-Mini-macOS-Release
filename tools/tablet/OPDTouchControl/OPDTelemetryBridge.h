@@ -36,6 +36,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) uint8_t tsensHotIdx;
 @property (nonatomic, assign) uint8_t tsensValidCount;
 @property (nonatomic, assign) double tsensMaxC;
+@property (nonatomic, assign) BOOL shellTempValid;
+@property (nonatomic, assign) double shellTempC;
 @property (nonatomic, copy) NSArray<NSNumber *> *tsensSensorsC; // 49 entries (NaN or -100 if invalid)
 
 @property (nonatomic, assign) uint32_t idleMode;

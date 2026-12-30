@@ -43,6 +43,7 @@ extern "C" {
 #define OPD_TELEM_FLAG_PSCI         (1u << 6)
 #define OPD_TELEM_FLAG_FASTCHG      (1u << 7)
 #define OPD_TELEM_FLAG_FB_PERF_FULL (1u << 8)
+#define OPD_TELEM_FLAG_SHELL_TEMP   (1u << 9)
 
 // Canonical SMMU LED slot indices in Opd2515CoreTelemetryV1.smmuCbFsr[7]
 enum {
@@ -92,7 +93,7 @@ typedef struct Opd2515CoreTelemetryV1 {
     uint8_t  tsensValidCount;
     int32_t  tsensMaxDeciC;
     int16_t  tsensDeciC[OPD_TSENS_SENSOR_COUNT]; // 98 bytes, deci-degC
-    int16_t  padTsens;
+    int16_t  shellTempDeciC;                     // chassis shell temp (deci-degC), valid iff flags & OPD_TELEM_FLAG_SHELL_TEMP
 
     // PSCI Idle Residency (12 bytes, cumulative 152)
     uint32_t idleMode;
@@ -526,6 +527,33 @@ static inline void opd_klog_ring_delta(uint64_t lastTotal, uint64_t curTotal,
     if (outStart)   *outStart   = start;
     if (outLen)     *outLen     = (uint32_t)(curTotal - start);
     if (outDropped) *outDropped = dropped;
+}
+
+#define OPD_SHELL_TEMP_MAX_AGE_MS 110000u
+
+static inline int opd_shell_temp_deci_is_valid(int32_t deciC) {
+    return (deciC >= 50 && deciC <= 950) ? 1 : 0;
+}
+
+static inline int opd_shell_temp_deci_is_fresh(int32_t deciC, uint32_t ageMs) {
+    return (opd_shell_temp_deci_is_valid(deciC) && ageMs <= OPD_SHELL_TEMP_MAX_AGE_MS) ? 1 : 0;
+}
+
+static inline int32_t opd_resolve_shell_temp_deci_c(uint32_t flags,
+                                                    int16_t shellTempDeciC,
+                                                    uint8_t batValid,
+                                                    int32_t batCentiC,
+                                                    int *outIsDirect) {
+    if ((flags & OPD_TELEM_FLAG_SHELL_TEMP) != 0u &&
+        opd_shell_temp_deci_is_valid((int32_t)shellTempDeciC)) {
+        if (outIsDirect) *outIsDirect = 1;
+        return (int32_t)shellTempDeciC;
+    }
+    if (outIsDirect) *outIsDirect = 0;
+    if (batValid != 0u && batCentiC >= 500 && batCentiC <= 9300) {
+        return (batCentiC / 10) + 20;
+    }
+    return OPD_TSENS_INVALID_DECI_C;
 }
 
 #ifdef __cplusplus

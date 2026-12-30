@@ -51,7 +51,7 @@ constexpr int32_t  kUnknown  = INT32_MIN;
 constexpr uint32_t kFreshMs  = 1000u;             // the values are looked up once a second at most, however many ask
 constexpr uint32_t kDieOldMs = 5000u;             // the governor reads the die every 12 ms, asleep every 250 ms; it changes quickly
 constexpr uint32_t kOldMs    = 60000u;            // the battery is read every 5 s
-constexpr uint32_t kCaseOldMs = 110000u;          // case, board and display every 5 s, with the screen dark every 100 s
+constexpr uint32_t kCaseOldMs = OPD_SHELL_TEMP_MAX_AGE_MS; // case, board and display every 5 s, with the screen dark every 100 s
 
 // Thousandths of a degree, an ampere or a volt.
 struct Values { int32_t v[kCount]; };

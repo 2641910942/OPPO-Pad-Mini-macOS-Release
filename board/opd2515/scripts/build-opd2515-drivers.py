@@ -1646,8 +1646,9 @@ nld_patches = [
         '            if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
         '        }\n'
         '        const uint32_t chkFmt=native_legacy_surface_format(surface),chkPl=native_legacy_surface_planes(surface);\n'
-        '        const bool fmtOk=(!dpout && !fullRect)?nativeBgra(chkFmt,chkPl):nativeScanoutFormat(chkFmt,chkPl);\n'
-        '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(needW,needH,sourceStride,allocation,memory->getLength()) ||\n'
+        '        const bool fmtOk=nativeScanoutFormat(chkFmt,chkPl);\n'
+        '        const uint32_t chkBpp=nativeHalf(chkFmt,chkPl)?8u:4u;\n'
+        '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !opd2515_disp::validateSurfacePixelBounds(needW,needH,chkBpp,sourceStride,allocation,memory->getLength()) ||\n'
         '           native_legacy_surface_width(surface)<needW || native_legacy_surface_height(surface)<needH ||\n'
         '           !fmtOk ||\n'
         '           scanVideo(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
@@ -1708,6 +1709,38 @@ nld_patches = [
         '        if(!dpout && snapshotPin.deferFallbackKickIfActive())return;\n'
         '        directToBoot();\n'
         '        if(!dpout)noteScanTaken(request,&scanBlank);',
+    ),
+    (
+        '        if(half) {\n'
+        '            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+        '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+        '            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
+        '                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {\n'
+        '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '            }',
+        '        if(half) {\n'
+        '            if(!dpout && !native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
+        '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
+        '            const bool halfOk=fullRect\n'
+        '                ? convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)\n'
+        '                : opd2515_disp::convertHalfSubrectWithBlackBars(\n'
+        '                    reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,width,height,\n'
+        '                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,sr,dr,halfTable());\n'
+        '            if(!halfOk) {\n'
+        '                OSSafeReleaseNULL(source);if(!dpout)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+        '            }',
+    ),
+    (
+        '            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);\n'
+        '            obsPath(5);\n'
+        '            native_legacy_transfer_observed(kIOReturnSuccess,request,length);',
+        '            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;\n'
+        '            if(!dpout) {\n'
+        '                countFormat(9);\n'
+        '                obsPath(5);\n'
+        '                native_legacy_transfer_observed(kIOReturnSuccess,request,length);\n'
+        '            }',
     ),
     (
         '        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
@@ -1817,11 +1850,12 @@ nld_patches = [
         '                    reason=4;\n'
         '                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);\n'
         '                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);\n'
-        '                    const bool fmtOk=(!dpout && !fullRect)?nativeBgra(format,planes):nativeScanoutFormat(format,planes);\n'
+        '                    const bool fmtOk=nativeScanoutFormat(format,planes);\n'
+        '                    const uint32_t reqBpp=nativeHalf(format,planes)?8u:4u;\n'
         '                    if(native_legacy_surface_width(surface)>=needW && native_legacy_surface_height(surface)>=needH &&\n'
         '                       fmtOk &&\n'
         '                       memory && memory->metaCast("IOMemoryDescriptor") &&\n'
-        '                       native_legacy_surface_bounds(needW,needH,native_legacy_surface_stride(surface),\n'
+        '                       opd2515_disp::validateSurfacePixelBounds(needW,needH,reqBpp,native_legacy_surface_stride(surface),\n'
         '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n'
         '                        reason=0;accepted=true;\n'
         '                        if(!dpout)countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);\n'

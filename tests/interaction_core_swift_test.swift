@@ -864,5 +864,56 @@ struct InteractionCoreSwiftTest {
               "left-aligned 1059pt panel on built-in portrait display remains eligible")
         check(opdShouldAdaptWindowOnBuiltinRotation(windowFrameAppKit: builtinOpenRight, builtinScreenFrame: builtinPortFrame),
               "right-panned 1059pt panel on built-in portrait display remains eligible")
+
+        // 13. Menu bar metrics use chassis shell temperature (never die temperature)
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: true,
+            kernelAvailable: true,
+            powerMw: -4200,
+            shellTempValid: true,
+            shellTempC: 36.2
+        ) == "4.2W · 36°C", "valid shell temp formats power and shell degC")
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: true,
+            kernelAvailable: true,
+            powerMw: 3800,
+            shellTempValid: true,
+            shellTempC: 35.8
+        ) == "3.8W · 36°C", "shell temp rounds to nearest integer degree")
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: true,
+            kernelAvailable: true,
+            powerMw: 3800,
+            shellTempValid: false,
+            shellTempC: 78.0
+        ) == "3.8W", "invalid shell temp omits temperature instead of falling back to die temp")
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: true,
+            kernelAvailable: true,
+            powerMw: 3800,
+            shellTempValid: true,
+            shellTempC: 4.9
+        ) == "3.8W", "sub-5C out-of-range shell temp omitted")
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: true,
+            kernelAvailable: true,
+            powerMw: 3800,
+            shellTempValid: true,
+            shellTempC: .nan
+        ) == "3.8W", "NaN shell temp omitted")
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: false,
+            kernelAvailable: true,
+            powerMw: 3800,
+            shellTempValid: true,
+            shellTempC: 36.0
+        ) == "", "hidden menu bar metrics returns empty string")
+        check(opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: true,
+            kernelAvailable: false,
+            powerMw: 3800,
+            shellTempValid: true,
+            shellTempC: 36.0
+        ) == "", "unavailable kernel returns empty string")
     }
 }

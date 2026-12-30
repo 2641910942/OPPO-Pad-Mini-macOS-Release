@@ -1168,3 +1168,22 @@ struct OPDSelectionBaseline {
         return checkScheduled ? .ignore : .compare
     }
 }
+
+// MARK: - Menu Bar Telemetry Formatting
+
+/// Formats the compact menu-bar telemetry string using chassis shell temperature
+/// (never die temperature). Falls back to power-only when shell temperature is unavailable.
+public func opdFormatMenuBarMetricsTitle(
+    showMenuBarMetrics: Bool,
+    kernelAvailable: Bool,
+    powerMw: Int32,
+    shellTempValid: Bool,
+    shellTempC: Double
+) -> String {
+    guard showMenuBarMetrics, kernelAvailable else { return "" }
+    let w = abs(Double(powerMw)) / 1000.0
+    if shellTempValid && shellTempC.isFinite && shellTempC >= 5.0 && shellTempC <= 95.0 {
+        return String(format: "%.1fW · %.0f°C", w, shellTempC)
+    }
+    return String(format: "%.1fW", w)
+}

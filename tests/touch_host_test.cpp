@@ -1743,6 +1743,38 @@ static void testCurtainLockSuppressesBottomEdgeSystemGestures() {
     }
 }
 
+static void testRotationAnimationDefaultOffPolicy() {
+    // 24a. Fresh install (no migration marker, no stored pref) -> OFF & persist migration
+    {
+        RotationAnimationPrefInput in = { false, false, false };
+        RotationAnimationPrefOutput out = resolveRotationAnimationPref(in);
+        assert(!out.enabled && out.persistMigration);
+    }
+    // 24b. Upgrade from pre-#368 release where RotationAnimation=YES was implicitly persisted ->
+    //      one-time migration forces OFF and persists marker
+    {
+        RotationAnimationPrefInput in = { false, true, true };
+        RotationAnimationPrefOutput out = resolveRotationAnimationPref(in);
+        assert(!out.enabled && out.persistMigration);
+    }
+    // 24c. Post-migration explicit user opt-in -> honored & no re-migration
+    {
+        RotationAnimationPrefInput in = { true, true, true };
+        RotationAnimationPrefOutput out = resolveRotationAnimationPref(in);
+        assert(out.enabled && !out.persistMigration);
+    }
+    // 24d. Post-migration explicit OFF or missing key -> stays OFF
+    {
+        RotationAnimationPrefInput inOff = { true, true, false };
+        RotationAnimationPrefOutput outOff = resolveRotationAnimationPref(inOff);
+        assert(!outOff.enabled && !outOff.persistMigration);
+
+        RotationAnimationPrefInput inMissing = { true, false, true };
+        RotationAnimationPrefOutput outMissing = resolveRotationAnimationPref(inMissing);
+        assert(!outMissing.enabled && !outMissing.persistMigration);
+    }
+}
+
 int main() {
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
@@ -1767,6 +1799,7 @@ int main() {
     testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
     testPointerFirstOncePerTouch();
     testCurtainLockSuppressesBottomEdgeSystemGestures();
-    printf("PASS: touch_host_test (23/23 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress 100%% GREEN)\n");
+    testRotationAnimationDefaultOffPolicy();
+    printf("PASS: touch_host_test (24/24 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy + pointer first + curtain edge suppress + rotation anim default-off migration 100%% GREEN)\n");
     return 0;
 }

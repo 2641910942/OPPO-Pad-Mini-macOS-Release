@@ -49,6 +49,7 @@ uint64_t sm8845_usbcon_klog_info(uint32_t *out_cap);
 uint32_t sm8845_usbcon_klog_copy_at(uint64_t start_off, char *dst, uint32_t len, uint64_t *out_next);
 
 uint32_t opd2515_thermal_get_tsens_flat(int16_t out[49], uint32_t maxAgeMs);
+int32_t  opd2515_thermal_get_shell_deci_c(void);
 void     opd2515_thermal_get_cpu_state(uint32_t *outPerfMhz, uint32_t *outPrimeMhz,
                                        uint8_t *outGovOn, uint8_t *outPressure,
                                        uint32_t *outDdrKbps);
@@ -557,6 +558,7 @@ static void fillCoreLocked(Opd2515CoreTelemetryV1 *out, int forceTsens) {
     out->imuOrient  = -1;
     out->tsensHotIdx = 0xFFu;
     out->tsensMaxDeciC = OPD_TSENS_INVALID_DECI_C;
+    out->shellTempDeciC = OPD_TSENS_INVALID_DECI_C;
     for (uint32_t i = 0u; i < OPD_SMMU_LED_COUNT; ++i) {
         out->smmuCbFsr[i] = OPD_SMMU_FSR_UNAVAILABLE;
     }
@@ -570,6 +572,11 @@ static void fillCoreLocked(Opd2515CoreTelemetryV1 *out, int forceTsens) {
         out->tsensMaxDeciC = z.maxDeciC;
         out->tsensHotIdx = z.hotIdx;
         out->tsensValidCount = z.validCount;
+    }
+    const int32_t shellDeci = opd2515_thermal_get_shell_deci_c();
+    if (opd_shell_temp_deci_is_valid(shellDeci)) {
+        out->shellTempDeciC = static_cast<int16_t>(shellDeci);
+        out->flags |= OPD_TELEM_FLAG_SHELL_TEMP;
     }
     opd2515_thermal_get_cpu_state(&out->cpuPerfMhz, &out->cpuPrimeMhz,
                                   &out->freqGovOn, &out->thermalPressure, nullptr);

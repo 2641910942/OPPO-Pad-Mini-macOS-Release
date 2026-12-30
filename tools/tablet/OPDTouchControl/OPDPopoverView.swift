@@ -480,13 +480,13 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     var menuBarMetricsTitle: String {
-        guard showMenuBarMetrics, sample.kernelAvailable else { return "" }
-        let w = abs(Double(sample.powerMw)) / 1000.0
-        let t = sample.tsensMaxC
-        if t > -50 {
-            return String(format: "%.1fW · %.0f°C", w, t)
-        }
-        return String(format: "%.1fW", w)
+        opdFormatMenuBarMetricsTitle(
+            showMenuBarMetrics: showMenuBarMetrics,
+            kernelAvailable: sample.kernelAvailable,
+            powerMw: sample.powerMw,
+            shellTempValid: sample.shellTempValid,
+            shellTempC: sample.shellTempC
+        )
     }
 }
 

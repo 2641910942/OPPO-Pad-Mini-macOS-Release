@@ -9,9 +9,11 @@
 
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
+#include <dlfcn.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <mach/processor_info.h>
+#include <math.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <sys/sysctl.h>
@@ -62,6 +64,9 @@ static const char *const kTsensNames[49] = {
     NSInteger _cachedNewIps;
     NSInteger _cachedTotalIps;
     NSArray<NSString *> *_cachedNewIpsNames;
+
+    CFTypeRef _legacyHidClient;
+    BOOL _legacyHidInitTried;
 }
 @end
 
@@ -94,6 +99,80 @@ static const char *const kTsensNames[49] = {
         vm_deallocate(mach_task_self(), (vm_address_t)_prevCpuInfo, sizeof(integer_t) * _prevCpuInfoCnt);
         _prevCpuInfo = NULL;
     }
+    if (_legacyHidClient) {
+        CFRelease(_legacyHidClient);
+        _legacyHidClient = NULL;
+    }
+}
+
+- (BOOL)readLegacyEnclosureTempC:(double *)outTempC {
+    typedef CFTypeRef (*ClientCreateFn)(CFAllocatorRef);
+    typedef void (*ClientSetMatchingFn)(CFTypeRef, CFDictionaryRef);
+    typedef CFArrayRef (*ClientCopyServicesFn)(CFTypeRef);
+    typedef CFTypeRef (*ServiceCopyPropFn)(CFTypeRef, CFStringRef);
+    typedef CFTypeRef (*ServiceCopyEventFn)(CFTypeRef, int64_t, int32_t, int64_t);
+    typedef double (*EventGetFloatFn)(CFTypeRef, uint32_t);
+
+    static ClientCreateFn       sCreate = NULL;
+    static ClientSetMatchingFn  sSetMatch = NULL;
+    static ClientCopyServicesFn sCopySvcs = NULL;
+    static ServiceCopyPropFn    sCopyProp = NULL;
+    static ServiceCopyEventFn   sCopyEv = NULL;
+    static EventGetFloatFn      sGetFloat = NULL;
+    static dispatch_once_t      sOnce;
+    dispatch_once(&sOnce, ^{
+        sCreate   = (ClientCreateFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreate");
+        sSetMatch = (ClientSetMatchingFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientSetMatching");
+        sCopySvcs = (ClientCopyServicesFn)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCopyServices");
+        sCopyProp = (ServiceCopyPropFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyProperty");
+        sCopyEv   = (ServiceCopyEventFn)dlsym(RTLD_DEFAULT, "IOHIDServiceClientCopyEvent");
+        sGetFloat = (EventGetFloatFn)dlsym(RTLD_DEFAULT, "IOHIDEventGetFloatValue");
+    });
+    if (!sCreate || !sSetMatch || !sCopySvcs || !sCopyProp || !sCopyEv || !sGetFloat) {
+        return NO;
+    }
+    if (!_legacyHidClient && !_legacyHidInitTried) {
+        _legacyHidInitTried = YES;
+        CFTypeRef client = sCreate(kCFAllocatorDefault);
+        if (client) {
+            NSDictionary *match = @{ @"PrimaryUsagePage": @(0xff00), @"PrimaryUsage": @(5) };
+            sSetMatch(client, (__bridge CFDictionaryRef)match);
+            _legacyHidClient = client;
+        }
+    }
+    if (!_legacyHidClient) return NO;
+
+    CFArrayRef svcs = sCopySvcs(_legacyHidClient);
+    if (!svcs) return NO;
+    BOOL found = NO;
+    CFIndex cnt = CFArrayGetCount(svcs);
+    for (CFIndex i = 0; i < cnt; ++i) {
+        CFTypeRef svc = CFArrayGetValueAtIndex(svcs, i);
+        if (!svc) continue;
+        CFTypeRef prod = sCopyProp(svc, CFSTR("Product"));
+        BOOL isEnclosure = NO;
+        if (prod) {
+            if (CFGetTypeID(prod) == CFStringGetTypeID() &&
+                CFStringCompare((CFStringRef)prod, CFSTR("Enclosure"), 0) == kCFCompareEqualTo) {
+                isEnclosure = YES;
+            }
+            CFRelease(prod);
+        }
+        if (!isEnclosure) continue;
+        // kIOHIDEventTypeTemperature = 15, kIOHIDEventFieldTemperatureLevel = (15 << 16)
+        CFTypeRef ev = sCopyEv(svc, 15, 0, 0);
+        if (ev) {
+            double val = sGetFloat(ev, (15u << 16));
+            CFRelease(ev);
+            if (isfinite(val) && val >= 5.0 && val <= 95.0) {
+                if (outTempC) *outTempC = val;
+                found = YES;
+                break;
+            }
+        }
+    }
+    CFRelease(svcs);
+    return found;
 }
 
 - (BOOL)isPolling {
@@ -301,6 +380,8 @@ static const char *const kTsensNames[49] = {
 
 - (void)sampleNowIncludeSubsystems:(BOOL)includeSubsystems {
     OPDCoreTelemetrySample *s = [[OPDCoreTelemetrySample alloc] init];
+    s.shellTempValid = NO;
+    s.shellTempC = -100.0;
     Opd2515CoreTelemetryV1 raw = {};
     size_t sz = sizeof(raw);
     if (sysctlbyname("kern.opd2515.telemetry", &raw, &sz, NULL, 0) == 0 &&
@@ -368,6 +449,23 @@ static const char *const kTsensNames[49] = {
         s.batTempC = raw.batCentiC / 100.0;
         s.vbusMv = raw.vbusMv;
         s.ibusMa = raw.ibusMa;
+
+        int isDirectShell = 0;
+        int32_t resolvedShellDeci = opd_resolve_shell_temp_deci_c(
+            raw.flags, raw.shellTempDeciC, raw.batValid, raw.batCentiC, &isDirectShell);
+        if (isDirectShell) {
+            s.shellTempValid = YES;
+            s.shellTempC = resolvedShellDeci / 10.0;
+        } else {
+            double hidShellC = -100.0;
+            if ([self readLegacyEnclosureTempC:&hidShellC]) {
+                s.shellTempValid = YES;
+                s.shellTempC = hidShellC;
+            } else if (opd_shell_temp_deci_is_valid(resolvedShellDeci)) {
+                s.shellTempValid = YES;
+                s.shellTempC = resolvedShellDeci / 10.0;
+            }
+        }
 
         s.accelX = raw.accelMmS2[0];
         s.accelY = raw.accelMmS2[1];
@@ -748,6 +846,8 @@ static BOOL writeSysctlInt(const char *name, int32_t val) {
             @"cpuPerfMhz": @(s.cpuPerfMhz),
             @"cpuPrimeMhz": @(s.cpuPrimeMhz),
             @"tsensMaxC": @(s.tsensMaxC),
+            @"shellTempValid": @(s.shellTempValid),
+            @"shellTempC": @(s.shellTempC),
             @"thermalPressure": @(s.thermalPressure),
             @"gpuMhz": @(s.gpuMhz),
             @"gpuBusyPct": @(s.gpuBusyPct),

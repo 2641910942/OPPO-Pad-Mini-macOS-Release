@@ -1674,7 +1674,23 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     next.dynamicVolumeKeys         = readCFBoolPref(CFSTR("DynamicVolumeKeys"), app, YES);
     BOOL prevRotAnim               = _rotationAnimation;
     BOOL prevRotHUD                = _rotationHUD;
-    _rotationAnimation             = readCFBoolPref(CFSTR("RotationAnimation"), app, NO);
+    BOOL storedRotAnim             = NO;
+    BOOL hasStoredRotAnim          = readOptionalCFBoolPref(CFSTR("RotationAnimation"), app, &storedRotAnim);
+    BOOL migratedRotAnim           = readCFBoolPref(CFSTR("RotationAnimationDefaultOffV1"), app, NO);
+    opd2515_touch::RotationAnimationPrefInput rotAnimIn = {};
+    rotAnimIn.hasMigratedDefaultOff = migratedRotAnim ? true : false;
+    rotAnimIn.hasStoredPref         = hasStoredRotAnim ? true : false;
+    rotAnimIn.storedPref            = storedRotAnim ? true : false;
+    opd2515_touch::RotationAnimationPrefOutput rotAnimOut =
+        opd2515_touch::resolveRotationAnimationPref(rotAnimIn);
+    _rotationAnimation             = rotAnimOut.enabled ? YES : NO;
+    if (rotAnimOut.persistMigration) {
+        CFPreferencesSetValue(CFSTR("RotationAnimation"), kCFBooleanFalse,
+                              app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSetValue(CFSTR("RotationAnimationDefaultOffV1"), kCFBooleanTrue,
+                              app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
     _rotationHUD                   = readCFBoolPref(CFSTR("RotationHUD"), app, NO);
     next.enableThreeFinger         = (next.enableThreeFingerVert || next.enableThreeFingerHoriz);
 
@@ -1751,6 +1767,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     CFPreferencesSetValue(CFSTR("DynamicVolumeKeys"), _cfg.dynamicVolumeKeys ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("RotationAnimation"), _rotationAnimation ? kCFBooleanTrue : kCFBooleanFalse,
+                          app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("RotationAnimationDefaultOffV1"), kCFBooleanTrue,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
     CFPreferencesSetValue(CFSTR("RotationHUD"), _rotationHUD ? kCFBooleanTrue : kCFBooleanFalse,
                           app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);

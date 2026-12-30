@@ -338,6 +338,56 @@ static void test_str_copy_z_utf8_safety() {
     CHECK(snap.count == 1u && is_valid_utf8(snap.entries[0].name), "snapshot entry name is valid UTF-8");
 }
 
+static void test_shell_temp_telemetry() {
+    // ABI stays strictly 296 bytes; shellTempDeciC occupies the former padTsens slot.
+    CHECK(sizeof(Opd2515CoreTelemetryV1) == 296u, "Opd2515CoreTelemetryV1 stays 296B");
+    CHECK(offsetof(Opd2515CoreTelemetryV1, shellTempDeciC) ==
+              offsetof(Opd2515CoreTelemetryV1, tsensDeciC) + sizeof(int16_t) * OPD_TSENS_SENSOR_COUNT,
+          "shellTempDeciC sits immediately after tsensDeciC[49]");
+
+    // Validity boundaries: [50, 950] deci-C (5.0..95.0 C)
+    CHECK(!opd_shell_temp_deci_is_valid(49), "4.9 C below shell validity floor");
+    CHECK(opd_shell_temp_deci_is_valid(50), "5.0 C valid shell floor");
+    CHECK(opd_shell_temp_deci_is_valid(362), "36.2 C valid shell temp");
+    CHECK(opd_shell_temp_deci_is_valid(950), "95.0 C valid shell ceiling");
+    CHECK(!opd_shell_temp_deci_is_valid(951), "95.1 C above shell validity ceiling");
+    CHECK(!opd_shell_temp_deci_is_valid(OPD_TSENS_INVALID_DECI_C), "sentinel invalid");
+
+    // Freshness boundaries (110 s window matching Opd2515SensorList::kCaseOldMs):
+    // guards against frozen shell temp after `thermal gov off`, sleep, or NTC loss.
+    CHECK(OPD_SHELL_TEMP_MAX_AGE_MS == 110000u, "shell temp max age matches 110s case window");
+    CHECK(opd_shell_temp_deci_is_fresh(440, 0u), "fresh shell temp at age=0ms accepted");
+    CHECK(opd_shell_temp_deci_is_fresh(440, 5000u), "fresh shell temp at age=5s accepted");
+    CHECK(opd_shell_temp_deci_is_fresh(440, OPD_SHELL_TEMP_MAX_AGE_MS), "shell temp at exact 110s boundary accepted");
+    CHECK(!opd_shell_temp_deci_is_fresh(440, OPD_SHELL_TEMP_MAX_AGE_MS + 1u), "stale shell temp past 110s rejected");
+    CHECK(!opd_shell_temp_deci_is_fresh(440, UINT32_MAX), "never-measured shell temp (UINT32_MAX age) rejected");
+    CHECK(!opd_shell_temp_deci_is_fresh(49, 0u), "out-of-range low temp rejected even when fresh");
+    CHECK(!opd_shell_temp_deci_is_fresh(951, 0u), "out-of-range high temp rejected even when fresh");
+    CHECK(!opd_shell_temp_deci_is_fresh(OPD_TSENS_INVALID_DECI_C, 0u), "sentinel rejected even when fresh");
+
+    // Direct kernel shell temp wins when OPD_TELEM_FLAG_SHELL_TEMP is set & valid
+    int isDirect = 0;
+    int32_t v = opd_resolve_shell_temp_deci_c(OPD_TELEM_FLAG_SHELL_TEMP, 362, 1u, 3300, &isDirect);
+    CHECK(isDirect == 1 && v == 362, "direct kernel shell temp preferred over battery proxy");
+
+    // Old kernel (flag clear): falls back to battery + 2.0 C proxy (same model as selectChassisShellTempDeciC)
+    isDirect = 1;
+    v = opd_resolve_shell_temp_deci_c(0u, 362, 1u, 3450, &isDirect);
+    CHECK(isDirect == 0 && v == 365, "old kernel falls back to batCentiC/10 + 20");
+
+    // New kernel flag set but out-of-range sentinel: falls back to battery proxy
+    v = opd_resolve_shell_temp_deci_c(OPD_TELEM_FLAG_SHELL_TEMP, OPD_TSENS_INVALID_DECI_C, 1u, 3100, &isDirect);
+    CHECK(isDirect == 0 && v == 330, "invalid direct shell temp falls back to battery proxy");
+
+    // Battery proxy bounds [500, 9300] centi-C -> [70, 950] deci-C
+    v = opd_resolve_shell_temp_deci_c(0u, 0, 1u, 499, &isDirect);
+    CHECK(isDirect == 0 && v == OPD_TSENS_INVALID_DECI_C, "batCentiC < 500 rejected");
+    v = opd_resolve_shell_temp_deci_c(0u, 0, 1u, 9301, &isDirect);
+    CHECK(isDirect == 0 && v == OPD_TSENS_INVALID_DECI_C, "batCentiC > 9300 rejected");
+    v = opd_resolve_shell_temp_deci_c(0u, 0, 0u, 3400, &isDirect);
+    CHECK(isDirect == 0 && v == OPD_TSENS_INVALID_DECI_C, "batValid=0 yields invalid");
+}
+
 int main() {
     test_abi_layout();
     test_smmu_fsr_rules();
@@ -347,9 +397,10 @@ int main() {
     test_registry_32_slots();
     test_klog_ring_helpers();
     test_str_copy_z_utf8_safety();
+    test_shell_temp_telemetry();
     gFails += opd_glink_rproc_test::run_all();
     if (gFails == 0) {
-        std::printf("PASS: telemetry_host_test (9/9 suites incl. QcomGlink + Opd2515RprocProto)\n");
+        std::printf("PASS: telemetry_host_test (10/10 suites incl. QcomGlink + Opd2515RprocProto + shell temp)\n");
         return 0;
     }
     std::fprintf(stderr, "FAIL: telemetry_host_test (%d failures)\n", gFails);
