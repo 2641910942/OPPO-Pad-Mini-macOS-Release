@@ -1,0 +1,229 @@
+name: Reusable AI Model Policy Check
+
+# Security design (CRITICAL):
+# - Called by the 7 GuangYiDing/* fork sub-repositories from `pull_request_target`.
+# - Checks out ONLY `GuangYiDing/OPPO-Pad-Mini-macOS-Release@main` with
+#   `persist-credentials: false`. NEVER checks out the caller repo or any untrusted
+#   PR head ref.
+# - Reads the caller PR's metadata, changed files, and commits strictly via the
+#   GitHub REST API and passes them as static JSON files to `execFileSync` (zero
+#   shell interpolation of PR title/body/commit messages).
+# - Zero Artificial Analysis API key is required in any fork repo: the single source
+#   of truth `.github/ai_model_policy.json` lives in OPPO-Pad-Mini-macOS-Release@main.
+
+on:
+  workflow_call:
+    inputs:
+      enforce_on_docs_only:
+        description: 'Enforce Big-3 high+ AI model baseline even on pure docs-only PRs'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  ai-model-policy:
+    name: AI Model Policy Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Checkout trusted policy repo only (NEVER caller PR head)
+        uses: actions/checkout@v4
+        with:
+          repository: GuangYiDing/OPPO-Pad-Mini-macOS-Release
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Evaluate AI model policy, publish commit status and idempotent comment
+        uses: actions/github-script@v7
+        env:
+          ENFORCE_ON_DOCS_ONLY: ${{ inputs.enforce_on_docs_only }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { execFileSync } = require('child_process');
+
+            if (!context.payload.pull_request) {
+              core.setFailed('reusable-ai-model-policy.yml must be invoked from a pull_request_target or pull_request event.');
+              return;
+            }
+
+            const prNum = context.payload.pull_request.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // Fetch fresh caller PR metadata, changed files, and up to 250 commits via GitHub API
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: prNum,
+            });
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: prNum,
+              per_page: 100,
+            });
+            let commits = [];
+            try {
+              const rawCommits = [];
+              for (let page = 1; page <= 3 && rawCommits.length < 250; page += 1) {
+                const { data: chunk } = await github.rest.pulls.listCommits({
+                  owner,
+                  repo,
+                  pull_number: prNum,
+                  per_page: 100,
+                  page,
+                });
+                if (!Array.isArray(chunk) || chunk.length === 0) {
+                  break;
+                }
+                rawCommits.push(...chunk);
+                if (chunk.length < 100) {
+                  break;
+                }
+              }
+              commits = rawCommits.slice(0, 250).map((c) => ({
+                sha: c.sha || '',
+                message: (c.commit && c.commit.message) || '',
+                author_name: (c.commit && c.commit.author && c.commit.author.name) || '',
+                author_email: (c.commit && c.commit.author && c.commit.author.email) || '',
+                author_login: (c.author && c.author.login) || '',
+                committer_name: (c.commit && c.commit.committer && c.commit.committer.name) || '',
+                committer_email: (c.commit && c.commit.committer && c.commit.committer.email) || '',
+                committer_login: (c.committer && c.committer.login) || '',
+              }));
+            } catch (err) {
+              core.warning(`Failed to fetch PR commits for AI trailer cross-check (continuing): ${err.message}`);
+            }
+
+            fs.writeFileSync('/tmp/pr_meta.json', JSON.stringify({
+              number: pr.number,
+              title: pr.title || '',
+              body: pr.body || '',
+              draft: Boolean(pr.draft),
+              labels: (pr.labels || []).map((l) => l.name),
+            }), 'utf8');
+            fs.writeFileSync('/tmp/pr_files.json', JSON.stringify(
+              files.map((f) => ({ filename: f.filename, status: f.status }))
+            ), 'utf8');
+            fs.writeFileSync('/tmp/pr_commits.json', JSON.stringify(commits), 'utf8');
+
+            const resultJsonPath = '/tmp/ai_policy_result.json';
+            const commentMdPath = '/tmp/ai_policy_comment.md';
+            try { fs.unlinkSync(resultJsonPath); } catch (_) {}
+            try { fs.unlinkSync(commentMdPath); } catch (_) {}
+
+            const cliArgs = [
+              'scripts/check_pr_policy.py',
+              '--ai-model-only',
+              '--policy-file', '.github/ai_model_policy.json',
+              '--meta', '/tmp/pr_meta.json',
+              '--files', '/tmp/pr_files.json',
+              '--commits', '/tmp/pr_commits.json',
+              '--json-out', resultJsonPath,
+              '--comment-out', commentMdPath,
+            ];
+            if (String(process.env.ENFORCE_ON_DOCS_ONLY || '').toLowerCase() === 'true') {
+              cliArgs.push('--enforce-on-docs-only');
+            }
+
+            let rc = 0;
+            try {
+              execFileSync('python3', cliArgs, { stdio: 'inherit' });
+            } catch (err) {
+              if (
+                typeof err.status === 'number' &&
+                err.status === 1 &&
+                fs.existsSync(resultJsonPath) &&
+                fs.existsSync(commentMdPath)
+              ) {
+                rc = 1;
+              } else {
+                await github.rest.repos.createCommitStatus({
+                  owner,
+                  repo,
+                  sha: pr.head.sha,
+                  state: 'error',
+                  context: 'AI Model Policy Check',
+                  description: 'Internal error running check_pr_policy.py --ai-model-only',
+                });
+                throw err;
+              }
+            }
+
+            const result = JSON.parse(fs.readFileSync(resultJsonPath, 'utf8'));
+            const commentBody = fs.readFileSync(commentMdPath, 'utf8');
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            if (summaryPath) {
+              fs.appendFileSync(summaryPath, commentBody, 'utf8');
+            }
+
+            // 1. Publish Commit Status on caller PR head SHA
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const statusState = result.ok ? 'success' : 'failure';
+            let statusDesc = result.ok
+              ? (result.exempted
+                  ? 'Exempted via policy:exempt label'
+                  : (result.warnings.length > 0
+                      ? `Passed with ${result.warnings.length} warning(s)`
+                      : 'AI disclosure & Big-3 high+ model baseline passed'))
+              : `${result.errors.length} AI model policy violation(s) — see PR comment`;
+            if (statusDesc.length > 135) {
+              statusDesc = statusDesc.slice(0, 132) + '...';
+            }
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: pr.head.sha,
+              state: statusState,
+              context: 'AI Model Policy Check',
+              description: statusDesc,
+              target_url: runUrl,
+            });
+
+            // 2. Upsert ONE idempotent comment marked with <!-- opd2515-ai-model-policy -->
+            const MARKER = '<!-- opd2515-ai-model-policy -->';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: prNum,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => ((c.user && c.user.login) || '').toLowerCase() === 'github-actions[bot]'
+                && (c.body || '').includes(MARKER)
+            );
+            if (!result.ok || result.warnings.length > 0) {
+              if (existing) {
+                if (existing.body !== commentBody) {
+                  await github.rest.issues.updateComment({
+                    owner,
+                    repo,
+                    comment_id: existing.id,
+                    body: commentBody,
+                  });
+                }
+              } else {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: prNum,
+                  body: commentBody,
+                });
+              }
+            } else if (existing && existing.body !== commentBody) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body: commentBody,
+              });
+            }
+
+            core.info(`Fork PR #${prNum} AI model policy finished: ok=${result.ok} errors=${result.errors.length} warnings=${result.warnings.length} rc=${rc}`);

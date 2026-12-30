@@ -1,0 +1,175 @@
+{
+  "schema_version": 1,
+  "source_url": "https://artificialanalysis.ai/#intelligence",
+  "api_endpoint": "https://artificialanalysis.ai/api/v2/language/models/free",
+  "index_version": "Artificial Analysis Intelligence Index v5.1",
+  "snapshot_date": "2026-12-30",
+  "selection_rules": {
+    "allowed_creators": [
+      "Anthropic",
+      "OpenAI",
+      "Google"
+    ],
+    "max_families_per_creator": 2,
+    "min_reasoning_effort": "high",
+    "allowed_efforts": [
+      "high",
+      "xhigh",
+      "extra-high",
+      "extra_high",
+      "max",
+      "extended",
+      "deep-think",
+      "deep think",
+      "deepthink",
+      "ultrathink",
+      "ultra-think",
+      "ultra_think"
+    ],
+    "disallowed_efforts": [
+      "none",
+      "off",
+      "non-reasoning",
+      "no-reasoning",
+      "non-thinking",
+      "non thinking",
+      "no-thinking",
+      "minimal",
+      "low",
+      "medium",
+      "med",
+      "fast",
+      "auto",
+      "default"
+    ],
+    "max_score_gap_from_leader": 15.0
+  },
+  "creators": {
+    "Anthropic": {
+      "families": [
+        {
+          "tier": "flagship",
+          "family_id": "claude-opus-5-6",
+          "display_name": "Claude Opus 5.6",
+          "score": 65.0,
+          "aa_slugs": [
+            "claude-opus-5-6",
+            "claude-opus-5-6-xhigh",
+            "claude-opus-5-6-high"
+          ],
+          "aliases": [
+            "claude opus 5.6",
+            "claude-opus-5.6",
+            "claude-opus-5-6",
+            "opus 5.6",
+            "opus-5.6",
+            "opus-5-6",
+            "claude 5.6 opus",
+            "claude-5.6-opus"
+          ]
+        },
+        {
+          "tier": "sub-flagship",
+          "family_id": "claude-fable-5-2",
+          "display_name": "Claude Fable 5.2",
+          "score": 62.0,
+          "aa_slugs": [
+            "claude-fable-5-2",
+            "claude-fable-5-2-xhigh",
+            "claude-fable-5-2-high"
+          ],
+          "aliases": [
+            "claude fable 5.2",
+            "claude-fable-5.2",
+            "claude-fable-5-2",
+            "fable 5.2",
+            "fable-5.2",
+            "fable-5-2",
+            "claude 5.2 fable",
+            "claude-5.2-fable"
+          ]
+        }
+      ]
+    },
+    "OpenAI": {
+      "families": [
+        {
+          "tier": "flagship",
+          "family_id": "gpt-6-3-astra",
+          "display_name": "GPT-6.3 Astra",
+          "score": 61.0,
+          "aa_slugs": [
+            "gpt-6-3-astra",
+            "gpt-6-3-astra-xhigh",
+            "gpt-6-3-astra-high"
+          ],
+          "aliases": [
+            "gpt-6.3 astra",
+            "gpt-6.3-astra",
+            "gpt-6-3-astra",
+            "gpt 6.3 astra",
+            "gpt-6.3",
+            "gpt 6.3",
+            "gpt-6-3"
+          ]
+        },
+        {
+          "tier": "sub-flagship",
+          "family_id": "gpt-6-2-sol",
+          "display_name": "GPT-6.2 Sol",
+          "score": 54.0,
+          "aa_slugs": [
+            "gpt-6-2-sol",
+            "gpt-6-2-sol-xhigh",
+            "gpt-6-2-sol-high"
+          ],
+          "aliases": [
+            "gpt-6.2 sol",
+            "gpt-6.2-sol",
+            "gpt-6-2-sol",
+            "gpt 6.2 sol",
+            "gpt-6.2",
+            "gpt 6.2",
+            "gpt-6-2"
+          ]
+        }
+      ]
+    },
+    "Google": {
+      "families": [
+        {
+          "tier": "flagship",
+          "family_id": "gemini-4-neon",
+          "display_name": "Gemini 4 Neon",
+          "score": 59.0,
+          "aa_slugs": [
+            "gemini-4-neon",
+            "gemini-4-neon-high"
+          ],
+          "aliases": [
+            "gemini 4 neon",
+            "gemini-4-neon",
+            "gemini 4.0 neon",
+            "gemini-4.0-neon"
+          ]
+        },
+        {
+          "tier": "sub-flagship",
+          "family_id": "gemini-4-carbon",
+          "display_name": "Gemini 4 Carbon",
+          "score": 55.0,
+          "aa_slugs": [
+            "gemini-4-carbon"
+          ],
+          "aliases": [
+            "gemini 4 carbon",
+            "gemini-4-carbon",
+            "gemini 4.0 carbon",
+            "gemini-4.0-carbon"
+          ]
+        }
+      ]
+    }
+  },
+  "manual_overrides": []
+}

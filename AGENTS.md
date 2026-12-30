@@ -102,6 +102,10 @@
   - **Pass 2 — 7 大通用工程域兜底**：`D1` 并发/锁序/对象生命周期与 `L-20` 停机屏障、`D2` 状态机/边界条件/时间窗与数值安全、`D3` 错误路径/资源泄漏与部分失败回滚、`D4` 数据结构不变量/保序与多路径一致性、`D5` 全生命周期对称性（冷启/热启/恢复/停止四列核对）/跨层契约与回归影响面、`D6` 输入校验/安全边界与破坏性操作防护、`D7` 测试有效性/零内核依赖可测边界与生命周期复测（未覆盖项须在 PR `已知未覆盖场景 / 局限性` 如实披露）。
 - 审查结论为 `FIX_BEFORE_PR` 时（无论缺陷来自 `[OPEN]` 还是 `[D1..D7]`），必须先修复并补齐 `Red → Green` Gate C 单测、复审通过后再推 PR。
 
+### 12. AI 辅助代码模型质量基线（保证核心功能质量）
+- 为保障 SM8845P 底层寄存器、SMMU/DMA 安全、XNU 内核 ABI、固件 `.pins`/OTA 签名与 7 个 Fork 仓的核心稳定性，所有使用 AI 辅助的**非纯文档 PR**（以及引用了任一 7 个 Fork 仓 PR 的主仓 PR）均须符合 [`.github/ai_model_policy.json`](.github/ai_model_policy.json) 中自动同步自 Artificial Analysis 的 **Big-3（Anthropic / OpenAI / Google）旗舰或次旗舰模型 + `high` 及以上推理强度**基线，并在 PR 模板中如实声明工具、具体模型名称与推理强度（不可仅填工具名）。
+- **纯人工编写 PR（`是否使用：否`）**、**纯 `docs-only` PR** 及经维护者评估的 **`policy:exempt`** 例外不受该模型档位限制；详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [docs/FORK_AI_POLICY_ROLLOUT.md](docs/FORK_AI_POLICY_ROLLOUT.md)。
+
 ---
 
 ## 第三部分：用户装机、引导、双系统与升级标准流程

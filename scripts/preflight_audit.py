@@ -2046,6 +2046,15 @@ def gate_c_host_unit_test(
             "tests/test_display_flips.py",
             ["board/opd2515/package/Opd2515DpuProbe.cpp", "board/opd2515/package/Opd2515DispGate.h"],
         ),
+        (
+            "test_sync_ai_model_policy",
+            "tests/test_sync_ai_model_policy.py",
+            [
+                "scripts/sync_ai_model_policy.py",
+                ".github/ai_model_policy.json",
+                ".github/workflows/sync-ai-models.yml",
+            ],
+        ),
     ):
         tpath = ROOT / test_rel
         if run_portable and tpath.is_file():
@@ -2080,7 +2089,10 @@ def gate_c_host_unit_test(
                 policy_test,
                 [
                     ROOT / "scripts/check_pr_policy.py",
+                    ROOT / ".github/ai_model_policy.json",
                     ROOT / ".github/workflows/pr-policy.yml",
+                    ROOT / ".github/workflows/reusable-ai-model-policy.yml",
+                    ROOT / ".github/workflows/sync-ai-models.yml",
                     ROOT / ".github/PULL_REQUEST_TEMPLATE.md",
                 ],
             )

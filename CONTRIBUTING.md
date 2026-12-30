@@ -38,7 +38,12 @@
 5. **严格区分 `Fixes` 与 `Refs`**：
    - 仅当你在 OPD2515 真机上复现了原问题、并在修复后证实根因消除时，使用 `Fixes #编号`（自动关闭 Issue）。
    - 若仅为防御性缓解、故障恢复增强或部分修复，请使用 `Refs #编号` 并说明剩余未解决部分。
-6. **AI 辅助代码政策**：允许使用 AI 编程助手协助编写代码与测试，但必须让 AI 先阅读并严格遵守本仓 `AGENTS.md` 与 `.agents/skills/`，并在 PR 中如实说明**所使用的工具与具体模型名称**（例如 `Claude Code (Claude Opus 4.6)`、`Codex (GPT-5.4)` 等）。**提交者本人**对每一行提交的代码负责——请勿提交未经阅读、未经编译或凭空臆测寄存器/协议位域的改动。
+6. **AI 辅助代码政策与核心质量基线（保证核心功能的质量 / Core Quality Baseline）**：
+   - **为什么设立该基线**：本项目非纯文档 PR 直接涉及 SM8845P 硬件寄存器、SMMU/DMA 内存安全、XNU 内核 ABI、固件 `.pins`/OTA 签名以及全部 7 个独立 Fork 仓。能力较弱或低推理强度的 AI 模型生成的补丁往往在表观上合理，却容易在初审后引入隐蔽的硬件回归与高昂的返工排查成本。
+   - **统一客观基线**：允许使用 AI 编程助手协助编写代码与测试，但必须让 AI 先阅读并严格遵守本仓 `AGENTS.md` 与 `.agents/skills/`，并在 PR 模板中如实申报**是否使用、工具与具体模型名称（不可仅填工具名）及推理/思考强度**。所有**非纯文档（non-`docs-only`）** AI 辅助 PR（以及引用了任一 7 个 Fork 仓 PR 的主仓 PR）均需符合主仓自动同步自 [Artificial Analysis Intelligence Index](https://artificialanalysis.ai/#intelligence) 的 **Big-3（`Anthropic` / `OpenAI` / `Google`）旗舰与次旗舰模型**快照（[`.github/ai_model_policy.json`](.github/ai_model_policy.json)，由 `.github/workflows/sync-ai-models.yml` 定期同步），且推理/思考强度须为 **`high` 及以上**（如 `high`、`xhigh`、`max`、`extended`、`deep think`）。
+   - **适用边界与包容性**：**纯人工编写 PR（`是否使用：否`）**完全不受影响；**纯文档 PR（`docs-only` 且未关联 Fork 代码 PR）**豁免模型档位与推理强度要求（仍须如实披露 AI 使用情况与具体模型）；特殊情况可由维护者通过 `policy:exempt` 标签豁免。7 个独立 Fork 仓的协同部署见 [docs/FORK_AI_POLICY_ROLLOUT.md](docs/FORK_AI_POLICY_ROLLOUT.md)。
+   - **责任归属**：**提交者本人**对每一行提交的代码负责——请勿提交未经阅读、未经编译或凭空臆测寄存器/协议位域的改动。
+   - *English summary*: To protect core hardware/kernel/firmware stability against plausible-looking regressions from weaker or low-reasoning models, AI-assisted non-`docs-only` PRs (across this repo and its 7 fork sub-repositories) must use an Artificial Analysis auto-synced Big-3 (Anthropic / OpenAI / Google) flagship or sub-flagship model at `high` or higher reasoning effort (`.github/ai_model_policy.json`). Pure human-authored PRs, pure `docs-only` PRs, and maintainer-approved `policy:exempt` exceptions remain fully welcome.
 7. **`docs/LESSONS_LEARNED.md` 沉淀口径**：仅当你的 PR 发现了**跨子系统可复用且经 E2/E3 实证**的隐蔽硬件/内核 ABI/Apple 框架雷区时，才按 [docs/LESSONS_LEARNED.md](docs/LESSONS_LEARNED.md) 第六节标准同步更新；普通单点代码 Bug 仅需通过 Gate C `Red → Green` 单测与 PR 说明锁死，请勿向 `LESSONS_LEARNED.md` 写入一次性排障流水账。
 
 ---
@@ -133,8 +138,8 @@ python3 scripts/preflight_audit.py --public --gate-c-only --no-cache
 ## 六、PR 审阅与 CI 流程说明
 
 1. **L0 模板与规范自动门禁（`PR Policy Check`，`.github/workflows/pr-policy.yml`）**：
-   - 在 PR 创建、编辑正文或推送后数秒内自动运行（无需等待首次贡献者审批，且严格不检出或执行 PR 代码），由 `scripts/check_pr_policy.py` 核验官方 PR 模板必填项（验证级别、基线 Commit SHA、AI 辅助披露与具体模型名、`Fixes #` vs `Refs #` 一致性，以及按改动文件动态触发的专项门禁 A/B/C 与 ColorOS 版本/A-B 槽位申报）。
-   - 未通过时会自动更新单条机器人清单评论并标记 `needs-compliance`；作者编辑 PR 描述补齐后数秒内自动复检置绿。该检查与 `PR Gate Summary` 同为 `main` 分支合入必填状态检查。
+   - 在 PR 创建、编辑正文或推送后数秒内自动运行（无需等待首次贡献者审批，且严格不检出或执行 PR 代码），由 `scripts/check_pr_policy.py` 核验官方 PR 模板必填项（验证级别、基线 Commit SHA、AI 辅助披露与 Artificial Analysis Big-3 `high+` 核心质量基线、提交 `Co-Authored-By:` trailer 一致性、`Fixes #` vs `Refs #` 一致性，以及按改动文件动态触发的专项门禁 A/B/C 与 ColorOS 版本/A-B 槽位申报）。
+   - 未通过时会自动更新单条机器人清单评论并标记 `needs-compliance`；作者编辑 PR 描述补齐后数秒内自动复检置绿。该检查与 `PR Gate Summary` 同为 `main` 分支合入必填状态检查。7 个独立 Fork 仓通过可复用工作流 `.github/workflows/reusable-ai-model-policy.yml` 共享同一份 `.github/ai_model_policy.json`（见 [docs/FORK_AI_POLICY_ROLLOUT.md](docs/FORK_AI_POLICY_ROLLOUT.md)）。
 2. **L1 公开云端 CI（`PR Gate Summary`，`.github/workflows/pr-ci.yml`）**：
    - `hygiene`（`ubuntu-latest`）：自动运行 `scripts/check_pr_hygiene.py`（禁止文件、安全红线含 `S2CR[0]=0x10000`/`__attribute__((weak))`/`CTL_HW` 动态 `sysctl`、`boot-args` 长度、新增文件 SPDX 头、新增主机单测 Gate C 注册校验、敏感路径/IP、`.steps`/Python/Shell 语法及跨子系统改动提示）。
    - `gate-c-linux` / `gate-c-macos`：自动运行 `scripts/preflight_audit.py --public --gate-c-only`（便携 C++/C/Python 单测走 `ubuntu-latest` 秒级快车道，仅在改动 Swift/ObjC/OTA 时按需触发 `macos-latest`）。

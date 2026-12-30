@@ -83,6 +83,7 @@
 - [ ] **遵守硬件与内核安全红线**：未引入 `S2CR[0] = 0x10000`、`__attribute__((weak))`（内核驱动）、`>16 KB` 内核静态固件、`boot-args >= 1020 B`、`CTL_HW` 动态 `sysctl`、`fastboot flash/erase/format` 底层分区命令或 `adb reboot bootloader`
 - [ ] **测试非自证**（如新增逻辑/协议/加密修复）：测试向量来自独立/权威来源（RFC、IEEE、AOSP、原厂抓包等），且能复现修复前的缺陷（`Red → Green`）
 - [ ] **冷视角软件 Diff 审查**（非纯文档 PR）：已按 `.agents/skills/opd2515-pr-review/SKILL.md` 完成零上下文冷视角软件 Diff 审查（先开放式通读自由猎错，再覆盖并发/锁序与停机屏障、状态机与边界、错误路径与资源回滚、数据保序、生命周期对称与契约、安全边界、单测盲区 7 大域）
-- [ ] **AI 辅助声明 / AI-Assisted Disclosure**：本 PR 是否使用 AI 编程助手生成或修改代码？
+- [ ] **AI 辅助声明 / AI-Assisted Disclosure**：本 PR 是否使用 AI 编程助手生成或修改代码？（为保证核心功能质量，非纯文档 AI PR 须使用 [Artificial Analysis Big-3 旗舰/次旗舰 + `high` 及以上推理强度](CONTRIBUTING.md#二提交-pr-的基本原则与多人防重复开发机制)；纯人工编写 PR 与纯 `docs-only` PR 不受影响）
   - 是否使用：`否 / 是（AI 已遵循 AGENTS.md 与 .agents/skills/，我已逐行审阅并按上述级别独立验证）`
-  - 若使用，请注明工具与**具体模型名称**（例如：`Claude Code (Claude Opus 4.6)`、`Codex (GPT-5.4)`、`Cursor (Gemini 3.1 Pro)` 等）：`不适用 / <工具与模型>`
+  - 若使用，请注明工具与**具体模型名称**（例如：`Claude Code (Claude Opus 5.6)`、`Codex (GPT-6.3 Astra)`、`Antigravity (Gemini 4 Neon)`，不可仅填工具名）：`不适用 / <工具与模型>`
+  - 若使用，请注明**推理/思考强度 / Reasoning Effort**（非纯文档 PR 要求 `high` 及以上，例如：`high`、`xhigh`、`max`）：`不适用 / <high|xhigh|max>`

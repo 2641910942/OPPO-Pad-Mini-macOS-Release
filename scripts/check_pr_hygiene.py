@@ -95,6 +95,7 @@ LEGACY_PATCH_DIRS = (
 )
 
 HIGH_RISK_PATHS = (
+    ".github/ai_model_policy.json",
     ".github/workflows/",
     ".agents/skills/",
     "AGENTS.md",
@@ -102,6 +103,7 @@ HIGH_RISK_PATHS = (
     "scripts/preflight_audit.py",
     "scripts/check_pr_hygiene.py",
     "scripts/check_pr_policy.py",
+    "scripts/sync_ai_model_policy.py",
     "scripts/collab_guard.py",
     "scripts/setup_build.sh",
     "board/opd2515/board.toml",
@@ -119,8 +121,11 @@ GATE_C_PREFIXES = (
     "patches/",
 )
 GATE_C_EXACT = {
+    ".github/ai_model_policy.json",
     ".github/workflows/pr-ci.yml",
     ".github/workflows/pr-policy.yml",
+    ".github/workflows/reusable-ai-model-policy.yml",
+    ".github/workflows/sync-ai-models.yml",
     ".github/workflows/issue-claim.yml",
 }
 

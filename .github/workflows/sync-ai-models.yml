@@ -1,0 +1,192 @@
+name: Sync Artificial Analysis AI Model Baseline
+
+# Periodically syncs `.github/ai_model_policy.json` from the free Artificial Analysis
+# Intelligence Index API (`/api/v2/language/models/free`, opportunistically probing
+# `/api/v2/language/agents/coding`), runs unit tests as a safety gate, and opens or
+# updates a PR on `chore/sync-aa-ai-models` ONLY when semantic policy content changes.
+#
+# Operational note (GitHub `GITHUB_TOKEN` anti-recursion rule):
+#   PRs created/updated using the default `GITHUB_TOKEN` do not automatically trigger
+#   `pull_request` / `pull_request_target` workflows. Because this workflow already
+#   runs the unit-test safety gate before pushing, if `main` branch protection requires
+#   `PR Policy Check` / `PR Gate Summary` on sync PRs, maintainers can either close &
+#   reopen the sync PR once to trigger checks, or switch the PR creation step to a
+#   dedicated GitHub App installation token / fine-grained PAT.
+
+on:
+  schedule:
+    - cron: '0 6 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate and print diff summary without pushing or opening a PR'
+        required: false
+        type: boolean
+        default: false
+      try_coding_agents:
+        description: 'Opportunistically probe /api/v2/language/agents/coding (graceful fallback on Free tier)'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-ai-models
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync AA Big-3 Model Policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check ARTIFICIAL_ANALYSIS_API_KEY configuration
+        id: keycheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ARTIFICIAL_ANALYSIS_API_KEY: ${{ secrets.ARTIFICIAL_ANALYSIS_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ARTIFICIAL_ANALYSIS_API_KEY:-}" ]]; then
+            {
+              echo "### Artificial Analysis API Key Not Configured"
+              echo
+              echo "To enable automated Big-3 AI model baseline syncing:"
+              echo "1. Obtain a free API key from https://artificialanalysis.ai/"
+              echo "2. Add repository secret \`ARTIFICIAL_ANALYSIS_API_KEY\` under **Settings -> Secrets and variables -> Actions**."
+              echo "3. Re-run this workflow manually via **Actions -> Sync Artificial Analysis AI Model Baseline -> Run workflow**."
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              echo "ERROR: ARTIFICIAL_ANALYSIS_API_KEY secret is not configured. See job summary for setup steps." >&2
+              exit 1
+            fi
+            echo "INFO: ARTIFICIAL_ANALYSIS_API_KEY is not set; skipping scheduled sync without failing."
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has_key=true" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch and sync Artificial Analysis Big-3 snapshot
+        id: sync
+        if: steps.keycheck.outputs.has_key == 'true'
+        env:
+          ARTIFICIAL_ANALYSIS_API_KEY: ${{ secrets.ARTIFICIAL_ANALYSIS_API_KEY }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          TRY_CODING_AGENTS: ${{ github.event_name == 'schedule' || inputs.try_coding_agents }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            scripts/sync_ai_model_policy.py
+            --out .github/ai_model_policy.json
+            --summary-out /tmp/aa_sync_summary.md
+            --only-update-on-change
+          )
+          if [[ "$TRY_CODING_AGENTS" == "true" ]]; then
+            ARGS+=(--try-coding-agents)
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          fi
+
+          python3 "${ARGS[@]}"
+          cat /tmp/aa_sync_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet -- .github/ai_model_policy.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run policy unit-test safety gate
+        if: steps.keycheck.outputs.has_key == 'true'
+        run: |
+          set -euo pipefail
+          python3 -m unittest tests/test_sync_ai_model_policy.py tests/test_check_pr_policy.py
+
+      - name: Push rolling sync branch
+        if: steps.keycheck.outputs.has_key == 'true' && steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B chore/sync-aa-ai-models
+          git add .github/ai_model_policy.json
+          git commit -m "chore(policy): sync Artificial Analysis Big-3 AI model baseline"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_HEADER}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push --force origin HEAD:refs/heads/chore/sync-aa-ai-models
+
+      - name: Open or update sync Pull Request
+        if: steps.keycheck.outputs.has_key == 'true' && steps.sync.outputs.changed == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const headBranch = 'chore/sync-aa-ai-models';
+            const summary = fs.readFileSync('/tmp/aa_sync_summary.md', 'utf8');
+
+            const prBody = [
+              '## 变更摘要与根因 / Summary & Root Cause',
+              '- 关联 Issue：无（定期自动同步 Artificial Analysis Big-3 模型基线）',
+              '- 变更动机与根因：自动同步 `.github/ai_model_policy.json` 与 Artificial Analysis Intelligence Index 最新 Big-3（Anthropic / OpenAI / Google）旗舰与次旗舰模型快照。',
+              '',
+              summary.trim(),
+              '',
+              '## 验证级别与实证 / Verification',
+              '- [x] `host-only` — 已在 GitHub Actions 运行 `test_sync_ai_model_policy.py` 与 `test_check_pr_policy.py` 全部通过',
+              `- 验证基于的基线 Commit SHA：\`${context.sha.slice(0, 7)}\``,
+              '',
+              '## 提交前强制检查 / Mandatory Checklist',
+              '- [x] **已阅读并遵守项目公开工作流**',
+              '- [x] **单 PR 单职责**（仅更新 `.github/ai_model_policy.json`）',
+              '- [x] **无专有/敏感文件或隐私信息**',
+              '- [x] **AI 辅助声明 / AI-Assisted Disclosure**',
+              '  - 是否使用：`否`（由确定性脚本 `scripts/sync_ai_model_policy.py` 自动生成）',
+            ].join('\n');
+
+            const { data: openPrs } = await github.rest.pulls.list({
+              owner,
+              repo,
+              state: 'open',
+              head: `${owner}:${headBranch}`,
+              base: 'main',
+            });
+
+            if (openPrs.length > 0) {
+              const existing = openPrs[0];
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: existing.number,
+                title: 'chore(policy): sync Artificial Analysis Big-3 AI model baseline',
+                body: prBody,
+              });
+              core.info(`Updated existing sync PR #${existing.number}`);
+            } else {
+              const { data: created } = await github.rest.pulls.create({
+                owner,
+                repo,
+                title: 'chore(policy): sync Artificial Analysis Big-3 AI model baseline',
+                head: headBranch,
+                base: 'main',
+                body: prBody,
+              });
+              core.info(`Created sync PR #${created.number}`);
+            }
