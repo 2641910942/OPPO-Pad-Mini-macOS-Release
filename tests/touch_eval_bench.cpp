@@ -359,8 +359,10 @@ struct NewPipeline {
 
     uint32_t step(const SimMatrix &sim, uint32_t nowMs,
                   int32_t outX[5], int32_t outY[5], int32_t outId[5]) {
-        memcpy(delta, sim.delta, sizeof(delta));
+        // As in the driver: raw - baseline goes in, which a touch lowers, and comes out turned round.
+        for (uint32_t i = 0; i < kN; ++i) delta[i] = -sim.delta[i];
         hbpApplyMaskedCmr(hbp, delta, kRows, kCols);
+        for (uint32_t i = 0; i < kN; ++i) delta[i] = -delta[i];
         processHbpFrame(hbp, delta, kRows, kCols, nowMs, lastOut);
 
         uint8_t rep[kTouchReportLen] = {};

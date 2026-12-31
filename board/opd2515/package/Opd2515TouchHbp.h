@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "Opd2515TouchLine.h"
 #include "Opd2515TouchProto.h"
 
 namespace opd2515_touch {
@@ -43,7 +44,7 @@ struct HbpConfig {
     int32_t  hystNum;           // local hysteresis numerator (default 70 -> 0.70 * thresh)
     int32_t  hystDen;           // local hysteresis denominator (default 100)
     int32_t  subThreshDiv;      // centroid/watershed floor = thresh / subThreshDiv (default 3)
-    uint32_t cmrMode;           // 0=off, 1=masked row, 2=masked row+col (default 2)
+    uint32_t cmrMode;           // 0=off, 1=masked row, 2=masked row+col (default), 3=2 with the shape of a line (Opd2515TouchLine.h)
     uint32_t smoothLevel;       // 1-Euro strength (0=raw, 2=balanced iPadOS feel)
     bool     palmRejectEnable;  // enable multi-feature palm + satellite rejection
     bool     edgeGuardEnable;   // enable per-contact logical L/R bezel guard band
@@ -169,6 +170,7 @@ struct HbpStats {
     uint32_t singleCancels;
     uint32_t zInstabilityClamps;
     uint32_t idSwapsAvoided;
+    uint32_t noisyBlocks;       // blocks of 16 lines with interference (Opd2515TouchLine.h)
 };
 
 struct HbpFrameOutput {
@@ -193,6 +195,8 @@ struct HbpEngineState {
     uint8_t        label[kHbpMaxTaxels];
     uint8_t        localHyst[kHbpMaxTaxels];
     int32_t        tmpLine[kHbpMaxCols]; // scratch for exact median CMR (off kernel stack)
+    LineFit        lineFit[kHbpMaxRows]; // what to take from each line, see Opd2515TouchLine.h
+    uint32_t       lineKnown;            // frames that the shape of the interference stays proved
     int16_t        peakR[kHbpMaxPeaks];
     int16_t        peakC[kHbpMaxPeaks];
     int32_t        peakV[kHbpMaxPeaks];
@@ -258,6 +262,7 @@ inline void resetHbpTracks(HbpEngineState &st) {
     st.palmHistCursor = 0u;
     st.deferredTapActive = false;
     st.deferredTapFramesLeft = 0u;
+    st.lineKnown = 0u;
 }
 
 inline uint32_t hbpIsqrt64(uint64_t x) {
@@ -302,23 +307,10 @@ inline uint8_t hbpClampDiam01Mm(int32_t v) {
     return static_cast<uint8_t>(v);
 }
 
-inline int32_t hbpMedianInPlace(int32_t *buf, uint32_t n) {
-    if (n == 0u) return 0;
-    for (uint32_t i = 1u; i < n; ++i) {
-        int32_t key = buf[i];
-        uint32_t j = i;
-        while (j > 0u && buf[j - 1u] > key) {
-            buf[j] = buf[j - 1u];
-            --j;
-        }
-        buf[j] = key;
-    }
-    return buf[n / 2u];
-}
-
 // Stage A: Foreground-masked median-seeded Common-Mode Rejection (CMR).
 // Uses exact row/col median (50% breakdown point) to seed foreground masking so 4-5 fingers
 // on the same line or a large resting palm NEVER bias the OLED background offset estimate.
+// `delta` is raw - baseline: a touch lowers it (mode 3 goes by that).
 inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows, uint32_t cols) {
     const uint32_t cmr = st.cfg.cmrMode;
     if (cmr == 0u || !delta || rows == 0u || cols == 0u) return;
@@ -326,11 +318,19 @@ inline void hbpApplyMaskedCmr(HbpEngineState &st, int32_t *delta, uint32_t rows,
     const uint32_t n = rows * cols;
     const int32_t fgCut = (st.cfg.thresh * 2) / 3; // e.g. 80 for thresh=120
     memset(st.fgMask, 0, n);
+    const bool lines = cmr >= 3u && cols == kLineCells; // where there is interference, take its shape and not only its middle
 
     // Pass 0: subtract rough row median first to remove large OLED row stripes before fg masking
     if (cmr >= 1u) {
+        bool shaped = false;
+        if (lines && st.lineKnown > 0u) --st.lineKnown;
         for (uint32_t r = 0; r < rows; ++r) {
             int32_t *rp = delta + r * cols;
+            if (lines && r % kLineBlock == 0u) {
+                shaped = takeBlock(fitBlock(rp, rows - r < kLineBlock ? rows - r : kLineBlock, st.tmpLine, st.lineFit + r), st.lineKnown);
+                if (shaped) st.stats.noisyBlocks++;
+            }
+            if (shaped) { takeLine(rp, st.lineFit[r]); continue; }
             for (uint32_t c = 0; c < cols; ++c) st.tmpLine[c] = rp[c];
             int32_t med = hbpMedianInPlace(st.tmpLine, cols);
             for (uint32_t c = 0; c < cols; ++c) rp[c] -= med;

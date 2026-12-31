@@ -55,6 +55,7 @@ FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
 VT_HIDDEN_HOST_TEST_CPP = ROOT / "tests/vt_hidden_host_test.cpp"
+TOUCH_LINE_HOST_TEST_CPP = ROOT / "tests/touch_line_host_test.cpp"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
@@ -895,6 +896,7 @@ def gate_c_host_unit_test(
         ("power_host_test", POWER_HOST_TEST_CPP),
         ("video_host_test", VIDEO_HOST_TEST_CPP),
         ("vt_hidden_host_test", VT_HIDDEN_HOST_TEST_CPP),
+        ("touch_line_host_test", TOUCH_LINE_HOST_TEST_CPP),
         ("touch_host_test", TOUCH_HOST_TEST_CPP),
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
