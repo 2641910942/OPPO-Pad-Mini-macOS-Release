@@ -31,17 +31,21 @@
 #include "../OPDFace/OPDFaceCore.h"
 #include "../OPDUnlock/OPDCurtainPolicy.h"
 #include "../OPDUnlock/OPDIdleDisplayStatus.h"
+#include "OPDRawHdIsp.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
 using namespace opd2515_cam;
 using namespace opd2515_cam_client;
 using namespace opd2515_isp;
+using namespace opd2515_hd;
 
 // Drift guards: OPDCameraFormatList.h constants must equal the SDK FourCC values.
 static_assert(opdcamera::kOpdCameraTransportBuiltIn == static_cast<uint32_t>(kIOAudioDeviceTransportTypeBuiltIn),
@@ -381,6 +385,7 @@ private:
     const bool mirrorX        = false;   // as from a Mac's own camera: programs mirror the front picture in their own preview, the others in a call get it as it is
     uint64_t lastSeq = 0ULL;
     opd2515_isp::hd::initHdIspState(&_isp);
+    std::unique_ptr<HdPipeline> rows; // OPDRawHdIsp.h, made when the first picture of 1920x1080 or 1280x720 is wanted
 
     while (_running.load(std::memory_order_relaxed)) {
         if (!HardwareCoordinator::shared().isOwner(self)) {
@@ -439,11 +444,6 @@ private:
         const uint32_t hwW = _hwInfo.width;
         const uint32_t hwH = _hwInfo.height;
         const uint32_t hwStride = _hwInfo.stride;
-        if (_unpacked.size() < static_cast<size_t>(hwW) * hwH) {
-            _unpacked.resize(static_cast<size_t>(hwW) * hwH);
-        }
-        uint16_t *bayerPtr = _unpacked.data();
-
         if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
             uint8_t *dstY  = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
             uint8_t *dstUV = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
@@ -452,45 +452,66 @@ private:
             const uint32_t rotCw = computeUprightRotationCw(_camId, ev.displayRotDeg);
 
             constexpr size_t kSlices = 6;
-            dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                const uint32_t y0 = static_cast<uint32_t>((s * hwH) / kSlices);
-                const uint32_t y1 = (s + 1 == kSlices) ? hwH : static_cast<uint32_t>(((s + 1) * hwH) / kSlices);
-                opd2515_isp::hd::unpackRaw10Slice(raw, hwW, hwH, hwStride, blackLevel, bayerPtr, y0, y1);
-            });
-
             AwbAccum sliceAwb[kSlices] = {};
             AwbAccum *sliceAwbPtr = sliceAwb;
             const IspState ispSnap = _isp;
             const IspState *ispSnapPtr = &ispSnap;
 
-            if (opd2515_isp::hd::isDirect1To1Path(hwW, hwH, rotCw, outW, outH)) {
-                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                    const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
-                    const uint32_t y1 = (s + 1 == kSlices)
-                        ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
-                    opd2515_isp::hd::demosaicDirect1To1ToNv12Slice(
-                        bayerPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
-                        y0, y1, ispSnapPtr, &sliceAwbPtr[s], mirrorX);
+            HdPipeline *pipe = nullptr;
+            if (isHdFormat(outW, outH)) {
+                if (!rows) rows.reset(new (std::nothrow) HdPipeline());
+                if (rows && rows->prepare(hwW, hwH, hwStride, blackLevel, rotCw, mirrorX, outW, outH)) pipe = rows.get();
+            }
+            if (pipe) {
+                // 1920x1080 and 1280x720: row by row, and only the part of the frame that is shown
+                static_assert(kHdSlices <= kSlices, "each slice has its colour sums");
+                const HdFrame frame = pipe->frame(raw, ispSnap);
+                const HdFrame *framePtr = &frame;
+                fillHdBars(pipe->plan, dstY, yStride, dstUV, uvStride);
+                dispatch_apply(kHdSlices, ispQueue, ^(size_t s) {
+                    renderHdSlice(pipe->plan, *framePtr, static_cast<uint32_t>(s), kHdSlices, &pipe->scratch[s],
+                                  dstY, yStride, dstUV, uvStride, &sliceAwbPtr[s]);
                 });
             } else {
-                const size_t rgbBytes = static_cast<size_t>(hwW) * hwH * 3u;
-                if (_rgbScratch.size() < rgbBytes) _rgbScratch.resize(rgbBytes);
-                uint8_t *rgbPtr = _rgbScratch.data();
-
+                if (_unpacked.size() < static_cast<size_t>(hwW) * hwH) {
+                    _unpacked.resize(static_cast<size_t>(hwW) * hwH);
+                }
+                uint16_t *bayerPtr = _unpacked.data();
                 dispatch_apply(kSlices, ispQueue, ^(size_t s) {
                     const uint32_t y0 = static_cast<uint32_t>((s * hwH) / kSlices);
                     const uint32_t y1 = (s + 1 == kSlices) ? hwH : static_cast<uint32_t>(((s + 1) * hwH) / kSlices);
-                    opd2515_isp::hd::demosaicBayerToRgb888Slice(
-                        bayerPtr, hwW, hwH, rgbPtr, y0, y1, ispSnapPtr, &sliceAwbPtr[s]);
+                    opd2515_isp::hd::unpackRaw10Slice(raw, hwW, hwH, hwStride, blackLevel, bayerPtr, y0, y1);
                 });
-                dispatch_apply(kSlices, ispQueue, ^(size_t s) {
-                    const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
-                    const uint32_t y1 = (s + 1 == kSlices)
-                        ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
-                    opd2515_isp::hd::scaleRotateRgb888ToNv12Slice(
-                        rgbPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
-                        outW, outH, y0, y1, mirrorX);
-                });
+
+                if (opd2515_isp::hd::isDirect1To1Path(hwW, hwH, rotCw, outW, outH)) {
+                    dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                        const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
+                        const uint32_t y1 = (s + 1 == kSlices)
+                            ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
+                        opd2515_isp::hd::demosaicDirect1To1ToNv12Slice(
+                            bayerPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
+                            y0, y1, ispSnapPtr, &sliceAwbPtr[s], mirrorX);
+                    });
+                } else {
+                    const size_t rgbBytes = static_cast<size_t>(hwW) * hwH * 3u;
+                    if (_rgbScratch.size() < rgbBytes) _rgbScratch.resize(rgbBytes);
+                    uint8_t *rgbPtr = _rgbScratch.data();
+
+                    dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                        const uint32_t y0 = static_cast<uint32_t>((s * hwH) / kSlices);
+                        const uint32_t y1 = (s + 1 == kSlices) ? hwH : static_cast<uint32_t>(((s + 1) * hwH) / kSlices);
+                        opd2515_isp::hd::demosaicBayerToRgb888Slice(
+                            bayerPtr, hwW, hwH, rgbPtr, y0, y1, ispSnapPtr, &sliceAwbPtr[s]);
+                    });
+                    dispatch_apply(kSlices, ispQueue, ^(size_t s) {
+                        const uint32_t y0 = (static_cast<uint32_t>((s * outH) / kSlices)) & ~1u;
+                        const uint32_t y1 = (s + 1 == kSlices)
+                            ? outH : ((static_cast<uint32_t>(((s + 1) * outH) / kSlices)) & ~1u);
+                        opd2515_isp::hd::scaleRotateRgb888ToNv12Slice(
+                            rgbPtr, hwW, hwH, rotCw, dstY, yStride, dstUV, uvStride,
+                            outW, outH, y0, y1, mirrorX);
+                    });
+                }
             }
 
             const opd2515_isp::hd::ActiveRect ar =
