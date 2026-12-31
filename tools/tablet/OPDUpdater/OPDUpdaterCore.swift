@@ -12,7 +12,7 @@ public enum OPDUpdaterConstants {
     public static let githubRepo = "GuangYiDing/OPPO-Pad-Mini-macOS-Release"
     public static let githubReleasesAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/releases"
     public static let githubCommitsAPI = "https://api.github.com/repos/GuangYiDing/OPPO-Pad-Mini-macOS-Release/commits"
-    public static let updaterVersion = "2.2.1"
+    public static let updaterVersion = "2.2.2"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "NCZGHKR266"
@@ -532,12 +532,39 @@ public struct OPDRollbackRecord: Codable, Equatable, Sendable {
     }
 }
 
+/// A loaded KeepAlive job remains eligible during launchd throttling, even
+/// when it does not have a PID yet. Never bootstrap an unloaded service.
+enum OPDJobActivation {
+    case start, skip, failed
+
+    static func afterPrint(exitCode: Int32, error: String) -> Self {
+        if exitCode == 0 { return .start }
+        if exitCode == 113 || error.contains("Could not find") { return .skip }
+        return .failed
+    }
+}
+
 public struct OPDUpdaterPersistentState: Codable, Equatable, Sendable {
     public var pendingCommit: OPDPendingCommitRecord?
     public var lastRollback: OPDRollbackRecord?
     public var lastCommittedRelease: String?
     public var lastCommittedGitSha: String?
     public var installedCompanionSha256: [String: String]
+    // A committed archive and a successfully activated service are different facts.
+    public var pendingReload: Set<String>?
+
+    public mutating func recordInstalled(_ hashes: [String: String]) {
+        installedCompanionSha256.merge(hashes) { _, new in new }
+        if !hashes.isEmpty {
+            pendingReload = (pendingReload ?? []).union(hashes.keys)
+        }
+    }
+
+    public mutating func activatePending(_ activate: (Set<String>) throws -> Void) rethrows {
+        guard let pendingReload else { return }
+        try activate(pendingReload)
+        self.pendingReload = nil
+    }
 
     public init(
         pendingCommit: OPDPendingCommitRecord? = nil,
@@ -613,6 +640,30 @@ public struct OPDCheckResult: Codable, Equatable, Sendable {
     public var blockers: [OPDGateBlocker]
     public var diffPlan: OPDDiffPlan
     public var assetUrls: [String: String]
+
+    /// A repair must never turn an up-to-date (or newer) build into a downgrade.
+    public func canRepairCompanions(on status: OPDUpdaterStatus) -> Bool {
+        let current = status.buildInfo
+        let git = current.git.lowercased()
+        let target = manifest.gitSha.lowercased()
+        let guardInfo = status.bootGuard
+        // A cleared SDAM cell is normal after promotion; a failed read is not.
+        let fields = Set(guardInfo.raw.split(whereSeparator: { $0.isWhitespace }))
+        let stableBoot = guardInfo.sdamOk && fields.contains("state=" + guardInfo.state) &&
+            fields.contains("slot=" + guardInfo.slot) && fields.contains("pending=0") &&
+            !guardInfo.pending && !guardInfo.tripped &&
+            ((guardInfo.state == "valid" && guardInfo.slot == "stable") ||
+             (guardInfo.state == "empty" && guardInfo.slot == "none"))
+        return stableBoot && blockers.allSatisfy { $0.code == .builderNotReady } &&
+            source == "github_releases" && signatureVerified && !updateAvailable &&
+            manifest.release == current.release && manifest.channel == "stable" &&
+            !manifest.companions.isEmpty && status.pendingCommit == nil &&
+            status.currentSlot == "stable" &&
+            status.defaultEntry == "macos-stable" &&
+            git.range(of: "^[0-9a-f]{8,40}$", options: .regularExpression) != nil &&
+            target.range(of: "^[0-9a-f]{8,40}$", options: .regularExpression) != nil &&
+            (target.hasPrefix(git) || git.hasPrefix(target))
+    }
 
     public init(
         source: String,

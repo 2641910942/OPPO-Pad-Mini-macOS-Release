@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -223,8 +224,22 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
 """,
             encoding="utf-8",
         )
-        env = dict(os.environ, OPD_OTA_BUILDER_SCRIPT=str(script))
+        env = dict(os.environ, OPD_OTA_BUILDER_SCRIPT=str(script), OPD_OTA_SUPPORT_DIR=str(self.td))
         cmd = [str(self.bin_path), "init-builder", "--workspace", str(self.td), "--json"]
+        # While the CLI or daemon is handing off its IPC endpoints, a new
+        # builder must not start (the fixture would emit its large ready payload).
+        with (self.td / "mutation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            busy = subprocess.run(cmd, env=env, capture_output=True, timeout=15)
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn("Updater busy", json.loads(busy.stdout)["detail"])
+            for command in ("status", "check"):
+                # Both commands can mount the ESP. Reject before probing it.
+                rc, result = self._run_updater([command, "--json"], dict(
+                    env, OPD_OTA_MOCK_ESP_DIR=str(self.td), OPD_OTA_GITHUB_API="http://127.0.0.1:1"))
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(result["ok"])
+                self.assertIn("Updater busy", result["detail"])
         failed = subprocess.run(cmd + ["--skip-clone"], env=env, capture_output=True, timeout=15)
         self.assertEqual(failed.returncode, 1)
         error = json.loads(failed.stdout)
@@ -569,6 +584,23 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
 
             rc, res = self._run_updater(["stage-next", "--release", "v0.4.1", "--json"], env)
             self.assertEqual(rc, 0, res)
+            # Activation failed after the receipts were saved. Retrying the same
+            # release must drain the marker even when no archive needs downloading.
+            receipt = work / "support/state.json"
+            state = json.loads(receipt.read_text())
+            state["pendingReload"] = ["OPDTouchControl"]
+            receipt.write_text(json.dumps(state))
+            # A launchd respawn must not consume the in-flight CLI's activation.
+            with (receipt.parent / "mutation.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                rc, busy = self._run_updater(["commit-pending", "--json"], env)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("Updater busy", busy["detail"])
+                self.assertEqual(json.loads(receipt.read_text()), state)
+            rc, res = self._run_updater(["stage-next", "--release", "v0.4.1", "--json"], env)
+            self.assertEqual(rc, 0, res)
+            self.assertNotIn("pendingReload", json.loads(receipt.read_text()))
+
             # EFI & BOOTAA64 updated, companion immediately swapped, kernels & default slot untouched!
             self.assertEqual(read_fat32_file(esp_img, "EFI/UniXNU/UniXNU.efi"), uni_efi_new.read_bytes())
             self.assertEqual(read_fat32_file(esp_img, "EFI/BOOT/BOOTAA64.EFI"), uni_efi_new.read_bytes())
@@ -665,6 +697,11 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         vault.write_bytes(b"keep")
         cli = installed / "Users/macos/bin/opd-hw-check"
         cli.write_bytes(b"old")
+        tuned = installed / "usr/local/libexec/opd-tuned"
+        tuned.parent.mkdir()
+        tuned.write_bytes(b"previous version")
+        service = installed / "Library/LaunchDaemons/org.unixnu.opd-tuned.plist"
+        service.write_bytes(b"previous plist")
         marker = installed / "Applications/OPDTouchControl.app/old"
         marker.touch()
         kit_env = {
@@ -687,6 +724,8 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertNotEqual(rc, 0)
         self.assertTrue(marker.exists())
         self.assertEqual(cli.read_bytes(), b"old")
+        self.assertEqual(tuned.read_bytes(), b"previous version")
+        self.assertEqual(service.read_bytes(), b"previous plist")
         (installed / "usr/local/bin").mkdir()
         rc, response = self._run_updater(install, kit_env)
         self.assertEqual(rc, 0, response)
@@ -694,6 +733,9 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
         self.assertFalse(marker.exists())
         self.assertEqual(vault.read_bytes(), b"keep")
         self.assertNotEqual(cli.read_bytes(), b"old")
+        contents = installed / "Applications/OPDTouchControl.app/Contents"
+        self.assertEqual(tuned.read_bytes(), (contents / "Helpers/opd-tuned").read_bytes())
+        self.assertEqual(service.read_bytes(), (contents / "Resources/opd-tuned" / service.name).read_bytes())
         self.assertTrue((installed / "usr/local/bin/opd-unlock-ctl").is_file())
         self.assertTrue((installed / "Users/macos/Library/LaunchAgents/org.unixnu.opd-camera.plist").is_file())
 
@@ -779,6 +821,46 @@ print("warning:" + "w" * (2 ** 20), file=sys.stderr, flush=True)
                 ),
                 "OPD_OTA_MOCK_BOOT_GUARD": "sdam=1 sz=0x04 wr=1 state=valid slot=stable pending=0 fails=0 tripped=0 wdog=0 timeout=120 ws_pid=100 confirmed=0 raw=0x0",
             }
+            # A receipt can survive an older updater ignoring a new member.
+            repair_env = dict(env, **kit_env)
+            repair_env.pop("OPD_OTA_MOCK_ESP_IMG")
+            repair_toml = sandbox / "EFI/UniXNU/unixnu.toml"
+            repair_toml.parent.mkdir(parents=True)
+            repair_toml.write_bytes(TMPL_TOML.read_bytes())
+            repair = ["stage-next", "--release", "v0.4.2", "--oss-only", "--repair-companions", "--json"]
+            rc, _ = self._run_updater(repair, repair_env)
+            self.assertNotEqual(rc, 0, "must reject a different running revision")
+            repair_env["OPD_OTA_MOCK_BUILD_INFO"] = env["OPD_OTA_MOCK_BUILD_INFO"].replace(
+                "v0.4.0 git=0000aaaa", "v0.4.2 git=d00d0402")
+            worker = installed / "Library/Application Support/org.unixnu.OPDFace/opd-face-worker"
+            worker.unlink()
+            receipt = work / "kit-state/state.json"
+            saved = receipt.read_bytes()
+            newer = dict(json.loads(saved), lastCommittedRelease="v0.4.3")
+            for invalid in (b"broken", json.dumps(newer).encode()):
+                receipt.write_bytes(invalid)
+                rc, _ = self._run_updater(repair, repair_env)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(receipt.read_bytes(), invalid)
+                self.assertFalse(worker.exists())
+            receipt.unlink()
+            rc, _ = self._run_updater(repair, repair_env)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(receipt.exists())
+            receipt.write_bytes(saved)
+            rc, _ = self._run_updater(repair, dict(repair_env, OPD_OTA_MOCK_BOOT_GUARD="sdam=0"))
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(worker.exists())
+            tuned.unlink()
+            service.unlink()
+            rc, response = self._run_updater(repair, repair_env)
+            self.assertEqual(rc, 0, response)
+            self.assertTrue(worker.is_file())
+            self.assertFalse(tuned.exists())
+            self.assertFalse(service.exists())
+            self.assertEqual(vault.read_bytes(), b"keep")
+            self.assertEqual(repair_toml.read_bytes(), TMPL_TOML.read_bytes())
+
             # 1. Before builder workspace is initialized -> MUST block with builder_not_ready (and NOT root_vroot_mismatch!)
             rc, res = self._run_updater(["check", "--json"], env)
             self.assertEqual(rc, 0, res)

@@ -289,7 +289,7 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
 
-    func stageUpdate(ossOnly: Bool = false) {
+    func stageUpdate(ossOnly: Bool = false, repairCompanions: Bool = false) {
         guard !phase.isBusy, let res = checkResult else { return }
         if !ossOnly && !res.canInstall { return }
         infoMessage = nil
@@ -300,6 +300,7 @@ final class OPDUpdateStore: ObservableObject {
         var req: [String: Any] = ["cmd": "stage-next", "channel": reqChannel]
         if ossOnly {
             req["ossOnly"] = true
+            if repairCompanions { req["repairCompanions"] = true }
         }
         if let lp = localPackagePath, !lp.isEmpty, !ossOnly {
             req["localPath"] = lp
@@ -338,7 +339,9 @@ final class OPDUpdateStore: ObservableObject {
                     self.status = st
                     if isOssOnlyNoKernel {
                         self.phase = .upToDate
-                        self.infoMessage = OPDL10n.s(en: "Open source components (EFI / Companion Kit) have been updated with SHA-256 verification and security.", zh: "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。")
+                        self.infoMessage = repairCompanions
+                            ? OPDL10n.s(en: "Verified and repaired installed companions.", zh: "已校验并修复已安装的随行套件。")
+                            : OPDL10n.s(en: "Open source components (EFI / Companion Kit) have been updated with SHA-256 verification and security.", zh: "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。")
                     } else {
                         self.phase = .stagedReadyToReboot(release: targetRel)
                         self.infoMessage = OPDL10n.s(en: "The next slot has been written safely and passed SHA-256 and fsck_msdos verification. p17 has been automatically locked back to read-only.", zh: "已安全写入 next 槽位并通过 SHA-256 与 fsck_msdos 校验，p17 已自动回锁只读。")

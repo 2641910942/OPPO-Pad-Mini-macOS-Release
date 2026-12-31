@@ -217,6 +217,7 @@ struct OPDUpdateView: View {
 
                     DisclosureGroup(OPDL10n.s(en: "View component difference details (\(res.diffPlan.items.count) items)", zh: "查看组件差分明细（\(res.diffPlan.items.count) 项）"), isExpanded: $showDiffDetails) {
                         ForEach(res.diffPlan.items) { item in
+                            let action = OPDUpdateUIStateMachine.displayAction(item, result: res)
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.id).font(.caption.monospaced())
@@ -228,12 +229,12 @@ struct OPDUpdateView: View {
                                         .font(.caption.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
-                                Text(actionBadge(item.action))
+                                Text(actionBadge(action))
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(actionColor(item.action).opacity(0.16), in: Capsule())
-                                    .foregroundStyle(actionColor(item.action))
+                                    .background(actionColor(action).opacity(0.16), in: Capsule())
+                                    .foregroundStyle(actionColor(action))
                             }
                         }
                     }
@@ -318,6 +319,12 @@ struct OPDUpdateView: View {
                                 .buttonStyle(.bordered)
                                 .disabled(updateStore.phase.isBusy || snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
                             }
+                        }
+                        if !updateStore.phase.isBusy && res.canRepairCompanions(on: updateStore.status) {
+                            Button(OPDL10n.s(en: "Repair Installed Companions", zh: "修复已安装的随行套件")) {
+                                updateStore.stageUpdate(ossOnly: true, repairCompanions: true)
+                            }
+                            .disabled(snap.daemonNeedsUpgrade || !updateStore.status.daemonReachable)
                         }
                         Spacer()
                     }
@@ -520,6 +527,7 @@ struct OPDUpdateView: View {
 
     private func actionBadge(_ action: String) -> String {
         switch action {
+        case "not_required":   return OPDL10n.s(en: "Not needed", zh: "无需下载")
         case "reuse_local":    return OPDL10n.s(en: "Reuse local", zh: "本地复用")
         case "skip_installed": return OPDL10n.s(en: "Already updated", zh: "已最新")
         default:               return OPDL10n.s(en: "Need to download", zh: "需下载")
@@ -528,6 +536,7 @@ struct OPDUpdateView: View {
 
     private func actionColor(_ action: String) -> Color {
         switch action {
+        case "not_required": return .secondary
         case "reuse_local", "skip_installed": return .green
         default: return .blue
         }

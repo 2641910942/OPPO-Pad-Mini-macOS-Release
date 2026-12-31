@@ -86,6 +86,13 @@ public struct OPDUpdateUISnapshot: Equatable, Sendable {
 }
 
 public enum OPDUpdateUIStateMachine {
+    // Keep the actual download plan available for explicit rebuilds.
+    public static func displayAction(_ item: OPDDiffPlanItem, result: OPDCheckResult) -> String {
+        guard item.action == "download", OPDGitMainHelper.isOnlineSource(result.source),
+              !result.updateAvailable, result.blockers.isEmpty else { return item.action }
+        return "not_required"
+    }
+
     public static func formatBytes(_ bytes: UInt64) -> String {
         if bytes < 1024 { return "\(bytes) B" }
         let kb = Double(bytes) / 1024.0

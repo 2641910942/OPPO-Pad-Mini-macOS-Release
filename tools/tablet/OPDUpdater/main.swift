@@ -29,7 +29,7 @@ private func usage() {
     Commands:
       status [--json]
       check [--channel stable|prerelease] [--release <tag|commit>] [--local <path>] [--oss-only] [--json]
-      stage-next (--release <tag|commit> | --local <path> | --channel prerelease) [--channel stable|prerelease] [--oss-only] [--json] [--progress-ndjson]
+      stage-next (--release <tag|commit> | --local <path> | --channel prerelease) [--channel stable|prerelease] [--oss-only] [--repair-companions] [--json] [--progress-ndjson]
       commit-pending [--json]
       promote-stable [--json]
       rollback [--json]
@@ -63,6 +63,8 @@ struct OPDUpdaterCLI {
         let channel = OPDOtaChannel(rawValue: channelStr) ?? .stable
 
         do {
+            let lock = try OPDSystemProbe.lockOperation(cmd)
+            defer { if let lock { close(lock) } }
             switch cmd {
             case "daemon":
                 let sock = flagValue("--socket") ?? OPDUpdaterConstants.socketPath
@@ -94,15 +96,18 @@ struct OPDUpdaterCLI {
                 if rel == nil && loc == nil && channel != .prerelease {
                     throw OPDUpdaterSysError.stateInvalid("stage-next requires --release <tag> or --local <path> (or --channel prerelease for Git main)")
                 }
-                let st = try OPDUpdaterEngine.stageNext(channel: channel, releaseTag: rel, localPath: loc, ossOnly: rest.contains("--oss-only")) { ev in
+                let st = try OPDUpdaterEngine.stageNext(channel: channel, releaseTag: rel, localPath: loc, ossOnly: rest.contains("--oss-only"),
+                                                        repairCompanions: rest.contains("--repair-companions"), onProgress: { ev in
                     if wantProgress {
                         printNDJSON(ev)
                     } else if !wantJSON {
                         fputs(String(format: "[%3.0f%%] [%@] %@\n", ev.fraction * 100.0, ev.stage, ev.message), stderr)
                     }
-                }
+                })
                 if wantJSON || wantProgress {
                     printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: st))
+                } else if rest.contains("--repair-companions") {
+                    print("Repaired installed companions.")
                 } else {
                     print("STAGED next slot successfully (default=\(st.defaultEntry), fallback=\(st.fallbackEntry)). Reboot to boot into canary.")
                 }
@@ -185,8 +190,9 @@ struct OPDUpdaterCLI {
                 let manifest = try JSONDecoder().decode(OPDOtaManifest.self, from: mData)
                 let installed = try OPDUpdaterEngine.installCompanions(from: dirURL, companions: manifest.companions)
                 var state = OPDSystemProbe.loadState()
-                for (k, v) in installed { state.installedCompanionSha256[k] = v }
+                state.recordInstalled(installed)
                 try OPDSystemProbe.saveState(state)
+                try OPDUpdaterEngine.activateCommitted(state)
                 if wantJSON {
                     printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: installed))
                 } else {

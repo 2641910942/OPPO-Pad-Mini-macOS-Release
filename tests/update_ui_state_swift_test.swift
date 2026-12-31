@@ -282,6 +282,30 @@ private func testGitMainChannelUIStates() {
     expect(!snapUpToDate.diffSummary.contains("0 B") && !snapUpToDate.diffSummary.contains("拉取") && !snapUpToDate.diffSummary.contains("Downloads"),
            "up-to-date Git main diffSummary must not contradict upToDate status, got \(snapUpToDate.diffSummary)")
 
+    for item in realUpToDatePlan.items where item.action == "download" {
+        expect(OPDUpdateUIStateMachine.displayAction(item, result: resUpToDate) == "not_required",
+               "Current release must not label build inputs as outstanding downloads")
+        expect(OPDUpdateUIStateMachine.displayAction(item, result: resAvail) == "download",
+               "Actual upgrade still needs its build inputs")
+    }
+    expect(!resUpToDate.canRepairCompanions(on: stEsp), "Unsigned Git main must not offer stable repair")
+
+    var current = resUpToDate
+    current.source = "github_releases"
+    current.signatureVerified = true
+    current.manifest.release = stEsp.buildInfo.release
+    current.manifest.gitSha = stEsp.buildInfo.git
+    current.manifest.channel = "stable"
+    var stable = stEsp
+    stable.bootGuard = OPDBootGuardInfo.parse("sdam=1 state=empty slot=none pending=0")
+    expect(current.canRepairCompanions(on: stable), "Default Stable boot should allow signed repair")
+    var truncated = stable
+    truncated.bootGuard = OPDBootGuardInfo.parse("sdam=1")
+    expect(!current.canRepairCompanions(on: truncated), "Truncated SDAM response cannot establish a stable boot")
+    stable.bootGuard.pending = true
+    expect(!current.canRepairCompanions(on: stable), "Pending boot must block repair")
+    stable.bootGuard.pending = false
+
     // 3. Git main blocked only by builder_not_ready -> MUST enable Team-verified ossOnly fallback
     let resBuilderBlocked = OPDCheckResult(
         source: OPDGitMainHelper.sourceKind,
@@ -293,6 +317,8 @@ private func testGitMainChannelUIStates() {
         blockers: [OPDGateBlocker(code: .builderNotReady, title: "Builder", detail: "d", remediation: "r")],
         diffPlan: unsizedPlan
     )
+    current.blockers = resBuilderBlocked.blockers
+    expect(current.canRepairCompanions(on: stable), "Builder-only block should still allow repair")
     let snapBlocked = OPDUpdateUIStateMachine.deriveSnapshot(status: stEsp, checkResult: resBuilderBlocked, phase: .blocked)
     expect(snapBlocked.canInstallOssOnly, "Git main builder_not_ready with signed companions must enable ossOnly fallback")
 

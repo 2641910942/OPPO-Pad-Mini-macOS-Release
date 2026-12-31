@@ -269,6 +269,25 @@ private func testDualSlotUnixnuTomlPatcher() {
 }
 
 private func testDeferredCommitAndRollbackStateMachine() {
+    expect(OPDJobActivation.afterPrint(exitCode: 0, error: "") == .start,
+           "A loaded job without a PID must be kicked again")
+    expect(OPDJobActivation.afterPrint(exitCode: 113, error: "Could not find service") == .skip,
+           "Do not enable an unloaded agent")
+    expect(OPDJobActivation.afterPrint(exitCode: 9, error: "") == .failed,
+           "A timed-out launchctl probe must keep activation pending")
+    var receipts = OPDUpdaterPersistentState()
+    receipts.recordInstalled(["OPDTouchControl": "new", "OPDUnlock": "new"])
+    do {
+        try receipts.activatePending { _ in throw POSIXError(.ETIMEDOUT) }
+        expect(false, "A failed activation must be reported")
+    } catch {
+        expect(receipts.installedCompanionSha256["OPDTouchControl"] == "new", "Keep the swapped disk receipt")
+    }
+    var retried = Set<String>()
+    receipts.activatePending { retried = $0 }
+    expect(retried == ["OPDTouchControl", "OPDUnlock"], "Retry must include the IPC endpoints")
+    receipts.activatePending { _ in expect(false, "Successful activation must not repeat") }
+
     let pending = OPDPendingCommitRecord(release: "v0.3.3", gitSha: "abcd1234", stagedAt: "2026-12-20T00:00:00Z", pendingDir: "/tmp/p", companions: [])
 
     // 1. Rebooted into matching new kernel on next slot -> commitNow
