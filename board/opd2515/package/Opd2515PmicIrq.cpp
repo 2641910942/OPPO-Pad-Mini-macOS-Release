@@ -8,8 +8,12 @@
 // Only the peripherals below are configured, nothing here outlasts a restart, and nothing is touched without the boot argument platform-sleep=1.
 #include "Opd2515PmicIrq.h"
 #include "Opd2515PmicIrqProto.h"
+#ifndef OPD2515_PMIC_IRQ_HOST_TEST
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
@@ -18,6 +22,7 @@ void sm8845_usbcon_register_cmd(int (*fn)(const char *line));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router);
 int armcpu_spi_mask(uint32_t intid, bool masked);
+uint64_t armcpu_spi_count(uint32_t intid);
 int opd2515_fastchg_plug_watch(int on);
 }
 
@@ -26,7 +31,7 @@ using namespace opd2515_pmic_irq;
 namespace {
 
 constexpr uint64_t kChnMap = 0x0c403000ULL, kOwner = 0x0c42a000ULL, kObs = 0x0c4c0000ULL, kChn = 0x0c900000ULL;
-constexpr uint64_t kPending = 0x0c8c0000ULL, kPdc = 0x0b220000ULL;
+constexpr uint64_t kPending = 0x0c8c0000ULL;
 constexpr uint32_t kAccEnable = 0x100u, kIrqStatus = 0x104u, kIrqClear = 0x108u;
 constexpr uint8_t  kRtSts = 0x10, kSetType = 0x11, kPolHigh = 0x12, kPolLow = 0x13, kLatchedClr = 0x14, kEnSet = 0x15;
 constexpr uint32_t kPdcVersion = 0x1000u, kPdcCfg1 = 0x114u, kPdcBank0 = 0x10u;
@@ -41,7 +46,7 @@ Source gClock = {"clock", 0x061u, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u
 // bursts (Linux qti-qbg.c has an older version of it). Found by comparing with what SOCCP reports: voltage at 0xc0 with its current at 0xc4,
 // voltage at 0xb0 with currents at 0xb4 and 0xb6; 0.19463 mV and roughly 0.98 mA (+-15 %) a step. Only read, SOCCP owns it.
 Source gGauge = {"gauge", 0x74fu, 0u, 0u, false, -1, 0u, nullptr, nullptr, 1, 0u};
-volatile uint8_t *gPendVa, *gPdcVa, *gChnAll;
+volatile uint8_t *gPendVa, *gPdcVa, *gChnAll, *gDist;
 volatile uint32_t gArmed, gIrqs, gForeign, gForeignLast, gStorm;
 volatile int32_t gAttachRc = 1;
 Storm gRun;
@@ -97,9 +102,9 @@ int readBytes(volatile uint8_t *obs, uint8_t reg, uint32_t n, uint8_t *out) {   
 
 // The arbiter's rule: the interrupts of a peripheral go to the owner of the highest channel that is marked as interrupt owner.
 void find(Source *const *list, uint32_t count) {
-    static volatile uint8_t *m, *o;
-    if (!m) m = map(kChnMap, 0x8000u, false);
-    if (!o) o = map(kOwner, 0x8000u, false);
+    // One scan during the one-time PMIC init. No permanent pointer slots needed.
+    volatile uint8_t *m = map(kChnMap, 0x8000u, false);
+    volatile uint8_t *o = map(kOwner, 0x8000u, false);
     if (!m || !o) return;
     for (uint32_t apid = 0; apid < kApids; ++apid) {
         const uint32_t v = rd(m, apid * 4u);
@@ -187,59 +192,226 @@ void attachThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+#endif // OPD2515_PMIC_IRQ_HOST_TEST
+
+bool readProperty(IORegistryEntry *node, const char *name, void *out, unsigned size) {
+    auto *data = node ? OSDynamicCast(OSData, node->getProperty(name)) : nullptr;
+    if (!data || data->getLength() != size) return false;
+    memcpy(out, data->getBytesNoCopy(), size);
+    return true;
+}
+
+bool pdcCompatible(const char *bytes, unsigned length) {
+    // ADT compatible holds a list of NUL-terminated names.
+    unsigned start = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        if (bytes[i]) continue;
+        const unsigned size = i + 1 - start;
+        if ((size == sizeof("qcom,alor-pdc") && !memcmp(bytes + start, "qcom,alor-pdc", size)) ||
+            (size == sizeof("qcom,pdc") && !memcmp(bytes + start, "qcom,pdc", size))) return true;
+        start = i + 1;
+    }
+    return false;
+}
+
+// Check the entire ADT region against /arm-io, then the requested span
+// against that region. Subtract offsets only after checking their order.
+constexpr bool includesRegister(const uint64_t *bus, const uint64_t *region, uint64_t addr, uint64_t size) {
+    if (region[0] < bus[0] || addr < bus[1]) return false;
+    const uint64_t offset = region[0] - bus[0], target = addr - bus[1];
+    return offset <= bus[2] && region[1] <= bus[2] - offset && offset <= target &&
+           target - offset <= region[1] && size <= region[1] - (target - offset);
+}
+
+// The PMIC uses the first PDC range. GPIO 55 also needs the SPI type
+// word for SPI 506 (INTID 538) in the second range.
+__attribute__((noinline)) volatile uint8_t *mapPdc(bool spiCfg) {
+    constexpr uint64_t base = 0x0b220000u, bytes = 0x2000u, tapSpi = 0x1796012cu;
+    auto *soc = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    auto *node = IORegistryEntry::fromPath("/arm-io/pdc", gIODTPlane);
+    auto *ids = node ? OSDynamicCast(OSData, node->getProperty("compatible")) : nullptr;
+    uint64_t bus[3], reg[4];
+    const bool valid = readProperty(soc, "ranges", bus, sizeof(bus)) &&
+        ids && pdcCompatible(static_cast<const char *>(ids->getBytesNoCopy()), ids->getLength()) &&
+        (readProperty(node, "reg", reg, sizeof(reg)) ||
+         (!spiCfg && readProperty(node, "reg", reg, 2 * sizeof(uint64_t)))) &&
+        includesRegister(bus, reg, base, bytes) &&
+        (!spiCfg || includesRegister(bus, reg + 2, tapSpi, sizeof(uint32_t)));
+    if (node) node->release();
+    if (soc) soc->release();
+    if (!valid) return nullptr;
+    return spiCfg ? map(tapSpi, sizeof(uint32_t), true) : map(base, bytes, true);
+}
+
+#ifndef OPD2515_PMIC_IRQ_HOST_TEST
+// Use the same ADT translation as ArmCpu. Only the first GICD page is needed.
+__attribute__((noinline)) volatile uint8_t *mapDistributor() {
+    constexpr uint64_t base = 0x17000000u;
+    auto *soc = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    auto *intc = IORegistryEntry::fromPath("/arm-io/intc", gIODTPlane);
+    uint64_t bus[3], reg[4];
+    char compatible[11];
+    const bool valid = readProperty(soc, "ranges", bus, sizeof(bus)) &&
+        readProperty(intc, "compatible", compatible, sizeof(compatible)) &&
+        !memcmp(compatible, "arm,gic-v3", sizeof(compatible)) &&
+        readProperty(intc, "reg", reg, sizeof(reg)) && reg[0] >= bus[0] &&
+        bus[1] <= base && reg[0] - bus[0] == base - bus[1] &&
+        includesRegister(bus, reg, base, 0x10000u);
+    if (intc) intc->release();
+    if (soc) soc->release();
+    return valid ? map(base, 0x1000u, true) : nullptr;
+}
+
+#endif // OPD2515_PMIC_IRQ_HOST_TEST
+
 // ---- Pins that end a sleep ----
 // Linux pinctrl-alor.c maps some pins of the main chip to inputs of the wake controller. A pin's registers: +0 config, +4 level (bit 0),
 // +8 interrupt (bit 6 wake line present, bit 7 on).
+enum TapFrame : uint8_t { kTapIdle, kTapQueued, kTapReading, kTapReadingResume, kTapClosed = 0x80 };
 struct WakePin {
     uint32_t gpio, pdcPin;
     PdcTrigger edge;
+    volatile bool ready; // on also covers a partial arm or a failed restore
+    bool spiLevelWas;
+    uint8_t tapFrame;
+    uint8_t diag;
     volatile uint8_t *va;
     volatile uint32_t on, hits;
     volatile int32_t rc;
-    uint32_t pdcWas, intrWas;
+    uint32_t pdcWas, intrWas, hitsAtArm;
 };
+static_assert(sizeof(WakePin) == 48, "keep the existing arm64 wake pin footprint");
+static_assert(__builtin_offsetof(WakePin, diag) == 15, "use the byte before va");
 // The Hall sensor of the cover (BU52053NVX, output low near the magnet): the tablet's own sensor registry has "dri_irq_num 88,
 // irq_is_chip_pin 1". The audio processor reads it while awake. Both edges arrive, only an open cover wakes.
 static_assert(pdcIntid(136u) == OPD_COVER_INTID && pdcIntid(139u) == OPD_PLUG_INTID && pdcIntid(182u) == OPD_TAP_INTID, "the pins and their interrupts");
-WakePin gCover = {88u, 136u, kPdcBothEdges, nullptr, 0u, 0u, 1, 0u, 0u};
+WakePin gCover = {88u, 136u, kPdcBothEdges, false, false, kTapIdle, 0u, nullptr, 0u, 0u, 1, 0u, 0u, 0u};
 // The charge pump, which pulls the line low for a moment when a charger is plugged in (Opd2515FastChg.cpp). In use only for a sleep.
-WakePin gPlug = {61u, 139u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
-// The touch controller (GT9966), only while it waits for a double tap (Opd2515TouchTap.h). It pulls the line low when it has one.
-WakePin gTap = {55u, 182u, kPdcFalling, nullptr, 0u, 0u, 1, 0u, 0u};
+WakePin gPlug = {61u, 139u, kPdcFalling, false, false, kTapIdle, 0u, nullptr, 0u, 0u, 1, 0u, 0u, 0u};
+// The touch controller (GT9966), only while it waits for a tap (Opd2515TouchTap.h). It pulls the line low when it has one.
+WakePin gTap = {55u, 182u, kPdcFalling, false, false, kTapIdle, 0u, nullptr, 0u, 0u, 1, 0u, 0u, 0u};
+volatile uint8_t *gTapSpiCfg;
+constexpr uint32_t kTapSpiBit = 1u << (OPD_TAP_INTID % 32u);
 void (*volatile gTapFell)(void) = nullptr;
-void onWakePin(void *pin) {
-    WakePin *w = static_cast<WakePin *>(pin);
-    w->hits = w->hits + 1u;
-    void (*const fell)(void) = gTapFell;
-    if (w == &gTap && fell) fell();
+
+TapSnapshot tapSnapshot() {
+    if (!opd2515_tap_should_wake()) return {-1, 0, 0, 0, 0, 0};
+    constexpr uint32_t word = 4u * (OPD_TAP_INTID / 32u);
+    constexpr uint32_t cfg = 0xc00u + 4u * (OPD_TAP_INTID / 16u);
+    constexpr uint32_t shift = 2u * (OPD_TAP_INTID % 16u);
+    return {opd2515_tap_level(), rd(gPdcVa, pdcConfigReg(gTap.pdcPin)),
+            (rd(gTapSpiCfg, 0) & kTapSpiBit) ? 1u : 0u, (rd(gDist, cfg) >> shift) & 3u,
+            (rd(gDist, 0x100u + word) & kTapSpiBit) ? 1u : 0u,
+            (rd(gDist, 0x200u + word) & kTapSpiBit) ? 1u : 0u};
 }
 
+// A resume can arrive after the last GEST transfer, with INT already HIGH.
+// Keep one recheck for the reader. If it publishes idle first, queue it here.
+void queueTapFrame(bool resume = false) {
+    if (!resume && !opd2515_tap_line_low()) return;
+    uint8_t state = kTapIdle;
+    for (;;) {
+        const bool defer = resume && state == kTapReading;
+        if (state != kTapIdle && !defer) return;
+        const uint8_t next = defer ? kTapReadingResume : kTapQueued;
+        if (!__atomic_compare_exchange_n(&gTap.tapFrame, &state, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        if (defer) return;
+        break;
+    }
+    void (*const fell)(void) = __atomic_load_n(&gTapFell, __ATOMIC_ACQUIRE);
+    if (fell) fell();
+}
+
+void onWakePin(void *pin) {
+    WakePin *w = static_cast<WakePin *>(pin);
+    __atomic_fetch_add(&w->hits, 1u, __ATOMIC_RELEASE);
+#if defined(__aarch64__)
+    // Complete the hit before ArmCpu deactivates the SPI via ICC_EOIR1_EL1.
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+    if (w == &gTap && __atomic_load_n(&w->ready, __ATOMIC_ACQUIRE)) queueTapFrame();
+}
+
+bool waitDistClear(uint32_t off, uint32_t mask) {
+    for (unsigned n = 0; n < 10000; ++n)
+        if (!(rd(gDist, off) & mask)) return true;
+    return false;
+}
+
+struct WakePinIo {
+    uint32_t id, cfg;
+    volatile uint8_t *va;
+
+    int attach(WakePin &w) { return armcpu_spi_attach(id, true, onWakePin, &w, nullptr, nullptr); }
+    bool mask(bool masked) {
+        if (armcpu_spi_mask(id, masked) != 0) return false;
+        return !masked || waitDistClear(0, 1u << 31); // GICD_CTLR.RWP
+    }
+    bool inactive() { return waitDistClear(0x300u + 4u * (id / 32u), 1u << (id % 32u)); }
+    uint32_t level() { return rd(va, 4u) & 1u; }
+    uint32_t intr() { return rd(va, 8u); }
+    void writeIntr(uint32_t value) { wr(va, 8u, value); }
+    uint32_t pdc() { return rd(gPdcVa, cfg); }
+    void writePdc(uint32_t value) { wr(gPdcVa, cfg, value); }
+    bool isTap() const { return id == OPD_TAP_INTID; }
+    bool spiLevel() { return (rd(gTapSpiCfg, 0) & kTapSpiBit) != 0; }
+    bool setSpiLevel(bool level) {
+        // 0xffffffff is a valid level-mode reset word. Only bit 26 is ours,
+        // so restore from a fresh read even if other SPIs changed in sleep.
+        const uint32_t cur = rd(gTapSpiCfg, 0);
+        const uint32_t next = level ? cur | kTapSpiBit : cur & ~kTapSpiBit;
+        if (next != cur) wr(gTapSpiCfg, 0, next);
+        return spiLevel() == level;
+    }
+    void settle() { IODelay(20); }
+    void recover(WakePin &w) { onWakePin(&w); }
+    bool pending() { return rd(gDist, 0x200u + 4u * (id / 32u)) & (1u << (id % 32u)); }
+    void clear() {
+        wr(gDist, 0x280u + 4u * (id / 32u), 1u << (id % 32u));
+        (void)pending(); // flush ICPENDR via ISPENDR
+    }
+};
+
 int wakePinSet(WakePin &w, bool on) {
-    const uint32_t cfg = pdcConfigReg(w.pdcPin);
-    if (!gPdcVa || gPdcVer < kPdcEnableInConfig) return -1;
+    const uint32_t id = pdcIntid(w.pdcPin);
+    const uint32_t owned = wakePinOwnership(w);
+    if (!on && !owned) return 0;   // also when platform sleep was never enabled
+    if (!gDist || !gPdcVa || gPdcVer < kPdcEnableInConfig || gPdcVer == UINT32_MAX) return -1;
+    if (&w == &gTap && !gTapSpiCfg) {
+        gTapSpiCfg = mapPdc(true);
+        if (!gTapSpiCfg) return -2;
+    }
     if (!w.va) w.va = map(0x0f000000ULL + 0x100000ULL + w.gpio * 0x1000ULL, 0x10u, true);
     if (!w.va) return -2;
-    if (!on) {
-        if (w.on) wr(gPdcVa, cfg, w.pdcWas);
-        w.on = 0u;
-        return 0;
+    WakePinIo io{id, pdcConfigReg(w.pdcPin), w.va};
+    if (owned) {
+        if (on && __atomic_load_n(&w.ready, __ATOMIC_ACQUIRE)) return 0;
+        // Retry a previous failed rollback before taking fresh snapshots.
+        if (disarmWakePin(w, io) != 0) return -3;
     }
-    if (w.on) return 0;
-    w.intrWas = rd(w.va, 8u);
-    if ((w.intrWas & (1u << 6)) != 0u && (w.intrWas & (1u << 7)) == 0u) wr(w.va, 8u, w.intrWas | (1u << 7));
-    w.pdcWas = rd(gPdcVa, cfg);
-    wr(gPdcVa, cfg, pdcConfig(w.pdcWas, w.edge));
-    if (w.rc != 0) w.rc = armcpu_spi_attach(pdcIntid(w.pdcPin), true, onWakePin, &w, nullptr, nullptr);
-    if (w.rc == 0) w.on = 1u;
-    return w.rc;
+    if (on && io.isTap()) {
+        w.diag = 0;
+        __atomic_store_n(&w.tapFrame, kTapIdle, __ATOMIC_RELEASE);
+    }
+    return on ? armWakePin(w, io) : 0;
 }
+
+#ifndef OPD2515_PMIC_IRQ_HOST_TEST
 void wakePinShow(const char *name, const WakePin &w) {
-    sm8845_usbcon_printf("\r\n[pirq] %s on=%u rc=%d edges=%u level=%u pin=0x%x intr=0x%x was 0x%x pdc=0x%x was 0x%x\r\n", name, w.on, w.rc, w.hits, w.va ? rd(w.va, 4u) & 1u : 9u,
+    sm8845_usbcon_printf("\r\n[pirq] %s on=%u rc=%d edges=%u level=%u pin=0x%x intr=0x%x was 0x%x pdc=0x%x was 0x%x\r\n", name, wakePinOwnership(w), w.rc,
+                         __atomic_load_n(&w.hits, __ATOMIC_ACQUIRE), w.va ? rd(w.va, 4u) & 1u : 9u,
                          w.va ? rd(w.va, 0u) : 0u, w.va ? rd(w.va, 8u) : 0u, w.intrWas, gPdcVa ? rd(gPdcVa, pdcConfigReg(w.pdcPin)) : 0u, w.pdcWas);
 }
+#endif // OPD2515_PMIC_IRQ_HOST_TEST
+
 int plugSet(bool on) {
     if (!on) {
-        (void)wakePinSet(gPlug, false);
+        if (wakePinOwnership(gPlug) == 1u)
+            sm8845_usbcon_printf("[pmic] plug disarm hits=%u/%u lvl=%u pdc=0x%x\r\n",
+                                 __atomic_load_n(&gPlug.hits, __ATOMIC_ACQUIRE), gPlug.hitsAtArm,
+                                 rd(gPlug.va, 4u) & 1u, rd(gPdcVa, pdcConfigReg(gPlug.pdcPin)));
+        const int rc = wakePinSet(gPlug, false);
+        if (rc) sm8845_usbcon_printf("[pmic] plug disarm err=%d\r\n", rc);
         return opd2515_fastchg_plug_watch(0);
     }
     if (opd2515_fastchg_plug_watch(1) == 0) return 0;
@@ -248,6 +420,7 @@ int plugSet(bool on) {
     return 0;
 }
 
+#ifndef OPD2515_PMIC_IRQ_HOST_TEST
 int clockNow(uint32_t *seconds) {
     uint32_t v = 0;
     for (uint32_t i = 0; i < 4u; ++i) {
@@ -305,7 +478,8 @@ extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void
     if (gGauge.apid >= 0) gGauge.obs = map(kObs + kObsStride * static_cast<uint32_t>(gGauge.apid), kObsStride, true);
     if (gClock.apid >= 0) gClock.obs = map(kObs + kObsStride * static_cast<uint32_t>(gClock.apid), kObsStride, true);
     gPendVa = map(kPending, 0x1000u, false);
-    gPdcVa = map(kPdc, 0x2000u, true);
+    gPdcVa = mapPdc(false);
+    gDist = mapDistributor();
     gChnAll = map(kChn, static_cast<uint64_t>(kChnStride) * kApids, true);
     sm8845_usbcon_register_cmd(cmdPirq);
     if (!gPendVa || !gPdcVa || !gChnAll) return;
@@ -324,9 +498,13 @@ extern "C" void opd2515_pmic_irq_init(uint32_t volDownPpid, void (*keyDown)(void
     if (kernel_thread_start(attachThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
 }
 
+#endif // OPD2515_PMIC_IRQ_HOST_TEST
+
 extern "C" int opd2515_cover_set(int on) { return wakePinSet(gCover, on != 0) == 0 && on ? 1 : 0; }
 
-extern "C" int opd2515_cover_should_wake(void) { return gCover.on && gCover.va && (rd(gCover.va, 4u) & 1u) != 0u ? OpdPmicCover : OpdPmicNone; }
+extern "C" int opd2515_cover_should_wake(void) {
+    return __atomic_load_n(&gCover.ready, __ATOMIC_ACQUIRE) && coverOpenForWake(rd(gCover.va, 4u)) ? OpdPmicCover : OpdPmicNone;
+}
 
 // The level alone, for the clock that goes on in a sleep; the pin is set up for nothing. Mapped while the system runs, read by the last core.
 extern "C" int opd2515_cover_closed(int mayMap) {
@@ -336,18 +514,92 @@ extern "C" int opd2515_cover_closed(int mayMap) {
 
 extern "C" int opd2515_plug_wake_set(int on) { return plugSet(on != 0); }
 
-extern "C" int opd2515_plug_should_wake(void) { return gPlug.on ? OpdPmicPlug : OpdPmicNone; }
+extern "C" int opd2515_plug_should_wake(void) { return __atomic_load_n(&gPlug.ready, __ATOMIC_ACQUIRE) ? OpdPmicPlug : OpdPmicNone; }
 
-extern "C" int opd2515_tap_set(int on, void (*fell)(void)) {
-    gTapFell = fell;
-    const int rc = wakePinSet(gTap, on != 0);
-    // Switched off in the wake controller the line still gets through: 120 interrupts a second while the touch screen is in use.
-    if (gTap.rc == 0) (void)armcpu_spi_mask(OPD_TAP_INTID, on == 0);
-    return rc == 0 && on ? 1 : 0;
+extern "C" int opd2515_plug_or_cover_pending(void) {
+    // The pump holds the line low until its flags are read. An open cover
+    // alone is normal, so require an edge since the cover was armed.
+    if (opd2515_plug_should_wake() &&
+        (__atomic_load_n(&gPlug.hits, __ATOMIC_ACQUIRE) != gPlug.hitsAtArm || !(rd(gPlug.va, 4u) & 1u)))
+        return OpdPmicPlug;
+    if (opd2515_cover_should_wake() && __atomic_load_n(&gCover.hits, __ATOMIC_ACQUIRE) != gCover.hitsAtArm)
+        return OpdPmicCover;
+    return OpdPmicNone;
 }
 
-extern "C" int opd2515_tap_should_wake(void) { return gTap.on ? OpdPmicTap : OpdPmicNone; }
+extern "C" int opd2515_tap_set(int on, void (*fell)(void)) {
+    // Capture the armed settings before disarm masks the SPI and restores PDC.
+    TapSnapshot snap = {};
+    if (!on) {
+        snap = tapSnapshot();
+        // Close admission and retain the last accepted pulse in one RMW.
+        // Even a producer already past ready cannot CAS a closed frame.
+        __atomic_fetch_or(&gTap.tapFrame, kTapClosed, __ATOMIC_ACQ_REL);
+    }
+    __atomic_store_n(&gTapFell, on ? fell : nullptr, __ATOMIC_RELEASE);
+    // gTap.rc tracks SPI attachment across retries, independently of this operation.
+    const int rc = wakePinSet(gTap, on != 0);
+    const uint32_t owned = wakePinOwnership(gTap);
+    if (on) snap = tapSnapshot();
+    sm8845_usbcon_printf("[pmic] tap %s rc=%d on=%u ready=%u hits=%u/%u lvl=%d spi=%llu pdc=0x%x scfg=%u icfg=%u en=%u pend=%u diag=0x%02x\r\n",
+                         on ? "arm" : "disarm", rc, owned, __atomic_load_n(&gTap.ready, __ATOMIC_ACQUIRE) ? 1u : 0u,
+                         __atomic_load_n(&gTap.hits, __ATOMIC_ACQUIRE), gTap.hitsAtArm, snap.level, armcpu_spi_count(OPD_TAP_INTID),
+                         snap.pdc, snap.spiLevel, snap.icfg, snap.enabled, snap.pending, gTap.diag);
+    if (!on) return rc;
+    if (rc == 0) return 1;
+    __atomic_store_n(&gTapFell, nullptr, __ATOMIC_RELEASE);
+    // A failed rollback keeps the original snapshots and ownership in on.
+    return owned ? rc : 0;
+}
 
+extern "C" int opd2515_tap_cleanup_pending(void) {
+    return wakePinOwnership(gTap) != 0u && !__atomic_load_n(&gTap.ready, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2515_tap_level(void) {
+    if (!gTap.va) return -1;
+    const uint32_t input = rd(gTap.va, 4u);
+    return input == UINT32_MAX ? -1 : static_cast<int>(input & 1u);
+}
+
+extern "C" int opd2515_tap_line_low(void) { return opd2515_tap_level() == 0; }
+
+extern "C" void opd2515_tap_sleep_snapshot(int after) {
+    if (opd2515_tap_should_wake()) gTap.diag |= tapSnapshot().flags(after != 0);
+}
+
+extern "C" void opd2515_tap_resume_pulse(void) {
+    if (opd2515_tap_should_wake()) queueTapFrame(true);
+}
+
+extern "C" void opd2515_tap_read_begin(void) {
+    __atomic_store_n(&gTap.tapFrame, kTapReading, __ATOMIC_RELEASE);
+}
+
+extern "C" int opd2515_tap_read_pending(void) {
+    // Closing the route stops producers, but the reader still owns the frame.
+    const auto state = __atomic_load_n(&gTap.tapFrame, __ATOMIC_ACQUIRE) & ~kTapClosed;
+    return state == kTapReading || state == kTapReadingResume;
+}
+
+extern "C" int opd2515_tap_take_resume(void) {
+    uint8_t expected = kTapClosed | kTapReadingResume;
+    return __atomic_compare_exchange_n(&gTap.tapFrame, &expected, kTapClosed | kTapReading, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2515_tap_finish_recheck(void) {
+    __atomic_store_n(&gTap.tapFrame, kTapClosed, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2515_tap_read_end(void) {
+    // Publish idle before sampling. A low line may have no new falling edge.
+    const uint8_t previous = __atomic_exchange_n(&gTap.tapFrame, kTapIdle, __ATOMIC_ACQ_REL);
+    if (opd2515_tap_should_wake()) queueTapFrame(previous == kTapReadingResume);
+}
+
+extern "C" int opd2515_tap_should_wake(void) { return __atomic_load_n(&gTap.ready, __ATOMIC_ACQUIRE) ? OpdPmicTap : OpdPmicNone; }
+
+#ifndef OPD2515_PMIC_IRQ_HOST_TEST
 extern "C" int opd2515_pmic_irq_armed(void) { return gArmed ? 1 : 0; }
 
 extern "C" int opd2515_pmic_keys_armed(void) { return gArmed && gVol.rc == 0 ? 1 : 0; }
@@ -385,3 +637,4 @@ extern "C" int opd2515_pmic_alarm(uint32_t seconds) {
     if (rc == 0) rc = write8(gAlarm.chn, 0x46u, 0x80u);
     return rc;
 }
+#endif // OPD2515_PMIC_IRQ_HOST_TEST

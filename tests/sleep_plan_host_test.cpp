@@ -3,6 +3,8 @@
 // The rule it checks comes from the hardware, not from the header: a lit display never loses its rail or the memory's bandwidth, and a
 // display whose rail goes was stored and switched off before. (Seen on the tablet 2026-12-23: the rail taken from a running display restarted it.)
 #include "../board/opd2515/package/Opd2515SleepPlan.h"
+#include "../board/opd2515/package/Opd2515PmicIrq.h"
+#include "../board/opd2515/package/Opd2515PmicIrqProto.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -14,6 +16,253 @@ static int gFail = 0;
     const long long _a = static_cast<long long>(a), _b = static_cast<long long>(b); \
     if (_a != _b) { std::fprintf(stderr, "FAIL %s:%d: %s (%lld) != %s (%lld)\n", __FILE__, __LINE__, #a, _a, #b, _b); ++gFail; } \
 } while (0)
+
+// Run the actual last-core callbacks with a held GPIO, a missing IRQ,
+// concurrent wake sources and an expiring AOD clock.
+namespace sleep_test {
+static SuspendMode gSuspendMode;
+static uint32_t gPollNo, gPollMs, gScreenWanted, gCut, gCutRow, gCharging, gWaking;
+static int32_t gPinWaits;
+static uint32_t gAlarmS, gDeepWaits, gDeepRefused, gDown = 1, gUfsGroups = 1, gVideoRest = 1, gDepthNow = 3;
+static int gPollSays, gGpuRc, gAlarmRc, gVotesRc, gParkRc, gDispRc[2], gUfsRc[2], gDeepLastErr;
+static int votes, deadlines, suspends, suspendRc, modeChanges, video, tap, button, pin;
+static bool armed = true, low, clockOver, cleanupPending, readPending;
+static uint32_t coverSample = 1;
+static unsigned minutes;
+static unsigned snapshots, pulses;
+constexpr uint32_t kPollMs = 100, kDepthMax = 3, kPsciSuspend = 1, kPsciSetMode = 2, kStates[] = {0, 4, 0x1000054, 0x200b354};
+constexpr int kSaysAgain = 6;
+struct Drain {} gDrain;
+static int gModeBefore;
+static void guardArm() {}
+static void drainSample() {}
+static int opd2515_gpu_sleep_vote() { return 0; }
+static int opd2515_pmic_alarm(uint32_t) { return 0; }
+static bool othersRest() { return true; }
+static void opd2515_buttons_sleep_begin() {}
+static int opd2515_buttons_sleep_pending() { return 0; }
+static int opd2515_buttons_sleep_poll() { return button; }
+static void readModes(int) {}
+static int opd2515_plug_or_cover_pending() { return pin; }
+static int opd2515_cover_should_wake() {
+    return opd2515_pmic_irq::coverOpenForWake(coverSample) ? OpdPmicCover : OpdPmicNone;
+}
+static int opd2515_tap_cleanup_pending() { return cleanupPending; }
+static int opd2515_tap_read_pending() { return readPending; }
+static int opd2515_tap_should_wake() { return armed ? OpdPmicTap : OpdPmicNone; }
+static int opd2515_tap_line_low() { return low; }
+static void opd2515_tap_sleep_snapshot(int after) { EXPECT_EQ(after, 0); ++snapshots; }
+static void opd2515_tap_resume_pulse() { ++pulses; }
+static int opd2515_touch_tap_pending() { return tap; }
+static uint32_t opd2515_dpu_rest_state() { return kPanelRests | kDisplayOff; }
+static int armcpu_sleep_register_poll(int (*)(), uint32_t) { return 0; }
+static int opd2515_ufs_park(uint32_t) { return 0; }
+static int opd2515_video_powered() { return video; }
+static int opd2515_rpmh_sleep_votes_write() { ++votes; return 1; }
+static uint64_t nowTicks() { return 0; }
+static void clockMinute() { ++minutes; }
+static int opd2515_aod_sleep_over() { return clockOver; }
+static void tellNextWake() { ++deadlines; }
+static int32_t psci(uint32_t fn, uint64_t state) {
+    if (fn == kPsciSetMode) { ++modeChanges; return 0; }
+    EXPECT_EQ(fn, kPsciSuspend);
+    EXPECT_EQ(state, kStates[gDepthNow]);
+    ++suspends;
+    return suspendRc;
+}
+#define OPD2515_SLEEP_PLAN_HOST_TEST
+#include "../board/opd2515/package/Opd2515Sleep.cpp"
+#undef OPD2515_SLEEP_PLAN_HOST_TEST
+
+static void testCleanupBlocksSuspend() {
+    votes = modeChanges = deadlines = suspends = 0;
+    tap = pin = 0;
+    armed = false;
+    cleanupPending = true;
+    for (uint32_t depth : {1u, 2u, 3u}) {
+        gDepthNow = depth;
+        prepare();
+        EXPECT_EQ(gCut, kSomebodyWaits);
+        EXPECT_EQ(gPinWaits, OpdPmicNone);
+        EXPECT_EQ(gVotesRc, 0);
+        EXPECT_EQ(deepWait(), 0);
+        EXPECT_EQ(poll(), kSaysAgain);
+        EXPECT_EQ(gPollSays, kSaysAgain);
+    }
+    EXPECT_EQ(votes, 0);
+    EXPECT_EQ(modeChanges, 0);
+    EXPECT_EQ(deadlines, 0);
+    EXPECT_EQ(suspends, 0);
+    button = OpdPmicPowerKey;
+    EXPECT_EQ(poll(), OpdPmicPowerKey);
+    button = 0;
+    cleanupPending = false;
+    prepare();
+    EXPECT_EQ(gCut, kAsPlanned);
+    EXPECT_EQ(votes, 1);
+    // Re-check at the actual suspend boundary, even after a clean prepare.
+    cleanupPending = true;
+    EXPECT_EQ(deepWait(), 0);
+    EXPECT_EQ(suspends, 0);
+    EXPECT_EQ(poll(), kSaysAgain);
+    cleanupPending = false;
+    prepare();
+    EXPECT_EQ(poll(), 0);
+    EXPECT_EQ(deepWait(), 1);
+    EXPECT_EQ(suspends, 1);
+    armed = true;
+}
+
+static void testReadBlocksSuspend() {
+    // SPI routing has been restored, but the touch thread may still need
+    // to read GEST and dispatch the wake. No edge is required for a retry.
+    armed = cleanupPending = false;
+    tap = pin = 0;
+    for (bool heldLow : {false, true}) {
+        low = heldLow;
+        votes = suspends = 0;
+        readPending = true;
+        prepare();
+        EXPECT_EQ(gCut, kSomebodyWaits);
+        EXPECT_EQ(gPinWaits, OpdPmicNone);
+        EXPECT_EQ(votes, 0);
+        EXPECT_EQ(poll(), kSaysAgain);
+        EXPECT_EQ(deepWait(), 0);
+        EXPECT_EQ(suspends, 0);
+        readPending = false;
+        prepare();
+        EXPECT_EQ(gCut, kAsPlanned);
+        EXPECT_EQ(votes, 1);
+        readPending = true; // the last check must also guard an existing plan
+        EXPECT_EQ(deepWait(), 0);
+        EXPECT_EQ(poll(), kSaysAgain);
+        readPending = false;
+        prepare();
+        EXPECT_EQ(poll(), 0);
+        EXPECT_EQ(deepWait(), 1);
+        EXPECT_EQ(suspends, 1);
+    }
+    low = false;
+    armed = true;
+}
+
+static void testCoverRevalidation() {
+    armed = true;
+    low = false;
+    tap = 0;
+    pin = OpdPmicCover;
+    for (uint32_t sample : {0u, UINT32_MAX}) {
+        prepare();
+        EXPECT_EQ(gPinWaits, OpdPmicCover);
+        coverSample = sample;
+        const int source = poll();
+        EXPECT_EQ(source, kSaysAgain);
+        EXPECT_EQ(gPinWaits, OpdPmicNone);
+        EXPECT_EQ(gPollSays, kSaysAgain);
+        const auto wake = wakeOf(true, false, source == kSaysAgain ? Reason::kAgain : Reason::kKey);
+        EXPECT_EQ(wake.active, false);
+        EXPECT_EQ(wake.screen, false);
+        coverSample = 1;
+        EXPECT_EQ(poll(), kSaysAgain); // the stale edge cannot be reused
+    }
+    prepare();
+    EXPECT_EQ(poll(), OpdPmicCover);
+    prepare();
+    coverSample = 0;
+    tap = 1;
+    EXPECT_EQ(poll(), OpdPmicTap);
+    EXPECT_EQ(gPinWaits, OpdPmicNone);
+    tap = pin = 0;
+    coverSample = 1;
+}
+
+static void testCallbacks() {
+    gGpuRc = 1;
+    video = 1;
+    prepare();
+    EXPECT_EQ(gGpuRc, 0);
+    EXPECT_EQ(gAlarmRc, 1);
+    EXPECT_EQ(gCut, kPartRefused);
+    EXPECT_EQ(votes, 0);
+    video = 0;
+    gAlarmS = 60;
+    prepare();
+    EXPECT_EQ(gAlarmRc, 0);
+    EXPECT_EQ(gCut, kAsPlanned);
+    EXPECT_EQ(votes, 1);
+    EXPECT_EQ(deepWait(), 1);
+    EXPECT_EQ(suspends, 1);
+    EXPECT_EQ(deadlines, 1);
+    suspendRc = -3;  // PSCI_DENIED
+    EXPECT_EQ(deepWait(), 0);
+    EXPECT_EQ(gDeepLastErr, -3);
+    EXPECT_EQ(gDeepRefused, 1);
+    EXPECT_EQ(gDeepWaits, 1);
+    suspendRc = 0;
+    clockOver = true;
+    EXPECT_EQ(deepWait(), 0);
+    EXPECT_EQ(minutes, 3);
+    EXPECT_EQ(suspends, 2);
+    EXPECT_EQ(deadlines, 2);
+    EXPECT_EQ(poll(), kSaysAgain);
+    clockOver = false;
+    tap = 1;
+    prepare();
+    EXPECT_EQ(gCut, kSomebodyWaits);
+    EXPECT_EQ(poll(), OpdPmicTap);
+    EXPECT_EQ(gPollSays, OpdPmicTap);
+    button = OpdPmicPowerKey;
+    EXPECT_EQ(poll(), OpdPmicPowerKey);
+    EXPECT_EQ(gPollSays, OpdPmicPowerKey);
+    button = 0;
+    for (int source : {OpdPmicPlug, OpdPmicCover}) {
+        pin = source;
+        prepare();
+        EXPECT_EQ(gPollSays, 0);
+        EXPECT_EQ(gCut, kSomebodyWaits);
+        EXPECT_EQ(poll(), source);
+        EXPECT_EQ(gPollSays, source);
+        gScreenWanted = 1;
+        EXPECT_EQ(poll(), OpdPmicPowerKey);
+        gScreenWanted = 0;
+    }
+    EXPECT_EQ(votes, 1);
+    pin = tap = 0;
+    // #292: no new ISR hit while the controller holds GPIO55 low.
+    low = true;
+    snapshots = 0;
+    prepare();
+    EXPECT_EQ(snapshots, 1);
+    EXPECT_EQ(gCut, kSomebodyWaits);
+    EXPECT_EQ(votes, 1);
+    EXPECT_EQ(poll(), OpdPmicTap);
+    low = false;
+    prepare();
+    EXPECT_EQ(gCut, kAsPlanned);
+    EXPECT_EQ(poll(), 0);
+    low = true;
+    clockOver = true;
+    EXPECT_EQ(poll(), OpdPmicTap);
+    clockOver = false;
+    EXPECT_EQ(gPollSays, OpdPmicTap);
+    resumeTap(false);   // simultaneous wake from a different source
+    EXPECT_EQ(pulses, 1);
+    low = false;
+    resumeTap(false);
+    EXPECT_EQ(pulses, 1);
+    resumeTap(true);    // GPIO returned high but ArmCpu saw the wake SPI
+    EXPECT_EQ(pulses, 2);
+    tap = 1;
+    EXPECT_EQ(poll(), OpdPmicTap);
+    armed = false;
+    low = true;
+    resumeTap(true);
+    EXPECT_EQ(pulses, 2);
+    prepare();
+    EXPECT_EQ(gCut, kAsPlanned);
+    EXPECT_EQ(poll(), 0);
+}
+} // namespace sleep_test
 
 // The tablet as the steps of a sleep see it.
 struct Tablet {
@@ -194,6 +443,10 @@ void testEverySleepAsksForItsMode() {
 }
 
 int main() {
+    sleep_test::testCallbacks();
+    sleep_test::testCoverRevalidation();
+    sleep_test::testCleanupBlocksSuspend();
+    sleep_test::testReadBlocksSuspend();
     testEverySleepAsksForItsMode();
     testVotesOnlyWithEverythingAtRest();
     testHowLong();

@@ -19,6 +19,7 @@
 //   - apps_rsc drv-2: 0x18920000 (0x10000), v4.3 (v3 layout), tcs_offset=0xd00, stride=672
 //   - cmd-db:         0x81c60000 (0x20000): L4B_E0=0x40700 (vddi), L9B_E0=0x41400 (avdd)
 
+#ifndef OPD2515_TOUCH_TAP_HOST_TEST
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -94,7 +95,7 @@ volatile uint32_t opd2515_touch_tap_wake = 1u;   // s6 tune touch.wake
 volatile uint32_t opd2515_touch_dark_sleep = 1u; // s6 tune touch.sleep
 static volatile uint32_t gTapLine = 0u;          // how often its interrupt line has fallen meanwhile
 static volatile uint32_t gTapDone = 0u;          // so many of them the touch thread has dealt with
-static void tapLineFell(void) {                  // primary interrupt context
+static void tapLineFell(void) {                  // primary interrupt, arm or resume
     __atomic_add_fetch(&gTapLine, 1u, __ATOMIC_ACQ_REL);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));
 }
@@ -1685,11 +1686,13 @@ static void dumpPenFrameHex(const uint8_t *fbuf, size_t readLen) {
     }
 }
 
-bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsigned dummyLen) {
-    size_t prefix = 1u + 4u + dummyLen;
-    if (prefix + len > 1024u) return false;
-    uint8_t tx[1024];
-    uint8_t rx[1024];
+#endif // OPD2515_TOUCH_TAP_HOST_TEST
+// Only the touch thread transfers data. The payload lasts until its next
+// read; writes use TX only, so acknowledging a matrix keeps RX intact.
+static size_t prepareGoodixRead(GoodixSession &s, uint32_t addr, size_t len, unsigned dummyLen) {
+    if (dummyLen > sizeof(s.frameTx) - 5u || len > sizeof(s.frameTx) - 5u - dummyLen) return 0;
+    const size_t prefix = 5u + dummyLen;
+    uint8_t *tx = s.frameTx;
     memset(tx, 0, prefix + len);
     tx[0] = kGoodixSpiReadFlag;
     tx[1] = static_cast<uint8_t>(addr >> 24);
@@ -1697,36 +1700,59 @@ bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsig
     tx[3] = static_cast<uint8_t>(addr >> 8);
     tx[4] = static_cast<uint8_t>(addr);
     for (unsigned i = 0; i < dummyLen; ++i) tx[5 + i] = 0xFF;
-    int rc = geni_spi_transfer(&s.spi, tx, rx, prefix + len, 0);
+    return prefix;
+}
+
+// Only gesture entry and drain carry a deadline. Check immediately around
+// the transfer: a blocking DMA can outlast the window or the dark screen.
+static bool transferAllowed(uint64_t deadline) {
+    return !deadline || (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) && mach_absolute_time() < deadline);
+}
+
+__attribute__((noinline))
+static const uint8_t *goodixSpiPayload(GoodixSession &s, uint32_t addr, size_t len, unsigned dummyLen, uint64_t deadline = 0) {
+    const size_t prefix = prepareGoodixRead(s, addr, len, dummyLen);
+    if (!prefix || !transferAllowed(deadline)) return nullptr;
+    const int rc = geni_spi_transfer(&s.spi, s.frameTx, s.frameRx, prefix + len, 0);
+    const bool active = transferAllowed(deadline);
     if (rc != 0) {
         IOLog("OPD2515-TOUCH: SPI read 0x%x len=%u failed rc=%d (dma_tx=0x%x dma_rx=0x%x irq=0x%x)\n",
               addr, static_cast<unsigned>(len), rc, s.spi.snap_dma_tx, s.spi.snap_dma_rx, s.spi.snap_irq);
-        return false;
+        return nullptr;
     }
-    memcpy(out, rx + prefix, len);
+    return active ? s.frameRx + prefix : nullptr;
+}
+
+__attribute__((noinline))
+bool goodixSpiRead(GoodixSession &s, uint32_t addr, void *out, size_t len, unsigned dummyLen, uint64_t deadline = 0) {
+    const uint8_t *data = goodixSpiPayload(s, addr, len, dummyLen, deadline);
+    if (!data) return false;
+    memcpy(out, data, len);
     return true;
 }
 
-bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t len) {
+bool goodixSpiWrite(GoodixSession &s, uint32_t addr, const void *data, size_t len, uint64_t deadline = 0) {
     size_t prefix = 1u + 4u;
-    if (prefix + len > 256u) return false;
-    uint8_t tx[256];
+    if (len > 256u - prefix) return false;
+    uint8_t *tx = s.frameTx;
     tx[0] = kGoodixSpiWriteFlag;
     tx[1] = static_cast<uint8_t>(addr >> 24);
     tx[2] = static_cast<uint8_t>(addr >> 16);
     tx[3] = static_cast<uint8_t>(addr >> 8);
     tx[4] = static_cast<uint8_t>(addr);
     memcpy(tx + prefix, data, len);
+    if (!transferAllowed(deadline)) return false;
     int rc = geni_spi_transfer(&s.spi, tx, nullptr, prefix + len, 0);
+    const bool active = transferAllowed(deadline);
     if (rc != 0) {
         IOLog("OPD2515-TOUCH: SPI write 0x%x len=%u failed rc=%d\n", addr, static_cast<unsigned>(len), rc);
         return false;
     }
-    return true;
+    return active;
 }
 
 __attribute__((noinline))
-static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n, uint8_t *ackOut) {
+static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n, uint8_t *ackOut, uint64_t deadline = 0) {
     if (!bytes || n == 0u || n > 16u || !s.cmdAddr) return false;
     uint8_t pkt[24] = {};
     const uint32_t dataLen = n - 1u;
@@ -1738,11 +1764,11 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
     for (uint32_t i = 2u; i < cmdLen; ++i) sum += pkt[i];
     pkt[cmdLen]     = static_cast<uint8_t>(sum & 0xffu);
     pkt[cmdLen + 1] = static_cast<uint8_t>((sum >> 8) & 0xffu);
-    if (!goodixSpiWrite(s, s.cmdAddr, pkt, static_cast<size_t>(cmdLen) + 2u)) return false;
+    if (!goodixSpiWrite(s, s.cmdAddr, pkt, static_cast<size_t>(cmdLen) + 2u, deadline)) return false;
     uint8_t ack[8] = {};
-    for (unsigned tries = 0u; tries < 25u; ++tries) {
+    for (unsigned tries = 0u; tries < 25u && transferAllowed(deadline); ++tries) {
         IOSleep(4);
-        if (goodixSpiRead(s, s.cmdAddr, ack, 8u, s.dummyLen) && ack[1] == 0x80u) {
+        if (goodixSpiRead(s, s.cmdAddr, ack, 8u, s.dummyLen, deadline) && ack[1] == 0x80u) {
             if (ackOut) memcpy(ackOut, ack, 8u);
             return true;
         }
@@ -1751,6 +1777,7 @@ static bool sendGoodixCmdSync(GoodixSession &s, const uint8_t *bytes, uint32_t n
     return false;
 }
 
+#ifndef OPD2515_TOUCH_TAP_HOST_TEST
 __attribute__((noinline))
 static bool goodixReset(GoodixSession &s, uint8_t rbuf[4]) {
     const uint8_t wbuf[4] = { 0xAA, 0xAA, 0xAA, 0xAA };
@@ -1772,7 +1799,7 @@ static bool goodixReset(GoodixSession &s, uint8_t rbuf[4]) {
     return confirmed;
 }
 
-// ---- While the screen is dark (Opd2515TouchTap.h), touch thread only ----
+// ---- The double tap on the dark screen (Opd2515TouchTap.h), touch thread only ----
 // A reset of ours has made the controller forget the pen: it is told again, at once, with the screen lit, or when the pen is switched on the next time.
 __attribute__((noinline))
 static void penSetUpAgain(GoodixSession &s) {
@@ -1787,6 +1814,7 @@ static void penSetUpAgain(GoodixSession &s) {
     sm8845_usbcon_printf("\r\n[touch-pen] set up again after a reset: ok=%u\r\n", ok ? 1u : 0u);
 }
 
+#endif // OPD2515_TOUCH_TAP_HOST_TEST
 static bool isHallCoverClosed() {
     uint8_t hallOn = 0u, hallClosed = 0u;
     if (opd2515_sensors_get_telemetry(nullptr, nullptr, nullptr, nullptr, &hallOn, &hallClosed) == 0) {
@@ -1798,52 +1826,199 @@ static bool isHallCoverClosed() {
 struct TapChip {
     GoodixSession &s;
     uint32_t wantMode = opd2515_touch::kTapWakeDouble;
-    bool version(GoodixFwVersion &v) { return goodixSpiRead(s, s.matchedFwAddr, &v, sizeof(v), s.dummyLen); }
+    int readDisarm = 1; // 1 until a failed read disarms, then the result for TapWatch
+    using Tap = opd2515_touch::Tap;
+    using Drain = opd2515_touch::TapDrain;
+    int level() {
+        // The first arm has no PMIC mapping yet. The touch thread already
+        // owns a permanent mapping of this same GPIO.
+        const uint32_t input = s.tlmmIrq.rd32(4u);
+        return input == UINT32_MAX ? -1 : static_cast<int>(input & 1u);
+    }
+    bool version(GoodixFwVersion &v, uint64_t deadline = 0) {
+        return goodixSpiRead(s, s.matchedFwAddr, &v, sizeof(v), s.dummyLen, deadline);
+    }
     bool scans() {   // the usual firmware is there
         GoodixFwVersion v = {};
         return version(v) && memcmp(&v, &s.refFw, sizeof(v)) == 0;
     }
-    bool gesturesRun() {
+    bool gesturesRun(uint64_t deadline) {
         GoodixFwVersion v = {};
-        return version(v) && opd2515_touch::gestureFirmwareRuns(reinterpret_cast<const uint8_t *>(&v));
+        return version(v, deadline) && opd2515_touch::gestureFirmwareRuns(reinterpret_cast<const uint8_t *>(&v));
     }
-    void lineOff() { (void)opd2515_tap_set(0, tapLineFell); }
+    __attribute__((noinline)) void preReset() {
+        GoodixFwVersion v = {};
+        if (!version(v)) {
+            sm8845_usbcon_printf("[touch-tap] pre-reset fw=???? lvl=%d\r\n", level());
+            return;
+        }
+        char fwName[5] = "????";
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint8_t c = v.patch_pid[i];
+            if (c >= 32 && c < 127) fwName[i] = static_cast<char>(c);
+        }
+        uint8_t h[opd2515_touch::kGestureHeadLen] = {};
+        const bool ok = goodixSpiRead(s, kGoodixGesAddrD, h, sizeof(h), s.dummyLen);
+        sm8845_usbcon_printf("[touch-tap] pre-reset fw=%s 0x10274 ok=%u hdr=%02x %02x %02x %02x %02x lvl=%d\r\n",
+                             fwName, ok ? 1u : 0u, h[0], h[1], h[2], h[3], h[4], level());
+    }
+    enum class DrainResult { kOk, kRecheck, kReset, kAckFailed };
+    __attribute__((noinline)) DrainResult takeEvent(Drain &drain, uint64_t deadline, bool wakeOnly = false) {
+        uint8_t d[opd2515_touch::kGestureLen];
+        if (!goodixSpiRead(s, kGoodixGesAddrD, d, sizeof(d), s.dummyLen, deadline)) return DrainResult::kRecheck;
+        if (opd2515_touch::classifyGoodixResetEvent(d).kind != opd2515_touch::kGoodixResetNone) {
+            gIcResetCnt = gIcResetCnt + 1u;
+            return DrainResult::kReset;
+        }
+        drain.observe(d);
+        if (wakeOnly && !drain.matched()) return DrainResult::kOk;
+        const uint8_t zero = 0;
+        if (d[0] && !goodixSpiWrite(s, kGoodixGesAddrD, &zero, 1u, deadline)) return DrainResult::kAckFailed;
+        return DrainResult::kOk;
+    }
+    __attribute__((noinline)) DrainResult drainFrame(Drain &drain, uint64_t deadline) {
+        using namespace opd2515_touch;
+        uint8_t head[16];
+        const uint32_t addr = s.frameDataAddr;
+        if (!addr || !goodixSpiRead(s, addr, head, sizeof(head), s.dummyLen, deadline)) return DrainResult::kRecheck;
+        const auto h = tapFrameHeader(head, GoodixSession::kFrameMaxReadLen);
+        if (h.status == kHbpHdrNotReady) return DrainResult::kOk;
+        if (h.hasReset) {
+            gIcResetCnt = gIcResetCnt + 1u;
+            return DrainResult::kReset;
+        }
+        if (h.status == kHbpHdrBadChecksum) {
+            gHdrCsumErr = gHdrCsumErr + 1u;
+            return DrainResult::kRecheck;
+        }
+        // The GT9966 consumes a matrix only on a burst longer than 128 B.
+        if (h.status != kHbpHdrOk || h.frameLen <= 128u) {
+            gHdrLenErr = gHdrLenErr + 1u;
+            return DrainResult::kRecheck;
+        }
+        ++drain.frames;
+        const uint8_t *frame = goodixSpiPayload(s, addr, h.frameLen, s.dummyLen, deadline);
+        if (!frame) return DrainResult::kRecheck;
+        const auto full = tapFrameHeader(frame, GoodixSession::kFrameMaxReadLen);
+        if (full.hasReset) {
+            gIcResetCnt = gIcResetCnt + 1u;
+            return DrainResult::kReset;
+        }
+        if (full.status != kHbpHdrOk || full.proto != h.proto || full.frameLen != h.frameLen ||
+            memcmp(head, frame, h.proto == kHbpProtoLegacy14 ? 14u : 16u)) return DrainResult::kRecheck;
+
+        // A gesture can appear while fetching GESTURE_DIFF/uplink or while
+        // clearing it. Give it priority even if the ACK releases INT.
+        const auto event = takeEvent(drain, deadline);
+        if (event != DrainResult::kOk || drain.gesture || level() != 0) return event;
+        const uint8_t zero = 0;
+        const bool cleared = goodixSpiWrite(s, addr, &zero, 1u, deadline);
+        // A lost write completion need not mean that the IC missed the ACK.
+        const auto after = takeEvent(drain, deadline);
+        return !cleared && after == DrainResult::kOk ? DrainResult::kAckFailed : after;
+    }
+    __attribute__((noinline)) bool release(Drain &drain, bool entering) {
+        const unsigned budgetMs = entering ? 50u : 20u;
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(budgetMs, NSEC_PER_MSEC, &deadline);
+        bool recheck = true;
+        for (unsigned elapsed = 0; elapsed < budgetMs && transferAllowed(deadline); elapsed += 2u) {
+            if (elapsed) IOSleep(2);
+            auto result = takeEvent(drain, deadline);
+            int input = result == DrainResult::kOk ? level() : -1;
+            if (input == 0 && !drain.gesture && drain.frames < Drain::kMaxFrames) {
+                result = drainFrame(drain, deadline);
+                if (result == DrainResult::kOk) input = level();
+            }
+            if (result == DrainResult::kReset || result == DrainResult::kAckFailed) {
+                recheck = false;
+                break;
+            }
+            if (result != DrainResult::kOk || input < 0 || !transferAllowed(deadline)) break;
+            if (input == 0) continue;
+            if (!entering && drain.seen != Tap::kNothing) return true;
+            if (!gesturesRun(deadline)) break;
+            // Reading the firmware name can itself race a new assertion.
+            if (level() == 1 && transferAllowed(deadline)) return true;
+        }
+        // Close pulse admission before deciding on the final GEST transfer.
+        // Disarm can itself race a resume, including during its GPIO snapshot.
+        bool resumed = false;
+        if (!entering) {
+            readDisarm = opd2515_tap_set(0, nullptr);
+            resumed = opd2515_tap_take_resume();
+        }
+        if (resumed || (recheck && !drain.matched() && !s.tap.wakeRequested)) {
+            if (mach_absolute_time() >= deadline) clock_interval_to_deadline(20u, NSEC_PER_MSEC, &deadline);
+            // A prior match must not authorize an ACK of a different packet.
+            Drain extra{drain.mode};
+            (void)takeEvent(drain.matched() ? extra : drain, deadline, /*wakeOnly=*/true);
+        }
+        return false;
+    }
+    void deliver(const Drain &drain) {
+        const auto kind = static_cast<uint32_t>(drain.seen);
+        if (kind < 5u) gTapKinds[kind] = gTapKinds[kind] + 1u;
+        if (drain.matched() && !isHallCoverClosed()) {
+            s.tap.wakeRequested = true;
+            opd2515_buttons_wake_by_tap();
+        }
+    }
+    bool lineOff() {
+        // Report this poll's disarm exactly once, preserving cleanup backoff.
+        if (readDisarm > 0) return opd2515_tap_set(0, nullptr) == 0;
+        const bool off = readDisarm == 0;
+        readDisarm = 1;
+        return off;
+    }
     __attribute__((noinline)) bool reset() {
         uint8_t back[4] = {};
         s.pen.forgotten();
         return goodixReset(s, back) || scans();   // the start of the driver does not insist on the answer to the four bytes either
     }
-    __attribute__((noinline)) bool gestures() {
+    __attribute__((noinline)) int gestures() {
+        s.tap.wakeRequested = false;
         uint8_t cmd[5];
         opd2515_touch::gestureCommand(opd2515_touch::gestureBitForWakeMode(wantMode), cmd);
+        // Bound the existing 25 x 4 ms ACK and 10 x 10 ms firmware polls,
+        // including transfer time. The INT-release window starts in GEST.
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(200u, NSEC_PER_MSEC, &deadline);
         bool runs = false;
-        if (sendGoodixCmdSync(s, cmd, sizeof(cmd), nullptr)) {
-            for (unsigned tries = 0; tries < 10u && !runs; ++tries) {
+        if (sendGoodixCmdSync(s, cmd, sizeof(cmd), nullptr, deadline)) {
+            for (unsigned tries = 0; tries < 10u && !runs && transferAllowed(deadline); ++tries) {
                 IOSleep(10);
-                runs = gesturesRun();
+                runs = gesturesRun(deadline);
             }
         }
+        if (!runs) return 0;
+        Drain drain{wantMode};
+        const bool released = release(drain, /*entering=*/true);
+        if (drain.seen != Tap::kNothing) deliver(drain);
+        if (!released || !__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE)) return 0;
+        // Any new assertion between HIGH and unmask belongs to the reader.
         __atomic_store_n(&gTapDone, __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-        if (!runs || opd2515_tap_set(1, tapLineFell) == 0) return false;
-        gTapWaits = gTapWaits + 1u;
-        return true;
+        const int armed = opd2515_tap_set(1, tapLineFell);
+        if (armed > 0) gTapWaits = gTapWaits + 1u;
+        return armed;
     }
     __attribute__((noinline)) bool listen() {
         const uint32_t line = __atomic_load_n(&gTapLine, __ATOMIC_ACQUIRE);
-        if (line == gTapDone) return true;
-        uint8_t d[opd2515_touch::kGestureLen] = {};
-        const uint8_t taken = 0u;
-        bool ok = goodixSpiRead(s, kGoodixGesAddrD, d, sizeof(d), s.dummyLen) && (d[0] == 0u || goodixSpiWrite(s, kGoodixGesAddrD, &taken, 1u));
-        const opd2515_touch::Tap tap = opd2515_touch::tapOf(d);
-        const uint32_t idx = static_cast<uint32_t>(tap);
-        if (idx < 5u) gTapKinds[idx] = gTapKinds[idx] + 1u;
-        if (opd2515_touch::tapMatchesWakeMode(tap, s.tap.armedMode) && !isHallCoverClosed()) {
-            opd2515_buttons_wake_by_tap();
-        } else if (tap == opd2515_touch::Tap::kNothing) {
-            ok = ok && gesturesRun();   // it has started again by itself: no gestures any more
+        if (line == __atomic_load_n(&gTapDone, __ATOMIC_ACQUIRE) && !opd2515_tap_line_low()) return true;
+        // A mode change takes effect after the previously armed frame is consumed.
+        Drain drain{s.tap.armedMode};
+        opd2515_tap_read_begin();
+        const bool ok = release(drain, /*entering=*/false);
+        deliver(drain);
+        if (ok) {
+            opd2515_tap_read_end();
+        } else {
+            gTapLost = gTapLost + 1u;
+            if (!__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE)) s.tap.wakeRequested = true;
         }
-        if (!ok) gTapLost = gTapLost + 1u;
         __atomic_store_n(&gTapDone, line, __ATOMIC_RELEASE);   // not before the screen is asked for: opd2515_touch_tap_pending()
+        // After disarm the reader is the last thing keeping PSCI out.
+        if (!ok) opd2515_tap_finish_recheck();
         return ok;
     }
     __attribute__((noinline)) bool sleep() {
@@ -1852,6 +2027,7 @@ struct TapChip {
         return true;
     }
     __attribute__((noinline)) bool wake() {
+        if (s.tap.is == opd2515_touch::kWaitsForTap && !s.tap.wakeRequested) preReset();
         for (unsigned tries = 0; tries < 3u; ++tries) {
             if (!reset() || !scans()) continue;
             penSetUpAgain(s);
@@ -1883,13 +2059,15 @@ static void tapLit(GoodixSession &s) {
     s.tap.lit(chip);
     if (s.tap.is == opd2515_touch::kRunning) penSetUpAgain(s);   // when it failed
 }
+
+#ifndef OPD2515_TOUCH_TAP_HOST_TEST
 // A fifth of a second, or until the line falls or the screen is lit.
 static void tapWait(const GoodixSession &s) {
     uint64_t until = 0;
     clock_interval_to_deadline(200u, NSEC_PER_MSEC, &until);
     (void)assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)), THREAD_UNINT, until);
     if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) == 0u ||
-        (s.tap.is == opd2515_touch::kWaitsForTap && opd2515_touch_tap_pending() != 0)) {
+        (!s.tap.wakeRequested && s.tap.is == opd2515_touch::kWaitsForTap && opd2515_touch_tap_pending() != 0)) {
         (void)clear_wait(current_thread(), THREAD_AWAKENED);
     }
     (void)thread_block(THREAD_CONTINUE_NULL);
@@ -2125,29 +2303,13 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
     return false;
 }
 
-void touchBringupThread(void *, wait_result_t) {
-    // Wait until display is published AND first frame has been presented (or 8s post-display
-    // fallback) so early OS/SystemOS/App/Data APFS mounts & GPU bring-up NEVER race IOKit/OSKext!
-    for (unsigned ms = 0; ms < 15000 && native_legacy_stage != 10; ms += 100) {
-        IOSleep(100);
-    }
-    for (unsigned ms = 0; ms < 8000 && native_legacy_retirement_calls == 0; ms += 100) {
-        IOSleep(100);
-    }
-    IOSleep(300);
-    IOLog("OPD2515-TOUCH: === Stage 5B.2 GT9966 SPI Bring-up Starting (fb_stage=%u retire=%u) ===\n",
-          native_legacy_stage, native_legacy_retirement_calls);
-
-    GoodixSession *s = new GoodixSession();
-    if (!s) return;
-    opd2515_touch::initHbpEngine(s->hbp);
-    gSession = s;
-
+__attribute__((noinline))
+static bool initializeTouch(GoodixSession *s) {
     uint32_t vddiAddr = findCmdDbAddr("L4B_E0");
     uint32_t avddAddr = findCmdDbAddr("L9B_E0");
     if (!vddiAddr || !avddAddr) {
         IOLog("OPD2515-TOUCH: cmd-db missing L4B_E0(0x%x) or L9B_E0(0x%x)\n", vddiAddr, avddAddr);
-        return;
+        return false;
     }
 
     // 1. Map TLMM, GCC, QUP1 wrap & SE4
@@ -2159,7 +2321,7 @@ void touchBringupThread(void *, wait_result_t) {
         !s->wrap.open(kQupWrap1Phys, 0x2000) ||
         !s->se.open(kQupSe4Phys, 0x4000)) {
         IOLog("OPD2515-TOUCH: MMIO map failed\n");
-        return;
+        return false;
     }
 
     // 2. Hold GT9966 in reset (gpio161 output LOW), configure IRQ pull-up & SPI4 pins (func=1).
@@ -2184,7 +2346,7 @@ void touchBringupThread(void *, wait_result_t) {
     // 3. Power on VDDIO (1.80V) & AVDD (2.96V) via RPMh active TCS 2
     if (!enableTouchRails(vddiAddr, avddAddr)) {
         IOLog("OPD2515-TOUCH: rail enable failed\n");
-        return;
+        return false;
     }
 
     // 4. Vote GCC QUP1 wrap + S4 clock ON and verify CLK_OFF clears
@@ -2196,7 +2358,7 @@ void touchBringupThread(void *, wait_result_t) {
         IODelay(10);
     }
     IOLog("OPD2515-TOUCH: GCC S4 vote -> cbcr=0x%08x (on=%u)\n", s->gccS4.rd32(0x3cc), s4On ? 1u : 0u);
-    if (!s4On) return;
+    if (!s4On) return false;
 
     // 5. Allocate physically contiguous 32 KiB DMA buffer below 36-bit and configure apps-smmu CB79
     s->dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -2206,7 +2368,7 @@ void touchBringupThread(void *, wait_result_t) {
         0xfffffff000ULL);
     if (!s->dmaMem || s->dmaMem->prepare() != kIOReturnSuccess) {
         IOLog("OPD2515-TOUCH: DMA buffer allocation failed\n");
-        return;
+        return false;
     }
     addr64_t segLen = 0;
     s->dmaPhys = s->dmaMem->getPhysicalSegment(0, &segLen);
@@ -2214,7 +2376,7 @@ void touchBringupThread(void *, wait_result_t) {
     if (!s->dmaVirt || !s->dmaPhys || segLen < 2 * kDmaHalfBytes) {
         IOLog("OPD2515-TOUCH: DMA physical segment invalid (phys=0x%llx len=%llu)\n",
               static_cast<unsigned long long>(s->dmaPhys), static_cast<unsigned long long>(segLen));
-        return;
+        return false;
     }
     memset(s->dmaVirt, 0, 2 * kDmaHalfBytes);
     cacheRange(s->dmaVirt, 2 * kDmaHalfBytes, 1);
@@ -2222,7 +2384,7 @@ void touchBringupThread(void *, wait_result_t) {
           static_cast<unsigned long long>(s->dmaPhys), static_cast<unsigned long long>(segLen));
 
     if (!configureSmmuBypassForQup1(s->dmaPhys, 2 * kDmaHalfBytes)) {
-        return;
+        return false;
     }
 
     // 6. Initialize QcomGeniSpi in SE-DMA polled mode @ 2.4 MHz (DFS[0] = 19.2 MHz / 8)
@@ -2244,7 +2406,7 @@ void touchBringupThread(void *, wait_result_t) {
     int rc = geni_spi_init(&s->spi);
     if (rc != 0) {
         IOLog("OPD2515-TOUCH: geni_spi_init failed rc=%d\n", rc);
-        return;
+        return false;
     }
     // Try 4.8 MHz SPI (19.2 MHz / 4) for ~5 ms full 32x48 frame reads; fall back to 2.4 MHz if loopback fails.
     bool spiFast = (geni_spi_set_clock(&s->spi, 4800000u, 19200000u, 0u) == 0 && geni_spi_setup(&s->spi, 0u, 0u) == 0);
@@ -2253,7 +2415,7 @@ void touchBringupThread(void *, wait_result_t) {
         if (rc == 0) rc = geni_spi_setup(&s->spi, 0u, 0u);
         if (rc != 0) {
             IOLog("OPD2515-TOUCH: geni_spi clock/setup failed rc=%d\n", rc);
-            return;
+            return false;
         }
     }
 
@@ -2276,7 +2438,7 @@ void touchBringupThread(void *, wait_result_t) {
         }
         IOLog("OPD2515-TOUCH: GENI SE-DMA loopback (%s): rc=%d match=%u rx=%02x%02x%02x%02x\n",
               spiFast ? "4.8MHz" : "2.4MHz", lrc, match ? 1u : 0u, lrx[0], lrx[1], lrx[2], lrx[3]);
-        if (!match) return;
+        if (!match) return false;
     }
 
     // 8. Release GT9966 reset HIGH, wait 5 ms -> dev_confirm (0xAA @ 0x10000) -> wait 120 ms
@@ -2336,22 +2498,23 @@ void touchBringupThread(void *, wait_result_t) {
     }
     if (!fwOk) {
         IOLog("OPD2515-TOUCH: GT9966 FW version read did not match checksum; stopping probe\n");
-        return;
+        return false;
     }
 
     // 10. Read ic_info & extract runtime touch_data_addr
-    uint8_t icBuf[512] = {};
-    if (!goodixSpiRead(*s, icInfoAddr, icBuf, 2, s->dummyLen)) return;
-    uint16_t icLen = le16(icBuf);
+    const uint8_t *icBuf = goodixSpiPayload(*s, icInfoAddr, 2, s->dummyLen);
+    if (!icBuf) return false;
+    const uint16_t icLen = le16(icBuf);
     IOLog("OPD2515-TOUCH: ic_info @0x%x len=%u\n", icInfoAddr, icLen);
-    if (icLen < 64 || icLen > sizeof(icBuf)) return;
-    if (!goodixSpiRead(*s, icInfoAddr, icBuf, icLen, s->dummyLen)) return;
+    if (icLen < 64 || icLen > 512u) return false;
+    icBuf = goodixSpiPayload(*s, icInfoAddr, icLen, s->dummyLen);
+    if (!icBuf) return false;
 
     uint32_t touchAddr = 0, frameAddr = 0, cmdAddr = 0, cfgId = 0;
     uint16_t headLen = 8, pointLen = 8;
     uint8_t drvSen[4] = {};
-    if (!parseIcInfo(icBuf, sizeof(icBuf), &touchAddr, &frameAddr, &cmdAddr, &cfgId, &headLen, &pointLen, drvSen)) {
-        return;
+    if (!parseIcInfo(icBuf, icLen, &touchAddr, &frameAddr, &cmdAddr, &cfgId, &headLen, &pointLen, drvSen)) {
+        return false;
     }
     if (headLen < 8 || headLen > 32) headLen = 8;
     if (pointLen < 8 || pointLen > 32) pointLen = 8;
@@ -2371,10 +2534,39 @@ void touchBringupThread(void *, wait_result_t) {
 
     // Start macOS 27.3 IOHIDDevice Touch Screen publisher asynchronously (after root/SystemOS/WS are up).
     opd2515_touch_hid_start();
+    return true;
+}
 
-    // 11. Live coordinate polling loop (8 ms interval): reads GT9966 touch packets, handles
-    //     queued live USB-C serial SPI/cmd/RPMh diagnostic actions safely on this thread,
-    //     applies runtime-tunable axis mapping, and pushes via seqlock + sink to HID.
+__attribute__((noinline))
+static void logBadHbpHeader(GoodixSession *s, const uint8_t *hdrPeek, uint32_t errCnt) {
+    IOLog("OPD2515-TOUCH: HBP header checksum mismatch #%u (proto=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+          errCnt, static_cast<unsigned>(s->hbpProto),
+          hdrPeek[0], hdrPeek[1], hdrPeek[2], hdrPeek[3], hdrPeek[4], hdrPeek[5], hdrPeek[6], hdrPeek[7],
+          hdrPeek[8], hdrPeek[9], hdrPeek[10], hdrPeek[11], hdrPeek[12], hdrPeek[13], hdrPeek[14], hdrPeek[15]);
+}
+
+void touchBringupThread(void *, wait_result_t) {
+    // Wait until display is published AND first frame has been presented (or 8s post-display
+    // fallback) so early OS/SystemOS/App/Data APFS mounts & GPU bring-up NEVER race IOKit/OSKext!
+    for (unsigned ms = 0; ms < 15000 && native_legacy_stage != 10; ms += 100) {
+        IOSleep(100);
+    }
+    for (unsigned ms = 0; ms < 8000 && native_legacy_retirement_calls == 0; ms += 100) {
+        IOSleep(100);
+    }
+    IOSleep(300);
+    IOLog("OPD2515-TOUCH: === Stage 5B.2 GT9966 SPI Bring-up Starting (fb_stage=%u retire=%u) ===\n",
+          native_legacy_stage, native_legacy_retirement_calls);
+
+    GoodixSession *s = new GoodixSession();
+    if (!s) return;
+    opd2515_touch::initHbpEngine(s->hbp);
+    gSession = s;
+
+    if (!initializeTouch(s)) return;
+
+    // 11. Poll the live matrix and service queued console actions on this
+    // SPI thread. Keep console and stylus scratch off the main stack frame.
     uint32_t prevCount = 0;
     uint32_t moveSeq = 0;
     bool desktopRecalDone = false;
@@ -2396,8 +2588,7 @@ void touchBringupThread(void *, wait_result_t) {
         gLastIrqIo = s->tlmmIrq.rd32(0x04);
         gLastRstIo = s->tlmmRst.rd32(0x04);
 
-        uint32_t act = __atomic_load_n(&gActKind, __ATOMIC_ACQUIRE);
-        if (act != kActNone) {
+        auto runAction = [s](uint32_t act) __attribute__((noinline)) {
             if (act == kActDump) {
                 uint8_t snap[24] = {}, fsnap[24] = {}, csnap[16] = {};
                 bool sok = goodixSpiRead(*s, s->touchDataAddr, snap, sizeof(snap), s->dummyLen);
@@ -2406,13 +2597,14 @@ void touchBringupThread(void *, wait_result_t) {
                 sm8845_usbcon_printf(
                     "\r\n[touch] dump irq=0x%x rst=0x%x | touch@0x%x(ok=%u):\r\n"
                     "  hdr: %02x %02x %02x %02x %02x %02x %02x %02x (csum=%u)\r\n"
-                    "  pt0: %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
-                    "  cmd@0x%x(ok=%u): %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
-                    "  frm@0x%x(ok=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+                    "  pt0: %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
                     gLastIrqIo, gLastRstIo, s->touchDataAddr, sok ? 1u : 0u,
                     snap[0], snap[1], snap[2], snap[3], snap[4], snap[5], snap[6], snap[7],
-                    goodixChecksumValid(snap, headLen) ? 1u : 0u,
-                    snap[8], snap[9], snap[10], snap[11], snap[12], snap[13], snap[14], snap[15],
+                    s->headLen <= sizeof(snap) && goodixChecksumValid(snap, s->headLen) ? 1u : 0u,
+                    snap[8], snap[9], snap[10], snap[11], snap[12], snap[13], snap[14], snap[15]);
+                sm8845_usbcon_printf(
+                    "  cmd@0x%x(ok=%u): %02x %02x %02x %02x %02x %02x %02x %02x\r\n"
+                    "  frm@0x%x(ok=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
                     s->cmdAddr, cok ? 1u : 0u,
                     csnap[0], csnap[1], csnap[2], csnap[3], csnap[4], csnap[5], csnap[6], csnap[7],
                     s->frameDataAddr, fok ? 1u : 0u,
@@ -2508,7 +2700,9 @@ void touchBringupThread(void *, wait_result_t) {
                                      gSpiActiveKhz, gSpiActiveDfs, gSpiTargetMaxHz / 1000u);
             }
             __atomic_store_n(&gActKind, kActNone, __ATOMIC_RELEASE);
-        }
+        };
+        const uint32_t act = __atomic_load_n(&gActKind, __ATOMIC_ACQUIRE);
+        if (act != kActNone) runAction(act);
 
         // Oplus HBP GT9966 Host-Based Processing: read 20-byte header + 32x48 uint16 mutual-capacitance
         // matrix from frame_data_addr (0x1036c, 3092 bytes in one SE-DMA burst), compute auto-calibrated
@@ -2592,10 +2786,7 @@ void touchBringupThread(void *, wait_result_t) {
                 uint32_t errCnt = gHdrCsumErr + 1u;
                 gHdrCsumErr = errCnt;
                 if (errCnt <= 5u || (errCnt & 0xffu) == 0u) {
-                    IOLog("OPD2515-TOUCH: HBP header checksum mismatch #%u (proto=%u): %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                          errCnt, static_cast<unsigned>(s->hbpProto),
-                          hdrPeek[0], hdrPeek[1], hdrPeek[2], hdrPeek[3], hdrPeek[4], hdrPeek[5], hdrPeek[6], hdrPeek[7],
-                          hdrPeek[8], hdrPeek[9], hdrPeek[10], hdrPeek[11], hdrPeek[12], hdrPeek[13], hdrPeek[14], hdrPeek[15]);
+                    logBadHbpHeader(s, hdrPeek, errCnt);
                 }
                 uint64_t retryAbs = 0ULL;
                 nanoseconds_to_absolutetime(500000ULL, &retryAbs);
@@ -2658,15 +2849,13 @@ void touchBringupThread(void *, wait_result_t) {
                              : static_cast<size_t>(GoodixSession::kFrameMaxReadLen);
         }
         const uint64_t spiT0 = mach_absolute_time();
-        const size_t prefix = 1u + 4u + s->dummyLen;
+        const size_t prefix = prepareGoodixRead(*s, s->frameDataAddr, reqReadLen, s->dummyLen);
+        if (!prefix) {
+            gHdrLenErr = gHdrLenErr + 1u;
+            IOSleep(4);
+            continue;
+        }
         const size_t totalLen = prefix + reqReadLen;
-        memset(s->frameTx, 0, totalLen);
-        s->frameTx[0] = kGoodixSpiReadFlag;
-        s->frameTx[1] = static_cast<uint8_t>(s->frameDataAddr >> 24);
-        s->frameTx[2] = static_cast<uint8_t>(s->frameDataAddr >> 16);
-        s->frameTx[3] = static_cast<uint8_t>(s->frameDataAddr >> 8);
-        s->frameTx[4] = static_cast<uint8_t>(s->frameDataAddr);
-        for (unsigned i = 0; i < s->dummyLen; ++i) s->frameTx[5 + i] = 0xFF;
 
         const uint32_t rawFirstUs = __atomic_load_n(&gSpiFirstSleepUs, __ATOMIC_RELAXED);
         uint32_t firstUs = 0u;
@@ -2740,7 +2929,7 @@ void touchBringupThread(void *, wait_result_t) {
         goodixSpiWrite(*s, s->frameDataAddr, &zero, 1);
         s->frameAckAbs = mach_absolute_time();
 
-        if (fbuf[1] == 0x05u) {
+        auto handlePen = [](const uint8_t *fbuf, size_t reqReadLen, bool wantPenTrace, uint64_t captureAbs) __attribute__((noinline)) {
             gPenFrameCnt = gPenFrameCnt + 1u;
             gPenLastType = fbuf[1];
             gPenLastFlags = fbuf[9];
@@ -2790,6 +2979,9 @@ void touchBringupThread(void *, wait_result_t) {
             if (gHidEnable && native_legacy_retirement_calls > 0) {
                 opd2515_touch_hid_tick();
             }
+        };
+        if (fbuf[1] == 0x05u) {
+            handlePen(fbuf, reqReadLen, wantPenTrace, captureAbs);
             continue;
         }
         if (fbuf[9] & 0x10u) {
@@ -3084,3 +3276,4 @@ extern "C" void opd2515_touch_probe(void) {
         }
     }
 }
+#endif // OPD2515_TOUCH_TAP_HOST_TEST

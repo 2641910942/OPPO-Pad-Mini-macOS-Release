@@ -18,7 +18,23 @@ int  opd2515_cover_set(int on);                  // opening the cover ends a sle
 int  opd2515_cover_should_wake(void);           // asleep, boot core alone: OpdPmicCover when the cover is open
 int  opd2515_plug_wake_set(int on);              // a charger being plugged in ends a sleep; 1 = that works now
 int  opd2515_plug_should_wake(void);            // asleep, boot core alone: OpdPmicPlug
-int  opd2515_tap_set(int on, void (*fell)(void));   // the touch controller waits for a double tap: its line calls fell (primary interrupt context) and ends a sleep; 1 = that works now
+int  opd2515_plug_or_cover_pending(void);        // last core before sleep: an edge may have been handled already
+// A low line requests a gesture frame check. fell may run during arm or in primary interrupt context.
+// 1 = armed, 0 = off (including a clean arm failure). A negative result
+// from either operation requires another disarm before the controller resets.
+int  opd2515_tap_set(int on, void (*fell)(void));
+int  opd2515_tap_cleanup_pending(void);        // last core: route owned but not usable, keep the system out of PSCI
+int  opd2515_tap_read_pending(void);           // last core: GEST read or delivery in progress, even after disarm
+int  opd2515_tap_level(void);                  // GPIO55: -1 unavailable, 0 asserted, 1 released
+int  opd2515_tap_line_low(void);
+void opd2515_tap_sleep_snapshot(int after);    // last core, MMIO reads only
+void opd2515_tap_resume_pulse(void);           // thread context after a dark wake
+// Pair read_begin with read_end on success or finish_recheck after a failed
+// drain has disarmed, delivered any final tap and published completion.
+void opd2515_tap_read_begin(void);
+int  opd2515_tap_take_resume(void);            // reader only: after tap_set(0), take one latched resume even if disarm failed
+void opd2515_tap_finish_recheck(void);
+void opd2515_tap_read_end(void);
 int  opd2515_tap_should_wake(void);             // asleep, boot core alone: OpdPmicTap
 int  opd2515_pmic_battery(int32_t raw[3], uint32_t *microvolts);   // the gauge's last currents, about 1 mA each, > 0 out of the battery; also asleep
 int  opd2515_pmic_alarm(uint32_t seconds);      // the PMIC's clock alarm in so many seconds, 0 = off

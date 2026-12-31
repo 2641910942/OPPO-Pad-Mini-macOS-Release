@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The touch controller (GT9966) while the screen is dark: it sleeps, or a double tap lights the screen. What it is told, what it answers, and when it
+// The touch controller (GT9966) while the screen is dark: it sleeps, or a single or double tap lights the screen. What it is told, what it answers, and when it
 // needs a reset. Nothing of the kernel in here (Opd2515TouchProbe.cpp, tests/touch_tap_host_test.cpp).
 //
 // The controller has a second firmware for the dark screen. Command 0xA6 starts it; the 32-bit mask behind it names what must NOT be reported, low
@@ -54,6 +54,35 @@ inline bool tapMatchesWakeMode(Tap tap, uint32_t mode) {
            (mode == kTapWakeSingle && tap == Tap::kSingle);
 }
 
+// GEST may change the HBP layout. Do not change the active scanner's
+// protocol lock. A reset in either checksum-valid layout takes priority.
+inline GoodixHbpHeader tapFrameHeader(const uint8_t head[16], uint16_t maxLen) {
+    auto proto = kHbpProtoAuto;
+    auto h = parseGoodixHbpHeader(head, proto, maxLen);
+    if (h.status == kHbpHdrOk && h.proto == kHbpProtoLegacy14 && !h.hasReset) {
+        const auto modern = parseGoodixHbpHeaderAs(head, kHbpProtoNew16, maxLen);
+        if (modern.status == kHbpHdrOk && modern.hasReset) return modern;
+    }
+    return h;
+}
+
+// A second event may arrive during the frame burst or ACK. Retain a
+// verified tap of the armed mode even if the next packet is empty or damaged.
+struct TapDrain {
+    const uint32_t mode;
+    Tap seen = Tap::kNothing;
+    bool gesture = false;
+    unsigned frames = 0;
+    static constexpr unsigned kMaxFrames = 2;
+
+    bool matched() const { return tapMatchesWakeMode(seen, mode); }
+    void observe(const uint8_t packet[kGestureLen]) {
+        const Tap next = tapOf(packet);
+        gesture = next != Tap::kNothing;
+        if (gesture && !matched()) seen = next;
+    }
+};
+
 // The first picture after a reset is memory that nobody has written: nearly all 0, some 0xffff. It looks like a finger. A cell of the living panel
 // reads about 10000.
 inline bool pictureUnwritten(const uint8_t *cells, uint32_t n) {
@@ -84,18 +113,22 @@ struct PenSetup {
 };
 
 // How the controller spends the time. kUnknown: something has failed on the way, nobody knows what it does now; the next look tries again.
-enum Rest : uint32_t { kRunning, kWaitsForTap, kUnknown, kAsleep };
+enum Rest : uint8_t { kRunning, kWaitsForTap, kUnknown, kAsleep };
 
 // The touch thread's part. It looks about five times a second while the screen is dark, and at once when the line falls. The chip's methods:
-//   reset()     false = it does not answer             gestures()  start the second firmware, then listen to the line; false = neither
-//   lineOff()   nobody listens any more                listen()    has the line fallen? take what is there; false = start over
+//   reset()     false = it does not answer             gestures()  1 = armed, 0 = failed cleanly, negative = rollback pending
+//   lineOff()   true = the route is off                listen()    has the line fallen? take what is there; false = start over
 //   wake()      a reset with several tries, true = it scans as usual      sleep()    only for one that scans; false = the bus reports an error
 struct TapWatch {
     static constexpr uint32_t kAtOnce = 10u, kThen = 50u;
+    static constexpr uint8_t kWakePolls = 15u; // 3 seconds at the 200 ms dark cadence
     Rest is = kRunning;
+    bool cleanupPending = false; // the SPI/PDC route still needs restoring, even if the display is coming back
     uint32_t armedMode = kTapWakeOff; // kTapWakeDouble or kTapWakeSingle while is == kWaitsForTap
     bool refused = false;    // since the screen went dark: not asked again, or it would be reset five times a second all night
     bool wasReset = false;   // by us, and no good picture since
+    bool wakeRequested = false; // tap delivered or display already returning
+    uint8_t waking = 0u;
     uint32_t looks = 0u, lost = 0u;
 
     // tapOn/mode: double or single tap wake comes first. sleepOn: otherwise it sleeps, also after cover close or gesture refusal.
@@ -103,38 +136,79 @@ struct TapWatch {
         darkMode(chip, tapOn ? kTapWakeDouble : kTapWakeOff, sleepOn);
     }
     template <class Chip> void darkMode(Chip &chip, uint32_t mode, bool sleepOn = false) {
-        if (is == kWaitsForTap && !chip.listen()) {
+        if (wakeRequested) {
+            if (++waking < kWakePolls) {
+                if (cleanupPending && retryDue()) disarm(chip);
+                return;
+            }
+            wakeRequested = false;
+            waking = 0u;
+            if (!cleanupPending) looks = 0u;
+        }
+        const bool readFailed = is == kWaitsForTap && !chip.listen();
+        if (readFailed) {
             is = kUnknown;
             armedMode = kTapWakeOff;
+            if (wakeRequested) {
+                // A failed HBP read may still deliver the wake. Leave reset
+                // to lit() rather than starting GEST again on the way out.
+                disarm(chip);
+                return;
+            }
             if (++lost > kAtOnce) refused = true;   // it does not stay with it
         }
+        if (wakeRequested) return;
         const uint32_t wantMode = (!refused && (mode == kTapWakeDouble || mode == kTapWakeSingle)) ? mode : kTapWakeOff;
         const Rest want = wantMode != kTapWakeOff ? kWaitsForTap : sleepOn ? kAsleep : kRunning;
         if (is == want && (want != kWaitsForTap || armedMode == wantMode)) { looks = 0u; return; }
-        // One that never answers must not keep the tablet busy: at every look for ten looks, then every ten seconds.
-        if (++looks > kAtOnce && looks % kThen != 0u) return;
+        if (!retryDue()) {
+            // go() normally disarms the failed frame. Do it now if reset is deferred.
+            if (readFailed) disarm(chip);
+            return;
+        }
         go(chip, want, wantMode);
     }
     template <class Chip> void lit(Chip &chip) {
         refused = false;
-        looks = lost = 0u;
-        if (is != kRunning) go(chip, kRunning, kTapWakeOff);
+        lost = 0u;
+        if (is != kRunning && (!cleanupPending || retryDue())) go(chip, kRunning, kTapWakeOff);
+        if (!cleanupPending) looks = 0u;
+        wakeRequested = false;
+        waking = 0u;
     }
 
 private:
-    template <class Chip> void go(Chip &chip, Rest want, uint32_t wantMode) {
-        chip.lineOff();   // a controller that scans pulls it too, and that would end a sleep
-        wasReset = true;
+    // Ten immediate attempts, then every 50 polls (10 s dark, 200 ms lit).
+    bool retryDue() { return ++looks <= kAtOnce || looks % kThen == 0u; }
+
+    template <class Chip> bool disarm(Chip &chip) {
         armedMode = kTapWakeOff;
+        if (chip.lineOff()) {
+            cleanupPending = false;
+            return true;
+        }
+        if (!cleanupPending) looks = 1u;
+        cleanupPending = true;
+        is = kUnknown;
+        return false;
+    }
+    template <class Chip> void go(Chip &chip, Rest want, uint32_t wantMode) {
+        // Scanning also asserts INT. Restore the route before any mode change.
+        if (!disarm(chip)) return;
+        wasReset = true;
         if (want == kWaitsForTap) {
             if (!chip.reset()) { is = kUnknown; return; }
-            if (chip.gestures()) { is = kWaitsForTap; armedMode = wantMode; return; }
-            refused = true;
+            const int armed = chip.gestures();
+            if (armed > 0) { is = kWaitsForTap; armedMode = wantMode; return; }
+            cleanupPending = armed < 0;
+            refused = !wakeRequested;
+            if (cleanupPending || wakeRequested) { is = kUnknown; return; }
         }
         const bool scans = (want == kAsleep && is == kRunning) || chip.wake();
         // A command that failed on the bus may have got out all the same: nobody knows then, and only a reset helps.
         is = !scans ? kUnknown : want != kAsleep ? kRunning : chip.sleep() ? kAsleep : kUnknown;
     }
 };
+static_assert(sizeof(TapWatch) == 20, "keep the existing touch watch footprint");
 
 }  // namespace opd2515_touch

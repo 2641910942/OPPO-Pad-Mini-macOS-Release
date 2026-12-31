@@ -112,5 +112,14 @@
             reg = <0x0 0x17000000 0x0 0x10000>,
                   <0x0 0x17080000 0x0 0x200000>;
         };
+
+        // OPPO alor.dtsi (ffca906674b2), PDC and firmware interrupt-type words.
+        // The second range provides RW spi_cfg edge control for INTID 538.
+        pdc@b220000 {
+            unixnu,adt-name = "pdc";
+            compatible = "qcom,alor-pdc", "qcom,pdc";
+            reg = <0x0 0x0b220000 0x0 0x10000>,
+                  <0x0 0x179600f0 0x0 0xf8>;
+        };
     };
 };

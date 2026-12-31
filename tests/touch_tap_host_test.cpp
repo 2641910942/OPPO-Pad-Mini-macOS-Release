@@ -4,12 +4,14 @@
 // out here a second time), two firmware versions and the make-up of a first picture as read from the tablet on 2026-12-25.
 #undef NDEBUG
 #include <cassert>
+#include <cstdarg>
 #include <cstdio>
 #include <vector>
 
 #include "../board/opd2515/package/Opd2515TouchTap.h"
 
 using namespace opd2515_touch;
+static_assert(sizeof(TapWatch) == 20, "wake tracking fits in the existing padding");
 
 namespace {
 
@@ -30,6 +32,843 @@ struct Event {
         seal(d + 8, 34u);
     }
 };
+
+// Exercise the driver's TapChip and SPI buffers with a GT9966 that holds
+// GPIO55 until its event and its differential frame have both been taken.
+constexpr uint32_t kGoodixGesAddrD = 0x10274;
+constexpr uint8_t kGoodixSpiReadFlag = 0xf1, kGoodixSpiWriteFlag = 0xf0;
+struct GoodixFwVersion { uint8_t prefix[10], patch_pid[8], rest[10]; };
+struct GoodixSession {
+    static constexpr uint32_t kFrameMaxReadLen = 4096;
+    uint32_t matchedFwAddr = 0x10014, cmdAddr = 0x10174, frameDataAddr = 0x1036c, dummyLen = 3;
+    GoodixFwVersion refFw = {};
+    TapWatch tap;
+    PenSetup pen;
+    uint8_t frameTx[kFrameMaxReadLen + 16] = {}, frameRx[kFrameMaxReadLen + 16] = {};
+    struct Spi { uint32_t snap_dma_tx, snap_dma_rx, snap_irq; } spi = {};
+    struct Pin { uint32_t rd32(unsigned off); } tlmmIrq;
+};
+enum class Race { None, DuringRead, DuringClear, DuringFirmware, ResetDuringRead, ResetDuringClear, NewFrame, NewFrameTap, BadHeaderTap,
+                  Stuck, Slow, ReadError, ClearError, LostAck, GestureAckError, ResumeDuringAck };
+struct Controller {
+    uint8_t event[42] = {}, frame[4096] = {};
+    unsigned ms = 0, releaseAt = 0, arms = 0, wakes = 0, ends = 0;
+    unsigned fullReads = 0, clears = 0, eventReads = 0, eventClears = 0, fwReads = 0;
+    char log[160] = {};
+    bool reset = false, badLevel = false, failVersion = false;
+    unsigned transfers = 0, expireAt = 0, cancelAt = 0, diagnosticReads = 0;
+    unsigned hbpMs = 0, resets = 0, commands = 0;
+    unsigned corruptTap = 0, sleeps = 0;
+    unsigned disarms = 0, failedEventReads = 0, failEventAt = 0, gestureAcks = 0;
+    bool resumePending = false, resumeAtDisarm = false;
+    bool reading = false, rechecking = false;
+    unsigned finished = 0, recheckReads = 0;
+    bool failDisarm = false, failArmRollback = false;
+    uint8_t tapCode = 0xcc;
+    bool closed = false, closeDuringRead = false;
+    Race race = Race::None;
+    bool low() const {
+        if (race == Race::GestureAckError || race == Race::ResumeDuringAck) return false;
+        // A frame ACK can release the pin before the overlapping event
+        // has been fetched. The post-ACK event read must still happen.
+        if (race == Race::DuringClear && clears) return false;
+        return ms < releaseAt || event[0] || frame[0];
+    }
+    void tap() { memcpy(event, Event(tapCode).d, sizeof(event)); }
+    void watchdogReset() {
+        event[0] = 0x40;
+        event[2] = 6;
+        event[3] = 8;
+    }
+    void uplink(unsigned len = 3092u) {
+        frame[0] = 0x80;
+        frame[6] = static_cast<uint8_t>(len);
+        frame[7] = static_cast<uint8_t>(len >> 8u);
+        frame[9] = 0x10;
+        seal(frame, 14);
+    }
+} ic;
+uint32_t GoodixSession::Pin::rd32(unsigned off) {
+    assert(off == 4);
+    return ic.badLevel ? UINT32_MAX : ic.low() ? 0u : 1u;
+}
+int opd2515_tap_line_low() { return ic.low(); }
+constexpr unsigned NSEC_PER_MSEC = 1000000u;
+uint64_t mach_absolute_time() { return ic.ms; }
+void clock_interval_to_deadline(unsigned ms, unsigned scale, uint64_t *deadline) {
+    assert(scale == NSEC_PER_MSEC);
+    *deadline = ic.ms + ms;
+}
+uint32_t gIcResetCnt, gHdrCsumErr, gHdrLenErr;
+uint32_t gTapLine, gTapDone, gTapKinds[5], gTapWaits, gTapLost, gTapWakeFails, gTapRefused, gChipSleeps;
+uint32_t opd2515_touch_tap_wake = 1, opd2515_touch_dark_sleep = 1;
+int opd2515_sensors_get_telemetry(int32_t *, int8_t *, uint8_t *, int32_t *, uint8_t *on, uint8_t *closed) {
+    *on = 1;
+    *closed = ic.closed;
+    return 1;
+}
+volatile uint32_t gTouchSleeping = 1;
+void IOSleep(unsigned ms) { ic.ms += ms; }
+void IOLog(const char *, ...) {}
+void sm8845_usbcon_printf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(ic.log, sizeof(ic.log), fmt, args);
+    va_end(args);
+}
+void tapLineFell() { ++gTapLine; }
+void opd2515_buttons_wake_by_tap() {
+    if (ic.recheckReads) assert(ic.reading && ic.rechecking);
+    ++ic.wakes;
+}
+void opd2515_tap_read_begin() {
+    assert(!ic.reading);
+    ic.reading = true;
+}
+void opd2515_tap_read_end() {
+    assert(ic.reading && !ic.rechecking);
+    ic.reading = false;
+    ++ic.ends;
+}
+void opd2515_tap_finish_recheck() {
+    assert(ic.reading && ic.rechecking && gTapLine == gTapDone);
+    ic.reading = ic.rechecking = false;
+    ++ic.finished;
+}
+int opd2515_tap_take_resume() {
+    assert(ic.reading && ic.rechecking);
+    const bool pending = ic.resumePending;
+    ic.resumePending = false;
+    return pending;
+}
+int opd2515_tap_set(int on, void (*)()) {
+    if (!on) {
+        ++ic.disarms;
+        if (ic.reading) ic.rechecking = true;
+        if (ic.resumeAtDisarm) {
+            assert(ic.gestureAcks == 1 && !ic.low());
+            ic.resumeAtDisarm = false;
+            ic.resumePending = true;
+        }
+        return ic.failDisarm ? -3 : 0;
+    }
+    assert(!ic.low());
+    ++ic.arms;
+    if (ic.failArmRollback) {
+        ic.failDisarm = true;
+        return -3;
+    }
+    return 1;
+}
+bool goodixReset(GoodixSession &, uint8_t *) {
+    assert(!ic.reading);
+    ++ic.resets;
+    ic.reset = true;
+    return true;
+}
+void penSetUpAgain(GoodixSession &) {}
+int geni_spi_transfer(GoodixSession::Spi *, const uint8_t *tx, uint8_t *rx, size_t len, int) {
+    ++ic.transfers;
+    if (ic.transfers == ic.expireAt) ic.ms += 250;
+    if (ic.transfers == ic.cancelAt) gTouchSleeping = 0;
+    assert(tx[1] == 0 && tx[2] == 1);
+    const unsigned addr = 0x10000u + tx[3] * 256u + tx[4];
+    if (tx[0] == 0xf0) {
+        if (addr == 0x10174) {
+            if (len == 11) {
+                assert(!rx && !memcmp(tx + 5, "\x00\x00\x04\x84\x88\x00", 6));
+                ++ic.sleeps;
+                return 0;
+            }
+            const char *command = opd2515_touch_tap_wake == 2 ? "\xa6\xff\xef\xff\xff" : "\xa6\x7f\xff\xff\xff";
+            assert(len == 15 && !rx && !memcmp(tx + 8, command, 5));
+            ++ic.commands;
+            ic.reset = false;
+            return 0;
+        }
+        assert(len == 6 && !tx[5] && !rx);
+        if (addr == 0x10274) {
+            ++ic.gestureAcks;
+            if (ic.race == Race::GestureAckError || ic.race == Race::ResumeDuringAck) {
+                // The first GEST has been replaced while INT is already HIGH.
+                // Even the final wake-only ACK may fail again.
+                ic.tap();
+                if (ic.corruptTap) ic.event[ic.corruptTap] ^= 1;
+                if (ic.gestureAcks == 1) ic.resumePending = ic.race == Race::ResumeDuringAck;
+                return -1;
+            }
+            ic.event[0] = 0;
+            ++ic.eventClears;
+        } else {
+            assert(addr == 0x1036c);
+            assert(!ic.event[0] && ic.fullReads > ic.clears);
+            if (ic.race == Race::ClearError) return -1;
+            if (ic.race == Race::DuringClear || ic.race == Race::LostAck) ic.tap();
+            if (ic.race == Race::ResetDuringClear) ic.watchdogReset();
+            if (ic.race != Race::Stuck) ic.frame[0] = 0;
+            ++ic.clears;
+            if (ic.race == Race::LostAck) return -1;
+        }
+        return 0;
+    }
+    assert(tx[0] == 0xf1 && tx[5] == 255 && tx[6] == 255 && tx[7] == 255);
+    rx += 8;
+    len -= 8;
+    if (addr == 0x10174) {
+        assert(len == 8);
+        memset(rx, 0, len);
+        rx[1] = 0x80;
+    } else if (addr == 0x10014) {
+        assert(len == 28);
+        ++ic.fwReads;
+        if (ic.failVersion && !ic.reset) return -1;
+        if (ic.race == Race::DuringFirmware && ic.fwReads == 2) ic.tap();
+        memset(rx, 0, len);
+        if (!ic.reset) {
+            memcpy(rx + 10, "GEST", 4);
+            seal(rx, 28);
+        }
+    } else if (addr == 0x10274) {
+        assert(len == 42 || len == 8);
+        if (ic.rechecking) {
+            assert(ic.reading && len == 42 && !ic.wakes);
+            ++ic.recheckReads;
+        }
+        if (len == 8) ++ic.diagnosticReads;
+        ++ic.eventReads;
+        if (len == 42 && (ic.eventReads <= ic.failedEventReads || ic.eventReads == ic.failEventAt)) return -1;
+        memcpy(rx, ic.event, len);
+    } else {
+        assert(addr == 0x1036c && len <= 4096);
+        ic.ms += ic.hbpMs;
+        if (ic.race == Race::BadHeaderTap && len == 16) {
+            ic.frame[12] ^= 1;
+            ic.tap();
+        }
+        if (len > 16) {
+            ++ic.fullReads;
+            if (ic.closeDuringRead) ic.closed = true;
+            if (ic.race == Race::DuringRead && ic.fullReads == 1) ic.tap();
+            if (ic.race == Race::ResetDuringRead) ic.watchdogReset();
+            if (ic.race == Race::ReadError) return -1;
+            if (ic.race == Race::Slow) ic.ms += 60;
+            if (ic.race == Race::NewFrame || ic.race == Race::NewFrameTap) {
+                ++ic.frame[4];
+                seal(ic.frame, 14);
+                if (ic.race == Race::NewFrameTap) {
+                    ic.tap();
+                    if (ic.corruptTap) ic.event[ic.corruptTap] ^= 1;
+                }
+            }
+        }
+        memcpy(rx, ic.frame, len);
+    }
+    return 0;
+}
+#define OPD2515_TOUCH_TAP_HOST_TEST
+#include "../board/opd2515/package/Opd2515TouchProbe.cpp"
+#undef OPD2515_TOUCH_TAP_HOST_TEST
+
+// Direct listen() calls model a controller already armed for a double tap.
+void armDouble(GoodixSession &s) {
+    s.tap.is = kWaitsForTap;
+    s.tap.armedMode = kTapWakeDouble;
+}
+
+void testGestureRelease() {
+    GoodixSession s;
+    TapChip chip{s};
+    armDouble(s);
+    ic = {};
+    ic.releaseAt = 1000;  // A6 ACK, GEST running, INT never released
+    assert(!chip.gestures() && !ic.arms && ic.ms <= 64);
+    ic = {};
+    ic.releaseAt = 46;
+    assert(chip.gestures() && ic.arms == 1 && !ic.low() && ic.ms <= 62);
+    ic = {};
+    ic.uplink();
+    tapLineFell();
+    assert(chip.listen() && !ic.low() && ic.fullReads == 1 && ic.clears == 1);
+    assert(ic.eventReads >= 3 && ic.ends == 1 && !ic.wakes);
+    ic = {};
+    ic.badLevel = true;
+    assert(!chip.gestures() && !ic.arms);
+    ic = {};
+    ic.tap();
+    assert(chip.gestures() && ic.wakes == 1 && ic.arms == 1 && ic.eventClears == 1);
+    ic = {};
+    ic.race = Race::DuringFirmware;
+    assert(chip.gestures() && ic.wakes == 1 && ic.arms == 1 && !ic.low());
+    s.tap = {}; // the stuck-line case starts a separate dark session
+    ic = {};
+    ic.releaseAt = 1000;
+    s.tap.dark(chip, true);
+    assert(s.tap.refused && s.tap.is == kRunning && ic.reset && !ic.arms);
+}
+
+void testFrameRaces() {
+    GoodixSession s;
+    TapChip chip{s};
+    armDouble(s);
+    for (bool entry : {false, true}) {
+        // A different, checksum-valid frame replaced the peeked header
+        // during DMA. Only the independent 42-byte GEST may be ACKed.
+        ic = {};
+        ic.race = Race::NewFrameTap;
+        ic.uplink();
+        assert(!(entry ? chip.gestures() : chip.listen()));
+        assert(ic.fullReads == 1 && ic.clears == 0 && !ic.ends && !ic.arms);
+        assert(ic.wakes == 1 && ic.eventClears == 1 && ic.eventReads == 2);
+        s.tap = {};
+        armDouble(s);
+        ic = {};
+        ic.race = Race::BadHeaderTap;
+        ic.uplink();
+        assert(!(entry ? chip.gestures() : chip.listen()));
+        assert(!ic.fullReads && !ic.clears && ic.wakes == 1 && ic.eventClears == 1);
+        for (unsigned badSum : {6u, 41u}) {
+            s.tap = {};
+            armDouble(s);
+            ic = {};
+            ic.race = Race::NewFrameTap;
+            ic.corruptTap = badSum;
+            ic.uplink();
+            assert(!(entry ? chip.gestures() : chip.listen()));
+            assert(ic.fullReads == 1 && !ic.wakes && !ic.clears && !ic.eventClears);
+        }
+        for (Race race : {Race::DuringRead, Race::DuringClear}) {
+            ic = {};
+            ic.race = race;
+            ic.uplink();
+            ic.event[0] = 0x80;  // non-gesture status plus pending uplink
+            assert(entry ? chip.gestures() : chip.listen());
+            assert(ic.wakes == 1 && ic.clears == 1 && ic.eventClears == 2 && !ic.low());
+            assert(chip.listen() && ic.wakes == 1);
+        }
+    }
+    ic = {};
+    ic.frame[0] = 0x80;
+    ic.frame[4] = 0x10; // new16 GESTURE_DIFF at the full 4096-byte limit
+    seal(ic.frame, 16);
+    assert(chip.gestures() && ic.fullReads == 1 && ic.clears == 1 && !ic.wakes);
+    ic = {};
+    ic.uplink();
+    ic.race = Race::LostAck;
+    assert(!chip.listen() && ic.wakes == 1 && ic.clears == 1 && !ic.ends);
+    for (Race race : {Race::NewFrame, Race::Stuck, Race::Slow, Race::ReadError, Race::ClearError}) {
+        ic = {};
+        ic.race = race;
+        ic.uplink();
+        assert(!chip.listen() && !ic.ends && !ic.wakes && ic.low());
+        assert(ic.clears == (race == Race::Stuck ? 2u : 0u));
+        assert(ic.fullReads <= 2 && ic.ms <= 60);
+    }
+}
+
+void testHbpAckFailure() {
+    for (bool readError : {false, true}) {
+        GoodixSession s;
+        armDouble(s);
+        TapChip chip{s};
+        ic = {};
+        ic.uplink();
+        ic.race = Race::ClearError;
+        if (readError) ic.failEventAt = 3; // the GEST check just after HBP ACK
+        assert(!chip.listen() && !ic.ends && !ic.wakes && !ic.eventClears);
+        assert(ic.fullReads == 1 && !ic.clears);
+        assert(ic.eventReads == (readError ? 4u : 3u));
+    }
+}
+
+void testResumeDuringFailedAck(uint32_t mode) {
+    opd2515_touch_tap_wake = mode;
+    enum class Fault { None, Late, LateMaskFailure, NoPulse, Header, Payload, Cover, Cancel, Expire };
+    for (Fault fault : {Fault::None, Fault::Late, Fault::LateMaskFailure, Fault::NoPulse, Fault::Header,
+                        Fault::Payload, Fault::Cover, Fault::Cancel, Fault::Expire}) {
+        GoodixSession s;
+        ic = {};
+        tapDark(s);
+        assert(s.tap.armedMode == mode && ic.resets == 1);
+        const bool late = fault == Fault::Late || fault == Fault::LateMaskFailure;
+        ic.race = late || fault == Fault::NoPulse ? Race::GestureAckError : Race::ResumeDuringAck;
+        ic.resumeAtDisarm = late;
+        ic.failDisarm = fault == Fault::LateMaskFailure;
+        ic.tapCode = mode == kTapWakeSingle ? 0x4c : 0xcc;
+        memcpy(ic.event, Event(mode == kTapWakeSingle ? 0xcc : 0x4c).d, sizeof(ic.event));
+        ic.eventReads = ic.transfers = 0;
+        if (fault == Fault::Header) ic.corruptTap = 6;
+        if (fault == Fault::Payload) ic.corruptTap = 41;
+        if (fault == Fault::Cover) ic.closed = true;
+        if (fault == Fault::Cancel) ic.cancelAt = 3;
+        if (fault == Fault::Expire) ic.expireAt = 3;
+        tapLineFell();
+        assert(!ic.low());
+        if (fault == Fault::None || late) {
+            const unsigned before = ic.disarms;
+            tapDark(s);
+            assert(ic.disarms == before + 1 && s.tap.cleanupPending == ic.failDisarm);
+            ic.failDisarm = false;
+            tapDark(s);
+            assert(!s.tap.cleanupPending && ic.disarms == before + (fault == Fault::LateMaskFailure ? 2u : 1u));
+            assert(ic.wakes == 1 && s.tap.wakeRequested && ic.resets == 1 && ic.arms == 1);
+        } else {
+            TapChip chip{s, mode};
+            assert(!chip.listen() && !ic.wakes);
+        }
+        assert(ic.eventReads == (fault == Fault::NoPulse ? 1u : 2u));
+        assert(!ic.reading && ic.finished == 1 && ic.recheckReads == (fault == Fault::NoPulse ? 0u : 1u));
+        assert(ic.gestureAcks == (fault == Fault::None || late || fault == Fault::Cover ? 2u : 1u));
+        assert(!ic.resumeAtDisarm && !ic.resumePending && !ic.ends && gTapLine == gTapDone);
+        gTouchSleeping = 1;
+    }
+    opd2515_touch_tap_wake = 1;
+}
+
+void testInvalidFrames() {
+    GoodixSession s;
+    TapChip chip{s};
+    armDouble(s);
+    for (unsigned len : {0u, 15u, 128u, 4097u, 65535u}) {
+        ic = {};
+        ic.uplink(len);
+        assert(!chip.listen() && !ic.clears && !ic.fullReads && !ic.wakes);
+    }
+    ic = {};
+    ic.uplink();
+    ic.frame[12] ^= 1;
+    assert(!chip.listen() && !ic.clears && !ic.fullReads);
+    ic = {};
+    ic.uplink(0x110); // valid legacy length overlaps new16's reset flag
+    seal(ic.frame, 16);
+    assert(!chip.listen() && !ic.clears && !ic.fullReads && ic.eventReads == 1);
+    ic = {};
+    ic.watchdogReset();
+    assert(!chip.listen() && !ic.eventClears && !ic.wakes);
+    assert(ic.eventReads == 1); // confirmed reset, no speculative recheck
+    ic = {};
+    ic.releaseAt = 500;
+    assert(!chip.listen() && !ic.ends && ic.ms <= 20);
+    assert(!prepareGoodixRead(s, 0x1036c, SIZE_MAX, 3));
+    assert(!prepareGoodixRead(s, 0x1036c, 16, UINT32_MAX));
+}
+
+void testWakeDelivery() {
+    GoodixSession s;
+    TapChip chip{s};
+    armDouble(s);
+    for (unsigned corruption : {0u, 6u, 41u}) {
+        ic = {};
+        ic.tap();
+        if (corruption) ic.event[corruption] ^= 1;
+        tapLineFell();
+        assert(chip.listen() && ic.ends == 1 && ic.eventClears == 1);
+        assert(ic.wakes == (corruption ? 0u : 1u) && gTapDone == gTapLine);
+    }
+    ic = {};
+    memcpy(ic.event, Event(0x4c).d, 42);
+    assert(chip.listen() && ic.ends == 1 && !ic.wakes);
+    ic = {};
+    ic.tap();
+    ic.releaseAt = 1000; // a verified event survives a subsequent release failure
+    assert(!chip.listen() && ic.wakes == 1 && !ic.ends);
+}
+
+void testDisarmRetry(bool lit) {
+    GoodixSession s;
+    ic = {};
+    opd2515_touch_tap_wake = 1;
+    tapDark(s);
+    tapDark(s); // stable GEST, retry counter cleared
+    assert(s.tap.is == kWaitsForTap && ic.arms == 1);
+    ic.disarms = 0;
+    ic.failDisarm = true;
+    opd2515_touch_tap_wake = 0;
+    gTouchSleeping = lit ? 0 : 1;
+    for (unsigned i = 0; i < 12; ++i) {
+        if (lit) tapLit(s);
+        else tapDark(s);
+        assert(s.tap.is == kUnknown && s.tap.armedMode == kTapWakeOff);
+        assert(ic.resets == 1 && !ic.sleeps && ic.arms == 1);
+    }
+    assert(ic.disarms == 10);
+    ic.failDisarm = false;
+    for (unsigned i = 13; i < 50; ++i) {
+        if (lit) tapLit(s);
+        else tapDark(s);
+    }
+    assert(s.tap.is == kUnknown && ic.disarms == 10);
+    if (lit) tapLit(s);
+    else tapDark(s);
+    assert(s.tap.is == (lit ? kRunning : kAsleep) && ic.sleeps == (lit ? 0u : 1u));
+    assert(ic.disarms == 11 && ic.resets == 2);
+    opd2515_touch_tap_wake = 1;
+    gTouchSleeping = 1;
+}
+
+void testFailedArmCleanup() {
+    for (bool sleep : {false, true}) {
+        GoodixSession s;
+        ic = {};
+        opd2515_touch_dark_sleep = sleep;
+        ic.failArmRollback = true;
+        tapDark(s);
+        assert(ic.arms == 1 && s.tap.refused && s.tap.is == kUnknown);
+        assert(ic.disarms == 1 && ic.resets == 1 && !ic.sleeps);
+        for (unsigned i = 2; i < 100; ++i) {
+            tapDark(s);
+            assert(s.tap.is == kUnknown && ic.arms == 1 && ic.resets == 1 && !ic.sleeps);
+        }
+        assert(ic.disarms == 11);
+        ic.failDisarm = false;
+        tapDark(s);
+        assert(s.tap.is == (sleep ? kAsleep : kRunning) && ic.sleeps == unsigned(sleep));
+        assert(ic.disarms == 12 && ic.resets == 2);
+    }
+    opd2515_touch_dark_sleep = 1;
+}
+
+void testCleanupDuringWake() {
+    // A tap can be delivered during entry before the unmask fails, or
+    // during a failed frame drain. Cleanup must continue during wake grace.
+    for (bool entry : {true, false}) {
+        GoodixSession s;
+        ic = {};
+        if (entry) {
+            ic.tap();
+            ic.failArmRollback = true;
+        } else {
+            tapDark(s);
+            ic.uplink();
+            ic.race = Race::NewFrameTap;
+            ic.failDisarm = true;
+        }
+        tapDark(s);
+        assert(s.tap.wakeRequested && ic.wakes == 1 && s.tap.is == kUnknown);
+        const unsigned initial = ic.disarms;
+        tapDark(s);
+        assert(ic.disarms == initial + 1 && !ic.sleeps && ic.resets == 1);
+        ic.failDisarm = false;
+        tapDark(s);
+        tapDark(s);
+        assert(ic.disarms == initial + 2 && ic.arms == 1 && ic.resets == 1 && ic.wakes == 1);
+        tapLit(s);
+        assert(s.tap.is == kRunning && ic.resets == 2 && !ic.sleeps);
+    }
+
+    // Expiring the wake grace period must not restart the rapid retries.
+    GoodixSession s;
+    ic = {};
+    ic.tap();
+    ic.failArmRollback = true;
+    tapDark(s);
+    opd2515_touch_tap_wake = 0;
+    for (unsigned poll = 2; poll < 50; ++poll) tapDark(s);
+    assert(ic.disarms == 10 && ic.resets == 1 && !ic.sleeps && ic.wakes == 1);
+    ic.failDisarm = false;
+    tapDark(s);
+    assert(s.tap.is == kAsleep && ic.disarms == 11 && ic.sleeps == 1 && ic.wakes == 1);
+    opd2515_touch_tap_wake = 1;
+}
+
+void testResetDuringDrain() {
+    for (auto race : {Race::ResetDuringRead, Race::ResetDuringClear}) {
+        GoodixSession s;
+        armDouble(s);
+        TapChip chip{s};
+        ic = {};
+        ic.uplink();
+        ic.race = race;
+        const auto before = gIcResetCnt;
+        assert(!chip.listen() && !ic.wakes && !ic.ends && !ic.eventClears);
+        assert(ic.eventReads == (race == Race::ResetDuringRead ? 2u : 3u));
+        assert(gIcResetCnt == before + 1);
+    }
+}
+
+void testTransientGestureRead(uint32_t mode) {
+    opd2515_touch_tap_wake = mode;
+    const uint8_t code = mode == kTapWakeSingle ? 0x4c : 0xcc;
+    for (bool entry : {false, true}) {
+        GoodixSession s;
+        ic = {};
+        if (!entry) tapDark(s);
+        ic.eventReads = 0;
+        ic.failedEventReads = 1;
+        ic.tapCode = code;
+        ic.tap();
+        if (entry) {
+            tapDark(s);
+        } else {
+            TapChip chip{s, mode};
+            assert(!chip.listen()); // inspect the event before any recovery reset
+        }
+        assert(ic.eventReads == 2 && ic.eventClears == 1 && ic.wakes == 1);
+        assert(s.tap.wakeRequested && ic.resets == 1 && ic.commands == 1);
+        tapLit(s);
+    }
+    // A retry is a single wake-only transaction with the original deadline.
+    enum class Fault { ReadAgain, WrongMode, Corrupt, Cover, Cancel, Expire };
+    for (Fault fault : {Fault::ReadAgain, Fault::WrongMode, Fault::Corrupt, Fault::Cover, Fault::Cancel, Fault::Expire}) {
+        GoodixSession s;
+        ic = {};
+        s.tap.is = kWaitsForTap;
+        s.tap.armedMode = mode;
+        TapChip chip{s, mode};
+        ic.failedEventReads = fault == Fault::ReadAgain ? 2 : 1;
+        ic.tapCode = code;
+        if (fault == Fault::WrongMode) ic.tapCode = code == 0xcc ? 0x4c : 0xcc;
+        ic.tap();
+        if (fault == Fault::Corrupt) ic.event[41] ^= 1;
+        if (fault == Fault::Cover) ic.closed = true;
+        if (fault == Fault::Cancel) ic.cancelAt = 2;
+        if (fault == Fault::Expire) ic.expireAt = 2;
+        assert(!chip.listen() && !ic.wakes && !ic.ends && ic.eventReads == 2);
+        assert(ic.eventClears == (ic.closed ? 1u : 0u));
+        gTouchSleeping = 1;
+    }
+    opd2515_touch_tap_wake = 1;
+}
+
+void testRecheckCompletion() {
+    for (bool matched : {false, true}) {
+        GoodixSession s;
+        ic = {};
+        tapDark(s);
+        ic.failedEventReads = ic.eventReads + 1;
+        if (matched) ic.tap();
+        tapLineFell();
+        TapChip chip{s};
+        assert(!chip.listen() && ic.wakes == unsigned(matched));
+        assert(!ic.resumePending && !ic.reading && ic.recheckReads == 1 && ic.finished == 1);
+        assert(gTapLine == gTapDone);
+    }
+    for (bool lit : {false, true}) {
+        GoodixSession s;
+        ic = {};
+        tapDark(s);
+        if (lit) tapLit(s);
+        else {
+            ic.closed = true;
+            tapDark(s);
+        }
+        assert(s.tap.is == (lit ? kRunning : kAsleep) && ic.sleeps == unsigned(!lit));
+        assert(!ic.reading && !ic.finished && !ic.recheckReads);
+    }
+}
+
+void testLateGesture() {
+    for (bool entry : {false, true}) {
+        GoodixSession s;
+        TapChip chip{s};
+        armDouble(s);
+        ic = {};
+        ic.uplink();
+        ic.race = Race::NewFrameTap;
+        // Two 14 ms reads exceed listen's 20 ms. Use two 28 ms reads
+        // for the same race in the 50 ms entry window.
+        ic.hbpMs = entry ? 28u : 14u;
+        assert(!(entry ? chip.gestures() : chip.listen()));
+        assert(ic.ms == (entry ? 70u : 28u) && ic.fullReads == 1 && !ic.clears);
+        assert(ic.eventReads == 2 && ic.eventClears == 1 && ic.wakes == 1);
+    }
+    // The deadline exception never overrides a display-on cancellation,
+    // including one that arrives during the final 42-byte transfer.
+    for (unsigned at : {3u, 4u}) {
+        GoodixSession s;
+        TapChip chip{s};
+        armDouble(s);
+        ic = {};
+        ic.uplink();
+        ic.race = Race::NewFrameTap;
+        ic.hbpMs = 14;
+        ic.cancelAt = at;
+        assert(!chip.listen() && ic.transfers == at && !ic.clears && !ic.eventClears && !ic.wakes);
+        gTouchSleeping = 1;
+    }
+    // Even the one late transfer after a long HBP burst has a deadline.
+    GoodixSession s;
+    TapChip chip{s};
+    armDouble(s);
+    ic = {};
+    ic.uplink();
+    ic.race = Race::NewFrameTap;
+    ic.hbpMs = 14;
+    ic.expireAt = 4;
+    assert(!chip.listen() && ic.transfers == 4 && !ic.eventClears && !ic.wakes);
+}
+
+void testWakeWait() {
+    for (bool entry : {false, true}) {
+        for (bool timeout : {false, true}) {
+            GoodixSession s;
+            TapChip chip{s};
+            if (!entry) armDouble(s);
+            ic = {};
+            ic.uplink();
+            ic.race = Race::NewFrameTap;
+            s.tap.dark(chip, true);
+            const unsigned initial = entry ? 1u : 0u;
+            assert(ic.wakes == 1 && ic.resets == initial && ic.commands == initial);
+            ic.frame[0] = 0;
+            ic.race = Race::None;
+            const unsigned polls = timeout ? 14u : 1u;
+            for (unsigned i = 0; i < polls; ++i) {
+                IOSleep(200);
+                s.tap.dark(chip, true);
+                assert(ic.resets == initial && ic.commands == initial && ic.wakes == 1);
+            }
+            if (timeout) {
+                IOSleep(200);
+                s.tap.dark(chip, true);
+                assert(ic.resets == initial + 1 && ic.commands == initial + 1);
+                assert(s.tap.is == kWaitsForTap && !s.tap.wakeRequested && !s.tap.waking);
+            }
+            gTouchSleeping = 0;
+            s.tap.lit(chip);
+            assert(s.tap.is == kRunning && !s.tap.wakeRequested && !s.tap.waking && ic.wakes == 1);
+            gTouchSleeping = 1;
+        }
+    }
+}
+
+void testTransferBudget() {
+    // GEST entry adds command, ACK, firmware to the seven drain transfers
+    // (event, HBP header, burst, event, HBP ACK, event, firmware).
+    for (bool entry : {false, true}) {
+        for (bool cancel : {false, true}) {
+            for (unsigned at = 1; at <= (entry ? 10u : 7u); ++at) {
+                GoodixSession s;
+                TapChip chip{s};
+                armDouble(s);
+                ic = {};
+                ic.uplink();
+                if (cancel) ic.cancelAt = at;
+                else ic.expireAt = at;
+                assert(!(entry ? chip.gestures() : chip.listen()));
+                // Only a dark-screen drain timeout gets a final GEST read.
+                const bool finalRead = !cancel && (!entry || at > 3u);
+                assert(ic.transfers == at + static_cast<unsigned>(finalRead) && !ic.arms && !ic.ends && !ic.wakes);
+                gTouchSleeping = 1;
+            }
+        }
+    }
+    GoodixSession s;
+    TapChip chip{s};
+    armDouble(s);
+    ic = {};
+    ic.uplink();
+    ic.race = Race::NewFrameTap;
+    ic.expireAt = 3;
+    assert(!chip.listen() && ic.transfers == 5 && !ic.clears && ic.eventClears == 1 && ic.wakes == 1);
+    ic = {};
+    ic.tap();
+    ic.cancelAt = 1;
+    assert(!chip.listen() && ic.transfers == 1 && !ic.eventClears && !ic.wakes);
+    assert(!chip.gestures() && ic.transfers == 1);
+    gTouchSleeping = 1;
+}
+
+void testPreReset() {
+    GoodixSession s;
+    TapChip chip{s};
+    gTouchSleeping = 0;
+    ic = {};
+    armDouble(s);
+    ic.tap();
+    s.tap.lit(chip);
+    assert(ic.reset && s.tap.is == kRunning && !ic.eventClears && !ic.wakes);
+    assert(ic.diagnosticReads == 1 && ic.fwReads == 2); // includes the normal post-reset scan
+    assert(strstr(ic.log, "[touch-tap] pre-reset fw=GEST 0x10274 ok=1 hdr=20 00 00 00 cc lvl=0"));
+    ic = {};
+    armDouble(s);
+    ic.failVersion = true;
+    s.tap.lit(chip);
+    assert(ic.reset && !ic.eventReads && ic.fwReads == 2);
+    for (Race race : {Race::None, Race::NewFrameTap}) {
+        gTouchSleeping = 1;
+        ic = {};
+        armDouble(s);
+        ic.race = race;
+        if (race == Race::None) ic.tap();
+        else ic.uplink();
+        s.tap.dark(chip, true);
+        assert(ic.wakes == 1 && ic.eventClears == 1 && !ic.clears && !ic.arms && !ic.reset);
+        gTouchSleeping = 0;
+        s.tap.lit(chip);
+        assert(ic.reset && !ic.diagnosticReads && ic.fwReads == 1 && !s.tap.wakeRequested);
+    }
+    gTouchSleeping = 1;
+}
+
+void testSingleTapDrain() {
+    opd2515_touch_tap_wake = 2;
+    for (bool entry : {false, true}) {
+        for (Race race : {Race::DuringRead, Race::DuringClear, Race::NewFrameTap, Race::BadHeaderTap, Race::LostAck}) {
+            GoodixSession s;
+            ic = {};
+            if (!entry) {
+                tapDark(s);
+                assert(s.tap.armedMode == kTapWakeSingle && ic.arms == 1);
+            }
+            ic.race = race;
+            ic.tapCode = 0x4c;
+            ic.uplink();
+            tapDark(s); // no ISR: INT low or an event during GEST entry
+            assert(ic.wakes == 1 && ic.eventClears == 1 && s.tap.wakeRequested);
+            assert(ic.commands == 1 && ic.resets == 1);
+            tapDark(s);
+            assert(ic.wakes == 1 && ic.commands == 1 && ic.resets == 1);
+            tapLit(s);
+            assert(s.tap.is == kRunning && !s.tap.wakeRequested && !ic.diagnosticReads);
+        }
+    }
+
+    // A final read after a failed HBP burst may only acknowledge the
+    // matching gesture with both checksums valid.
+    for (unsigned corrupt : {0u, 6u, 41u}) {
+        GoodixSession s;
+        ic = {};
+        tapDark(s);
+        ic.race = Race::NewFrameTap;
+        ic.tapCode = corrupt ? 0x4c : 0xcc;
+        ic.corruptTap = corrupt;
+        ic.uplink();
+        TapChip chip{s, kTapWakeSingle};
+        assert(!chip.listen() && !ic.wakes && !ic.eventClears && !ic.clears);
+    }
+
+    for (bool closed : {false, true}) {
+        GoodixSession s;
+        ic = {};
+        tapDark(s);
+        ic.race = Race::DuringRead;
+        ic.tapCode = 0x4c;
+        ic.closeDuringRead = closed;
+        ic.uplink();
+        // A double tap preceding the matching single tap must not mask it.
+        memcpy(ic.event, Event(0xcc).d, sizeof(ic.event));
+        tapDark(s);
+        assert(ic.wakes == (closed ? 0u : 1u) && ic.eventClears == 2);
+        if (closed) {
+            tapDark(s);
+            assert(s.tap.is == kAsleep && ic.sleeps == 1);
+        }
+        tapLit(s);
+    }
+
+    GoodixSession s;
+    ic = {};
+    tapDark(s);
+    ic.tap();  // double tap while waiting for a single tap
+    tapDark(s);
+    assert(ic.wakes == 0 && s.tap.armedMode == kTapWakeSingle);
+    ic.tapCode = 0x4c;
+    ic.tap();
+    opd2515_touch_tap_wake = 1; // the pending event belongs to the previously armed mode
+    tapDark(s);
+    assert(ic.wakes == 1 && ic.commands == 1);
+    tapLit(s);
+}
 
 void testCommand() {
     static const uint8_t kStock[5] = {0xa6, 0x7f, 0xff, 0xff, 0xff}, kSingleTap[5] = {0xa6, 0xff, 0xef, 0xff, 0xff};
@@ -75,6 +914,26 @@ void testEvents() {
     uint8_t bus[42];
     memset(bus, 0xff, sizeof(bus));   // the bus without an answer
     assert(tapOf(bus) == Tap::kDamaged);
+}
+
+// Both HBP layouts can report a zero-length reset when leaving GEST.
+// Even a sequence/length byte equal to the double-tap code is not a gesture.
+void testHbpResetAfterGestures() {
+    for (const auto layout : {kHbpProtoLegacy14, kHbpProtoNew16}) {
+        uint8_t frame[42] = {0x80u};
+        if (layout == kHbpProtoLegacy14) {
+            frame[4] = 0xccu;
+            frame[9] = 0x80u;
+            seal(frame, 14);
+        } else {
+            frame[7] = 0x01u;
+            seal(frame, 16);
+        }
+        GoodixHbpProto detected = kHbpProtoAuto;
+        const auto header = parseGoodixHbpHeader(frame, detected, 3092u);
+        assert(detected == layout && header.status == kHbpHdrOk && header.hasReset && header.frameLen == 0);
+        assert(tapOf(frame) == Tap::kNothing);
+    }
 }
 
 // Made like the recorded first picture (1499 of 1536 cells 0, 21 cells 0xffff, 16 something else). The untouched panel reads 9755 to 10100, a firm finger takes 255 away.
@@ -149,7 +1008,7 @@ struct Chip {
     bool line = false, noLine = false, deaf = false, lies = false, refuses = false, taps = false, badRead = false;
     uint32_t resets = 0u, goodResets = 0u, failResets = 0u, lit = 0u, sleeps = 0u, asked = 0u;   // so many of the next resets are good, then so many go wrong
 
-    void lineOff() { line = false; }
+    bool lineOff() { line = false; return true; }
     bool reset() {
         assert(!line);
         ++resets;
@@ -326,6 +1185,9 @@ void testStartsByItself() {   // a reset of its own, or a tap that cannot be rea
             if (t.tap.is == kWaitsForTap) t.chip.does = Chip::kScans;
             t.dark();
             if (i == 9u) assert(t.chip.rests(kWaitsForTap));
+            // Even at the first deferred retry, a failed read must leave
+            // GPIO55 disarmed. A held LOW would abort the next PSCI sleep.
+            if (i == 10u) assert(t.tap.is == kUnknown && !t.chip.line);
         }
         assert(t.tap.refused && t.chip.rests(kRunning) && t.chip.resets == before + 12u);
         t.lit();
@@ -438,10 +1300,30 @@ void testSingleTapAndHallCoverGuard() {
 } // namespace
 
 int main() {
+    testDisarmRetry(false);
+    testDisarmRetry(true);
+    testFailedArmCleanup();
+    testCleanupDuringWake();
+    testResetDuringDrain();
+    testTransientGestureRead(kTapWakeDouble);
+    testTransientGestureRead(kTapWakeSingle);
+    testRecheckCompletion();
+    testLateGesture();
+    testWakeWait();
+    testGestureRelease();
+    testFrameRaces();
+    testHbpAckFailure();
+    testResumeDuringFailedAck(kTapWakeDouble);
+    testResumeDuringFailedAck(kTapWakeSingle);
+    testInvalidFrames();
+    testWakeDelivery();
+    testTransferBudget();
+    testPreReset();
     testCommand();
     testSleepCommand();
     testFirmwareName();
     testEvents();
+    testHbpResetAfterGestures();
     testFirstPicture();
     testPen();
     testOff();
@@ -456,6 +1338,7 @@ int main() {
     testBroken();
     testFailures();
     testSingleTapAndHallCoverGuard();
-    printf("touch_tap_host_test: ALL PASSED (commands, events, first picture, pen, nights asleep or waiting for a tap, resets that fail, single-tap & hall guard)\n");
+    testSingleTapDrain();
+    printf("touch_tap_host_test: ALL PASSED (GEST release, HBP races, deadlines, pre-reset, single/double tap, Hall guard, dark sleep, pen, reset recovery)\n");
     return 0;
 }
