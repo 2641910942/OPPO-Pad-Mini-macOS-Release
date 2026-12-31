@@ -81,6 +81,7 @@ KeepCounts *vt_host_kept;             // allocated with the first program that d
 volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
 volatile uint32_t vt_host_frames_skipped;   // of those, never given to the device (a temporal layer above the kept ones)
 volatile uint32_t vt_host_ten_bit_frames, vt_host_widened_frames;   // given to a Main 10 encoder: with ten bits, with eight (widened)
+volatile uint32_t vt_host_frames_decoded;     // handed over by a decoder: how the display knows a film (Opd2515DispIdle.h)
 volatile uint32_t vt_host_frames_hidden;      // AV1 and VP9: given in a sample that shows nothing (VtHidden.h)
 volatile uint32_t vt_host_frames_too_large;   // refused: more than the decoder's input buffer holds
 volatile uint32_t vt_host_error_stage;
@@ -1411,6 +1412,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
         if (sendDemt(s, e, message, request, frame, sync)) pictureOut(s);
         ++s->statOut;
         s->lastOutAt = mach_absolute_time();
+        __atomic_fetch_add(&vt_host_frames_decoded, 1u, __ATOMIC_RELAXED);
         return true;
     }
     // Dbuf: a pixel buffer for the frame -- not while the guest is not answering (DbufPauseMs after one went unanswered: each
@@ -1459,6 +1461,7 @@ __attribute__((noinline)) bool emitFrame(Session *s, unsigned index, int64_t fra
     if (sendDemt(s, e, message, emit, frame, sync)) pictureOut(s);
     ++s->statOut;
     s->lastOutAt = mach_absolute_time();
+    __atomic_fetch_add(&vt_host_frames_decoded, 1u, __ATOMIC_RELAXED);
     return false;
 }
 

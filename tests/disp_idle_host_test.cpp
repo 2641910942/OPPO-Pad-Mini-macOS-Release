@@ -36,6 +36,199 @@ static void stillPicture(uint32_t userHz, uint32_t lowHz) {
     assert(reg == 0x80000001u && panel == userHz);
 }
 
+// A panel that takes a new picture with each of its frames, a film (thousandths of a picture a second), the video decoder, which makes its pictures
+// `burst` at a time, something else that moves, and a decoder whose pictures nobody sees (behind). Of a thousand pictures of the film `lost` do not
+// come in time, whichever they are. The driver looks every 12 ms, and the panel runs at 60 Hz or 120 Hz as it wants.
+struct Tablet {
+    uint32_t film = 0, other = 0, behind = 0, burst = 1, lost = 0, dice = 1, films = kFilms30;
+    bool decoder = true, off = false;
+    uint32_t sinceInput = kNever, panel = 120u, switches = 0u, lowMs = 0u, still = 0u;
+    State s{};
+    uint32_t ms = 0xffffff00u, flips = 0xfffffff0u, decoded = 0xffffffc0u;   // all three pass zero on the way
+    uint64_t sinceTe = 0u, filmDue = 0u, otherDue = 0u, decoderDue = 0u, behindDue = 0u;   // microseconds; billionths of a picture
+
+    static bool due(uint64_t &a, uint64_t add, uint64_t one) { a += add; const bool y = a >= one; a %= one; return y; }
+    void run(uint32_t forMs) {
+        constexpr uint64_t kOne = 1000000000u;
+        for (uint32_t end = forMs / 12u; end != 0u; --end) {
+            ms += 12u;
+            if (sinceInput != kNever) sinceInput += 12u;
+            const uint32_t te = 1000000u / panel, before = flips;
+            for (sinceTe += 12000u; sinceTe >= te; sinceTe -= te) {
+                bool f = due(filmDue, uint64_t{film} * te, kOne);
+                if (f) { dice = dice * 1103515245u + 12345u; f = (dice >> 16) % 1000u >= lost; }
+                const bool o = due(otherDue, uint64_t{other} * te, kOne);
+                if (f || o) ++flips;
+            }
+            if (decoder) for (decoderDue += uint64_t{film} * 12000u; decoderDue >= kOne * burst; decoderDue -= kOne * burst) decoded += burst;
+            for (behindDue += uint64_t{behind} * 12000u; behindDue >= kOne; behindDue -= kOne) ++decoded;
+            const Want w = step(s, ms, flips, sinceInput, off, films, decoded);
+            if (flips != before) still = 0u; else still += 12u;
+            assert(!w.slowRefresh || still >= kSlowAfterMs - 12u);
+            const uint32_t want = w.lowRate ? 60u : 120u;
+            if (want != panel) { panel = want; ++switches; }
+            if (panel == 60u) lowMs += 12u;
+        }
+    }
+    uint32_t until(uint32_t hz, uint32_t mostMs) { uint32_t n = 0u; while (panel != hz && n < mostMs) { run(12u); n += 12u; } return n; }
+    void touch() { sinceInput = 0u; }
+};
+
+static void films() {
+    // 60 Hz is for a film of 30 (and the 29.97 of television): each picture for two frames of the panel. One of 60 (59.94) only when asked for.
+    for (const uint32_t films : {0u, kFilms30, kFilms60})
+        for (const uint32_t rate : {23976u, 24000u, 25000u, 26000u, 27000u, 29970u, 30000u, 33000u, 34000u, 36000u, 40000u, 45000u, 48000u, 50000u, 54000u, 59940u, 60000u,
+                                    66000u, 72000u, 90000u, 120000u}) {
+            const uint32_t whole = (rate + 500u) / 1000u;
+            const bool taken = (whole == 30u && films != 0u) || (whole == 60u && films == kFilms60);
+            Tablet t; t.film = rate; t.films = films;
+            t.run(4000u); assert(t.panel == 120u);                    // not in its first seconds
+            t.run(4000u); assert((t.panel == 60u) == taken);
+            t.run(592000u);                                           // ten minutes
+            assert(taken ? t.lowMs >= 540000u : t.lowMs == 0u);
+            assert(whole != 30u || t.switches == (taken ? 1u : 0u));
+        }
+    // Beside something small that moves (a spinner, a progress bar), 24, 25, 48 and 50 are more pictures a second, 30 or 60 perhaps, but still not even:
+    // never, also not with a player that decodes a second ahead at some time.
+    for (const uint32_t rate : {23976u, 24000u, 25000u, 48000u, 50000u}) for (uint32_t other = 1000u; other <= 30000u; other += 1000u)
+        for (const uint32_t burst : {1u, 4u, 8u, 12u, 16u}) for (const uint32_t ahead : {0u, 10u, 30u}) for (const uint32_t at : {3000u, 3400u, 3800u}) {
+            Tablet t; t.films = kFilms60; t.film = rate; t.other = other; t.burst = burst; t.filmDue = uint64_t{other} * 31000u;
+            t.run(at); t.decoded += ahead;
+            t.run(57000u); assert(t.lowMs == 0u);
+        }
+    // Players decode several pictures at once.
+    for (const uint32_t burst : {4u, 8u, 15u}) {
+        Tablet t; t.film = 30000u; t.burst = burst;
+        t.run(600000u); assert(t.lowMs >= 570000u && t.switches <= 3u);
+    }
+    // The same rates without the video decoder: a game, a page that moves by itself, a screen that is recorded, a film that the CPU decodes.
+    for (const uint32_t rate : {30000u, 60000u}) {
+        Tablet t; t.film = rate; t.decoder = false; t.films = kFilms60;
+        t.run(120000u); assert(t.lowMs == 0u);
+        t.decoded += 5000u;                                           // a clip that was read as fast as it goes, and never shown
+        t.run(120000u); assert(t.lowMs == 0u);
+        for (const uint32_t behind : {rate / 2u, rate + rate / 4u, rate * 2u, 400000u}) {   // or one that is read all the time, an export
+            t.behind = behind; t.run(120000u); assert(t.lowMs == 0u);
+        }
+    }
+    {   // The clock in the menu bar beside a film is no reason to switch. Something that moves is, at once, also after a pause and when the film is over.
+        Tablet t; t.film = 30000u; t.other = 1000u;
+        for (uint32_t i = 0u; i < 20u; ++i) { t.run(30000u); t.otherDue = (t.otherDue + 370000000u) % 1000000000u; }
+        assert(t.panel == 60u && t.switches == 1u);
+        t.other = 60000u; assert(t.until(120u, 1000u) <= 240u);
+        t.run(60000u); assert(t.panel == 120u && t.switches == 2u);
+    }
+    for (const uint32_t other : {60000u, 90000u, 120000u}) for (const uint32_t pause : {0u, 5000u}) for (uint32_t phase = 0u; phase < 1000u; phase += 48u) {
+        Tablet t; t.film = 30000u;
+        t.run(20000u + phase); assert(t.panel == 60u);
+        if (pause != 0u) { t.film = 0u; t.run(pause); assert(t.panel == 60u && t.switches == 1u); }   // the picture stands still: the low rate stays
+        t.other = other; assert(t.until(120u, 1000u) <= 240u);
+    }
+    for (const uint32_t other : {20000u, 24000u, 40000u}) {           // slower than that: within two seconds
+        Tablet t; t.film = 30000u; t.run(20000u); assert(t.panel == 60u);
+        t.other = other; assert(t.until(120u, 5000u) <= 2000u);
+    }
+    // Beside a film of 60 it cannot be seen at 60 Hz. The panel looks at the full rate again and again, and stays there when it finds it.
+    for (const uint32_t begins : {8000u, 14000u, 26000u, 50000u, 100000u, 400000u}) {
+        Tablet t; t.film = 60000u; t.films = kFilms60;
+        t.run(begins); t.other = 120000u;
+        t.run(82000u); assert(t.panel == 120u);
+        const uint32_t before = t.switches;
+        t.run(60000u); assert(t.panel == 120u && t.switches == before);
+    }
+    for (const uint32_t rate : {30000u, 60000u}) {                    // A finger: the full rate with the next look, for some seconds after the last touch.
+        Tablet t; t.film = rate; t.films = kFilms60;
+        assert(t.until(60u, 10000u) < 8000u);
+        t.touch(); t.run(12u); assert(t.panel == 120u);
+        t.run(5000u); assert(t.panel == 120u);
+        t.run(3000u); assert(t.panel == 60u);
+    }
+    {   // Late pictures for a third of a second: forgiven.
+        Tablet t; t.film = 30000u;
+        t.run(10000u); assert(t.panel == 60u);
+        t.film = 20000u; t.run(300u); t.film = 30000u; t.run(5000u); assert(t.panel == 60u && t.switches == 1u);
+    }
+    // A player that loses one picture of a hundred is known within half a minute. One that is not fast enough does not switch the panel to and fro all the
+    // time: no more than ten times in ten minutes (a film of 60: with the looks at the full rate thirty).
+    for (const uint32_t rate : {30000u, 60000u}) for (uint32_t lost = 0u; lost <= 130u; lost += 10u) {
+        Tablet t; t.film = rate; t.lost = lost; t.films = kFilms60;
+        t.run(30000u); assert(lost > 10u || rate != 30000u || t.lowMs != 0u);
+        t.run(570000u); assert(t.switches <= (rate == 30000u ? 10u : 30u));
+    }
+    // Films that broke off make the panel wait longer, but not for the next one: nobody touches the tablet between two of a list.
+    for (const uint32_t rate : {30000u, 60000u}) {
+        Tablet t; t.film = rate; t.films = kFilms60;
+        for (uint32_t n = 0u; n < 4u; ++n) { assert(t.until(60u, 60000u) < 60000u); t.other = 120000u; t.run(20000u); t.other = 0u; }
+        if (rate == 30000u) assert(t.until(60u, 60000u) > 15000u);    // the same film: by now it has to be steady for long
+        t.film = 0u; t.other = 120000u; t.run(12000u); t.other = 0u; assert(t.panel == 120u);
+        t.film = rate; assert(t.until(60u, 60000u) < 9000u);          // another
+    }
+    // A film that has to load again and again, with something turning meanwhile, is the same film: the panel is not switched to and fro.
+    for (const uint32_t rate : {30000u, 60000u}) for (const uint32_t gap : {2000u, 3000u, 5000u, 8000u}) {
+        Tablet t; t.film = rate; t.films = kFilms60;
+        for (uint32_t past = 0u; past < 600000u; past += 10000u + gap) { t.film = rate; t.other = 0u; t.run(10000u); t.film = 0u; t.other = 60000u; t.run(gap); }
+        assert(rate != 30000u || t.switches <= 10u);
+    }
+    {   // The decoder's batches as the tablet showed them (int68, 2026-12-30: pictures decoded in each second of a film of 60 that lost none).
+        static const uint32_t made[] = {60, 61, 59, 57, 60, 58, 69, 60, 57, 58, 57, 60, 64, 65, 59, 58, 59, 58, 63, 65, 60, 57, 59, 58, 67, 62, 59, 57, 57, 63, 65, 55, 58, 62,
+                                        67, 58, 56, 59, 64, 61, 61, 60, 56, 59, 69, 61, 57, 56, 59, 70, 58, 57, 57};
+        constexpr uint32_t kMade = sizeof made / sizeof made[0];
+        for (uint32_t from = 0u; from < kMade; ++from) {              // whichever second the film is looked at first
+            Film g; filmReset(g, 0u, 0u, 0u);
+            uint32_t all = 0u, seen = 0u;
+            for (uint32_t n = 0u; n < kMade; ++n) { all += made[(from + n) % kMade]; if (filmStep(g, (n + 1u) * 1000u, (n + 1u) * 60u, all, 15u, kFilms60)) ++seen; }
+            assert(g.need == kFilmWindows && seen >= 38u);
+        }
+        Film f; filmReset(f, 0u, 0u, 0u);
+        uint32_t decoded = 0u, ms = 0u, flips = 0u, low = 0u, broke = 0u;
+        for (const uint32_t n : made) { decoded += n; ms += 1000u; flips += 60u; if (filmStep(f, ms, flips, decoded, 15u, kFilms60)) ++low; if (f.missed || f.rate == 0u) ++broke; }
+        assert(broke == 0u && low >= 40u);
+        // A film of 50 with something small beside it is 60 as well, but not a film of 60.
+        filmReset(f, 0u, 0u, 0u); decoded = ms = flips = low = 0u;
+        for (uint32_t n = 0u; n < 60u; ++n) { decoded += 50u; ms += 1000u; flips += 60u; if (filmStep(f, ms, flips, decoded, 15u, kFilms60)) ++low; }
+        assert(low == 0u);
+    }
+    {   // The screen goes off and on; the switch is turned off while a film runs.
+        Tablet t; t.film = 30000u;
+        t.run(10000u); assert(t.panel == 60u); t.off = true; t.run(12u); assert(t.panel == 120u);
+        t.run(5000u); t.off = false; t.run(4000u); assert(t.panel == 120u);
+        t.run(4000u); assert(t.panel == 60u);
+        t.films = 0u; t.run(240u); assert(t.panel == 120u);
+        t.run(20000u); assert(t.panel == 120u);
+    }
+}
+
+// The switch for films inside the controller: for films of 30 at the start, and a preset leaves it as it is.
+static void filmSwitch() {
+    const auto play = [](Controller &c, uint32_t user, uint32_t &ms, uint32_t &pictures) {   // twenty seconds of a film of 30, a look every 10 ms
+        for (uint32_t i = 1u; i <= 2000u; ++i) {
+            ms += 10u;
+            if (i % 10u == 3u || i % 10u == 6u || i % 10u == 9u) ++pictures;
+            (void)tickController(c, ms, pictures, kNever, false, user, c.idleLow != 0u ? 60u : user, false, pictures);
+        }
+        return c.idleLow;
+    };
+    for (const uint32_t mode : { kProMotionOff, kProMotionBalanced, kProMotionSaver, kProMotionReading }) for (const uint32_t films : { 0u, kFilms30 }) {
+        Controller c{};
+        uint32_t ms = 1000u, pictures = 0u;
+        initController(c, true);
+        assert(c.films == kFilms30);
+        c.films = films;
+        assert(applyPreset(c, mode).ok && c.films == films);
+        assert(play(c, 120u, ms, pictures) == (films != 0u && mode != kProMotionOff ? 1u : 0u));
+        c.films = 0u;                                        // switched off while the film plays: the next picture is an animation again
+        assert(play(c, 120u, ms, pictures) == 0u);
+        c.films = films;
+        assert(play(c, 60u, ms, pictures) == 0u);            // the user has chosen 60 Hz: nothing to lower
+    }
+    Controller c{};
+    uint32_t ms = 1000u, pictures = 0u;
+    initController(c, true);
+    c.films = kFilms30;
+    c.idleRateHz = 90u;                                      // the rule was only made for a panel at 60
+    assert(play(c, 120u, ms, pictures) == 0u);
+}
+
 int main() {
     assert(slowAutoref(144, 10) == (kAutorefEnable | 14u));
     assert(slowAutoref(60, 10) == (kAutorefEnable | 6u));
@@ -225,5 +418,21 @@ int main() {
         assert(setIdleRate(cr, 0u) && cr.idleLow == 0u);
     }
 
+    films();
+    filmSwitch();
+
+    // The way down breaks off after its first command: the panel runs at 60 already. The way back to 120 must be sent.
+    {
+        Controller c{};
+        initController(c, true);
+        c.idleLow = 1u;
+        assert(workerTargetHz(c, 120u) == 60u);
+        const uint32_t cur = panelHzAfterSwitch(120u, 60u, false, true);
+        c.idleLow = 0u;
+        assert(workerTargetHz(c, 120u) == 120u && cur != 120u);
+        // The user picks 120 at 60 and it fails: nothing changes, so nobody sends the old 60 behind macOS' back.
+        assert(panelHzAfterSwitch(60u, 120u, false, false) == 60u);
+        assert(panelHzAfterSwitch(120u, 60u, true, true) == 60u && panelHzAfterSwitch(60u, 120u, true, false) == 120u);
+    }
     std::puts("disp_idle_host_test: OK");
 }

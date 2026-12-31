@@ -58,6 +58,7 @@ void sm8845_usbcon_register_reset_hook(void (*fn)(void));
 void sm8845_usbcon_printf(const char *fmt, ...) __printflike(1, 2);
 
 volatile uint32_t native_ufs_dpu_state = 0;
+extern volatile uint32_t vt_host_frames_decoded;   // qcom_iris/kernel/VtHost.cpp
 bool     opd2515_dpu_direct_start(void);
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 bool     opd2515_dpu_flip(uint32_t iova, uint32_t stride);
@@ -431,7 +432,7 @@ static volatile uint64_t gManualUntil = 0;
 static volatile int32_t  gBlCurPct  = 55;
 static volatile uint64_t gFpsSwitchBlGuardUntil = 0ULL;
 static volatile uint32_t gFpsTarget = 120u;
-static volatile uint32_t gFpsCur    = 120u; // what the panel runs at
+static volatile uint32_t gFpsCur    = 120u; // what the panel runs at, 0 = not known
 static volatile uint32_t gFpsUser   = 120u; // what macOS or `dpu fps` selected
 // Still picture / ProMotion controller (Opd2515DispIdle.h), serialized by gProMotionLock (outer to gArefLock).
 static IOLock *gProMotionLock = nullptr;
@@ -1020,7 +1021,7 @@ bool runDsiFpsSwitch(uint32_t hz, bool measureIntf, bool policy = false) {
     if (pktMap) pktMap->release();
     if (dsiMap) dsiMap->release();
     if (ok && !policy) __atomic_store_n(&gFpsUser, hz, __ATOMIC_RELEASE);
-    if (ok) __atomic_store_n(&gFpsCur, hz, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFpsCur, opd2515_dispidle::panelHzAfterSwitch(__atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE), hz, ok, policy), __ATOMIC_RELEASE);
     if (gDsiLock) IOLockUnlock(gDsiLock);
 
     if (ok && measureIntf) {
@@ -1481,7 +1482,7 @@ int opd2515DpuUsbconCmd(const char *line) {
             "  dpu ulps [on|off|test|status] - DSI0 sleep ULPS hot-switch & self-test\r\n"
             "  dpu vblank [on|off|status] - DPU 13.0 INTF_1 hardware VBlank IRQ status & hot-toggle\r\n");
         sm8845_usbcon_printf(
-            "  dpu idle [off|rate <0|60|90>|refresh <0..60>] - slow down while the picture is still\r\n");
+            "  dpu idle [off|rate <0|60|90>|refresh <0..60>|film <0|1|2>] - slow down while the picture is still; film 1: 60 Hz for a film of 30 too, 2: of 60 as well\r\n");
         return 1;
     }
     if (strcmp(arg, "probe") == 0)    { launchWorker(kMaskAll);     return 1; }
@@ -1505,7 +1506,7 @@ int opd2515DpuUsbconCmd(const char *line) {
         while (*p == ' ') ++p;
         uint32_t v = 0;
         bool bad = false;
-        bool doOff = false, doRate = false, doRefresh = false;
+        bool doOff = false, doRate = false, doRefresh = false, doFilm = false;
         if (strcmp(p, "off") == 0) {
             doOff = true;
         } else if (strncmp(p, "rate ", 5) == 0) {
@@ -1514,11 +1515,14 @@ int opd2515DpuUsbconCmd(const char *line) {
         } else if (strncmp(p, "refresh ", 8) == 0) {
             bad = !parseU32DecOrHex(p + 8, v) || v > 60u;
             doRefresh = !bad;
+        } else if (strncmp(p, "film ", 5) == 0) {
+            bad = !parseU32DecOrHex(p + 5, v) || v > opd2515_dispidle::kFilms60;
+            doFilm = !bad;
         } else if (*p != '\0') {
             bad = true;
         }
         if (bad) {
-            sm8845_usbcon_printf("\r\n[dpu] usage: dpu idle [off|rate <0|60|90>|refresh <0..60>]\r\n");
+            sm8845_usbcon_printf("\r\n[dpu] usage: dpu idle [off|rate <0|60|90>|refresh <0..60>|film <0|1|2>]\r\n");
             return 1;
         }
         bool needWorker = false;
@@ -1538,7 +1542,11 @@ int opd2515DpuUsbconCmd(const char *line) {
             __atomic_store_n(&gIdleRefreshHz, v, __ATOMIC_RELEASE);
             if (v == 0u) arefSet(false);
             publishIdlePaceMirrors(gPmCtrl.idlePaceFps, gPmCtrl.idlePaceAfterMs);
+        } else if (doFilm) {
+            gPmCtrl.films = v;
         }
+        const uint32_t films = gPmCtrl.films;
+        const opd2515_dispidle::Film film = gPmCtrl.idleState.film;
         sRate = gPmCtrl.idleRateHz;
         sRefresh = gPmCtrl.idleRefreshHz;
         sLow = gPmCtrl.idleLow;
@@ -1553,8 +1561,8 @@ int opd2515DpuUsbconCmd(const char *line) {
             arefSlowCnt = gArefSlowCnt;
             IOSimpleLockUnlockEnableInterrupt(gArefLock, irq);
         }
-        sm8845_usbcon_printf("\r\n[dpu] idle: rate=%u refresh=%u | panel=%u Hz selected=%u low=%u slow=%u autoref=0x%08x cnt(slow=%u low=%u high=%u)\r\n",
-                             sRate, sRefresh, __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE), opd2515_dpu_get_fps(),
+        sm8845_usbcon_printf("\r\n[dpu] idle: rate=%u refresh=%u film=%u (%u/s, %u windows, shown %u decoded %u) | panel=%u Hz selected=%u low=%u slow=%u autoref=0x%08x cnt(slow=%u low=%u high=%u)\r\n",
+                             sRate, sRefresh, films, film.rate, film.seen, film.shown, film.made, __atomic_load_n(&gFpsCur, __ATOMIC_ACQUIRE), opd2515_dpu_get_fps(),
                              sLow, arefSlow, vblankRdMdss(nullptr, opd2515_disp::kIntf1TearAutoref),
                              arefSlowCnt, sLowCnt, sHighCnt);
         return 1;
@@ -2477,6 +2485,14 @@ bool opd2515_dpu_set_promotion_mode(uint32_t mode) {
     return ar.ok;
 }
 
+// s6 tune screen.film, dpu idle film: the low rate is for films too.
+void opd2515_dpu_set_film(uint32_t films) {
+    if (!gProMotionLock || films > opd2515_dispidle::kFilms60) return;
+    IOLockLock(gProMotionLock);
+    gPmCtrl.films = films;
+    IOLockUnlock(gProMotionLock);
+}
+
 void opd2515_dpu_format_promotion_status(char *buf, uint32_t size) {
     if (!buf || size == 0u) return;
     opd2515_dispidle::Controller snap{};
@@ -2507,7 +2523,8 @@ void opd2515_dpu_idle_tick(uint32_t nowMs, uint32_t inputAgoMs, int off) {
     const bool hwVblank = (__atomic_load_n(&gVblankOptIn, __ATOMIC_ACQUIRE) != 0u);
     IOLockLock(gProMotionLock);
     const opd2515_dispidle::TickAction act = opd2515_dispidle::tickController(
-        gPmCtrl, nowMs, gDir.flipCount, inputAgoMs, off != 0 || !gDir.live, user, cur, hwVblank);
+        gPmCtrl, nowMs, gDir.flipCount, inputAgoMs, off != 0 || !gDir.live, user, cur, hwVblank,
+        __atomic_load_n(&vt_host_frames_decoded, __ATOMIC_RELAXED));
     if (act.active) {
         arefSet(act.wantSlowAutoref);
     }

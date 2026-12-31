@@ -27,7 +27,7 @@ extern "C" {
 //   platform-sleep   real sleep, every part goes off in order and comes back (Opd2515Sleep.cpp). It needs the sleep hooks in UniXNU/ArmCpu;
 //                    without them the tablet refuses to sleep, as before.
 //   opd-gpu-restart  a GPU that stands still for 6 s is restarted; only the program that caused it loses its work.
-//   opd-dispidle     a still picture: the panel at 60 Hz and ten transfers a second. A touch or movement brings the full rate back at once.
+//   opd-dispidle     a still picture: the panel at 60 Hz and ten transfers a second. A touch or movement brings the full rate back at once, but for a film of 30.
 //   opd-quiet        idle pollers share one 16 ms grid.
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
