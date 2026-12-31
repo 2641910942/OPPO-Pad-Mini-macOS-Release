@@ -1773,6 +1773,12 @@ static void bt_worker_thread(void *arg, wait_result_t wr) {
             bt_hw_recover("tx-fuse", false);
             continue;
         }
+        if (gCtrlUp && gHwReady && !gStopReq && opd_bt_le_refused_take(&gEngine, bt_now_ms())) {
+            sm8845_usbcon_printf("\r\n[bt] the controller refuses the legacy LE commands (first extended one since its reset: 0x%04x), #%u: started again\r\n",
+                                 gEngine.le_first_ext, gEngine.le_resets);
+            bt_hw_recover("legacy LE commands refused", true);
+            continue;
+        }
         if (gStopReq && gCtrlUp) {
             gStopReq = false;
             lck_mtx_lock(gBtLock);
@@ -1995,9 +2001,10 @@ static int cmd_bt(const char *line) {
             gEngine.sco_conn_hdl, gEngine.sco_conn_status, gEngine.sco_air_mode,
             gEngine.sco_tx_pkt_len, gEngine.sco_rx_pkt_len, gEngine.sco_nocp);
         sm8845_usbcon_printf(
-            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u crashes=%u\r\n",
+            "[bt] guard: consecFail=%u trips=%u rec=%u wedged=%u ios=0x%x sleeps=%u crashes=%u leRefused=%u(resets=%u not=%u ext=0x%04x)\r\n",
             gTxGuard.consec_fail, gTxGuard.trips, gTxGuard.recoveries,
-            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount, gCrash.seen);
+            gTxGuard.wedged ? 1u : 0u, gSe ? bt_rd32(gSe, 0x908u) : 0u, gRestCount, gCrash.seen,
+            gEngine.le_refused, gEngine.le_resets, gEngine.le_reset_not, gEngine.le_first_ext);
         sm8845_usbcon_printf(
             "[bt] assist: lerdy(on=%u injLen=%u injPhy=%u realLen=%u realPhy=%u host=%u) lesec(ms=%u inj=%u lateDrop=%u) lefix=0x%x lefeat=%u madvDis=%u ibsEn=%u mbn=%u h4rx=(%u,%u,%u,%u,%u,%u)\r\n",
             gEngine.lerdy_enabled ? 1u : 0u, gEngine.lerdy_inj_len, gEngine.lerdy_inj_phy,
@@ -2026,6 +2033,8 @@ static int cmd_bt(const char *line) {
         sm8845_usbcon_printf("\r\n[bt] shutdown requested\r\n");
         return 1;
     } else if (strcmp(arg, "reset") == 0) {
+        gEngine.le_provoke = 0u;   /* nothing of `bt refuse` stays, and the pauses begin at the front */
+        gEngine.le_resets = 0u;
         gResetReq = true;
         wakeup(&gWorkerWake);
         sm8845_usbcon_printf("\r\n[bt] hardware reset requested\r\n");
@@ -2033,6 +2042,12 @@ static int cmd_bt(const char *line) {
     } else if (strcmp(arg, "crash") == 0) {
         gCrashAsk = true;
         wakeup(&gWorkerWake);
+        return 1;
+    } else if (strcmp(arg, "refuse") == 0) {
+        gEngine.le_provoke = OPD_BT_LE_PROVOKE_RESETS;   /* when bluetoothd has reset it after this start */
+        gResetReq = true;
+        wakeup(&gWorkerWake);
+        sm8845_usbcon_printf("\r\n[bt] started again, and then made to refuse the legacy LE commands\r\n");
         return 1;
     } else if (strcmp(arg, "nvm") == 0) {
         gNvmDumpReq = true;

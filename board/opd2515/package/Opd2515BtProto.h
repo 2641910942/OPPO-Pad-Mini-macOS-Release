@@ -878,6 +878,13 @@ typedef struct {
     OpdBtChipErrStat chip_errs[OPD_BT_ERR_SLOTS];
     uint32_t         chip_err_count;
     uint32_t         chip_err_overflow;
+    uint32_t         le_refused, le_refused_ms;      /* legacy LE commands refused in a row and since when, see opd_bt_le_refused_note() */
+    uint32_t         le_resets, le_reset_ms;         /* starts anew because of that, lately, and when the last one was */
+    uint32_t         le_reset_not;                   /* it refused again, but the pause after the last start was not over */
+    uint32_t         le_storm_ms;                    /* when it last refused them all */
+    uint8_t          le_taken;                       /* it has taken one since then */
+    uint16_t         le_first_ext;                   /* the first extended command it got since its reset; 0: none */
+    uint8_t          le_provoke;                     /* `bt refuse`: resets by the host left after which it gets one on purpose */
 
     /* BLE Continuity Multi-Adv translator (0xFD48..0xFD4E -> Legacy LE Adv) */
     OpdBtMultiAdvSlot madv[OPD_BT_MULTI_ADV_MAX];
@@ -1315,6 +1322,66 @@ static inline void opd_bt_record_chip_err(OpdBtEngine *e, uint16_t op, uint8_t s
     }
 }
 
+/* ---- A controller that refuses every legacy LE command ----
+ * Bluetooth Core 5.4, Vol 4 Part E 3.1.1: the commands for LE advertising, scanning and connecting exist twice, legacy and extended. Once a
+ * controller has got one of the one kind it refuses all of the other with 0x0C (Command Disallowed) until it is reset. macOS uses the legacy
+ * ones here. About one start in 16 the WCN7750 refuses them from the beginning (0x2006, 0x2007, 0x2008, 0x200a, 0x200b, 0x200d, all 0x0C); why
+ * is not known. bluetoothd then repeats LE Create Connection for a paired device without a pause, 500 times a second.
+ * Sure sign: 0x2007 (Read Advertising Physical Channel Tx Power) has no other reason for 0x0C. Else 64 refused 0x200d within two
+ * seconds and none taken in between: a single one is normal while another attempt still runs. */
+#define OPD_BT_LE_REFUSED_LIMIT     64u
+#define OPD_BT_LE_REFUSED_WITHIN_MS 2000u       /* the real one: 500 a second */
+#define OPD_BT_LE_WELL_MS           21600000u   /* six hours */
+#define OPD_BT_LE_PROVOKE_RESETS    4u          /* bluetoothd may reset the controller more than once when it begins */
+
+/* Table 3.2 there, right column. */
+static inline bool opd_bt_le_extended_cmd(uint16_t op) {
+    return (op >= 0x2036u && op <= 0x204au) || op == 0x205cu || op == 0x205du;
+}
+static inline void opd_bt_le_sent_note(OpdBtEngine *e, uint16_t op) {
+    if (e->le_first_ext == 0u && opd_bt_le_extended_cmd(op)) e->le_first_ext = op;
+}
+
+static inline void opd_bt_le_refused_note(OpdBtEngine *e, uint16_t op, uint8_t st, uint32_t now_ms) {
+    if (op != 0x2007u && op != 0x200du) return;
+    if (st == 0u) e->le_taken = 1u;
+    if (st != 0x0cu) {
+        e->le_refused = 0u;
+        return;
+    }
+    if (op == 0x2007u) e->le_refused = OPD_BT_LE_REFUSED_LIMIT;
+    if (e->le_refused >= OPD_BT_LE_REFUSED_LIMIT) return;
+    if (e->le_refused == 0u || (uint32_t)(now_ms - e->le_refused_ms) > OPD_BT_LE_REFUSED_WITHIN_MS) {
+        e->le_refused = 0u;
+        e->le_refused_ms = now_ms;
+    }
+    e->le_refused++;
+}
+
+/* It may not help, and each time Bluetooth is away for seconds: three starts at once, then one each after ten minutes, an hour, and every six
+ * hours. That is at most eight in a day in which nothing helps. */
+static inline uint32_t opd_bt_le_reset_wait_ms(uint32_t resets) {
+    return resets < 3u ? 0u : resets == 3u ? 600000u : resets == 4u ? 3600000u : 21600000u;
+}
+
+/* True: start the controller anew now. It begins at the front again when the controller has taken such a command and then refused none in this
+ * way for six hours; quiet alone (nobody asked it anything) does not count. */
+static inline bool opd_bt_le_refused_take(OpdBtEngine *e, uint32_t now_ms) {
+    if (e->le_refused < OPD_BT_LE_REFUSED_LIMIT) return false;
+    e->le_refused = 0u;
+    e->le_provoke = 0u;
+    if (e->le_taken != 0u && (uint32_t)(now_ms - e->le_storm_ms) >= OPD_BT_LE_WELL_MS) e->le_resets = 0u;
+    e->le_taken = 0u;
+    e->le_storm_ms = now_ms;
+    if (e->le_resets != 0u && (uint32_t)(now_ms - e->le_reset_ms) < opd_bt_le_reset_wait_ms(e->le_resets)) {
+        e->le_reset_not++;
+        return false;
+    }
+    e->le_resets++;
+    e->le_reset_ms = now_ms;
+    return true;
+}
+
 /* ---- Filter Accept List & Resolving List helpers ---- */
 static inline int opd_bt_fal_find(const OpdBtEngine *e, uint8_t addr_type, const uint8_t addr[6]) {
     for (uint32_t i = 0u; i < OPD_BT_FAL_MAX; ++i) {
@@ -1479,6 +1546,16 @@ static inline bool opd_bt_push_chip_cmd(OpdBtEngine *e, const uint8_t *pkt, uint
     return true;
 }
 
+/* The host's HCI_Reset was carried out. */
+static inline void opd_bt_le_was_reset(OpdBtEngine *e) {
+    static const uint8_t kExt[4] = { 0x01u, 0x3bu, 0x20u, 0x00u };   /* Read Number of Supported Advertising Sets: changes nothing else */
+    e->le_first_ext = 0u;
+    e->le_refused = 0u;
+    if (e->le_provoke == 0u) return;
+    e->le_provoke--;
+    (void)opd_bt_push_chip_cmd(e, kExt, sizeof(kExt));
+}
+
 static inline void opd_bt_chip_q_purge_scan_on(OpdBtEngine *e) {
     if (!e) return;
     uint8_t kept = 0u;
@@ -1627,6 +1704,7 @@ static inline bool opd_bt_pop_chip_cmd(OpdBtEngine *e, uint32_t now_ms, uint8_t 
         }
         memcpy(out, s->pkt, s->len);
         *out_len = s->len;
+        opd_bt_le_sent_note(e, op);
         e->intern_inflight_op = op;
         e->intern_inflight_ms = now_ms;
         e->intern_inflight_len = s->len;
@@ -2303,6 +2381,7 @@ static inline bool opd_bt_process_host_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
                 e->sco_last_voice_setting = opd_bt_rd16(p + 16u);
             }
         }
+        opd_bt_le_sent_note(e, op);
         if (e->host_cmd_inflight_cnt < 255u) e->host_cmd_inflight_cnt++;
         e->host_cmd_inflight_ms = now_ms;
         return true;
@@ -2579,7 +2658,9 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             }
             if (op == 0x0c03u && st == 0u) {
                 opd_bt_engine_clear_links(e);
+                opd_bt_le_was_reset(e);
             }
+            opd_bt_le_refused_note(e, op, st, now_ms);
             if (op == 0x2005u) {
                 if (st == 0x00u) {
                     memcpy(e->hw_rand_addr, e->host_rand_addr_buf, 6u);
@@ -2630,6 +2711,7 @@ static inline void opd_bt_process_chip_pkt(OpdBtEngine *e, uint8_t *p, uint32_t 
             /* Command Status (0x0F): absorb internal re-armed 0x200D/0x2043 CS or rewrite 0x043D -> 0x0428 */
             uint8_t st = p[3];
             uint16_t op = opd_bt_rd16(p + 5u);
+            opd_bt_le_refused_note(e, op, st, now_ms);
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
                 e->intern_inflight_op = 0u;
                 e->intern_inflight_len = 0u;

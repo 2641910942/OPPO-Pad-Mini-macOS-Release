@@ -2007,6 +2007,7 @@ def gate_c_host_unit_test(
             "board/opd2515/scripts/make-opd2515-ram-data-seed.py",
         ]),
         ("test_sysctl_eagain_audit", "tests/test_sysctl_eagain_audit.py", ["scripts/preflight_audit.py"]),
+        ("test_bt_refuse_wiring", "tests/test_bt_refuse_wiring.py", ["board/opd2515/package/Opd2515Bluetooth.c"]),
         ("test_diag_airdrop", "tests/test_diag_airdrop.py", ["scripts/diag_airdrop.py"]),
         ("test_probe_suite", "tests/test_probe_suite.py", ["scripts/probe_suite.py"]),
         ("test_hil_queue", "tests/test_hil_queue.py", ["scripts/hil_queue.py"]),

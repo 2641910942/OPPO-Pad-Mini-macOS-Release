@@ -1503,6 +1503,150 @@ void test_controller_crash() {
     }
 }
 
+// A controller by the rule of the Bluetooth Core Specification 5.4, Vol 4 Part E 3.1.1: since its reset it takes the legacy LE commands or the
+// extended ones (table 3.2), whichever came first, and refuses the others with 0x0C.
+struct OneKindChip {
+    OpdBtEngine e;
+    EmitLog host;
+    int kind = 0;                         // 1 legacy, 2 extended
+    uint32_t extended = 0u;
+    OneKindChip() { opd_bt_engine_init(&e); }
+    static int kindOf(uint16_t op) {
+        switch (op) {
+        case 0x2006: case 0x2007: case 0x2008: case 0x2009: case 0x200a: case 0x200b: case 0x200c: case 0x200d: return 1;
+        case 0x2036: case 0x2037: case 0x2038: case 0x2039: case 0x203a: case 0x203b: case 0x203c: case 0x203d: case 0x203e: case 0x203f:
+        case 0x2040: case 0x2041: case 0x2042: case 0x2043: case 0x2044: case 0x2045: case 0x2046: case 0x2047: case 0x2048: case 0x2049:
+        case 0x204a: case 0x205c: case 0x205d: return 2;
+        default: return 0;
+        }
+    }
+    uint8_t answer(uint16_t op, uint32_t ms) {
+        const int k = kindOf(op);
+        if (op == 0x0c03) kind = 0;
+        else if (kind == 0) kind = k;
+        if (k == 2) extended++;
+        const uint8_t st = (k != 0 && k != kind) ? 0x0c : 0x00, lo = (uint8_t)op, hi = (uint8_t)(op >> 8);
+        if (op == 0x200d || op == 0x2043) {
+            uint8_t cs[7] = { 0x04, 0x0f, 0x04, st, 0x01, lo, hi };
+            opd_bt_process_chip_pkt(&e, cs, sizeof(cs), ms, EmitLog::emit, &host);
+        } else {
+            uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, lo, hi, st, 0x01 };
+            opd_bt_process_chip_pkt(&e, cc, sizeof(cc), ms, EmitLog::emit, &host);
+        }
+        return st;
+    }
+    uint8_t cmd(uint16_t op, uint32_t ms) {       // bluetoothd sends it; what the driver has for the controller goes before
+        while (opd_bt_host_cmd_deferred(&e)) {
+            uint8_t out[OPD_BT_CHIP_Q_PKT_MAX]; uint32_t n = 0u;
+            assert(opd_bt_pop_chip_cmd(&e, ms, out, &n) && n >= 4u);
+            const size_t seen = host.pkts.size();
+            (void)answer(opd_bt_rd16(out + 1), ms);
+            assert(host.pkts.size() == seen);     // bluetoothd does not see the answer to what it did not send
+        }
+        uint8_t p[32] = { 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x19 };
+        assert(opd_bt_process_host_pkt(&e, p, 29u, ms, EmitLog::emit, &host));
+        return answer(op, ms);
+    }
+};
+
+void test_controller_that_refuses_every_legacy_command() {
+    for (uint32_t op = 0u; op <= 0xffffu; ++op) assert(opd_bt_le_extended_cmd((uint16_t)op) == (OneKindChip::kindOf((uint16_t)op) == 2));
+    {   // a healthy start, and an attempt that is refused now and then because another one still runs: nothing
+        OneKindChip c;
+        c.cmd(0x0c03, 1u);
+        assert(c.cmd(0x2007, 2u) == 0x00 && c.e.le_first_ext == 0u && c.extended == 0u);
+        for (uint32_t i = 0u; i < 500u; ++i) {
+            uint8_t no[7] = { 0x04, 0x0f, 0x04, 0x0c, 0x01, 0x0d, 0x20 };
+            opd_bt_process_chip_pkt(&c.e, no, sizeof(no), 10u + i, EmitLog::emit, &c.host);
+            assert(c.cmd(0x200d, 10u + i) == 0x00 && !opd_bt_le_refused_take(&c.e, 10u + i));
+        }
+        for (const uint32_t every : { 2000u, 900u, 40u }) {   // or none is taken for long, but it is no storm
+            for (uint32_t i = 0u; i < 500u; ++i) {
+                uint8_t no[7] = { 0x04, 0x0f, 0x04, 0x0c, 0x01, 0x0d, 0x20 };
+                opd_bt_process_chip_pkt(&c.e, no, sizeof(no), 1000u + every * i, EmitLog::emit, &c.host);
+                assert(!opd_bt_le_refused_take(&c.e, 1000u + every * i));
+            }
+        }
+    }
+    {   // an extended command came first: the first refused 0x2007 is enough, the reset ends it
+        OneKindChip c;
+        c.cmd(0x0c03, 1u); c.cmd(0x2042, 2u); c.cmd(0x203a, 3u);
+        assert(c.e.le_first_ext == 0x2042u);
+        assert(c.cmd(0x2006, 4u) == 0x0c && !opd_bt_le_refused_take(&c.e, 4u));    // others may have another reason
+        assert(c.cmd(0x2007, 5u) == 0x0c);
+        assert(opd_bt_le_refused_take(&c.e, 5u) && !opd_bt_le_refused_take(&c.e, 6u));
+        c.cmd(0x0c03, 7u);
+        assert(c.e.le_first_ext == 0u && c.cmd(0x2007, 8u) == 0x00 && !opd_bt_le_refused_take(&c.e, 8u) && c.e.le_resets == 1u);
+    }
+    {   // the storm: 500 attempts a second. Other commands in between neither count nor stop it.
+        OneKindChip c;
+        c.cmd(0x0c03, 1u); c.cmd(0x203b, 2u);
+        uint32_t ms = 1000u, n = 0u;
+        while (!opd_bt_le_refused_take(&c.e, ms)) { ms += 2u; assert(c.cmd(0x200d, ms) == 0x0c && c.cmd(0x1009, ms) == 0x00 && ++n <= 100u); }
+        assert(n >= 32u);
+    }
+    {   // it does not help: three times, and again ten minutes after the last one, then after an hour
+        OneKindChip c;
+        c.cmd(0x203b, 1u);
+        const auto refused = [&](uint32_t ms) { assert(c.cmd(0x2007, ms) == 0x0c); return opd_bt_le_refused_take(&c.e, ms); };
+        assert(refused(1000u) && refused(2000u) && refused(3000u) && !refused(4000u) && !refused(602999u) && c.e.le_reset_not == 2u);
+        assert(refused(603000u) && !refused(4202999u) && refused(4203000u) && !refused(8000000u) && c.e.le_resets == 5u);
+    }
+    {   // `bt refuse`: bluetoothd resets the controller twice; then it refuses, and after the new start it does not
+        OneKindChip c;
+        c.e.le_provoke = OPD_BT_LE_PROVOKE_RESETS;
+        c.cmd(0x0c03, 1u); c.cmd(0x0c03, 2u);
+        assert(c.cmd(0x2007, 3u) == 0x0c && c.extended == 2u && c.e.le_first_ext == 0x203bu);
+        assert(opd_bt_le_refused_take(&c.e, 3u));
+        c.cmd(0x0c03, 4u);
+        assert(c.cmd(0x2007, 5u) == 0x00 && c.extended == 2u);
+    }
+}
+
+void test_starts_anew_in_a_day() {
+    enum { kNever, kTenSeconds, kSevenHoursQuiet, kSevenHoursWell };
+    const auto starts = [](int what, uint32_t from) {   // of a controller that refuses again after every start, in 24 hours; asked every 10 s
+        OpdBtEngine e;
+        EmitLog host;
+        opd_bt_engine_init(&e);
+        const auto answer = [&](uint8_t st, uint32_t ms) {
+            uint8_t cc[8] = { 0x04, 0x0e, 0x05, 0x01, 0x07, 0x20, st, 0x01 };
+            opd_bt_process_chip_pkt(&e, cc, sizeof(cc), ms, EmitLog::emit, &host);
+        };
+        uint32_t n = 0u, ends = 0u;                      // until then it is well, or nobody asks
+        for (uint32_t t = 0u; t < 86400000u; t += 10000u) {
+            const bool rests = n != 0u && t < ends;
+            if (rests && what == kSevenHoursQuiet) continue;
+            answer(rests ? 0x00 : 0x0c, from + t);
+            if (!opd_bt_le_refused_take(&e, from + t)) continue;
+            ++n;
+            ends = t + (what == kNever ? 0u : what == kTenSeconds ? 20000u : 7u * 3600000u);
+        }
+        return n;
+    };
+    for (const uint32_t from : { 0u, 0xffffffffu - 30000000u }) {   // and while the 32 bits of milliseconds begin anew
+        assert(starts(kNever, from) == 8u);
+        assert(starts(kTenSeconds, from) == 8u);
+        assert(starts(kSevenHoursQuiet, from) == 4u);
+        assert(starts(kSevenHoursWell, from) == 4u);
+    }
+    // Quiet is not health: after five starts without help seven hours without a question change nothing, nor do five good hours; seven do
+    for (const uint32_t well : { 0u, 5u, 7u }) {
+        OpdBtEngine e;
+        opd_bt_engine_init(&e);
+        uint32_t t = 1000u;
+        const auto refused = [&] { opd_bt_le_refused_note(&e, 0x2007u, 0x0cu, t); return opd_bt_le_refused_take(&e, t); };
+        opd_bt_le_refused_note(&e, 0x2007u, 0x00u, t);   // it was well before all that
+        assert(refused() && refused() && refused() && !refused());
+        t += 600000u;  assert(refused() && !refused());
+        t += 3600000u; assert(refused() && !refused() && e.le_resets == 5u);
+        if (well != 0u) opd_bt_le_refused_note(&e, 0x200du, 0x00u, t + 1000u);
+        t += (well != 0u ? well : 7u) * 3600000u;
+        if (well == 5u) assert(!refused());
+        else assert(refused() && e.le_resets == (well != 0u ? 1u : 6u) && refused() == (well != 0u));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1527,6 +1671,8 @@ int main() {
     test_rlist_multibatch_abort_recovery();
     test_host_rand_addr_timeout_and_retry_cap();
     test_controller_crash();
+    test_controller_that_refuses_every_legacy_command();
+    test_starts_anew_in_a_day();
     std::printf("PASS: real-source Mac host BT suite (Rampatch container retry + Orne NVM + QCA IBS + H4 4400B + macOS 27.3 HCI shims + lerdy + lesec + BLE MultiAdv + Bug#3 Scan Serialization + TxGuard + HFP/SCO 0x043D) 100%% GREEN!\n");
     return 0;
 }
