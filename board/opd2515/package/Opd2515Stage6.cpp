@@ -3197,6 +3197,7 @@ int cmdS6(const char *line) {
                strncmp(arg, "wifi hwmode ", 12) == 0 || strncmp(arg, "wifi ant ", 9) == 0 ||
                strcmp(arg, "wifi wakeup") == 0 || strcmp(arg, "wifi regcc") == 0 ||
                strcmp(arg, "wifi temp") == 0 || strcmp(arg, "wifi stats") == 0 ||
+               strcmp(arg, "wifi rate") == 0 || strncmp(arg, "wifi rate ", 10) == 0 ||
                strcmp(arg, "wifi sar") == 0 || strncmp(arg, "wifi sar ", 9) == 0 ||
                strcmp(arg, "wifi tsf") == 0 || strncmp(arg, "wifi tsf ", 9) == 0 ||
                strcmp(arg, "wifi awdl") == 0 || strncmp(arg, "wifi awdl ", 10) == 0 ||
@@ -3208,6 +3209,7 @@ int cmdS6(const char *line) {
                strcmp(arg, "wifi he") == 0 || strncmp(arg, "wifi he ", 8) == 0 ||
                strcmp(arg, "wifi sae") == 0 || strncmp(arg, "wifi sae ", 9) == 0 ||
                strncmp(arg, "wifi join ", 10) == 0 ||
+               strcmp(arg, "wifi follow") == 0 || strncmp(arg, "wifi follow ", 12) == 0 ||
                strcmp(arg, "wifi leave") == 0 || strcmp(arg, "wifi status") == 0) {
         if (__atomic_load_n(&gS6Busy, __ATOMIC_ACQUIRE) != 0u) {   // its argument is still in use, and nobody would wipe this one
             sm8845_usbcon_printf("\r\n[s6] worker busy\r\n");

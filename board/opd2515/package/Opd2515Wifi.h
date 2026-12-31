@@ -147,6 +147,8 @@ bool opd2515_wifi_enterprise_msk_window_open(void);
 void opd2515_wifi_get_status(struct Opd2515WifiStatus *out);
 void opd2515_wifi_get_mac(uint8_t out[6]);
 bool opd2515_wifi_get_country(char out[3]);
+void opd2515_wifi_ask_power(void);   // before a request for the transmit power; sleeps about 60 ms at most
+int  opd2515_wifi_tell(int32_t type, bool up, uint32_t *w, uint32_t *count);   // opd2515_rate::Way, see Radio::tell
 int  opd2515_wifi_bss_count(void);
 bool opd2515_wifi_bss_get(int idx, struct Opd2515WifiBss *out);
 int  opd2515_wifi_req_scan(const uint8_t *ssid, uint8_t ssidLen, const uint32_t *freqs, uint32_t numFreqs, uint32_t requestSeq);

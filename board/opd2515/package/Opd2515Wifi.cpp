@@ -15,11 +15,13 @@
 #include "Opd2515WifiDpProto.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
+#include "Opd2515WifiRate.h"
 #include "Opd2515WifiTxPower.h"
 #include "Opd2515WifiAp.h"
 #include "Opd2515AwdlProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515WifiFollow.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -32,6 +34,7 @@
 #include <stdint.h>
 
 extern "C" uint32_t opd2515_quiet_delay_ms(uint32_t mult);
+extern "C" int  opd2515_buttons_is_screen_off(void);
 extern "C" void sm8845_usbcon_printf(const char *fmt, ...);
 extern "C" int  opd2515_wpss_smp2p_soc_wake(int wake);
 extern "C" int  opd2515_wpss_restart(void);
@@ -345,6 +348,7 @@ struct WifiCtrlState {
     opd2515_awdl::AwdlTclPeerFailCand    awdlRcCandScratch[opd2515_awdl::AwdlTclPeerFailTracker::kMaxTracked] = {};
     uint32_t txNextSlot = 0u;
     opd2515_txpower::State power;                // `s6 wifi sar`
+    opd2515_rate::Radio radio;                   // what macOS's Wi-Fi details show (`s6 wifi rate`)
     uint64_t dpTxOk = 0u;
     uint64_t dpTxComp = 0u;
     uint64_t dpTxDrop = 0u;
@@ -718,6 +722,7 @@ struct WifiCtrlState {
 };
 
 WifiCtrlState gWifi;
+opd2515_follow::Follow gFollow;   // along with the access point to its new channel
 
 // ---- Hotspot: an access point on vdev 2 (`s6 wifi ap on ...`). Nothing of it exists until it is switched on for the first time. ----
 using opd2515_ap::kMaxClients;
@@ -1916,12 +1921,17 @@ void parseServiceReadyEvent(const uint8_t *tlvs, uint32_t tlvLen) {
 
     gWifi.numMemReqs = 0u;
     uint32_t off = 4u + ((len0 + 3u) & ~3u);
+    bool services = false;
     while (off + 4u <= tlvLen) {
         uint32_t hdr = rdLe32(tlvs + off);
         uint16_t tag = static_cast<uint16_t>(hdr >> 16);
         uint16_t len = static_cast<uint16_t>(hdr & 0xffffu);
         off += 4u;
         if (off + len > tlvLen) break;
+        if (tag == kTlvArrayUint32 && !services) {   // the first one is the list of services
+            services = true;
+            gFollow.counts = opd2515_follow::firmwareCounts(tlvs + off, len);
+        }
         if (tag == kTlvArrayStruc && len >= 20u && (len % 20u) == 0u && gWifi.numMemReqs == 0u) {
             if ((rdLe32(tlvs + off) & 0xffffu) == 0x10u) {
                 uint32_t cnt = len / 20u;
@@ -2040,6 +2050,8 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
     if (bufLen > 0u && bufLen < frmAvail) frmAvail = bufLen;
     gWifi.mgmtRxCount++;
     if (apTakesMgmt(frm, frmAvail, freqMhz)) return;
+
+    gWifi.radio.noise.take(tlvs, len0, frm, frmAvail, gWifi.connBssid, freqMhz == gWifi.connFreqMhz);
 
     uint8_t subtype = frm[0] & 0xfcu;
 
@@ -2309,6 +2321,7 @@ void parseMgmtRxEvent(const uint8_t *tlvs, uint32_t tlvLen) {
         gWifi.scanRefresh.noteBss();
         if (!chInfo.offChannelBleed && gWifi.staState == OPD_STA_UP && memcmp(bssid, gWifi.connBssid, 6u) == 0) {
             gWifi.connRssiDbm = rssi;
+            if (chInfo.primaryFreqMhz == gWifi.connFreqMhz) gFollow.heard();
         }
     }
     if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -2608,7 +2621,7 @@ void wmiProcessOneEvent(bool verboseEvents) {
     } else if (evtId == opd2515_txpower::kEvtSarResult || evtId == opd2515_txpower::kEvtSarNow) {
         wifiSarEvent(evtId, tlvs, tlvLen);
     } else if (evtId == kWmiEvtUpdateStats) {
-        wifiDumpUpdateStats(tlvs, tlvLen);
+        if (!gWifi.radio.power.take(tlvs, tlvLen, wifiNowMs())) wifiDumpUpdateStats(tlvs, tlvLen);
     } else if (evtId == kWmiEvtRegChanListCc || evtId == kWmiEvtRegChanListCcExt) {
         const bool isExt = (evtId == kWmiEvtRegChanListCcExt);
         gWifi.lastRegCc = parseRegChanListCcEvent(tlvs, tlvLen, isExt);
@@ -2731,6 +2744,11 @@ void wmiProcessOneEvent(bool verboseEvents) {
         if (gWifi.staState == OPD_STA_UP && vdevId == 0u && (reason == 1u || reason == 7u)) {
             wifiQueueLinkLoss(reason);
         }
+    } else if (evtId == opd2515_follow::kWmiEvtCsaHandling) {
+        opd2515_follow::Announcement an = {};
+        if (gWifi.staState == OPD_STA_UP) an = opd2515_follow::parseSwitchEvent(tlvs, tlvLen, gWifi.connBssid);
+        if (!opd2515_follow::believable(tlvs, tlvLen, gWifi.connPmf)) an.present = false;
+        gFollow.announced(an, gWifi.connBssid, wifiNowMs());
     } else if (evtId == kWmiEvtVdevStartResp) {
         uint32_t vdevId = (tlvLen >= 0x08u) ? rdLe32(tlvs + 0x04u) : 0u;
         uint32_t rtype  = (tlvLen >= 0x10u) ? rdLe32(tlvs + 0x0cu) : 0u;
@@ -3274,6 +3292,7 @@ void dpReapTxCompLocked() {
         if (ci.swCookie >= 1u && ci.swCookie <= kDpTxCount) {
             uint32_t idx = ci.swCookie - 1u;
             if (ci.releaseReason == 0) __atomic_store_n(&gLastTxMs, wifiNowMs(), __ATOMIC_RELAXED);
+            gWifi.radio.rate.take(desc, gWifi.txSlotBusy[idx] && !gWifi.txSlotIsAwdl[idx] && gWifi.txSlotAp[idx] == 0u);
             if (gWifi.txSlotBusy[idx] && gWifi.txSlotIsAwdl[idx]) {
                 gWifi.awdlTclRelHist[ci.releaseReason & 0xfu]++;
                 if (ci.releaseReason == 0u) {
@@ -3975,6 +3994,7 @@ bool wifiSetStaKeepalive(uint32_t intervalSec) {
 
 __attribute__((noinline))
 void wifiApplyPostConnectParams() {
+    gFollow.linkUp(gWifi.connBwMhz);
     uint8_t wmmBuf[124];
     uint32_t wmmLen = buildWmiVdevSetWmmParamsCmd(wmmBuf, 0u);
     bool wmmOk = wmiSendCmd(kWmiCmdVdevSetWmmParams, wmmBuf, wmmLen);
@@ -6515,6 +6535,12 @@ void wifiDoConnect(const PendingConnectReq &req) {
 
     uint64_t ageMs = 0;
     auto findMatchingAp = [&]() -> int {
+        // The frames of the network before have to be out of the ring when radio.join() forgets their rate. 256 at a time.
+        if (gWifi.dpReady && gWifi.txLock) {
+            IOLockLock(gWifi.txLock);
+            for (uint32_t n = 0u; n < kDpTxCount; n += 256u) dpReapTxCompLocked();
+            IOLockUnlock(gWifi.txLock);
+        }
         if (gWifi.lock) IOLockLock(gWifi.lock);
         if (!gWifi.aps) {
             if (gWifi.lock) IOLockUnlock(gWifi.lock);
@@ -6536,6 +6562,7 @@ void wifiDoConnect(const PendingConnectReq &req) {
             gWifi.connCaps    = ap.caps ? ap.caps : 0x0431u;
             gWifi.connBeaconInt = ap.beaconInt ? ap.beaconInt : 100u;
             auto sec = opd2515_wpa2::parseApSecurity(ap.ie, ap.ieLen);
+            gWifi.radio.join(sec.oldKind);
             const bool enterpriseEap = sec.hasAkmEap && req.passLen == 0u;
             gWifi.connEnterprise = enterpriseEap;
             gWifi.enterpriseMskPending = false;
@@ -6936,6 +6963,143 @@ fail_join:
     if (gWifi.cb.onConnectDone) gWifi.cb.onConnectDone(failRes);
 }
 
+// Along with the access point to its new channel. The firmware has counted the beacons, it is time now.
+struct FollowIo {
+    const opd2515_follow::Goal goal;
+    const opd2515_follow::Kind kind;
+    void param(uint32_t id, uint32_t value) {
+        uint8_t cmd[0x18];
+        buildWmiPeerSetParamCmd(cmd, 0u, gWifi.connBssid, id, value);
+        (void)wmiSendCmd(kWmiCmdPeerSetParam, cmd, sizeof(cmd));
+    }
+    bool restart() {
+        if (gWifi.scanActive) wifiStopActiveScan(200u);
+        gWifi.gotVdevStartResp = false;
+        gWifi.vdevStartStatus = 0xffu;
+        opd2515_follow::buildRestart(gWifi.wmiTlvBuf, goal, kind, gWifi.connSsid, gWifi.connSsidLen, gWifi.connBeaconInt,
+                                     kind == opd2515_follow::kHe ? gWifi.connHeOps : 0u);
+        return wmiSendCmd(kWmiCmdVdevRestart, gWifi.wmiTlvBuf, opd2515_follow::kRestartBytes);
+    }
+    int answer() {
+        for (uint32_t ms = 0u; ms < 1500u && !gWifi.gotVdevStartResp; ms += 2u) {
+            wmiDrainEvents(8u, false);
+            IOSleep(2);
+        }
+        return !gWifi.gotVdevStartResp ? -1 : (gWifi.vdevStartStatus == 0u ? 0 : 1);
+    }
+    void peer() {
+        param(opd2515_follow::kPeerParamWidth, opd2515_follow::peerWidth(goal.widthMhz));
+        param(opd2515_follow::kPeerParamPhyMode, opd2515_follow::phyMode(kind, goal.mhz, goal.widthMhz));
+    }
+    bool up() {
+        uint8_t cmd[0x28];
+        buildWmiVdevUpCmd(cmd, 0u, gWifi.connAid, gWifi.connBssid);
+        return wmiSendCmd(kWmiCmdVdevUp, cmd, sizeof(cmd));
+    }
+};
+
+// macOS hears of it and joins again, the way it does after every loss.
+__attribute__((noinline))
+void wifiFollowGiveUp(const char *why, uint8_t stage, uint32_t status) {
+    sm8845_usbcon_printf("[wifi] follow: %s at %u MHz, joining again\r\n", why, gWifi.connFreqMhz);
+    gFollow.ledNowhere(gWifi.connBssid, wifiNowMs());
+    opd_wifi_diag_push(&gWifi.diagRing, stage, static_cast<uint16_t>(status), gWifi.connFreqMhz, gWifi.connAkm,
+                       static_cast<uint8_t>(gWifi.eapolRxCount), static_cast<uint8_t>(gWifi.eapolTxCount),
+                       gWifi.connSsid, gWifi.connSsidLen);
+    wifiInvalidateBss(OPD_STA_UP);
+    wifiQueueLinkLoss(4u);   // IEEE 802.11 reason 4, nothing heard any more
+}
+
+// `s6 wifi follow <channel>`: as if the access point had announced it. true: the channel of the connection itself, where all steps are gone
+// through on the spot
+__attribute__((noinline))
+bool wifiFollowMadeUp(uint32_t channel) {
+    if (gFollow.on && channel == opd2515_a80211::bssFreqToChan(gWifi.connFreqMhz)) return true;
+    uint8_t ev[0x38] = {};
+    memcpy(ev + 0x10u, gWifi.connBssid, 6u);
+    const uint8_t element[5] = { 37u, 3u, 1u, static_cast<uint8_t>(channel), 1u };
+    memcpy(ev + 0x18u, element, sizeof(element));
+    ev[0x34] = 1u;
+    gFollow.announced(opd2515_follow::parseSwitchEvent(ev, sizeof(ev), gWifi.connBssid), gWifi.connBssid, wifiNowMs(), true);
+    return false;
+}
+
+// Where the stock driver says so, too: an event of the firmware is not acted on (wma_csa_offload_handler, lim_handle_sta_csa_param).
+void wifiFollowSayNo() {
+    if (!gFollow.sayNo) return;
+    gFollow.sayNo = false;
+    uint8_t cmd[opd2515_follow::kCsaStatusBytes];
+    opd2515_follow::buildCsaReject(cmd, 0u);
+    if (wmiSendCmd(opd2515_follow::kWmiCmdCsaStatus, cmd, sizeof(cmd))) gFollow.saidNo++;
+}
+
+__attribute__((noinline))
+void wifiFollowTick() {
+    using namespace opd2515_follow;
+    if (gWifi.staState != OPD_STA_UP || !gWifi.vdevUp || opd2515_wifi_teardown_pending()) {
+        gFollow.linkDown();
+        return;
+    }
+    const bool want = gFollow.wants();
+    if (gFollow.mustTell(want)) {
+        uint8_t cmd[kCsaOffloadBytes];
+        buildCsaOffload(cmd, 0u, want);
+        if (wmiSendCmd(kWmiCmdCsaOffload, cmd, sizeof(cmd))) gFollow.hasTold(want);
+    }
+    if (!gFollow.on) gFollow.forgetDoubts();
+    wifiFollowSayNo();
+    const uint32_t ask = __atomic_exchange_n(&gFollow.ask, 0u, __ATOMIC_ACQUIRE);
+    const bool here = ask != 0u && wifiFollowMadeUp(ask);
+    const uint32_t fromMhz = gWifi.connFreqMhz, fromWidth = gWifi.connBwMhz;
+    if (!here && !gFollow.take()) {
+        if (gFollow.silence(wifiNowMs(), __atomic_load_n(&gLastRxMs, __ATOMIC_RELAXED))) wifiFollowGiveUp("nobody there", OPD_JSTG_KICKOUT, 0u);
+        return;
+    }
+    const Goal g = here ? Goal{ kGo, fromMhz, fromWidth }
+                        : goal(gFollow.a, { fromMhz, gFollow.joinWidthMhz }, opd2515_a80211::bssChanToFreqForBand(gFollow.a.channel, fromMhz));
+    if (g.what == kStay) {
+        gFollow.stayed++;
+        gFollow.nothing();
+        wifiFollowSayNo();
+        return;
+    }
+    if (g.what == kLeave) {
+        gFollow.left++;
+        gFollow.nothing();
+        wifiFollowSayNo();
+        sm8845_usbcon_printf("[wifi] follow: the access point goes to channel %u class %u\r\n", gFollow.a.channel, gFollow.a.opClass);
+        wifiFollowGiveUp("cannot follow", OPD_JSTG_VDEV_START, 0xfffcu);
+        return;
+    }
+    apMakeRoom(g.mhz);   // the hotspot has to leave the old channel first, as before a join
+    const uint64_t begin = wifiNowMs();
+    FollowIo io = { g, gWifi.connHe ? kHe : (gWifi.connVht80 ? kVht : kHt) };
+    const Outcome o = gFollow.move(io);
+    const uint64_t end = wifiNowMs();
+    gFollow.tookMs = static_cast<uint32_t>(end - begin);
+    sm8845_usbcon_printf("[wifi] follow: %u MHz/%u -> %u MHz/%u: result=%u status=%u, %u ms\r\n", fromMhz, fromWidth, g.mhz, g.widthMhz, o,
+                         gWifi.vdevStartStatus, gFollow.tookMs);
+    if (o != kMoved) {
+        wifiFollowGiveUp("failed", OPD_JSTG_VDEV_START, o == kNoAnswer ? 0xfffeu : gWifi.vdevStartStatus);
+        return;
+    }
+    IOLockLock(gWifi.lock);
+    gWifi.connFreqMhz = static_cast<uint16_t>(g.mhz);
+    gWifi.connBwMhz = static_cast<uint8_t>(g.widthMhz);
+    gWifi.connHe160 = gWifi.connHe && g.widthMhz >= 160u;
+    IOLockUnlock(gWifi.lock);
+    gFollow.moved(end);
+}
+
+void wifiFollowShow() {
+    const auto &f = gFollow;
+    sm8845_usbcon_printf("[wifi] follow: switch=%u (s6 tune wifi.follow) firmware counts=%u told=%u | announced=%u not ours=%u with the switch off=%u not believed=%u stayed=%u other band=%u said no=%u | "
+                         "moved=%u not sent=%u no answer=%u refused=%u not up=%u last=%u ms | nobody there=%u\r\n",
+                         f.on, f.counts ? 1u : 0u, f.told ? 1u : 0u, f.events, f.foreign, f.ignored, f.doubted, f.stayed, f.left, f.saidNo, f.outcome[opd2515_follow::kMoved],
+                         f.outcome[opd2515_follow::kNotSent], f.outcome[opd2515_follow::kNoAnswer], f.outcome[opd2515_follow::kRefused],
+                         f.outcome[opd2515_follow::kNotUp], f.tookMs, f.silent);
+}
+
 // Only the Wi-Fi worker may restart WPSS. No locks are held across callbacks
 // or the firmware boot sequence, which can sleep for several seconds.
 __attribute__((noinline))
@@ -7066,6 +7230,40 @@ bool wifiSocTick() {
     }
     sm8845_usbcon_printf("[wifi] processor awake again (resumed=%u idlePs off=%u, blocked accesses=%u)\r\n", resumed ? 1u : 0u, ps ? 1u : 0u, gSocBlocked);
     return false;
+}
+
+// The question for the transmit power is one command of 24 bytes, and the firmware answers with one event. Never while the radio or the screen sleeps.
+bool wifiMayAskPower() {
+    return gWifi.radio.on && gWifi.staState == OPD_STA_UP && !recovering() && !socAsleep() && opd2515_buttons_is_screen_off() == 0;
+}
+
+__attribute__((noinline))
+bool wifiAskPower() {
+    uint8_t cmd[0x18u];
+    return wmiSendCmd(kWmiCmdRequestStats, cmd, buildWmiRequestStatsCmd(cmd, 0x04u, 0u, gWifi.vdevPdevId));
+}
+
+// `s6 wifi rate`
+__attribute__((noinline))
+void wifiPrintRate() {
+    static const char *const kKind[] = { "none yet", "802.11b", "802.11a/g", "802.11n", "802.11ac", "802.11ax" };
+    const auto &g = gWifi.radio;
+    const auto &l = g.rate;
+    const auto &n = g.noise;
+    const auto &p = g.power;
+    const uint32_t word = l.word, half = p.value(wifiNowMs());
+    opd2515_rate::Rate r;
+    (void)opd2515_rate::decode(word, &r);
+    sm8845_usbcon_printf("[wifi] numbers for macOS: %s. Last data frame: %s mcs=%u nss=%u %u MHz gi=%u ns = %u.%u Mbit/s (0x%08x; frames %u; left out: basic rate %u, no rate %u, not understood %u, not from the queue manager %u)\r\n",
+                         g.on ? "from the chip" : "fixed", kKind[r.kind], r.mcs, r.nss, r.mhz, r.giNs, r.k100 / 10u, r.k100 % 10u, word,
+                         l.good, l.slow, l.empty, l.odd, l.other);
+    sm8845_usbcon_printf("[wifi] noise %d dBm = rssi %d - snr %d, 0 = not known (this connection: frames %u; all networks: frames %u, from %d to %d dBm; left out: impossible %u, other channel %u)\r\n",
+                         n.dbm, n.rssi, n.snr, n.good, n.all, n.low, n.high, n.odd, n.elsewhere);
+    sm8845_usbcon_printf("[wifi] transmit power %u half dBm = %u mW, 0 = not known (asked %u, answered %u, impossible %u; questions dropped: too late %u, not sent %u)\r\n",
+                         half, half != 0u ? opd2515_rate::milliwatt(half) : 0u, p.asked, p.answered, p.odd, p.late, p.unsent);
+    sm8845_usbcon_printf("[wifi] macOS got a number / none: power %u/%u rate %u/%u noise %u/%u mcs %u/%u mcs+width %u/%u streams %u/%u (usage: s6 wifi rate 0|1)\r\n",
+                         g.given[0], g.unknown[0], g.given[1], g.unknown[1], g.given[2], g.unknown[2],
+                         g.given[3], g.unknown[3], g.given[4], g.unknown[4], g.given[5], g.unknown[5]);
 }
 
 // ---- Main Wi-Fi background worker thread ----
@@ -7210,6 +7408,7 @@ static void runQueueStep() {
         if (__atomic_exchange_n(&gWifi.pendDbglogOff, false, __ATOMIC_ACQ_REL)) {
             (void)wifiSetDbglogEnable(false);
         }
+        gWifi.radio.power.tick(wifiNowMs(), wifiMayAskPower, wifiAskPower);
         // Other rules since the firmware got its list of channels: that one has the power for the country before. A link that is up keeps its power
         // until it joins again.
         if (gWifi.chanListSent && __atomic_exchange_n(&gWifi.pendChanList, false, __ATOMIC_ACQ_REL)) (void)wifiSendChanList();
@@ -7220,6 +7419,8 @@ static void runQueueStep() {
                 (void)wifiSetStaPowersave(wantOn);
             }
         }
+
+        wifiFollowTick();
 
         // 5. Timeouts for active scan or WPA2 handshake + AWDL S1 worker tick
         uint64_t nowMs = wifiNowMs();
@@ -7374,6 +7575,21 @@ extern "C" bool opd2515_wifi_get_country(char out[3]) {
         return true;
     }
     return false;
+}
+
+// macOS wants to know the transmit power: the firmware is asked, unless it answered a moment ago.
+extern "C" void opd2515_wifi_ask_power(void) {
+    if (!wifiMayAskPower()) return;
+    auto &p = gWifi.radio.power;
+    wifiEnsureLocks();
+    IOLockLock(gWifi.lock);
+    const bool coming = p.want(wifiNowMs());
+    IOLockUnlock(gWifi.lock);
+    for (uint32_t ms = 0u; coming && !p.idle() && ms < opd2515_rate::kWaitMs; ms += 2u) IOSleep(2);
+}
+
+extern "C" int opd2515_wifi_tell(int32_t type, bool up, uint32_t *w, uint32_t *count) {
+    return gWifi.radio.tell(type, up, wifiNowMs(), w, count);
 }
 
 extern "C" int opd2515_wifi_bss_count(void) {
@@ -7550,6 +7766,8 @@ extern "C" int opd2515_wifi_tx_eth(const uint8_t *frame, uint32_t len) {
     return wifiTxEthFrame(frame, len, false);
 }
 
+extern "C" void opd2515_wifi_tune_follow(uint32_t on) { gFollow.on = on; }
+
 extern "C" void opd2515_wifi_reset_state(void) {
     IOLock *const lock = gWifi.lock;
     if (lock) IOLockLock(lock);
@@ -7565,6 +7783,7 @@ extern "C" void opd2515_wifi_reset_state(void) {
     __atomic_store_n(&gWifi.dbglogEnabled, true, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.staPsEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gWifi.pendStaPsOp, 0u, __ATOMIC_RELEASE);
+    gFollow.firmwareStarts();
     gWifi.htcReady = false;
     gWifi.wmiSvcReady = false;
     gWifi.wmiReady = false;
@@ -7763,6 +7982,16 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
             sm8845_usbcon_printf("[wifi] usage: s6 wifi sar [body|nobt|idle|turned] (nobt: only while Bluetooth is off)\r\n");
         }
         wifiSarPrint();
+        return true;
+    }
+    if (strcmp(subcmd, "follow") == 0 || strncmp(subcmd, "follow ", 7) == 0) {   // with a channel: as if the access point had announced it
+        uint32_t channel = 0u;
+        const char *p = subcmd + 6;
+        if (parseHexOrDecU32(&p, &channel) && channel > 0u && channel < 256u) {
+            __atomic_store_n(&gFollow.ask, channel, __ATOMIC_RELEASE);
+            IOSleep(2000);
+        }
+        wifiFollowShow();
         return true;
     }
     if (strcmp(subcmd, "qstats") == 0 || strncmp(subcmd, "qstats ", 7) == 0) {
@@ -7967,6 +8196,11 @@ static bool wifiHandleHotDebugCmd(const char *subcmd) {
         sm8845_usbcon_printf("[wifi] 802.11ax HE=%u (active he=%u he160=%u vht80=%u bw=%u MHz)\r\n",
                              gWifi.heEnabled ? 1u : 0u, gWifi.connHe ? 1u : 0u, gWifi.connHe160 ? 1u : 0u,
                              gWifi.connVht80 ? 1u : 0u, gWifi.connBwMhz);
+        return true;
+    }
+    if (strcmp(subcmd, "rate") == 0 || strncmp(subcmd, "rate ", 5) == 0) {
+        if (strcmp(subcmd, "rate 0") == 0 || strcmp(subcmd, "rate 1") == 0) gWifi.radio.on = subcmd[5] == '1';
+        wifiPrintRate();
         return true;
     }
     if (strcmp(subcmd, "regcc") == 0) {

@@ -539,6 +539,11 @@ struct OPDTuneSettingsView: View {
             }
             .disabled(!tune.serviceInstalled)
 
+            Section(OPDL10n.s(en: "Wi-Fi", zh: "Wi-Fi")) {
+                Toggle(OPDL10n.s(en: "Stay connected when the router changes its channel", zh: "路由器换信道时保持连接"), isOn: Binding(get: { tune[.wifiFollow] == 1 }, set: { tune.set(.wifiFollow, $0 ? 1 : 0) }))
+            }
+            .disabled(!tune.serviceInstalled)
+
             Section {
                 Button(OPDL10n.s(en: "Reset All to Stock Defaults", zh: "全部恢复原厂默认")) { tune.resetAll() }
                     .disabled(!tune.serviceInstalled)

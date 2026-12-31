@@ -47,9 +47,11 @@ VIDEO_FW_PINS = ROOT / "board/opd2515/configs/video-firmware.pins"
 SENSORS_REG_PINS = ROOT / "board/opd2515/configs/sensors-registry.pins"
 HOST_TEST_CPP = ROOT / "tests/wifi_host_test.cpp"
 WIFI_TXPOWER_HOST_TEST_CPP = ROOT / "tests/wifi_txpower_host_test.cpp"
+WIFI_RATE_HOST_TEST_CPP = ROOT / "tests/wifi_rate_host_test.cpp"
 WIFI_KEYS_HOST_TEST_CPP = ROOT / "tests/wifi_keys_host_test.cpp"
 WIFI_AP_HOST_TEST_CPP = ROOT / "tests/wifi_ap_host_test.cpp"
 HOTSPOT_HOST_TEST_CPP = ROOT / "tests/hotspot_host_test.cpp"
+WIFI_FOLLOW_HOST_TEST_CPP = ROOT / "tests/wifi_follow_host_test.cpp"
 BT_HOST_TEST_CPP = ROOT / "tests/bt_host_test.cpp"
 FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
@@ -888,9 +890,11 @@ def gate_c_host_unit_test(
     cpp_suites = [
         ("wifi_host_test", HOST_TEST_CPP),
         ("wifi_txpower_host_test", WIFI_TXPOWER_HOST_TEST_CPP),
+        ("wifi_rate_host_test", WIFI_RATE_HOST_TEST_CPP),
         ("wifi_keys_host_test", WIFI_KEYS_HOST_TEST_CPP),
         ("wifi_ap_host_test", WIFI_AP_HOST_TEST_CPP),
         ("hotspot_host_test", HOTSPOT_HOST_TEST_CPP),
+        ("wifi_follow_host_test", WIFI_FOLLOW_HOST_TEST_CPP),
         ("bt_host_test", BT_HOST_TEST_CPP),
         ("fbsnap_host_test", FBSNAP_HOST_TEST_CPP),
         ("power_host_test", POWER_HOST_TEST_CPP),
@@ -1918,7 +1922,11 @@ def gate_c_host_unit_test(
             "docs/BUILD_FROM_SOURCE.md", "THIRD_PARTY_NOTICES.md",
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
+        ("test_wifi_link_numbers", "tests/test_wifi_link_numbers.py", [
+            "board/opd2515/package/Opd2515Wifi.cpp", "board/opd2515/package/Opd2515WifiNet.cpp", "board/opd2515/package/Opd2515Stage6.cpp",
+        ]),
         ("test_wifi_body_limits", "tests/test_wifi_body_limits.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
+        ("test_wifi_follow_wiring", "tests/test_wifi_follow_wiring.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",

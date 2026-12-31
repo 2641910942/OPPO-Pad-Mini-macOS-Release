@@ -13,6 +13,7 @@ enum OPDTuneKey: String, CaseIterable {
     case cpuWall = "cpu.wall", cpuTemp = "cpu.temp", cpuOff = "cpu.off", cpuAhead = "cpu.ahead", caseMore = "case.more", cpuRamp = "cpu.ramp", cpuBackground = "cpu.bg", cpuBusyMiddle = "cpu.busymid", cpuDark = "cpu.dark"
     case gpuMax = "gpu.max", gpuMin = "gpu.min", gpuTemp = "gpu.temp", gpuMemory = "gpu.mem", memoryAuto = "memory.auto", memoryHigh = "memory.high"
     case sensorsSystem = "sensors.macos", touchWake = "touch.wake", dispPromotion = "disp.promotion"
+    case wifiFollow = "wifi.follow"
     /// The clock on the dark screen. The last two say how the user reads the time; the page keeps them in step with the system.
     case screenAod = "screen.aod", screenAodStyle = "screen.aodstyle", screenAodFrom = "screen.aodfrom", screenAodTo = "screen.aodto", screenAodSleep = "screen.aodsleep"
     case clock12 = "clock.h12", clockChinese = "clock.zh"
@@ -35,7 +36,7 @@ enum OPDTuneKey: String, CaseIterable {
         case .cpuTemp: return 0...101
         case .cpuOff: return 0...125
         case .caseMore: return 0...5
-        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep: return 0...1
+        case .cpuAhead, .cpuBusyMiddle, .cpuDark, .memoryAuto, .memoryHigh, .sensorsSystem, .clock12, .clockChinese, .screenAodSleep, .wifiFollow: return 0...1
         case .dispPromotion: return 0...4
         case .cpuRamp: return 0...160
         case .cpuBackground: return 0...3322

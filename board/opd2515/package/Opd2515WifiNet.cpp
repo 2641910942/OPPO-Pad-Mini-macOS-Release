@@ -8,6 +8,7 @@
 #include "Opd2515WifiRecoveryProto.h"
 #include "Opd2515WifiAwdlBridge.h"
 #include "Opd2515WifiDiagProto.h"
+#include "Opd2515WifiRate.h"
 #include "Opd2515WifiScan.h"
 #include "Opd2515Wpa2.h"
 
@@ -611,7 +612,20 @@ void disconnectUser() {
     if (pending && !entAccepted) postAssocResult();
 }
 
+// The numbers that the chip reports about the connection (Opd2515WifiRate.h). False: this request is none of them, or they are switched off.
+__attribute__((noinline))
+bool answerRadio(Apple80211Req &rq, bool up, uint32_t *w, int *rc) {
+    uint32_t count = 0u;
+    switch (opd2515_wifi_tell(rq.req_type, up, w, &count)) {
+    case opd2515_rate::kNumber: *rc = answerValue(rq, w[0]); return true;
+    case opd2515_rate::kWords:  *rc = copyOutReq(rq, w, count * 4u); return true;
+    case opd2515_rate::kUnknown: *rc = ENOENT; return true;
+    default: return false;
+    }
+}
+
 int handleApple80211(bool isSet, Apple80211Req &rq) {
+    if (!isSet && rq.req_type == kTxPower) opd2515_wifi_ask_power();   // waits for the firmware: before the lock
     ensureLocks();
     IOLockLock(gNet.ioctlLock);
 
@@ -948,7 +962,7 @@ int handleApple80211(bool isSet, Apple80211Req &rq) {
             rc = EOPNOTSUPP;
             break;
         }
-    } else {
+    } else if (!answerRadio(rq, st.state == OPD_STA_UP, w, &rc)) {
         switch (type) {
         case kPower:
             w[0] = 1u; w[1] = 1u; w[2] = gNet.recovery.powerOn(gNet.power, rawState != OPD_STA_OFF);

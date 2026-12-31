@@ -429,6 +429,7 @@ struct ApSecurityInfo {
     bool    mfpr;
     bool    hasH2e;
     bool    hasAppleIe;  // Vendor IE 0xdd with Apple OUI 00:17:f2 (iOS Personal Hotspot / Apple AP)
+    bool    oldKind;     // 802.11a, b or g: neither 802.11n nor ax
     bool    hasVht80;
     bool     hasHe;
     bool     hasHe160;
@@ -446,7 +447,7 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
     ApSecurityInfo info = {};
     info.groupCipher = kRsnCipherCcmp;
     if (!ies) return info;
-    bool hasVhtCap = false, hasVhtOp80 = false, hasVhtOp160 = false, hasHeCap160 = false;
+    bool hasHt = false, hasVhtCap = false, hasVhtOp80 = false, hasVhtOp160 = false, hasHeCap160 = false;
     for (uint32_t o = 0u; o + 2u <= ieLen; ) {
         const uint8_t tag = ies[o];
         const uint8_t elen = ies[o + 1u];
@@ -480,6 +481,8 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
             }
         } else if (tag == 244u && elen >= 1u) { // RSNXE
             if (b[0] & 0x20u) info.hasH2e = true;
+        } else if (tag == 45u && elen >= 26u) {
+            hasHt = true;
         } else if (tag == 191u && elen >= 12u) {
             hasVhtCap = true;
         } else if (tag == 192u && elen >= 3u) {
@@ -515,6 +518,7 @@ inline ApSecurityInfo parseApSecurity(const uint8_t *ies, uint32_t ieLen) {
         }
         o += 2u + elen;
     }
+    info.oldKind = !hasHt && !info.hasHe;
     info.hasVht80 = hasVhtCap && hasVhtOp80;
     info.hasHe160 = info.hasHe && hasHeCap160 && hasVhtOp160;
     return info;
