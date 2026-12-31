@@ -1942,6 +1942,13 @@ def gate_c_host_unit_test(
             "tools/tablet/OPDUpdater/OPDUpdaterSystem.swift",
         ]),
         ("test_sensor_listener_waits", "tests/test_sensor_listener_waits.py", ["board/opd2515/package/Opd2515Sensors.cpp"]),
+        ("test_opd_early", "tests/test_opd_early.py", [
+            "tools/tablet/opd-early/opd-early.sh",
+            "tools/tablet/opd-early/install.sh",
+            "tools/tablet/opd-early/org.unixnu.opd-early.plist",
+            "tools/tablet/OPDTouchControl/org.unixnu.opd-touch-ui.plist",
+            "tools/tablet/OPDPenBridge/org.unixnu.opd-pen-bridge.plist",
+        ]),
         ("test_codesign_identity", "tests/test_codesign_identity.py", [
             "scripts/codesign_identity.sh",
             "tools/tablet/OPDTouchControl/build_and_install.sh",

@@ -21,7 +21,7 @@
 |---|---|
 | `board/sm8845/` | SM8845P 公共 DTSI、内核配置片段与 SoC 级 XNU 补丁 |
 | `board/opd2515/` | OPD2515 `board.toml`、DTS、驱动源码（`package/`）、`unixnu.lock`、固件 `.pins` 与 XNU 补丁（`patches/xnu/`） |
-| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned`、`opd-hotspot` |
+| `tools/tablet/` | 随行应用与工具源码：`OPDTouchControl`、`OPDUpdater`、`OPDCamera`、`OPDUnlock`、`OPDPenBridge`、`OPDInputMethod`、`opd-hw-check.c`、`opd-colorspace`、`opd-tuned`、`opd-hotspot`、`opd-early` |
 | `tests/` | 宿主机同源 C/C++/Swift/Python 单元测试（Gate C，直接 `#include` 生产源码并以 ASan/UBSan 编译） |
 | `scripts/setup_build.sh` | 一键拉取 OPD2515 `UniXNU` Fork（`opd2515` 分支，锁 `ec9c337`）并初始化子模块 |
 | `scripts/extract_vendor_fw.sh` | 100% 只读从本机原厂 Android 提取运行期与构建期专有固件并对照 `.pins` 校验 |
@@ -289,6 +289,10 @@ clang -arch arm64e -O2 -Wall tools/tablet/opd-sleepd/opd-sleepd.c -framework Cor
 # 9. opd-hotspot（可选：个人热点，在控制中心里开关；安装后默认关闭）
 clang -arch arm64e -O2 -Wall tools/tablet/opd-hotspot/opd-hotspot.c -framework vmnet -framework IOKit -framework CoreFoundation -o out/opd-hotspot
 # 在平板上：sudo sh tools/tablet/opd-hotspot/install.sh install out/opd-hotspot    （撤销：install.sh remove）
+
+# 10. opd-early（可选：开机后手势、虚拟键盘和手写笔程序随桌面一起启动，不再等系统重新打开上次的窗口；不用编译）
+#    只对 LaunchAgents 里的 org.unixnu.opd-touch-ui 和 org.unixnu.opd-pen-bridge 有效，对“登录项”里的 App 无效
+# 在平板上：sudo sh tools/tablet/opd-early/install.sh    （撤销：install.sh remove）
 ```
 
 > 签名提示：各 `build_and_install.sh` 会自动查找本机 `Developer ID Application` 或 `Apple Development` 证书，未找到时自动回退为 ad-hoc 签名（也可显式设置 `OPD_CODESIGN_ID="-"`）。这些脚本和 `scripts/package_companions.sh`（OPDCamera-kit、opd-hw-check）在钥匙串里有多个团队的 `Developer ID Application` 时，优先用 `tools/tablet/OPDUpdater/OPDUpdaterCore.swift` 中 `expectedTeamID` 那个团队的证书（顺序见 `scripts/codesign_identity.sh`）。`scripts/package_companions.sh` 打发布包时只用这个团队的证书或显式设置的 `OPD_CODESIGN_ID`（`"-"` 为 ad-hoc），找不到就报错停下，因为 opd-updater 拒收别的团队签名或 ad-hoc 签名的包。
