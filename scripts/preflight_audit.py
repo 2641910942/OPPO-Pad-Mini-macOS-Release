@@ -100,6 +100,7 @@ CAMERA_ISP_HOST_TEST_CPP = ROOT / "tests/camera_isp_host_test.cpp"
 CAMERA_USE_HOST_TEST_CPP = ROOT / "tests/camera_use_host_test.cpp"
 CAMERA_CSID_HOST_TEST_CPP = ROOT / "tests/camera_csid_host_test.cpp"
 CAMERA_FORMAT_LIST_HOST_TEST_CPP = ROOT / "tests/camera_format_list_host_test.cpp"
+OPD_CHIME_HOST_TEST_CPP = ROOT / "tests/opd_chime_host_test.cpp"
 AGX_BO_HOLD_HOST_TEST_CPP = ROOT / "tests/agx_bo_hold_host_test.cpp"
 GPU_JOBS_HOST_TEST_CPP = ROOT / "tests/gpu_jobs_host_test.cpp"
 FW_SLOT_HOST_TEST_CPP = ROOT / "tests/fw_slot_host_test.cpp"
@@ -902,6 +903,7 @@ def gate_c_host_unit_test(
         ("buttons_host_test", BUTTONS_HOST_TEST_CPP),
         ("battery_host_test", BATTERY_HOST_TEST_CPP),
         ("sleep_plan_host_test", SLEEP_PLAN_HOST_TEST_CPP),
+        ("opd_chime_host_test", OPD_CHIME_HOST_TEST_CPP),
         ("sleep_guard_host_test", SLEEP_GUARD_HOST_TEST_CPP),
         ("disp_gate_host_test", DISP_GATE_HOST_TEST_CPP),
         ("aod_host_test", AOD_HOST_TEST_CPP),
