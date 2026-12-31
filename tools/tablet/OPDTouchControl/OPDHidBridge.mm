@@ -16,6 +16,7 @@
 #include <math.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -493,6 +494,9 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _rotationAnimation;
     BOOL     _rotationHUD;
     BOOL     _rotationInFlight;
+    uint64_t _rotationGen;
+    opd2515_orient::AutoRotateDeferral _autoRotateDeferral;
+    NSTimer *_autoRotateTimer;
     BOOL     _hidConnected;
     // Last ID-7 direct-touch Feature reports, replayed once the HID control device
     // attaches. At boot the lock-screen toggle publishes its touch rect before
@@ -586,6 +590,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
         _rotationAnimation = NO;
         _rotationHUD = NO;
         _rotationInFlight = NO;
+        opd2515_orient::autoRotateDeferralInit(_autoRotateDeferral);
         _cfg = opd2515_touch::defaultGestureConfig();
         _extKbdSet = [NSMutableSet set];
     }
@@ -632,6 +637,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)stop {
+    _rotationGen++;
+    [self clearDeferredAutoRotation];
+    opd2515_orient::autoRotateClearLiftHistory(_autoRotateDeferral);
+    _rotationInFlight = NO;
+    _prevTouchMask = 0u;
     [self clearAllKeys];
     [self clearDirectTouchRect];
     [self setCurtainLockActive:NO];
@@ -772,13 +782,101 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [self commitConfigChange];
 }
 
+static inline uint64_t opdMonotonicMs(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
+}
+
+- (BOOL)isUserInputActiveForRotation {
+    return (_prevTouchMask != 0u) || ([NSEvent pressedMouseButtons] != 0u);
+}
+
+- (void)clearDeferredAutoRotation {
+    opd2515_orient::autoRotateDeferralClear(_autoRotateDeferral);
+    [_autoRotateTimer invalidate];
+    _autoRotateTimer = nil;
+}
+
+- (void)scheduleDeferredAutoRotationCheckMs:(uint64_t)delayMs {
+    [_autoRotateTimer invalidate];
+    _autoRotateTimer = nil;
+    if (delayMs == 0ULL) delayMs = 1ULL;
+    __weak __typeof__(self) weakSelf = self;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:(double)delayMs / 1000.0
+                                            repeats:NO
+                                              block:^(NSTimer * _Nonnull t) {
+        OPDTouchBridge *s = weakSelf;
+        if (!s) return;
+        if (s->_autoRotateTimer == t) s->_autoRotateTimer = nil;
+        [s flushDeferredAutoRotationIfReady];
+    }];
+    _autoRotateTimer = timer;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)applyAutoRotateDecision:(opd2515_orient::AutoRotateDecision)dec {
+    if (dec.action == opd2515_orient::kAutoRotateCommitNow) {
+        [_autoRotateTimer invalidate];
+        _autoRotateTimer = nil;
+        [self setDisplayRotationDeg:(int32_t)dec.targetDeg fromUser:NO animated:dec.animated deferOnActiveInput:YES];
+    } else if (dec.action == opd2515_orient::kAutoRotateScheduleCheck) {
+        [self scheduleDeferredAutoRotationCheckMs:dec.delayMs];
+    } else {
+        [_autoRotateTimer invalidate];
+        _autoRotateTimer = nil;
+    }
+}
+
+- (void)requestAutoRotationDeg:(int32_t)deg animated:(BOOL)animated {
+    if (!isSessionOnConsole() || !_cfg.autoRotateEnable || _cfg.rotationLocked) {
+        [self clearDeferredAutoRotation];
+        return;
+    }
+    opd2515_orient::AutoRotateDecision dec = opd2515_orient::autoRotateRequest(
+        _autoRotateDeferral, deg, _displayRotDeg, animated ? true : false,
+        [self isUserInputActiveForRotation] ? true : false,
+        _rotationInFlight ? true : false,
+        opdMonotonicMs());
+    [self applyAutoRotateDecision:dec];
+}
+
+- (void)flushDeferredAutoRotationIfReady {
+    if (!_autoRotateDeferral.hasPending) {
+        [_autoRotateTimer invalidate];
+        _autoRotateTimer = nil;
+        return;
+    }
+    if (!isSessionOnConsole() || !_cfg.autoRotateEnable || _cfg.rotationLocked) {
+        [self clearDeferredAutoRotation];
+        return;
+    }
+    opd2515_orient::AutoRotateDecision dec = opd2515_orient::autoRotateOnStateUpdate(
+        _autoRotateDeferral, _displayRotDeg,
+        [self isUserInputActiveForRotation] ? true : false,
+        _rotationInFlight ? true : false,
+        opdMonotonicMs());
+    [self applyAutoRotateDecision:dec];
+}
+
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser {
     [self setDisplayRotationDeg:deg fromUser:fromUser animated:_rotationAnimation];
 }
 
 - (void)setDisplayRotationDeg:(int32_t)deg fromUser:(BOOL)fromUser animated:(BOOL)animated {
-    if (!isSessionOnConsole()) return;
+    [self setDisplayRotationDeg:deg fromUser:fromUser animated:animated deferOnActiveInput:NO];
+}
+
+- (void)setDisplayRotationDeg:(int32_t)deg
+                     fromUser:(BOOL)fromUser
+                     animated:(BOOL)animated
+           deferOnActiveInput:(BOOL)deferOnActiveInput {
+    if (!isSessionOnConsole()) {
+        [self clearDeferredAutoRotation];
+        return;
+    }
     int32_t norm = (int32_t)opd2515_kbd::normalizeRotationDeg((int)deg);
+    if (fromUser) {
+        [self clearDeferredAutoRotation];
+    }
     if (_rotationInFlight) return;
     int32_t cur = readCurrentDisplayRotationDeg();
     if (norm == cur && norm == _displayRotDeg) {
@@ -789,6 +887,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
+    const uint64_t commitGen = ++_rotationGen;
     const auto beforeDisplays = collectOnlineDisplays();
     const CGDirectDisplayID builtinBefore = static_cast<CGDirectDisplayID>(
         opd2515_orient::selectBuiltinDisplayId(beforeDisplays.data(), beforeDisplays.size(),
@@ -803,9 +902,28 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     __weak __typeof__(self) weakSelf = self;
     void (^commit)(void) = ^{
         OPDTouchBridge *s = weakSelf;
-        if (!s) return;
+        if (!s || commitGen != s->_rotationGen) return;
         if (!isSessionOnConsole()) {
             s->_rotationInFlight = NO;
+            [s clearDeferredAutoRotation];
+            return;
+        }
+        if (deferOnActiveInput && !fromUser && (!s->_cfg.autoRotateEnable || s->_cfg.rotationLocked)) {
+            s->_rotationInFlight = NO;
+            [s clearDeferredAutoRotation];
+            return;
+        }
+        if (deferOnActiveInput && !fromUser &&
+            opd2515_orient::autoRotateShouldDeferCommit(
+                s->_autoRotateDeferral,
+                [s isUserInputActiveForRotation] ? true : false,
+                opdMonotonicMs())) {
+            s->_rotationInFlight = NO;
+            if (s->_autoRotateDeferral.hasPending) {
+                [s flushDeferredAutoRotationIfReady];
+            } else if (s->_imuOrient >= 0 && s->_imuOrient <= 3) {
+                [s requestAutoRotationDeg:(s->_imuOrient * 90) animated:animated];
+            }
             return;
         }
         CGDirectDisplayID d = resolveBuiltinDisplayID();
@@ -831,6 +949,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
             }
         }
         s->_rotationInFlight = NO;
+        [s flushDeferredAutoRotationIfReady];
     };
 
     if (animated && self.onRotationWillChange) {
@@ -838,24 +957,23 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     } else {
         commit();
     }
-    (void)fromUser;
 }
 
 - (void)setAutoRotateEnableValue:(BOOL)v {
     _cfg.autoRotateEnable = v;
+    if (!v) [self clearDeferredAutoRotation];
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
     if (v && !_cfg.rotationLocked && _imuOrient >= 0 && _imuOrient <= 3) {
         int32_t targetDeg = _imuOrient * 90;
-        if (targetDeg != _displayRotDeg) {
-            [self setDisplayRotationDeg:targetDeg fromUser:NO];
-        }
+        [self requestAutoRotationDeg:targetDeg animated:_rotationAnimation];
     }
 }
 
 - (void)setRotationLockedValue:(BOOL)v {
     if (_cfg.rotationLocked == v) return;
     _cfg.rotationLocked = v;
+    if (v) [self clearDeferredAutoRotation];
     [self commitConfigChange];
     [self syncDisplayStateToUnlockDaemon];
     if (self.onOrientationHUD) {
@@ -863,9 +981,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
     if (!v && _cfg.autoRotateEnable && _imuOrient >= 0 && _imuOrient <= 3) {
         int32_t targetDeg = _imuOrient * 90;
-        if (targetDeg != _displayRotDeg) {
-            [self setDisplayRotationDeg:targetDeg fromUser:NO];
-        }
+        [self requestAutoRotationDeg:targetDeg animated:_rotationAnimation];
     }
 }
 
@@ -929,7 +1045,11 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 
 - (void)onSessionDidBecomeActive:(NSNotification *)note {
     (void)note;
+    _rotationGen++;
     _rotationInFlight = NO;
+    _prevTouchMask = 0u;
+    [self clearDeferredAutoRotation];
+    opd2515_orient::autoRotateClearLiftHistory(_autoRotateDeferral);
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         OPDTouchBridge *s = weakSelf;
@@ -1074,6 +1194,13 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     [self handleRawTouchReport:report length:(size_t)length];
 }
 
+static void onTouchScreenRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    (void)res; (void)sender; (void)dev;
+    OPDTouchBridge *self = (__bridge OPDTouchBridge *)ctx;
+    if (!self) return;
+    [self handleTouchScreenDeviceRemoved];
+}
+
 // -----------------------------------------------------------------------------
 // IOKit HID Feature Report (0x27c6:0x9969 Vendor 0xFF00) & Interest Notification
 // -----------------------------------------------------------------------------
@@ -1115,6 +1242,11 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
     }
     const uint32_t prev = _prevTouchMask;
     _prevTouchMask = mask;
+    if (mask != 0u) {
+        opd2515_orient::autoRotateClearLiftHistory(_autoRotateDeferral);
+    } else if (prev != 0u) {
+        opd2515_orient::autoRotateOnTouchLift(_autoRotateDeferral, opdMonotonicMs());
+    }
     if (curtainFrame && (mask || prev)) {
         curtainFrame(contacts, count, cancelled);
     }
@@ -1135,6 +1267,20 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         void (^cb)(BOOL, double, double) = self.onTouchScreenEdge;
         if (cb) cb(NO, _lastTouchNormX, _lastTouchNormY);
     }
+    if (_autoRotateDeferral.hasPending && prev != mask) {
+        [self flushDeferredAutoRotationIfReady];
+    }
+}
+
+- (void)handleTouchScreenDeviceRemoved {
+    const uint32_t prev = _prevTouchMask;
+    _prevTouchMask = 0u;
+    if (prev != 0u) {
+        opd2515_orient::autoRotateOnTouchLift(_autoRotateDeferral, opdMonotonicMs());
+    }
+    if (_autoRotateDeferral.hasPending && prev != 0u) {
+        [self flushDeferredAutoRotationIfReady];
+    }
 }
 
 - (void)setupIOKitBridge {
@@ -1146,6 +1292,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
         };
         IOHIDManagerSetDeviceMatching(_touchMgr, (__bridge CFDictionaryRef)tMatch);
         IOHIDManagerRegisterInputReportCallback(_touchMgr, onTouchScreenReport, (__bridge void *)self);
+        IOHIDManagerRegisterDeviceRemovalCallback(_touchMgr, onTouchScreenRemoved, (__bridge void *)self);
         IOHIDManagerScheduleWithRunLoop(_touchMgr, CFRunLoopGetMain(), kCFRunLoopCommonModes);
         IOHIDManagerOpen(_touchMgr, kIOHIDOptionsTypeNone);
     }
@@ -1332,9 +1479,7 @@ static void onTouchScreenReport(void *ctx, IOReturn result, void *sender,
             [self notifyStateChanged];
             if (_cfg.imuValid && _cfg.autoRotateEnable && !_cfg.rotationLocked) {
                 int32_t targetDeg = o * 90;
-                if (targetDeg != _displayRotDeg) {
-                    [self setDisplayRotationDeg:targetDeg fromUser:NO animated:animated];
-                }
+                [self requestAutoRotationDeg:targetDeg animated:animated];
             }
         }
     }
@@ -1935,8 +2080,10 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
 }
 
 - (void)pollKernelModeAndPrefsLight {
-    if (!isSessionOnConsole()) return;
-    [self checkKernelOrientProperty];
+    if (!isSessionOnConsole()) {
+        [self clearDeferredAutoRotation];
+        return;
+    }
     int32_t nowDeg = readCurrentDisplayRotationDeg();
     uint32_t nowScale = readCurrentEffectiveScaleMilli(resolveBuiltinDisplayID());
     const BOOL prevHasExt = _hasExternalDisplay;
@@ -1958,6 +2105,8 @@ static double readCFDoublePref(CFStringRef key, CFStringRef domain, double fallb
     if (dispChanged) {
         [self syncDisplayStateToUnlockDaemon];
     }
+    [self checkKernelOrientProperty];
+    [self flushDeferredAutoRotationIfReady];
     uint32_t m = _mode, s = _modeSeq;
     if ([self readKernelModeFromIORegistry:&m seq:&s]) {
         if (m != _mode || (s != _modeSeq && _modeSeq != 0)) {

@@ -1118,4 +1118,186 @@ static inline bool shouldPreserveBuiltinHiDpiScale(uint32_t targetDisplayId,
     return targetDisplayId != 0u && targetDisplayId == builtinDisplayId;
 }
 
+// ---------------------------------------------------------------------------
+// 10. Active-Touch / Drag Auto-Rotation Deferral State Machine
+// ---------------------------------------------------------------------------
+// Shared verbatim between OPDTouchControl (OPDHidBridge.mm) and Gate C host
+// tests (tests/orient_host_test.cpp).
+//
+// Prevents IMU auto-rotation from invoking SLSSetDisplayRotation while a
+// direct-touch contact or pointer/drag button is held down (which interrupts
+// Dock / AppKit drag loops and can leave floating drag proxies orphaned on the
+// desktop until Dock cancels the missing touch-end). After all touches and
+// pointer buttons release, waits a short settle window (`kAutoRotateSettleMs`)
+// so WindowServer and Dock finish delivering touch-end / mouse-up cleanly.
+static constexpr uint64_t kAutoRotateSettleMs = 150ULL;
+static constexpr uint64_t kAutoRotatePollMs   = 50ULL;
+
+enum AutoRotateActionKind : uint8_t {
+    kAutoRotateNone          = 0u,
+    kAutoRotateCommitNow     = 1u,
+    kAutoRotateScheduleCheck = 2u,
+};
+
+struct AutoRotateDecision {
+    AutoRotateActionKind action;
+    uint32_t targetDeg;
+    bool     animated;
+    uint64_t delayMs;
+};
+
+struct AutoRotateDeferral {
+    bool     hasPending;
+    uint32_t pendingDeg;
+    bool     pendingAnimated;
+    bool     waitingSettle;
+    uint64_t settleStartMs;
+    bool     hasRecentLift;
+    uint64_t lastLiftMs;
+};
+
+static inline void autoRotateDeferralInit(AutoRotateDeferral &st) {
+    memset(&st, 0, sizeof(st));
+}
+
+static inline void autoRotateDeferralClear(AutoRotateDeferral &st) {
+    st.hasPending      = false;
+    st.pendingDeg      = 0u;
+    st.pendingAnimated = false;
+    st.waitingSettle   = false;
+    st.settleStartMs   = 0ULL;
+}
+
+static inline void autoRotateOnTouchLift(AutoRotateDeferral &st, uint64_t nowMs) {
+    st.hasRecentLift = true;
+    st.lastLiftMs    = nowMs;
+}
+
+static inline void autoRotateClearLiftHistory(AutoRotateDeferral &st) {
+    st.hasRecentLift = false;
+    st.lastLiftMs    = 0ULL;
+}
+
+// Pre-commit guard for asynchronous animated auto-rotations: defer commit if
+// input is currently active OR a touch lifted within the post-lift settle window.
+static inline bool autoRotateShouldDeferCommit(const AutoRotateDeferral &st,
+                                               bool inputActive,
+                                               uint64_t nowMs,
+                                               uint64_t settleMs = kAutoRotateSettleMs) {
+    if (inputActive) {
+        return true;
+    }
+    return st.hasRecentLift && settleMs > 0ULL &&
+           nowMs >= st.lastLiftMs && (nowMs - st.lastLiftMs) < settleMs;
+}
+
+// Re-evaluate a pending deferred auto-rotation on touch/pointer state changes,
+// rotation completion, or settle/poll timer firing.
+static inline AutoRotateDecision autoRotateOnStateUpdate(AutoRotateDeferral &st,
+                                                         int32_t currentDeg,
+                                                         bool inputActive,
+                                                         bool rotationInFlight,
+                                                         uint64_t nowMs,
+                                                         uint64_t settleMs = kAutoRotateSettleMs,
+                                                         uint64_t pollMs = kAutoRotatePollMs) {
+    if (inputActive) {
+        autoRotateClearLiftHistory(st);
+    }
+    if (!st.hasPending) {
+        return { kAutoRotateNone, 0u, false, 0ULL };
+    }
+    const uint32_t cur = normalizeDisplayRotDeg(currentDeg);
+    if (st.pendingDeg == cur && !rotationInFlight) {
+        autoRotateDeferralClear(st);
+        return { kAutoRotateNone, cur, false, 0ULL };
+    }
+    if (inputActive || rotationInFlight) {
+        st.waitingSettle = false;
+        st.settleStartMs = 0ULL;
+        if (inputActive && !rotationInFlight) {
+            return { kAutoRotateScheduleCheck, st.pendingDeg, st.pendingAnimated,
+                     pollMs > 0ULL ? pollMs : kAutoRotatePollMs };
+        }
+        return { kAutoRotateNone, st.pendingDeg, st.pendingAnimated, 0ULL };
+    }
+    if (!st.waitingSettle) {
+        if (settleMs == 0ULL) {
+            const uint32_t tgt = st.pendingDeg;
+            const bool anim = st.pendingAnimated;
+            autoRotateDeferralClear(st);
+            return { kAutoRotateCommitNow, tgt, anim, 0ULL };
+        }
+        st.waitingSettle = true;
+        st.settleStartMs = nowMs;
+        return { kAutoRotateScheduleCheck, st.pendingDeg, st.pendingAnimated, settleMs };
+    }
+    if (nowMs < st.settleStartMs) {
+        st.settleStartMs = nowMs;
+    }
+    const uint64_t elapsed = nowMs - st.settleStartMs;
+    if (elapsed >= settleMs) {
+        const uint32_t tgt = st.pendingDeg;
+        const bool anim = st.pendingAnimated;
+        autoRotateDeferralClear(st);
+        return { kAutoRotateCommitNow, tgt, anim, 0ULL };
+    }
+    return { kAutoRotateScheduleCheck, st.pendingDeg, st.pendingAnimated, settleMs - elapsed };
+}
+
+// Handle a new automatic orientation request (from IMU / auto-rotate reconcile).
+static inline AutoRotateDecision autoRotateRequest(AutoRotateDeferral &st,
+                                                   int32_t targetDeg,
+                                                   int32_t currentDeg,
+                                                   bool animated,
+                                                   bool inputActive,
+                                                   bool rotationInFlight,
+                                                   uint64_t nowMs,
+                                                   uint64_t settleMs = kAutoRotateSettleMs,
+                                                   uint64_t pollMs = kAutoRotatePollMs) {
+    if (inputActive) {
+        autoRotateClearLiftHistory(st);
+    }
+    const uint32_t tgt = normalizeDisplayRotDeg(targetDeg);
+    const uint32_t cur = normalizeDisplayRotDeg(currentDeg);
+    if (tgt == cur && !rotationInFlight) {
+        autoRotateDeferralClear(st);
+        return { kAutoRotateNone, cur, false, 0ULL };
+    }
+    if (!inputActive && !rotationInFlight) {
+        // If a deferral is already pending (either waiting on active input/in-flight
+        // that just ended, or already inside the post-lift settle window), route
+        // through autoRotateOnStateUpdate() so the 150 ms settle guard is never bypassed.
+        if (st.hasPending) {
+            st.pendingDeg      = tgt;
+            st.pendingAnimated = animated;
+            return autoRotateOnStateUpdate(st, currentDeg, false, false, nowMs, settleMs, pollMs);
+        }
+        // Also honor the post-lift settle window when an IMU dwell completes
+        // within `settleMs` after the last touch lift so WindowServer/Dock finish
+        // draining touchesEnded/mouseUp before SLSSetDisplayRotation runs.
+        if (st.hasRecentLift) {
+            if (settleMs > 0ULL && nowMs >= st.lastLiftMs && (nowMs - st.lastLiftMs) < settleMs) {
+                st.hasPending      = true;
+                st.pendingDeg      = tgt;
+                st.pendingAnimated = animated;
+                st.waitingSettle   = true;
+                st.settleStartMs   = st.lastLiftMs;
+                return { kAutoRotateScheduleCheck, tgt, animated, settleMs - (nowMs - st.lastLiftMs) };
+            }
+            autoRotateClearLiftHistory(st);
+        }
+        autoRotateDeferralClear(st);
+        return { kAutoRotateCommitNow, tgt, animated, 0ULL };
+    }
+    st.hasPending      = true;
+    st.pendingDeg      = tgt;
+    st.pendingAnimated = animated;
+    st.waitingSettle   = false;
+    st.settleStartMs   = 0ULL;
+    if (inputActive && !rotationInFlight) {
+        return { kAutoRotateScheduleCheck, tgt, animated, pollMs > 0ULL ? pollMs : kAutoRotatePollMs };
+    }
+    return { kAutoRotateNone, tgt, animated, 0ULL };
+}
+
 } // namespace opd2515_orient
