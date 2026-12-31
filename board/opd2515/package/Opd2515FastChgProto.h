@@ -16,6 +16,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace opd2515_fastchg {
 
@@ -985,18 +986,32 @@ static constexpr uint8_t kSvoocKeepLevel[kSvoocKeepOff] = { 0u, 0u, 70u, 70u, 60
 struct SvoocKeep {
     uint8_t  returns;    // times VBUS came back with the plug still in
     bool     kept;       // VBUS is away, the plug still in
+    bool     ordered;    // it went because this driver ended the session, for a sleep for example
     uint64_t lostMs;     // since when VBUS is away, 0 = it is there
     uint64_t backMs;     // the last such return
 };
 
 enum SvoocKeepEvent : uint8_t { kKeepNone = 0, kKeepLost, kKeepBack, kKeepUnplugged, kKeepPlugged };
 
+// The adapter also begins anew when the tablet ends a session in good order: before a sleep or switched off, paused, full (seen: VBUS goes less than
+// 0.2 s later, for 0.3 to 1.0 s). Such a return says nothing about the adapter or the cable and does not count: each would cost charging current and
+// fourteen of them fast charging itself. A hot plug still counts, the lower current is the right answer to it.
+constexpr uint32_t kSvoocOrderedMs = 2000u;
+static inline bool svoocOrderedEnd(const char *reason) {
+    const char *const own[] = { "user-off", "paused", "full", "worker-exit" };
+    for (const char *r : own) if (strcmp(reason, r) == 0) return true;
+    return false;
+}
+static inline bool svoocOrdered(uint64_t endedMs, uint64_t now) { return endedMs != 0ULL && now - endedMs <= kSvoocOrderedMs; }
+
 // contact: 1 = plugged in, 0 = not, -1 = not known. fast: the charger has been dealt with since the plug was put in, a session or a voltage above 5 V.
-static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contact, bool fast, uint64_t now) {
+// ordered: this driver has just ended a session by itself.
+static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contact, bool fast, uint64_t now, bool ordered = false) {
     if (online && k.lostMs == 0ULL) return kKeepNone;
     if (!online && k.lostMs == 0ULL) {
         k.lostMs = (now != 0ULL) ? now : 1ULL;
         k.kept = fast && contact != 0;
+        k.ordered = ordered;
         if (k.kept) return kKeepLost;
     } else if (!k.kept) {            // the unplugging has been told already
         if (!online) return kKeepNone;
@@ -1007,6 +1022,7 @@ static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contac
         k.lostMs = 0ULL;
         k.kept = false;
         if (k.backMs != 0ULL && (now - k.backMs) > kSvoocKeepForgetMs) k.returns = 0u;
+        if (k.ordered) return kKeepBack;
         k.backMs = now;
         if (k.returns < 255u) k.returns++;
         return kKeepBack;
@@ -1017,6 +1033,10 @@ static inline SvoocKeepEvent svoocKeepStep(SvoocKeep &k, bool online, int contac
     if (online) k.lostMs = 0ULL;
     return kKeepUnplugged;
 }
+
+// Asleep the pump's line tells of a charger that is plugged in, and that ends the sleep. Only while there is none: the end of the session before
+// a sleep makes the adapter take VBUS away for a moment, and its return is no plug.
+static inline bool svoocPlugMayCome(const SvoocKeep &k) { return k.lostMs != 0ULL && !k.kept; }
 
 static inline uint8_t svoocKeepLimit(uint32_t returns, uint8_t level) {
     const uint8_t cap = (returns < kSvoocKeepOff) ? kSvoocKeepLevel[returns] : kSvoocKeepLevel[kSvoocKeepOff - 1u];

@@ -687,6 +687,27 @@ static void testSvoocKeep(void) {
     k.backMs = t + 10000u;
     assert(svoocKeepStep(k, false, 1, true, t + 380000u) == kKeepLost);
     assert(svoocKeepStep(k, true, 1, true, t + 381000u) == kKeepBack && k.returns == 1u);
+    // Thirty sleeps while fast charging: the driver ends the session, the adapter begins anew, and nothing is taken away for that. Times as measured.
+    t += 400000u;
+    for (uint32_t i = 0u; i < 30u; ++i, t += 60000u) {
+        assert(svoocOrderedEnd("user-off") && svoocOrdered(t, t + 168u));
+        assert(svoocKeepStep(k, false, 1, true, t + 168u, svoocOrdered(t, t + 168u)) == kKeepLost && k.kept);
+        assert(svoocKeepStep(k, true, 1, true, t + 837u, svoocOrdered(t, t + 837u)) == kKeepBack && !k.kept && k.returns == (i < 6u ? 1u : 0u));   // the one fault before, 19 s old at the start, is forgotten after six minutes
+        assert(svoocKeepLimit(k.returns, 61u) == 61u);
+    }
+    // Old faults are forgotten after six quiet minutes also when the next return is one of these.
+    k.returns = 8u;
+    k.backMs = t;
+    assert(svoocKeepStep(k, false, 1, true, t + 100000u, true) == kKeepLost && svoocKeepStep(k, true, 1, true, t + 101000u, true) == kKeepBack && k.returns == 8u);
+    assert(svoocKeepStep(k, false, 1, true, t + 361000u, true) == kKeepLost && svoocKeepStep(k, true, 1, true, t + 362000u, true) == kKeepBack && k.returns == 0u);
+    t += 400000u;
+    // One that ends badly is still counted, also soon after such an end was forgotten, and a pulled plug is a pulled plug.
+    for (const char *r : { "paused", "full" }) assert(svoocOrderedEnd(r));
+    for (const char *r : { "silence", "no-handshake", "unplugged", "master-fault", "usb-plug-hot", "adapter-plug-hot", "battery-unknown" }) assert(!svoocOrderedEnd(r));
+    assert(!svoocOrdered(0u, 100u) && !svoocOrdered(t, t + 2001u));
+    assert(svoocKeepStep(k, false, 1, true, t, false) == kKeepLost && svoocKeepStep(k, true, 1, true, t + 800u, false) == kKeepBack && k.returns == 1u);
+    assert(svoocKeepStep(k, false, 1, true, t + 9000u, false) == kKeepLost && svoocKeepStep(k, true, 1, true, t + 9800u, false) == kKeepBack && k.returns == 2u);
+    assert(svoocKeepStep(k, false, 0, true, t + 20000u, true) == kKeepUnplugged && k.returns == 0u);
 }
 
 static void testSvoocDamagedFrames(void) {

@@ -842,6 +842,49 @@ static void testCharges() {
     assert(fcc == 2200000);
 }
 
+// The end before a sleep is the same as switching fast charging off: twenty of them, and the next session still gets everything. A silent adapter is counted.
+static void testOrderedEndsAreNotCounted() {
+    begin(kVooc);
+    W.awayAfterSession = 1000u;
+    for (int i = 0; i < 20; ++i) run(30);
+    same("sessions, each ended by the tablet", W.sessions, 20u);
+    same("times VBUS went away for it", W.falls, 20u);
+    same("of them counted as faults", gFc.returns, 0u);
+    at(20000u, [] { W.silent = true; });
+    at(24000u, [] { W.silent = false; });
+    run(60);
+    same("a silent adapter counted", gFc.returns, 1u);
+}
+
+// A sleep ends the session, and the adapter takes VBUS away for a second. Whoever takes its return for a new plug ends the sleep at once.
+static void testReturnIsNoPlug() {
+    begin(kVooc);
+    W.awayAfterSession = 1000u;
+    setArmedLevel(61u);
+    at(30000u, [] { setArmedLevel(0u); });
+    svoocWorkerEntry(nullptr, 0);
+    same("a session before the sleep", W.sessions, 1u);
+    pass(700000u);
+    W.r[kMaster][kScRegVoocFlag] = 0u;   // the pump's line is high: it has nothing to tell
+    same("VBUS is away for a moment", D.online ? 1u : 0u, 0u);
+    same("the plug is still in", static_cast<uint32_t>(opd2515_fastchg_plug_out()), 0u);
+    same("and a new plug is waited for", static_cast<uint32_t>(opd2515_fastchg_plug_watch(1)), 0u);
+    (void)opd2515_fastchg_plug_watch(0);
+    pass(3000000u);
+    same("with the charger there, too", static_cast<uint32_t>(opd2515_fastchg_plug_watch(1)), 0u);
+    W.in = W.vbus = false;   // pulled out: now one may come
+    pass(25000000u);
+    same("pulled out", static_cast<uint32_t>(opd2515_fastchg_plug_out()), 1u);
+    same("without a charger", static_cast<uint32_t>(opd2515_fastchg_plug_watch(1)), 1u);
+    (void)opd2515_fastchg_plug_watch(0);
+    begin(kVooc);   // started without one
+    W.in = W.vbus = false;
+    W.r[kMaster][kScRegVoocFlag] = 0u;
+    pass(25000000u);
+    same("no charger since the start", static_cast<uint32_t>(opd2515_fastchg_plug_watch(1)), 1u);
+    (void)opd2515_fastchg_plug_watch(0);
+}
+
 // A fault is repeated only so often, also when the adapter takes VBUS away for a second after each session (seen on the tablet; the stock
 // driver's state_keep.c counts these returns for that reason): that is no unplugging.
 static void testFaultsAreCounted() {
@@ -1504,6 +1547,8 @@ int main(int argc, char **) {
     gSay = argc > 1;
     setvbuf(stdout, nullptr, _IONBF, 0u);
     testCharges();
+    testOrderedEndsAreNotCounted();
+    testReturnIsNoPlug();
     testFaultsAreCounted();
     testUnplugging();
     testLateAnswers();

@@ -79,6 +79,7 @@ int opd2515_usb_console_sleep(int rest);
 void opd2515_battery_get_telemetry(Opd2515BatteryTelemetry *out);
 void opd2515_battery_refresh_now(void);
 int opd2515_fastchg_sleep(int on);
+int opd2515_fastchg_plug_out(void);
 void opd2515_dpu_set_panel_sleep(int sleep);
 int opd2515_dpu_power_save(void);
 int opd2515_dpu_power_back(void);
@@ -547,7 +548,7 @@ void goDown(void) {
     gCharging = opd2515_fastchg_sleep(1) != 0 ? 1u : 0u;
     Opd2515BatteryTelemetry battery = {};
     opd2515_battery_get_telemetry(&battery);
-    const bool charger = battery.up && battery.usbOnline != 0u;
+    const bool charger = battery.up && (battery.usbOnline != 0u || opd2515_fastchg_plug_out() == 0);   // VBUS may be away only since the session ended
     const uint32_t was = armcpu_sleep_wake_after(0, 0u), after = opd2515_sleep::secondsOf(was, gLongestS, charger);
     if (after != was) { gLongestWas = was; gLongestOurs = 1u; (void)armcpu_sleep_wake_after(1, after); }
     if (gCharging != 0u) IOLog("opd2515 sleep: a charging session did not end, a shallow sleep only\n");
