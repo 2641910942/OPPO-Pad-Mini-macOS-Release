@@ -105,13 +105,22 @@ final class OPDInputSourceManager: ObservableObject {
 
     private func capsLockState() -> Bool {
         // LoginWindow (root, euid < 500) session: CGEventSource.flagsState deadlocks inside
-        // SkyLight's CGSEventSourceShutdown mutex; read the HID modifier lock state directly.
-        if geteuid() < 500 {
+        // SkyLight's CGSEventSourceShutdown mutex. Under Secure Event Input, CGEventSource
+        // masks modifier flags to 0. Both paths MUST read the HID modifier lock state directly.
+        switch OPDLockCapsLockProbePolicy.preferredSource(
+            isLoginWindowSession: geteuid() < 500,
+            secureInputEnabled: isSecureEventInputEnabled
+        ) {
+        case .iohidModifierLockState:
             return hidCapsLockState() ?? false
+        case .cgEventSourceFlags:
+            return CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
         }
-        let flags = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
-        guard isSecureEventInputEnabled else { return flags }
-        return hidCapsLockState() ?? flags
+    }
+
+    /// Live hardware Caps Lock state safe for root LoginWindow and Aqua Secure Event Input.
+    func currentCapsLockState() -> Bool {
+        capsLockState()
     }
 
     func refreshCapsLock() {

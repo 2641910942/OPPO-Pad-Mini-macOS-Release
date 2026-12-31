@@ -1069,7 +1069,6 @@ static void testPeerRights() {
     CHECK(!peerRights(92u, "/tmp/SecurityAgent.bundle/SecurityAgentHelper-arm64").lockScreen, "look-alike in /tmp");
     CHECK(!peerRights(92u, "/tmp/System/Library/SecurityAgent.bundle/SecurityAgentHelper").lockScreen, "/System/Library must be the start");
     CHECK(!peerRights(501u, helper).lockScreen, "the real helper, run by a person");
-    CHECK(!mayTrySecret(peerRights(501u, app)), "the control centre cannot use up the PIN attempts");
     CHECK(!mayTrySecret(peerRights(501u, "")), "a program without a path cannot either");
 
     // A helper that is not recognised still gets the touch screen; a person's program does not.
@@ -1081,6 +1080,47 @@ static void testPeerRights() {
     CHECK(r.controlCentre && !r.root, "the control centre at its place");
     CHECK(!mayDisableAuthDb(r, false), "switching the PIN screen off needs the password");
     CHECK(mayDisableAuthDb(r, true), "with the password it is done");
+    CHECK(r.keyboardHost, "the keyboard host is the control centre run by a person");
+    CHECK(!mayTrySecret(r), "the control centre must NOT unconditionally bypass lock/UID/audit checks");
+    const KeyboardHostSessionMatch fullMatch{true, true, true, true};
+    const KeyboardHostSessionMatch unlockedMatch{false, true, true, true};
+    const KeyboardHostSessionMatch offConsoleMatch{true, false, true, true};
+    const KeyboardHostSessionMatch wrongUidMatch{true, true, false, true};
+    const KeyboardHostSessionMatch wrongAuditMatch{true, true, true, false};
+    const KeyboardHostSessionMatch emptyMatch{};
+    CHECK(checkSecretVerifyAccess(r, false, fullMatch) == SecretVerifyAccess::Allowed,
+          "keyboard host may verify PIN/pattern when console is locked, on-console, UID & audit match");
+    CHECK(checkSecretVerifyAccess(r, false, unlockedMatch) == SecretVerifyAccess::LockHostInactive,
+          "keyboard host is refused with lock_host_inactive while desktop is unlocked");
+    CHECK(checkSecretVerifyAccess(r, false, offConsoleMatch) == SecretVerifyAccess::LockHostInactive,
+          "background / switched-out keyboard host (onConsole=false) is refused even while locked");
+    CHECK(checkSecretVerifyAccess(r, false, wrongUidMatch) == SecretVerifyAccess::LockHostInactive,
+          "keyboard host from another local user UID is refused even while locked");
+    CHECK(checkSecretVerifyAccess(r, false, wrongAuditMatch) == SecretVerifyAccess::LockHostInactive,
+          "non-GUI / mismatched audit-session keyboard host is refused even while locked");
+    CHECK(checkSecretVerifyAccess(r, true, emptyMatch) == SecretVerifyAccess::Allowed,
+          "verified curtain owner may verify PIN/pattern directly");
+    CHECK(checkSecretVerifyAccess(peerRights(92u, helper), false, emptyMatch) == SecretVerifyAccess::Allowed,
+          "SecurityAgentHelper always passes secret verify access");
+    // ConsoleLockEvidence fail-closed matrix (CGSSessionScreenIsLocked omitted on unlock,
+    // incomplete login handoff, or IOConsoleLocked false must all fail closed).
+    CHECK(consoleLockEvidenceConfirmed(ConsoleLockEvidence{true, true, true, true, true}),
+          "IOConsoleLocked + CGSSessionScreenIsLocked=true + kCGSessionLoginDoneKey=true confirms lock");
+    CHECK(!consoleLockEvidenceConfirmed(ConsoleLockEvidence{true, false, false, true, true}),
+          "missing CGSSessionScreenIsLocked MUST fail closed even when IOConsoleLocked is still true");
+    CHECK(!consoleLockEvidenceConfirmed(ConsoleLockEvidence{true, true, false, true, true}),
+          "CGSSessionScreenIsLocked=false MUST fail closed");
+    CHECK(!consoleLockEvidenceConfirmed(ConsoleLockEvidence{true, true, true, false, false}),
+          "missing kCGSessionLoginDoneKey MUST fail closed");
+    CHECK(!consoleLockEvidenceConfirmed(ConsoleLockEvidence{true, true, true, true, false}),
+          "kCGSessionLoginDoneKey=false (incomplete login handoff) MUST fail closed");
+    CHECK(!consoleLockEvidenceConfirmed(ConsoleLockEvidence{false, true, true, true, true}),
+          "IOConsoleLocked=false MUST fail closed");
+    CHECK(checkSecretVerifyAccess(peerRights(0u, "/bin/sh"), false, emptyMatch) == SecretVerifyAccess::Allowed,
+          "root always passes secret verify access");
+    CHECK(checkSecretVerifyAccess(peerRights(501u, "/tmp/other"), false, fullMatch) == SecretVerifyAccess::HelperUnrecognised,
+          "unrecognised user process is rejected with HelperUnrecognised");
+    CHECK(!peerRights(0u, app).keyboardHost, "root is not a keyboard host peer");
     CHECK(!peerRights(501u, "/tmp/OPDTouchControl.app/x").controlCentre, "look-alike of the control centre");
     CHECK(!peerRights(501u, app + "2").controlCentre, "the whole path counts");
     CHECK(!mayDisableAuthDb(peerRights(501u, "/tmp/opd-unlock-ctl"), true), "not for other programs, password or not");

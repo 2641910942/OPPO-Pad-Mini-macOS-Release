@@ -1365,6 +1365,7 @@ struct OPDUnlockControlCard: View {
     var onRequestKeyboard: ((Bool) -> Void)? = nil
 
     @State private var editor: OPDUnlockEditorMode = .none
+    @State private var autoEnableOnSave: Bool = false
     @State private var macosPassword: String = ""
     @State private var newPin: String = ""
     @State private var recordedPattern: [Int] = []
@@ -1481,6 +1482,7 @@ struct OPDUnlockControlCard: View {
                                     macosPassword = ""
                                     localMsg = ""
                                 } else {
+                                    autoEnableOnSave = true
                                     editor = .pin
                                     macosPassword = ""
                                     newPin = ""
@@ -1496,16 +1498,16 @@ struct OPDUnlockControlCard: View {
                     if cardPresentation.showsNativeAquaLockToggle {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("原生 Aqua 锁屏")
+                                Text(OPDL10n.s(en: "Native Aqua Lock Screen (Floating PIN)", zh: "原生 Aqua 锁屏（悬浮液态 PIN）"))
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.95))
-                                Text("保留远程桌面连接。锁屏后需用远程或外接键盘输入系统密码，无法使用触控 PIN 或手势。")
+                                Text(OPDL10n.s(en: "Keeps native wallpaper, clock & remote desktop; double-tap the password field or tap the left button for Liquid Glass PIN / pattern / QWERTY.", zh: "保留原生壁纸、时钟与远程桌面；锁屏后双击密码框或点左侧按钮即可弹出液态玻璃 PIN / 手势 / 紧凑全键盘。"))
                                     .font(.system(size: 10.2))
                                     .foregroundStyle(.white.opacity(0.74))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer()
-                            Toggle("原生 Aqua 锁屏", isOn: Binding(
+                            Toggle(OPDL10n.s(en: "Native Aqua Lock Screen", zh: "原生 Aqua 锁屏"), isOn: Binding(
                                 get: { unlockStore.preferNativeAquaLockScreen },
                                 set: { unlockStore.setPreferNativeAquaLockScreen($0) }
                             ))
@@ -1705,6 +1707,13 @@ struct OPDUnlockControlCard: View {
                             .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.06)))
                         }
 
+                        if unlockStore.faceEnrolled && (unlockStore.preferNativeAquaLockScreen || !unlockStore.authdbEnabled) {
+                            Text(OPDL10n.s(en: "2D Face Unlock applies in Curtain / LoginWindow lock modes.", zh: "当前为原生锁屏模式；2D 面容解锁将在切回帷幕或大按钮登录窗后生效。"))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.68))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
                         HStack(spacing: 6) {
                             if unlockStore.faceAssetsReady {
                                 actionPill(icon: "faceid",
@@ -1756,6 +1765,7 @@ struct OPDUnlockControlCard: View {
                     HStack(spacing: 6) {
                         actionPill(icon: "circle.grid.3x3.fill",
                                    label: unlockStore.pinEnabled ? OPDL10n.s(en: "Change PIN", zh: "改 PIN") : OPDL10n.s(en: "Set PIN", zh: "设 PIN")) {
+                            autoEnableOnSave = false
                             editor = (editor == .pin) ? .none : .pin
                             macosPassword = ""
                             newPin = ""
@@ -1763,12 +1773,14 @@ struct OPDUnlockControlCard: View {
                         }
                         actionPill(icon: "point.3.connected.trianglepath.dotted",
                                    label: unlockStore.patternEnabled ? OPDL10n.s(en: "Change gesture", zh: "改手势") : OPDL10n.s(en: "Record gestures", zh: "录手势")) {
+                            autoEnableOnSave = false
                             editor = (editor == .pattern) ? .none : .pattern
                             macosPassword = ""
                             recordedPattern = []
                             localMsg = ""
                         }
                         actionPill(icon: "arrow.triangle.2.circlepath", label: OPDL10n.s(en: "Sync password", zh: "同步密码")) {
+                            autoEnableOnSave = false
                             editor = (editor == .syncPassword) ? .none : .syncPassword
                             macosPassword = ""
                             newPin = ""
@@ -2011,20 +2023,21 @@ struct OPDUnlockControlCard: View {
         let pw = macosPassword
         switch editor {
         case .pin, .syncPassword:
-            let digits = newPin.filter(\.isNumber)
+            let digits = newPin.filter { $0.isASCII && $0.isNumber }
             guard digits.count >= 4 && digits.count <= 8 && digits == newPin else {
                 localErr = true; localMsg = OPDL10n.s(en: "PIN must be 4–8 digits", zh: "PIN 需为 4–8 位纯数字"); return
             }
-            unlockStore.savePin(pin: digits, password: pw, autoEnable: !unlockStore.authdbEnabled) { ok, msg in
-                if ok { focusedField = nil; editor = .none; macosPassword = ""; newPin = "" }
+            let wantAutoEnable = autoEnableOnSave && editor == .pin
+            unlockStore.savePin(pin: digits, password: pw, autoEnable: wantAutoEnable) { ok, msg in
+                if ok { focusedField = nil; editor = .none; autoEnableOnSave = false; macosPassword = ""; newPin = "" }
                 else { localErr = true; localMsg = msg }
             }
         case .pattern:
             guard recordedPattern.count >= 4 else {
                 localErr = true; localMsg = OPDL10n.s(en: "Gestures need to be connected to at least 4 nodes", zh: "手势至少需连接 4 个节点"); return
             }
-            unlockStore.savePattern(nodes: recordedPattern, password: pw, autoEnable: !unlockStore.authdbEnabled) { ok, msg in
-                if ok { focusedField = nil; editor = .none; macosPassword = ""; recordedPattern = [] }
+            unlockStore.savePattern(nodes: recordedPattern, password: pw, autoEnable: false) { ok, msg in
+                if ok { focusedField = nil; editor = .none; autoEnableOnSave = false; macosPassword = ""; recordedPattern = [] }
                 else { localErr = true; localMsg = msg }
             }
         case .enableAuth:

@@ -174,6 +174,7 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
     private let rootContainer = OPDPersistentDetailRootView()
     private var controllers: [OPDControlCenterSection: NSViewController] = [:]
     private(set) var activeSection: OPDControlCenterSection?
+    var onSelectSection: ((OPDControlCenterSection) -> Void)?
 
     init(store: TouchControlStore, kbd: OPDKeyboardController, telemetry: OPDTelemetryStore) {
         self.store = store
@@ -232,6 +233,9 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         CATransaction.commit()
 
         if changed {
+            if section != .unlock {
+                NotificationCenter.default.post(name: .opdUnlockSettingsClearTransientEditor, object: nil)
+            }
             if let win = view.window, win.title != section.title {
                 win.title = section.title
             }
@@ -255,9 +259,15 @@ private final class OPDPersistentTabDetailViewController: NSViewController {
         case .touch:
             return NSHostingController(rootView: AnyView(OPDTouchSettingsView(store: store, kbd: kbd)))
         case .keyboard:
-            return NSHostingController(rootView: AnyView(OPDKeyboardSettingsView(store: store, kbd: kbd)))
+            return NSHostingController(rootView: AnyView(OPDKeyboardSettingsView(
+                store: store,
+                kbd: kbd,
+                onOpenUnlockSettings: { [weak self] in
+                    self?.onSelectSection?(.unlock)
+                }
+            )))
         case .unlock:
-            return NSHostingController(rootView: AnyView(OPDUnlockMainSettingsView(store: store, kbd: kbd)))
+            return NSHostingController(rootView: AnyView(OPDUnlockMainSettingsView(store: store, unlockStore: store.unlockStore, kbd: kbd)))
         case .display:
             return NSHostingController(rootView: AnyView(OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)))
         case .tune:
@@ -335,6 +345,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func hide() {
+        NotificationCenter.default.post(name: .opdUnlockSettingsClearTransientEditor, object: nil)
         window?.orderOut(nil)
         onVisibilityChanged(false)
     }
@@ -351,6 +362,12 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         sidebar.onSelect = { [weak self] sec in
             guard let self else { return }
             self.currentSection = sec
+            self.detailVC?.select(sec)
+        }
+        detail.onSelectSection = { [weak self] sec in
+            guard let self else { return }
+            self.currentSection = sec
+            self.sidebarVC?.selectSection(sec)
             self.detailVC?.select(sec)
         }
 
@@ -489,6 +506,11 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func windowWillClose(_ notification: Notification) {
+        if OPDUnlockSettingsEditorClearPolicy.shouldClearTransientEditor(
+            closingWindowMatchesMain: (notification.object as? NSWindow) === window
+        ) {
+            NotificationCenter.default.post(name: .opdUnlockSettingsClearTransientEditor, object: nil)
+        }
         onVisibilityChanged(false)
     }
 

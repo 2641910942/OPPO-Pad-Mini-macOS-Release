@@ -1144,8 +1144,10 @@ inline bool shouldAllowColdBootAutoLogin(bool bootArgEnabled,
 // connection and then become the real helper by exec(). It keeps its own user when it does that.
 //
 // Control centre: exactly its place in /Applications. This keeps out other programs, no more. Administrators may write to /Applications, the app is
-// signed ad hoc, which anybody can do, and it runs without the hardened runtime, so a program of an administrator can replace it or load a library into it.
-// Whatever must not be done by such a program needs the macOS password in addition (enable_authdb, disable_authdb, setup_pin, setup_pattern).
+// signed ad hoc (or with a local dev cert) without Hardened Runtime, so a privileged/same-UID attacker could replace it or inject into it.
+// Destructive or vault-mutating operations (enable_authdb, disable_authdb, setup_pin, setup_pattern) therefore always require the macOS password.
+// Native Aqua lock-screen PIN/pattern unlock (`keyboardHost`) relaxes the read-only boundary ONLY while the active foreground console GUI session
+// matches the vault owner UID + GUI audit session ID AND `consoleLockEvidenceConfirmed()` holds both before and after verification.
 constexpr char kControlCentreProgram[] = "/Applications/OPDTouchControl.app/Contents/MacOS/OPDTouchControl";
 constexpr uint32_t kFirstPersonUid = 500u;   // below: root and the system's own accounts
 
@@ -1153,6 +1155,11 @@ struct PeerRights {
     bool root = false;
     bool lockScreen = false;      // gets the macOS password after a right PIN or pattern
     bool controlCentre = false;
+    // The same OPDTouchControl program hosting the native-lock-screen keyboard: it may run
+    // PIN/pattern attempts while the Aqua session is locked, and may receive the decrypted
+    // macOS password in exactly that state (it injects it into the SecurityAgent
+    // password field over HID and discards it without persisting).
+    bool keyboardHost = false;
     // The touch screen and the orientation of the lock screen: for every account of the system, so that they work even if a later macOS keeps the
     // helper somewhere else and `lockScreen` is false.
     bool screenControls = false;
@@ -1167,12 +1174,73 @@ inline PeerRights peerRights(uint32_t uid, const std::string &program) {
                    program.find("/SecurityAgent.bundle/") != std::string::npos &&
                    program.find("SecurityAgentHelper") != std::string::npos;
     r.controlCentre = program == kControlCentreProgram;
+    r.keyboardHost = r.controlCentre && uid >= kFirstPersonUid;
     r.screenControls = ofSystem;
     return r;
 }
 
-// PIN and pattern attempts count towards the lockout, so only the lock screen may make them.
+// True when the caller is an always-privileged pre-login/lock auth peer (root or
+// SecurityAgentHelper). The Aqua-session keyboardHost peer is NOT unconditionally
+// allowed — it MUST pass checkSecretVerifyAccess() with both a locked session AND
+// matching vault-owner UID so an unlocked desktop or another local user can never
+// probe PINs, burn lockout attempts, or receive the decrypted password.
 inline bool mayTrySecret(const PeerRights &r) { return r.root || r.lockScreen; }
+
+enum class SecretVerifyAccess : uint8_t {
+    Allowed = 0,
+    HelperUnrecognised = 1,
+    LockHostInactive = 2,
+};
+
+// Active console session verification facts for an Aqua-session keyboardHost peer.
+// All four fields must hold simultaneously so neither an unlocked desktop, a switched-out
+// background user session, another local UID, nor a non-GUI/SSH audit session can ever
+// verify PINs or receive the decrypted macOS password.
+struct KeyboardHostSessionMatch {
+    bool consoleLocked = false;
+    bool onConsole = false;
+    bool uidMatchesOwner = false;
+    bool auditMatchesConsole = false;
+};
+
+// Raw IORegistry console lock signals for the foreground console user entry.
+// macOS deletes CGSSessionScreenIsLocked upon unlock while IOConsoleLocked alone
+// can remain true during startup or an incomplete console/login handoff.
+struct ConsoleLockEvidence {
+    bool ioConsoleLocked = false;
+    bool hasSessionScreenLocked = false;
+    bool sessionScreenLocked = false;
+    bool hasLoginDone = false;
+    bool loginDone = false;
+};
+
+// Fail-closed lock confirmation: require IOConsoleLocked, an explicitly present
+// CGSSessionScreenIsLocked == true, and an explicitly present kCGSessionLoginDoneKey == true.
+inline bool consoleLockEvidenceConfirmed(const ConsoleLockEvidence &ev) {
+    return ev.ioConsoleLocked &&
+           ev.hasSessionScreenLocked && ev.sessionScreenLocked &&
+           ev.hasLoginDone && ev.loginDone;
+}
+
+inline bool keyboardHostSessionAuthorized(const KeyboardHostSessionMatch &m) {
+    return m.consoleLocked && m.onConsole && m.uidMatchesOwner && m.auditMatchesConsole;
+}
+
+inline SecretVerifyAccess checkSecretVerifyAccess(
+    const PeerRights &r,
+    bool isCurtainOwner,
+    const KeyboardHostSessionMatch &session
+) {
+    if (r.root || r.lockScreen || isCurtainOwner) {
+        return SecretVerifyAccess::Allowed;
+    }
+    if (r.keyboardHost) {
+        return keyboardHostSessionAuthorized(session)
+            ? SecretVerifyAccess::Allowed
+            : SecretVerifyAccess::LockHostInactive;
+    }
+    return SecretVerifyAccess::HelperUnrecognised;
+}
 
 // Taking the PIN screen away: root, or the control centre together with the password of the user.
 inline bool mayDisableAuthDb(const PeerRights &r, bool passwordOk) {

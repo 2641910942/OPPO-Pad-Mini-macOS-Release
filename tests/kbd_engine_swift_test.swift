@@ -503,6 +503,15 @@ func testPresentationModeAndCLISemantics() {
 
     // 5. Lock-screen safety (#246): never enters .bar or .docked, never overwrites desktop defaultMode
     var lockState = OPDKeyboardModeState(defaultMode: .bar, presentationMode: .bar)
+    check(lockState.modeForFreshShow(isLockScreen: true) == .floating,
+          "Opening the PIN popover over a shortcut bar must keep the compact floating layout")
+    check(lockState.modeForFreshShow(isLockScreen: false) == .bar,
+          "Unlock must restore the desktop shortcut bar")
+    _ = lockState.expandFromBar()
+    check(lockState.modeForFreshShow(isLockScreen: true) == .floating && lockState.temporarilyExpandedFromBar,
+          "A lock popover must not consume the desktop's pending return to the bar")
+    check(lockState.modeForFreshShow(isLockScreen: false) == .bar,
+          "The next desktop popup must still return to the bar after locking mid-expansion")
     lockState.selectTransient(.bar, isLockScreen: true)
     check(lockState.presentationMode == .split, "Lock screen must sanitize .bar to .split")
     lockState.selectDefault(.floating, isLockScreen: true)

@@ -692,6 +692,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         focusMonitor = focus
         kbd.onManualDismiss = { [weak focus] in focus?.noteManualDismiss() }
         kbd.onAutoPopupSettingChanged = { [weak focus] _ in focus?.refreshSettingAndTrust() }
+        // Double tap on the native lock / LoginWindow password field summons
+        // the lock popover (full QWERTY only in root LoginWindow; PIN/pattern
+        // or QWERTY in Aqua user sessions).
+        focus.onLockFieldDoubleTap = { [weak self] in
+            self?.kbdController?.summonLockPinPad()
+        }
 
         if Self.isLoginWindowSession {
             // Lightweight pre-login path: only virtual keyboard + focus monitor + HID bridge
@@ -868,15 +874,28 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         store.onLockScreen = { [weak self] in
             self?.store.enhancements.updateProtection(true)
             self?.panelController?.hide()
-            self?.kbdController?.hide(animated: false, manual: false)
+            // The native host saves the visible shortcut bar when it attaches.
+            let willHostNative = OPDLockScreenKeyboardEntryPolicy.shouldEnterNativeLockSpace(
+                preferNativeAqua: OPDUnlockDaemonClient.preferNativeAquaLockScreen,
+                authdbEnabled: OPDUnlockDaemonClient.getCachedAuthDBEnabled()
+            ) == true
+            if self?.kbdController?.presentationMode != .bar || !willHostNative {
+                self?.kbdController?.hide(animated: false, manual: false)
+            }
             OPDUnlockDaemonClient.triggerLockScreen()
         }
         store.onExternalKeyboardChanged = { [weak self] connected in
             guard let self, let kbd = self.kbdController else { return }
             kbd.notifyExternalKeyboardChanged(connected)
             self.updateKeyboardStatusItem()
-            if connected && kbd.silenceOnExternalKeyboard && kbd.isVisible {
-                kbd.hide(animated: true, manual: false)
+            if connected && kbd.isVisible {
+                if kbd.isInNativeLockScreen {
+                    if kbd.hideLockControlsOnExternalKeyboard {
+                        kbd.setLockSurfaceState(.collapsed)
+                    }
+                } else if kbd.silenceOnExternalKeyboard {
+                    kbd.hide(animated: true, manual: false)
+                }
             }
         }
         store.onControlAction = { [weak self] action, value in
@@ -1134,10 +1153,17 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             opdKbdPerfLog("[kbd-lock] \(source) unresolved AuthDB answer, staying out")
             return
         case .alreadyHosted:
-            return
+            // Re-enter on purpose: enterNativeLockScreen() is idempotent, and
+            // its already-active branch re-queries the vault status when the
+            // last snapshot is missing or degraded (daemon restarted while
+            // locked). Without this, that recovery path is unreachable from
+            // the lock-notification router.
+            kbdController?.enterNativeLockScreen()
         case .hostInNativeLockSpace:
             panelController?.hide()
-            kbdController?.hide(animated: false, manual: false)
+            if kbdController?.presentationMode != .bar {
+                kbdController?.hide(animated: false, manual: false)
+            }
             guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
             kbdController?.enterNativeLockScreen()
         case .switchToLoginWindow:
@@ -1146,7 +1172,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             // A stale lock-space attach (e.g. a prior cycle entered natively
             // before the AuthDB answer landed) must be torn down before the
             // login-window transition, or it lingers over the wrong session.
-            kbdController?.leaveNativeLockScreen()
+            kbdController?.leaveNativeLockScreen(restoreDesktopBar: false)
             guard !sleepHold.holds(now: ProcessInfo.processInfo.systemUptime) else { return }
             OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
         }

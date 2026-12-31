@@ -90,8 +90,16 @@ final class OPDFocusMonitor {
     var onScreenLockedDetected: (() -> Void)?
     var onScreenUnlockedDetected: (() -> Void)?
     var onInputProtectionChecked: ((Bool) -> Void)?
+    /// Double tap on the native lock-screen password field while the session is
+    /// locked: the moment the floating PIN pad should surface. The kernel
+    /// GT9966 touch-edge feed drives this path — no AX queries against
+    /// SecurityAgent (unsafe/hang-prone at lock).
+    var onLockFieldDoubleTap: (() -> Void)?
     private var wasScreenLocked: Bool = false
     private var wasSessionScreenLocked: Bool = false
+    // Lock-screen field-tap tracking for OPDLockFieldGesture classification.
+    private var lockFieldLastTapAt: CFTimeInterval?
+    private var lockFieldLastTapLoc: NSPoint?
 
     private var hideWork: DispatchWorkItem?
     private var mouseDownCheckWork: DispatchWorkItem?
@@ -255,7 +263,7 @@ final class OPDFocusMonitor {
                 // without firing didActivateApplicationNotification; probe system-wide focus!
                 for delay in [0.08, 0.25, 0.50] {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
+                        guard let self, let kbd = self.keyboard, !kbd.isInNativeLockScreen, kbd.autoPopupEnabled, !kbd.isVisible, AXIsProcessTrusted() else { return }
                         self.evaluateSystemFocusedElementAsync(trigger: "deactivate_focus", allowHide: false)
                     }
                 }
@@ -303,7 +311,7 @@ final class OPDFocusMonitor {
                     }
                     // Deduplicate if .leftMouseDown already fired for this exact tap
                     if (tNow - self.lastTouchOrMouseDownTime) < 0.04 { return }
-                    self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false, fromHidTouch: true)
+                    self.handleMouseDown(at: loc, timestamp: tNow, clickCount: 1, isLocal: false, fromHidTouch: false)
                 }
             } else if !ended.isEmpty && ev.touches(matching: .touching, in: nil).isEmpty {
                 Task { @MainActor [weak self] in
@@ -347,6 +355,10 @@ final class OPDFocusMonitor {
             let mouseLoc = NSEvent.mouseLocation
             Task { @MainActor [weak self] in
                 guard let self, let kbd = self.keyboard else { return }
+                guard !kbd.isInNativeLockScreen else {
+                    self.pendingDoubleTapUpCheck = false
+                    return
+                }
                 // In macOS 27 kModeTouch, NSEvent.mouseLocation can lag behind the actual finger
                 // coordinate from hidTouch; prefer lastTapScreenLoc when recorded < 0.8s ago.
                 let loc: NSPoint = {
@@ -414,6 +426,8 @@ final class OPDFocusMonitor {
         bridge?.onTouchScreenEdge = nil
         doubleTapDetector.reset()
         pendingDoubleTapUpCheck = false
+        lockFieldLastTapAt = nil
+        lockFieldLastTapLoc = nil
     }
 
     func noteManualDismiss() {
@@ -522,8 +536,20 @@ final class OPDFocusMonitor {
         if locked || isCGLocked {
             wasSecureInputActive = nowSecure
             if (!prevLocked && locked) || (isValidOnConsole && !prevCGLocked && isCGLocked) {
+                // Fresh lock cycle: stale double-tap history from the previous
+                // desktop session (or lock cycle) must not leak into the new
+                // one — the very first tap after locking could otherwise pair
+                // with a tap recorded seconds ago.
+                lockFieldLastTapAt = nil
+                lockFieldLastTapLoc = nil
                 onScreenLockedDetected?()
             }
+            // Do NOT auto-summon the lock surface from the 0.5 s watcher:
+            // locked stays true for the entire lock session, so auto-summoning
+            // whenever !kbd.isVisible would immediately re-open any surface
+            // the user just dismissed. Summoning on the native lock screen is
+            // strictly explicit (double-tap on the native password field or
+            // tapping the floating toggle capsule).
             return
         }
         let prev = wasSecureInputActive
@@ -682,6 +708,46 @@ final class OPDFocusMonitor {
             lastHidTouchDownTime = timestamp
         }
         guard let kbd = keyboard else { return }
+        // Native Aqua lock screen is up: our own surfaces (toggle / PIN pad /
+        // QWERTY) still go through containsScreenPoint below, but taps on the
+        // native password field / avatar / wallpaper run the pure field-gesture
+        // classifier instead — the desktop AX double-tap machinery must never
+        // query SecurityAgent at lock.
+        if kbd.isInNativeLockScreen {
+            if kbd.containsScreenPoint(loc) {
+                doubleTapDetector.reset()
+                pendingDoubleTapUpCheck = false
+                lockFieldLastTapAt = nil
+                lockFieldLastTapLoc = nil
+                return
+            }
+            let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)?.frame
+                ?? (NSScreen.screens.first ?? NSScreen.main)?.frame
+                ?? NSRect(x: 0, y: 0, width: 1008, height: 672)
+            let fieldRect = OPDLockUnlockSurfaceGeometry.nativePasswordFieldHitRect(in: scr)
+            guard fieldRect.contains(loc) else {
+                lockFieldLastTapAt = nil
+                lockFieldLastTapLoc = nil
+                return
+            }
+            let gesture = OPDLockFieldGesture.classify(
+                lastTapAt: lockFieldLastTapAt,
+                now: timestamp,
+                lastPoint: lockFieldLastTapLoc,
+                point: CGPoint(x: loc.x, y: loc.y)
+            )
+            if gesture == .doubleTap {
+                lockFieldLastTapAt = nil
+                lockFieldLastTapLoc = nil
+                opdKbdPerfLog(String(format: "[kbd-lock-tap] field double-tap loc=(%.0f,%.0f) hid=%d",
+                                     loc.x, loc.y, fromHidTouch ? 1 : 0))
+                onLockFieldDoubleTap?()
+            } else {
+                lockFieldLastTapAt = timestamp
+                lockFieldLastTapLoc = loc
+            }
+            return
+        }
         if kbd.containsScreenPoint(loc) {
             doubleTapDetector.reset()
             cancelDoubleTapBurst()

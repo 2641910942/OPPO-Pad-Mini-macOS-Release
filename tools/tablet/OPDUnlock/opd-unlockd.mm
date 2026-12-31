@@ -7,6 +7,8 @@
 
 #import <Foundation/Foundation.h>
 #import <SystemConfiguration/SystemConfiguration.h>
+#import <CoreGraphics/CGSession.h>
+#import <IOKit/IOKitLib.h>
 #import <os/log.h>
 #include <dlfcn.h>
 #include <libproc.h>
@@ -735,6 +737,123 @@ std::string errJson(const std::string &code, const std::string &detail = "") {
     return r;
 }
 
+// Verifies that an Aqua-session keyboardHost peer belongs to the ACTIVE foreground
+// console GUI session (onConsole == true, uid == ownerUid, audit == kCGSSessionAuditIDKey)
+// AND that the console session is verifiably locked (IOConsoleLocked == true,
+// CGSSessionScreenIsLocked == true, and kCGSessionLoginDoneKey == true; fail-closed if
+// any key is omitted, ambiguous, or malformed) so an unlocked session, a switched-out
+// background user, another UID, or a non-GUI SSH audit session can never pass.
+KeyboardHostSessionMatch readKeyboardHostSessionMatch(uid_t peerUid, uint32_t peerAudit, uid_t ownerUid) {
+    KeyboardHostSessionMatch m{};
+    m.uidMatchesOwner = (peerUid >= kFirstPersonUid && peerUid == ownerUid);
+    if (!m.uidMatchesOwner || peerAudit == 0u) {
+        return m;
+    }
+    @autoreleasepool {
+        io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+        if (!root) return m;
+        id lockedObj = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            root, CFSTR("IOConsoleLocked"), kCFAllocatorDefault, kNilOptions));
+        id usersObj = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, kNilOptions));
+        IOObjectRelease(root);
+
+        auto readBool = [](id obj, bool &out) -> bool {
+            if (![obj isKindOfClass:[NSNumber class]]) return false;
+            NSNumber *n = (NSNumber *)obj;
+            CFTypeRef ref = (__bridge CFTypeRef)n;
+            if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
+                out = n.boolValue;
+                return true;
+            }
+            if (CFGetTypeID(ref) == CFNumberGetTypeID() &&
+                !CFNumberIsFloatType((CFNumberRef)ref) &&
+                ([n isEqual:@0] || [n isEqual:@1])) {
+                out = n.boolValue;
+                return true;
+            }
+            return false;
+        };
+        auto readU32 = [](id obj, uint32_t &out) -> bool {
+            if (![obj isKindOfClass:[NSNumber class]]) return false;
+            NSNumber *n = (NSNumber *)obj;
+            CFTypeRef ref = (__bridge CFTypeRef)n;
+            if (CFGetTypeID(ref) != CFNumberGetTypeID()) return false;
+            if (CFNumberIsFloatType((CFNumberRef)ref)) return false;
+            long long v = n.longLongValue;
+            if (v < 0 || v >= static_cast<long long>(UINT32_MAX)) return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        };
+
+        bool ioLocked = false;
+        if (!readBool(lockedObj, ioLocked) || ![usersObj isKindOfClass:[NSArray class]]) {
+            return m;
+        }
+        NSArray *users = (NSArray *)usersObj;
+        unsigned foregroundCount = 0;
+        NSDictionary *fgMatch = nil;
+        for (id entry in users) {
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                return KeyboardHostSessionMatch{};
+            }
+            NSDictionary *u = (NSDictionary *)entry;
+            bool onConsole = false;
+            uint32_t uid = 0;
+            uint32_t audit = 0;
+            if (!readBool(u[@"kCGSSessionOnConsoleKey"], onConsole) ||
+                !readU32(u[@"kCGSSessionUserIDKey"], uid)) {
+                return KeyboardHostSessionMatch{};
+            }
+            if (onConsole) {
+                if (++foregroundCount > 1) {
+                    return KeyboardHostSessionMatch{};
+                }
+                if (uid == static_cast<uint32_t>(ownerUid) &&
+                    readU32(u[@"kCGSSessionAuditIDKey"], audit)) {
+                    fgMatch = u;
+                }
+            }
+        }
+        if (!fgMatch) {
+            return m;
+        }
+        uint32_t fgAudit = 0;
+        if (!readU32(fgMatch[@"kCGSSessionAuditIDKey"], fgAudit) || fgAudit == 0u) {
+            return m;
+        }
+        ConsoleLockEvidence ev{};
+        ev.ioConsoleLocked = ioLocked;
+        if (id sLockedObj = fgMatch[@"CGSSessionScreenIsLocked"]) {
+            bool sLocked = false;
+            if (!readBool(sLockedObj, sLocked)) {
+                return KeyboardHostSessionMatch{};
+            }
+            ev.hasSessionScreenLocked = true;
+            ev.sessionScreenLocked = sLocked;
+        }
+        if (id loginDoneObj = fgMatch[@"kCGSessionLoginDoneKey"]) {
+            bool loginDone = false;
+            if (!readBool(loginDoneObj, loginDone)) {
+                return KeyboardHostSessionMatch{};
+            }
+            ev.hasLoginDone = true;
+            ev.loginDone = loginDone;
+        }
+        // Cross-check active console user from SystemConfiguration so fast-user
+        // switch / loginwindow handoffs never falsely match a departing session.
+        uid_t scUid = UINT32_MAX;
+        NSString *scName = CFBridgingRelease(SCDynamicStoreCopyConsoleUser(nullptr, &scUid, nullptr));
+        if (!scName || [scName isEqualToString:@"loginwindow"] || scUid != ownerUid) {
+            return m;
+        }
+        m.consoleLocked = consoleLockEvidenceConfirmed(ev);
+        m.onConsole = true;
+        m.auditMatchesConsole = (fgAudit == peerAudit);
+        return m;
+    }
+}
+
 bool isVerifiedCurtainOwner(const PeerInfo &peer, uint32_t *outOwnerUid = nullptr) {
     if (!peer.may.controlCentre || peer.uid < 500u) return false;
     const uint64_t birthUs = procBirthUs(peer.pid, peer.uid, kControlCentreProgram);
@@ -1396,13 +1515,63 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return errJson("bad_request", "missing secret");
         }
         const bool isCurtainOwner = isVerifiedCurtainOwner(peer);
-        if (!mayTrySecret(peer.may) && !isCurtainOwner) {
+        if (!mayTrySecret(peer.may) && !peer.may.keyboardHost && !isCurtainOwner) {
             // Not an attempt. If this is the lock screen after all, at a place we do not know, it goes to the macOS password (verify_native).
             secureZeroString(rawSecret);
             os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s refused: uid=%u program=%{public}s",
                    cmd.c_str(), peer.uid, peer.program.c_str());
             return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
         }
+        const bool isKeyboardHostOnly = peer.may.keyboardHost && !mayTrySecret(peer.may) && !isCurtainOwner;
+        if (isKeyboardHostOnly) {
+            // Reject unlocked, off-console, or non-GUI audit peers before touching the vault.
+            const KeyboardHostSessionMatch preVaultMatch =
+                readKeyboardHostSessionMatch(peer.uid, peer.audit, static_cast<uid_t>(peer.uid));
+            if (!keyboardHostSessionAuthorized(preVaultMatch)) {
+                secureZeroString(rawSecret);
+                os_log_error(OS_LOG_DEFAULT,
+                             "[opd-unlockd] %{public}s refused pre-vault: keyboardHost uid=%u audit=%u locked=%d onConsole=%d auditOk=%d",
+                             cmd.c_str(), peer.uid, peer.audit,
+                             (int)preVaultMatch.consoleLocked, (int)preVaultMatch.onConsole,
+                             (int)preVaultMatch.auditMatchesConsole);
+                return "{\"ok\":false,\"error\":\"lock_host_inactive\"}";
+            }
+        }
+
+        VaultEnvelope env;
+        if (!loadVault(env)) {
+            secureZeroString(rawSecret);
+            return "{\"ok\":false,\"error\":\"vault_corrupt\",\"forceNativePassword\":true}";
+        }
+
+        uid_t ownerUid = UINT32_MAX;
+        KeyboardHostSessionMatch sessionMatch{};
+        if (isKeyboardHostOnly) {
+            struct passwd pwBuf{};
+            struct passwd *ownerPw = nullptr;
+            char strBuf[1024];
+            if (getpwnam_r(env.username.c_str(), &pwBuf, strBuf, sizeof(strBuf), &ownerPw) == 0 &&
+                ownerPw != nullptr) {
+                ownerUid = ownerPw->pw_uid;
+                sessionMatch = readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid);
+            }
+        }
+        const SecretVerifyAccess access = checkSecretVerifyAccess(
+            peer.may, isCurtainOwner, sessionMatch);
+        if (access == SecretVerifyAccess::LockHostInactive) {
+            secureZeroString(rawSecret);
+            os_log_error(OS_LOG_DEFAULT,
+                         "[opd-unlockd] %{public}s refused: keyboardHost uid=%u audit=%u locked=%d onConsole=%d uidOk=%d auditOk=%d",
+                         cmd.c_str(), peer.uid, peer.audit,
+                         (int)sessionMatch.consoleLocked, (int)sessionMatch.onConsole,
+                         (int)sessionMatch.uidMatchesOwner, (int)sessionMatch.auditMatchesConsole);
+            return "{\"ok\":false,\"error\":\"lock_host_inactive\"}";
+        }
+        if (access == SecretVerifyAccess::HelperUnrecognised) {
+            secureZeroString(rawSecret);
+            return "{\"ok\":false,\"error\":\"helper_unrecognised\",\"forceNativePassword\":true}";
+        }
+
         LockoutState lst = loadLockout();
         LockoutDecision pre = evaluateLockout(lst, now);
         if (!pre.allowed) {
@@ -1415,11 +1584,6 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return r;
         }
 
-        VaultEnvelope env;
-        if (!loadVault(env)) {
-            secureZeroString(rawSecret);
-            return "{\"ok\":false,\"error\":\"vault_corrupt\",\"forceNativePassword\":true}";
-        }
         std::string hwUuid = getHardwareUuid();
         if (hwUuid.empty()) {
             secureZeroString(rawSecret);
@@ -1473,6 +1637,23 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true,\"faceRamArmed\":false}";
         }
 
+        // Re-verify active foreground console lock + audit session BEFORE any
+        // state mutation (face-RAM arm / lockout reset) and BEFORE releasing the
+        // decrypted password to a keyboardHost peer: if the user unlocked or
+        // switched off console during PBKDF2, fail closed with zero side effects.
+        const KeyboardHostSessionMatch postMatch = isKeyboardHostOnly
+            ? readKeyboardHostSessionMatch(peer.uid, peer.audit, ownerUid)
+            : KeyboardHostSessionMatch{};
+        const bool keyboardMayReceive = isKeyboardHostOnly && keyboardHostSessionAuthorized(postMatch);
+        if (isKeyboardHostOnly && !keyboardMayReceive) {
+            secureZeroString(plainPass);
+            os_log(OS_LOG_DEFAULT,
+                   "[opd-unlockd] %{public}s OK but password withheld (peer=keyboardHost uid=%u audit=%u locked=%d onConsole=%d auditOk=%d)",
+                   cmd.c_str(), peer.uid, peer.audit,
+                   (int)postMatch.consoleLocked, (int)postMatch.onConsole, (int)postMatch.auditMatchesConsole);
+            return "{\"ok\":false,\"error\":\"lock_host_inactive\"}";
+        }
+
         gFaceRamSession.arm(env.username, plainPass, now);
         recordSuccessfulAuth(lst, now);
         saveLockout(lst);
@@ -1494,13 +1675,16 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                 kickIdleDisplayMonitor();
             }
         }
+
         os_log(OS_LOG_DEFAULT, "[opd-unlockd] %{public}s OK for user=%{public}s (peer=%{public}s)",
                cmd.c_str(), env.username.c_str(),
-               peer.may.lockScreen ? "SecurityAgentHelper" : (isCurtainOwner ? "curtain" : "root"));
+               peer.may.lockScreen ? "SecurityAgentHelper" : (isCurtainOwner ? "curtain" : (isKeyboardHostOnly ? "keyboardHost" : "root")));
 
         std::string resp = "{\"ok\":true,\"username\":\"" + json_detail::escape(env.username) + "\"";
-        // ONLY release decrypted password to verified SecurityAgentHelper-arm64 (never to normal userland apps!)
-        if (peer.may.lockScreen) {
+        // ONLY release decrypted password to verified SecurityAgentHelper-arm64,
+        // or to the owner's OPDTouchControl keyboard host while the Aqua session
+        // is verifiably locked.
+        if (peer.may.lockScreen || keyboardMayReceive) {
             resp += ",\"password\":\"" + json_detail::escape(plainPass) + "\"";
         }
         resp += "}";

@@ -1171,11 +1171,14 @@ public struct OPDKeyboardModeState: Equatable, Sendable {
     /// Mode to display on a fresh popup (`show()` while hidden).
     @discardableResult
     public mutating func modeForFreshShow(isLockScreen: Bool) -> OPDKeyboardPresentationMode {
-        if !isLockScreen, temporarilyExpandedFromBar, defaultMode == .bar {
+        // The native PIN and password popovers share a compact floating host.
+        // Only a desktop popup can consume a pending return to the shortcut bar.
+        if isLockScreen { return .floating }
+        if temporarilyExpandedFromBar, defaultMode == .bar {
             presentationMode = .bar
             temporarilyExpandedFromBar = false
         }
-        return Self.sanitized(presentationMode, isLockScreen: isLockScreen)
+        return presentationMode
     }
 
     /// Whether tapping dismiss (`⌨↓`) should collapse back to `.bar` instead of hiding.
